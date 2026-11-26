@@ -59,7 +59,7 @@ use crate::chat::memory;
 use crate::hub::{BotStatus, Hub};
 use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
 use anyhow::{Result, anyhow};
-use codync_agent::acp::{self, Acp, Capabilities, Incoming, RpcError};
+use codync_agent::acp::{self, Acp, Capabilities, Incoming, RpcError, refusal::PromptText};
 use codync_agent::config::FastModeSupport;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -253,6 +253,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         cancel_deadline: None,
         exit_tail: None,
         agent_error: None,
+        turn_text_seen: PromptText::default(),
         restart_before_turn: false,
         restart_when_free: false,
         restart_after_turn: false,
@@ -506,6 +507,8 @@ struct Actor {
     exit_tail: Option<String>,
     /// The error the agent said its turn ended in while answering it as a success (pi, `codync_agent::pi::turn_result`).
     agent_error: Option<String>,
+    /// Text the agent streamed this turn, so a refusal that quotes a quota can be told from a real one.
+    turn_text_seen: PromptText,
     /// The agent's process is stale (its tools changed, or the grants or sign-in it started with are gone): a new one
     /// starts before the next turn, which reopens its session. An agent that can't reopen one keeps its process.
     restart_before_turn: bool,
@@ -586,6 +589,9 @@ impl Actor {
             return;
         }
         let mut done = background_tasks::joined_end(done, self.joined_failure.take());
+        // A refusal that streamed a quota notice is the fallback chain's usage-limit error, not a decline.
+        let text = std::mem::take(&mut self.turn_text_seen);
+        done = done.and_then(|result| acp::refusal::prompt_result(&result, &text).map_or(Ok(result), Err));
         done = codync_agent::pi::turn_result(done, self.agent_error.take());
         if (self.turn_silent_timed_out || self.turn_timed_out) && !self.stop_requested && done.is_err() {
             done =
