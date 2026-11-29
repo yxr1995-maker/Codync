@@ -75,6 +75,8 @@ export type AnalyticsEvent =
   | { event: 'dev_server_action'; action: 'open' | 'copy' }
   | { event: 'voice_note_played'; outcome: 'played' }
   | { event: 'voice_note_played'; outcome: 'failed'; error: 'load' | 'playback' }
+  | { event: 'chat_video_preview_played'; outcome: 'played' }
+  | { event: 'chat_video_preview_played'; outcome: 'failed'; error: 'load' | 'playback' }
   | { event: 'screen_viewed'; screen: Screen }
   | { event: 'remote_screen_paused'; screen: 'bot_computer' | 'remote_screen' }
   | { event: 'image_preview_opened' }

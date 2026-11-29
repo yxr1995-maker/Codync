@@ -31,6 +31,9 @@ class AnalyticsTest {
         assertEquals("""{"action":"copy"}""", json(AnalyticsEvent.DevServerAction(DevServerUse.Copy)))
         assertEquals("""{"outcome":"played"}""", json(AnalyticsEvent.VoiceNotePlayed(null)))
         assertEquals("""{"outcome":"failed","error":"load"}""", json(AnalyticsEvent.VoiceNotePlayed(VoiceNoteFailure.Load)))
+        assertEquals("chat_video_preview_played", AnalyticsEvent.ChatVideoPreviewPlayed().name)
+        assertEquals("""{"outcome":"played"}""", json(AnalyticsEvent.ChatVideoPreviewPlayed()))
+        assertEquals("""{"outcome":"failed","error":"playback"}""", json(AnalyticsEvent.ChatVideoPreviewPlayed(VideoPreviewFailure.Playback)))
         assertEquals("share_sent", AnalyticsEvent.ShareSent(ShareOutcome.Sent, 0, true, false).name)
         assertEquals("""{"outcome":"queued","files":0,"text":true,"recent":true}""", json(AnalyticsEvent.ShareSent(ShareOutcome.Queued, 0, true, true)))
         assertEquals("""{"outcome":"failed","error":"read","files":2,"text":false,"recent":false}""",

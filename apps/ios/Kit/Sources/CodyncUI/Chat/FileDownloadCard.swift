@@ -15,32 +15,35 @@ struct FileDownloadCard: View {
     private var source: ImageSource { .shared(file, entryId: entry.id, botId: entry.botId) }
 
     var body: some View {
-        let download = model.fileDownloads.states[file.id]
-        let caption = Self.detail(download, play: audio.state, elapsed: audio.elapsed, duration: audio.duration, size: file.size)
-        VStack(alignment: .leading, spacing: 12) {
-            if file.showsAsImage { preview }
-            row(caption: caption)
-        }
-        .padding(14)
-        .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 16))
-        .contextActions(reactions: menu.reactions) {
-            menu.items(copy: file.showsAsImage ? ImageCopy.menuItems(source, model: model) : menu.textCopy)
-        }
-        .onDisappear { audio.stop() }
-        // One element reads the whole card; its buttons become named actions.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(file.name), \(caption)")
-        .accessibilityAction { firstAction() }
-        .accessibilityActions {
-            if file.playsInChat {
-                Button(audio.state == .playing ? L10n.tr("Pause") : L10n.tr("Play"), action: play)
+        if file.showsAsVideo { VideoPreviewCard(entry: entry, file: file, menu: menu) }
+        else {
+            let download = model.fileDownloads.states[file.id]
+            let caption = Self.detail(download, play: audio.state, elapsed: audio.elapsed, duration: audio.duration, size: file.size)
+            VStack(alignment: .leading, spacing: 12) {
+                if file.showsAsImage { preview }
+                row(caption: caption)
             }
-            if file.showsAsImage {
-                Button(L10n.tr("View"), action: view)
+            .padding(14)
+            .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 16))
+            .contextActions(reactions: menu.reactions) {
+                menu.items(copy: file.showsAsImage ? ImageCopy.menuItems(source, model: model) : menu.textCopy)
             }
-            Button(L10n.tr(Self.action(download)), action: self.download)
+            .onDisappear { audio.stop() }
+            // One element reads the whole card; its buttons become named actions.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(file.name), \(caption)")
+            .accessibilityAction { firstAction() }
+            .accessibilityActions {
+                if file.playsInChat {
+                    Button(audio.state == .playing ? L10n.tr("Pause") : L10n.tr("Play"), action: play)
+                }
+                if file.showsAsImage {
+                    Button(L10n.tr("View"), action: view)
+                }
+                Button(L10n.tr(Self.action(download)), action: self.download)
+            }
+            .audioSeekAdjustable(file.playsInChat ? audio : nil)
         }
-        .audioSeekAdjustable(file.playsInChat ? audio : nil)
     }
 
     /// A double tap runs what the card leads with: play a sound, open a picture, else download (Android's and the

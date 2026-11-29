@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { showsAsImage, type Entry, type SharedFile } from '@shared/models'
+import { showsAsImage, showsAsVideo, type Entry, type SharedFile } from '@shared/models'
 import { useStore } from '../../store/context'
 import { Icon } from '../../components/Icon'
+import { Button, Spinner } from '../../components/Controls'
 import { AnchoredMenu, useContextMenu, type MenuItem } from '../../components/Menu'
 import { IconButtonBase } from '../../components/Overlay'
-import { Spinner } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { AttachmentImage, AttachmentViewer, attachmentSymbol, type ImageSource } from './Attachments'
@@ -15,11 +15,66 @@ import { analytics } from '../../store/analytics'
 import { imageActionEvent } from '../../lib/image-analytics.ts'
 import type { AudioSnapshot } from './shared-audio'
 import { useSharedAudio } from './use-shared-audio'
+import { useVideoPreview } from './use-video-preview'
 import { useTr } from '../../lib/use-language'
 import './attachments.css'
 
 export function FileDownloadCard({ entry, file, menu }: { entry: Entry; file: SharedFile; menu: MessageMenu }) {
+  if (showsAsVideo(file)) return <VideoFileCard entry={entry} file={file} menu={menu} />
   return file.playsInChat ? <AudioFileCard entry={entry} file={file} menu={menu} /> : <FileCard entry={entry} file={file} menu={menu} />
+}
+
+/** A small video's card: the file stays downloadable beside a native player that loads on demand. */
+function VideoFileCard({ entry, file, menu }: { entry: Entry; file: SharedFile; menu: MessageMenu }) {
+  const { preview, loading, failed, start, retry, playbackFailure, generation } = useVideoPreview(file, entry.id)
+  const store = useStore()
+  const tr = useTr()
+  const state = store.fileDownloads.states.get(file.id)
+  const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
+  const menuState = useContextMenu()
+  const [seenPlaybackFailure, setSeenPlaybackFailure] = useState(-1)
+  const [playbackFailed, setPlaybackFailed] = useState(false)
+  const captions = [
+    ...(preview ? [{ title: tr('Refresh'), icon: 'arrow.clockwise', action: retry }] : []),
+    { title: downloadAction(state), icon: state?.kind === 'downloading' ? 'xmark' : 'arrow.down.to.line', action: download },
+  ]
+  const onError = () => {
+    if (seenPlaybackFailure === playbackFailure) return
+    setSeenPlaybackFailure(playbackFailure)
+    setPlaybackFailed(true)
+    analytics.track({ event: 'chat_video_preview_played', outcome: 'failed', error: 'playback' })
+  }
+  const onPlay = () => { preview?.reportPlay(); setPlaybackFailed(false); setSeenPlaybackFailure(playbackFailure) }
+  return <>
+    <div className="video-file-card" role="group" aria-label={tr('Preview')} tabIndex={0}
+      onContextMenu={menuState.onContextMenu}
+      onKeyDown={(e) => {
+        if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          e.preventDefault()
+          const { left, bottom } = e.currentTarget.getBoundingClientRect()
+          menuState.openAt({ x: left, y: bottom })
+        }
+      }}>
+      {preview ? (
+        <video key={generation} className="video-file-preview" controls autoPlay={false} preload="metadata"
+          aria-label={file.name} src={preview.url} onPlay={onPlay} onError={onError} />
+      ) : (
+        <div className="video-file-placeholder">
+          <Button kind="secondary" onClick={() => void start()} disabled={loading}>
+            {loading ? <Spinner size={16} /> : tr('Play')}
+          </Button>
+        </div>
+      )}
+      {failed || playbackFailed ? <Text as="div" size="caption2" tone="danger" role="alert">{tr("Couldn't play. Click to retry.")}</Text> : null}
+      {failed || playbackFailed ? <Button kind="secondary" onClick={retry}>{tr('Refresh')}</Button> : null}
+      <HStack gap={10}>
+        <Text as="div" size="caption2" tone="secondary" className="file-card-detail">{cardDetail(state, file)}</Text>
+        <IconButtonBase title={downloadAction(state)} icon={state?.kind === 'downloading' ? 'xmark' : 'arrow.down.to.line'} size={30} onClick={download} />
+      </HStack>
+    </div>
+    <AnchoredMenu open={menuState.open} onClose={menuState.close} point={menuState.point} reactions={menu.reactions}
+      items={() => [...captions, ...withDivider([...menu.items()])] as MenuItem[]} />
+  </>
 }
 
 /** A voice note's card: its play state (and a spinner while it loads) in place of the file icon. */

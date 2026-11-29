@@ -121,10 +121,35 @@ fn snapshots_stamp_plays_in_chat_for_small_sounds_only() {
         std::fs::write(temp.0.join(name), [1, 2, 3]).unwrap();
         let saved = snapshot(&root, &temp.0, name, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(saved.meta.plays_in_chat, plays, "{name}");
-        assert_eq!(serde_json::to_value(&saved.meta).unwrap()["playsInChat"], plays);
+        let value = serde_json::to_value(&saved.meta).unwrap();
+        assert_eq!(value["playsInChat"], plays);
+        assert_eq!(value["videoInChat"], false);
     }
     assert!(!plays_in_chat("big.m4a", PLAYABLE_BYTES + 1));
     let old: SharedFile =
         serde_json::from_value(serde_json::json!({"id": "f", "name": "a.m4a", "size": 1, "sha256": ""})).unwrap();
     assert!(!old.plays_in_chat, "a file from an older host stays a plain card");
+}
+
+#[test]
+fn snapshots_stamp_video_in_chat_only_for_small_videos() {
+    let temp = Temp::new();
+    let root = temp.0.join("snapshots");
+    for (name, video) in [
+        ("clip.MP4", true),
+        ("film.mov", true),
+        ("take.webm", true),
+        ("clip.m4v", true),
+        ("sound.mp3", false),
+        ("notes.txt", false),
+    ] {
+        std::fs::write(temp.0.join(name), [1, 2, 3]).unwrap();
+        let saved = snapshot(&root, &temp.0, name, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(saved.meta.video_in_chat, video, "{name}");
+        assert_eq!(serde_json::to_value(&saved.meta).unwrap()["videoInChat"], video, "{name}");
+    }
+    assert!(!video_in_chat("clip.mp4", VIDEO_BYTES + 1));
+    let old: SharedFile =
+        serde_json::from_value(serde_json::json!({"id": "f", "name": "clip.mp4", "size": 1, "sha256": ""})).unwrap();
+    assert!(!old.video_in_chat, "a file from an older host stays a plain card");
 }

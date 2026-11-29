@@ -339,12 +339,23 @@ export interface SharedFile extends Attachment {
   sha256: string
   /** A sound the chat plays in place, as the host stamps it; missing (an older host) means a plain file card. */
   playsInChat?: boolean
+  /** A small video the chat plays in place, as the host stamps it; larger videos stay download cards. */
+  videoInChat?: boolean
 }
 
 export const isImageName = (name: string) =>
   ['png', 'jpg', 'jpeg', 'heic', 'gif', 'webp', 'tiff', 'bmp'].includes(name.split('.').pop()?.toLowerCase() ?? '')
 
 export const isAudioName = (name: string) => ['mp3', 'm4a', 'wav', 'aac'].includes(name.split('.').pop()?.toLowerCase() ?? '')
+
+export const isVideoName = (name: string) => ['mp4', 'm4v', 'mov', 'webm'].includes(name.split('.').pop()?.toLowerCase() ?? '')
+
+/** The raw video budget. Base64 and channel framing fit in the relay's 8 MiB / 10 s window. */
+export const INLINE_VIDEO_BYTES = 4 * 1024 * 1024
+
+/** A video the host marked playable that still fits the client's inline budget. */
+export const showsAsVideo = (file: SharedFile) =>
+  file.videoInChat === true && isVideoName(file.name) && file.size > 0 && file.size <= INLINE_VIDEO_BYTES
 
 /** The largest shared image a chat fetches whole to show. */
 const INLINE_BYTES = 20 * 1024 * 1024
