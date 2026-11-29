@@ -222,6 +222,8 @@ pub enum Event {
     VoiceNoteSent,
     /// A voice note played from its start, or failed to (`outcome`).
     VoiceNotePlayed,
+    /// A chat video preview started from its beginning, or failed.
+    ChatVideoPreviewPlayed,
     /// A bot's `send_message` or `send_file` with `reply_to` (`tool`), quoted or sent without it (`outcome`).
     BotQuoted,
     CredentialSaved,
@@ -441,6 +443,7 @@ impl Event {
             Self::ArtifactPublished => "artifact_published",
             Self::VoiceNoteSent => "voice_note_sent",
             Self::VoiceNotePlayed => "voice_note_played",
+            Self::ChatVideoPreviewPlayed => "chat_video_preview_played",
             Self::BotQuoted => "bot_quoted",
             Self::CredentialSaved => "credential_saved",
             Self::CredentialsReset => "credentials_reset",

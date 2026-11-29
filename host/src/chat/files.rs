@@ -20,14 +20,29 @@ pub struct SharedFile {
     /// every client follows one rule; missing (an older host) means a plain file card.
     #[serde(default, rename = "playsInChat")]
     pub plays_in_chat: bool,
+    /// A small video the chat plays in place. Additive: missing (an older host) means a plain download card.
+    #[serde(default, rename = "videoInChat")]
+    pub video_in_chat: bool,
 }
 
 /// The largest sound a chat fetches whole to play.
 const PLAYABLE_BYTES: u64 = 20 * 1024 * 1024;
+/// A raw 4 MiB video becomes about 5.34 MiB of base64, leaving room for JSON, encrypted frames and
+/// other traffic in the relay's 8 MiB / 10 s window. Clients fetch only after a user requests a preview;
+/// this per-file cap is not a guarantee against rate limits from concurrent transfers.
+const VIDEO_BYTES: u64 = 4 * 1024 * 1024;
+
+fn extension(name: &str) -> Option<String> {
+    name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase())
+}
 
 fn plays_in_chat(name: &str, size: u64) -> bool {
-    let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
-    matches!(extension.as_deref(), Some("mp3" | "m4a" | "wav" | "aac")) && size <= PLAYABLE_BYTES
+    matches!(extension(name).as_deref(), Some("mp3" | "m4a" | "wav" | "aac")) && size <= PLAYABLE_BYTES
+}
+
+fn video_in_chat(name: &str, size: u64) -> bool {
+    // webm is desktop-friendly; iOS may still refuse to decode it and falls back to the card.
+    matches!(extension(name).as_deref(), Some("mp4" | "m4v" | "mov" | "webm")) && size > 0 && size <= VIDEO_BYTES
 }
 
 /// Removes an unpublished snapshot on every failure, including a dropped actor.
@@ -111,7 +126,14 @@ pub fn snapshot(
     let final_path = path(root, &id)?;
     let partial = final_path.with_extension("partial");
     let mut owned = Snapshot {
-        meta: SharedFile { id, name: display, size: 0, sha256: String::new(), plays_in_chat: false },
+        meta: SharedFile {
+            id,
+            name: display,
+            size: 0,
+            sha256: String::new(),
+            plays_in_chat: false,
+            video_in_chat: false,
+        },
         path: partial.clone(),
         committed: false,
     };
@@ -130,6 +152,7 @@ pub fn snapshot(
     owned.path = final_path;
     owned.meta.sha256 = digest;
     owned.meta.plays_in_chat = plays_in_chat(&owned.meta.name, owned.meta.size);
+    owned.meta.video_in_chat = video_in_chat(&owned.meta.name, owned.meta.size);
     Ok(owned)
 }
 

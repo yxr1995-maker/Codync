@@ -159,6 +159,11 @@ internal sealed class AnalyticsEvent(val name: String) {
         override val properties get() = mapOf("action" to action.json, "from" to from.json,
             "outcome" to JsonPrimitive(if (error == null) "done" else "failed")) + listOfNotNull(error?.let { "error" to it.json })
     }
+    /** A chat video preview started from its beginning, or which step broke ([failure]); never which video. */
+    data class ChatVideoPreviewPlayed(val failure: VideoPreviewFailure? = null) : AnalyticsEvent("chat_video_preview_played") {
+        override val properties get() =
+            mapOf("outcome" to JsonPrimitive(if (failure == null) "played" else "failed")) + listOfNotNull(failure?.let { "error" to it.json })
+    }
     /** A dev server opened, or its address copied; the host reports what it does itself. */
     data class DevServerAction(val use: DevServerUse) : AnalyticsEvent("dev_server_action") {
         override val properties get() = mapOf("action" to use.json)
@@ -376,6 +381,7 @@ internal enum class LayoutOption(override val wire: String) : CatalogValue {
 
 internal enum class DevServerUse(override val wire: String) : CatalogValue { Open("open"), Copy("copy") }
 internal enum class VoiceNoteFailure(override val wire: String) : CatalogValue { Load("load"), Playback("playback") }
+internal enum class VideoPreviewFailure(override val wire: String) : CatalogValue { Load("load"), Playback("playback") }
 
 internal enum class PasteFrom(override val wire: String) : CatalogValue { Field("field"), Menu("menu") }
 internal enum class PasteFailure(override val wire: String) : CatalogValue { Unreadable("unreadable") }

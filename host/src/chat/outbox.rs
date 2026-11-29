@@ -65,7 +65,7 @@ pub fn tools() -> Value {
         "annotations": {"readOnlyHint": false, "idempotentHint": false},
     }, {
         "name": SEND_FILE,
-        "description": "Share one regular file with the user in your own chat. Any file type, including empty files, up to 100 MiB. The host saves an immutable copy. Paths are absolute or relative to your working directory. With text, the file is a voice note (mp3, m4a, wav or aac, up to 20 MiB) that plays at the top of that message, which counts as one you sent. A successful response means the file message was published; do not repeat it.",
+        "description": "Share one regular file with the user in your own chat. Any file type, including empty files, up to 100 MiB. The host saves an immutable copy. Paths are absolute or relative to your working directory. With text, the file is a voice note (mp3, m4a, wav or aac, up to 20 MiB) that plays at the top of that message, which counts as one you sent. Small videos (mp4, m4v, mov or webm, up to 4 MiB) can be played in chat after you tap; larger ones stay download cards. A successful response means the file message was published; do not repeat it.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string"},
             "name": {"type": "string", "description": "Optional display filename, without folders."},

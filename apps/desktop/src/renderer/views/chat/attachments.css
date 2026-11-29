@@ -180,3 +180,30 @@
   padding: 0 16px;
   overflow-wrap: anywhere;
 }
+
+/* A small video from a bot: its native controls stay inside the chat column at narrow widths. */
+.video-file-card {
+  padding: 12px;
+  background: var(--bubble-agent);
+  border-radius: var(--radius-l);
+  max-width: 380px;
+}
+.video-file-placeholder {
+  width: 100%;
+  max-width: 340px;
+  height: 160px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 10px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
+.video-file-preview {
+  display: block;
+  width: 100%;
+  max-width: 340px;
+  max-height: 240px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}

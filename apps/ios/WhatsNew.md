@@ -8,6 +8,7 @@ a version without one gets a generic "Bug fixes and improvements" line. Delete o
 
 ## 2.56.0
 ### zh-Hant
+- 小型影片（mp4、mov、m4v 或 webm，最多 4 MiB）現在可以在聊天中直接播放，不必先下載；點一下才會讀取影片，較大的影片仍保留下載卡片。
 - Thread 右上角改成和 Claude app 一樣的一組按鈕：thread 失敗或停止時有「再試一次」；中間的小圓環顯示這個對話的上下文已用了幾 %（agent 有回報時才出現，80% 起變成琥珀色），點一下可看用了多少 tokens、這個 agent 帳號的方案用量，以及電腦是否因接近用量上限而一次只跑一個 thread；「…」選單裡有「重新命名」、「詳情」、停止、複製標題或資料夾路徑和移除。
 - 工作因為 agent 用量接近上限而等待時，列上會寫出原因，例如「等待中：Claude Code 用量接近上限」，並提供「仍然開始」和前往設定的按鈕。
 - bot 設定的「同時幾個 thread」下方新增「接近用量上限時放慢」：關掉後，接近上限時也會照設定的數量同時跑。
@@ -19,6 +20,7 @@ a version without one gets a generic "Bug fixes and improvements" line. Delete o
 - 沒有 bot 的新 thread 會沿用你在這台電腦上一個沒有 bot 的 thread 所選的 agent、登入設定檔、模型、effort 和權限。
 
 ### en-US
+- Small videos (mp4, mov, m4v or webm, up to 4 MiB) can now play inside the chat instead of opening a download first; tap to load, larger videos stay as download cards.
 - A thread's top right now works like Claude's app: Try again when the thread failed or was stopped; a small ring showing how full the conversation's context is (when its agent reports it, amber from 80%), which opens the tokens used, the plan usage of the agent's account, and whether your computer is running one thread at a time near a usage limit; and a … menu with Rename, Details, Stop, Copy title or folder path, and Drop.
 - A task waiting because its agent is near its usage limit now says so, for example "Waiting: Claude Code usage near limit", with Start anyway and a way to the setting.
 - New in a bot's settings, under Threads at once: Slow down near usage limit. Turn it off to keep running up to Threads at once near the limit.
@@ -31,6 +33,7 @@ a version without one gets a generic "Bug fixes and improvements" line. Delete o
 
 ## 2.55.0
 ### zh-Hant
+- 小型影片（mp4、mov、m4v 或 webm，最多 4 MiB）現在可以在聊天中直接播放，不必先下載；點一下才會讀取影片，能否播放取決於裝置支援的編解碼器，較大的影片仍保留下載卡片。
 - 開新 thread 時可以選工作資料夾：bot 的專案、它的專屬資料夾，或從「瀏覽其他資料夾」挑電腦上的任何資料夾（含最近用過的）；也能先選這個 thread 要用的模型和 effort，不會改到 bot 本身的設定。
 - 在 thread 裡點輸入框旁的模型，就能替這個 thread 換模型和 effort，跟在 bot 的聊天裡一樣；下一輪起就用新模型。
 - 在 thread 裡，Claude Code 在背景執行的指令、workflow 和監看會顯示在輸入框上方的膠囊：「背景 ·」加上正在跑的項目（例如 workflow 的名稱和目前步驟）與時間。背景工作跑完前，這個工作會一直保持進行中，跑完後 Claude Code 會自己接著處理，最後的回覆就是工作的報告。
@@ -58,6 +61,7 @@ a version without one gets a generic "Bug fixes and improvements" line. Delete o
 - 「網路」頁多了一份存取規則：雲端助理、這台電腦上的 session、App 和每個網路的電腦各一組，看得到誰能對哪個 bot 做什麼（拒絕、唯讀、每個請求都問、自動或允許）。規則在電腦上修改；每個 bot 的「雲端助理可聯絡」開關仍可在手機上切換。
 
 ### en-US
+- Small videos (mp4, mov, m4v or webm, up to 4 MiB) can now play inside the chat instead of opening a download first. The video loads only when you tap Play, playback depends on the codecs on your device, and larger videos stay as download cards.
 - New thread lets you pick the folder it works in: one of the bot's projects, its own folder, or any folder on the computer from Browse other folders (recent ones included). You can also pick the thread's model and effort first, without changing the bot's own settings.
 - In a thread, tap the model beside the message box to switch that thread's model and effort, as in a bot's chat; it uses the new model from its next turn.
 - In a thread, what Claude Code runs in the background (a command, a workflow, a monitor) shows in a capsule above the message box: Background · what runs, such as the workflow's name and its current step, with the time. The task stays in progress until that work finishes; then Claude Code picks it up by itself, and its last reply is the task's report.

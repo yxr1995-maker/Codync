@@ -9,6 +9,7 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 
 ## 2.56.0
 ### zh-Hant
+- 小型影片（mp4、mov、m4v 或 webm，最多 4 MiB）可以在聊天中直接播放；點一下才會讀取影片，較大的影片仍保留下載卡片。
 - 通知改成小圓點：白色是新回覆，琥珀色等你回應，珊瑚紅是 thread 失敗；只有你開的 thread 會通知。
 - Thread 可中途換 agent 或登入；無 bot 的新 thread 沿用上次的選擇。
 - Thread 右上角：上下文圓環、「再試一次」和含「重新命名」的「…」選單。
@@ -18,17 +19,19 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - 「推理強度」滑桿軌道看得見了，每級有觸感回饋。
 - Android 12 以下打開 artifact 不再閃退。
 ### en-US
-- One dot, no numbers: white new, amber waits on you, coral failed; only your threads notify.
-- Switch a thread's agent or login; bot-less threads reuse your last choice.
+- Small videos (mp4/mov/m4v/webm ≤4 MiB) play in chat on tap; larger stay download cards.
+- One dot, no numbers: white new, amber waits, coral failed; only your threads notify.
+- Switch a thread's agent or login; bot-less threads reuse last choice.
 - Threads: context ring, Try again, … menu with Rename.
-- Tasks waiting near a usage limit say so, with Start anyway.
+- Near-limit waits explain why, with Start anyway.
 - New bot setting: Slow down near usage limit.
-- No more waiting on an unread or reset usage limit.
+- No waiting on unread/reset usage limits.
 - Effort slider: visible track, haptic ticks.
 - Artifacts open on Android 12 and earlier.
 
 ## 2.55.0
 ### zh-Hant
+
 - Thread 的 GitHub PR 依狀態上色顯示在上方與清單中，點一下打開。
 - 開新 thread 可選資料夾和模型，thread 裡也能換模型。
 - 背景工作顯示在輸入框上方，跑完後 Claude Code 會自己接著處理。
@@ -56,3 +59,4 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - Background installs; simpler routines; Unlimited threads.
 - MCP threads name their app.
 - Network: assistants, mail, access rules.
+
