@@ -126,6 +126,7 @@ final class VideoPlayer {
     private var status: NSKeyValueObservation?
     private var playing: NSKeyValueObservation?
     private var timeObserver: Any?
+    private var endObserver: (any NSObjectProtocol)?
     private var reported = false
 
     func begin() {
@@ -168,10 +169,11 @@ final class VideoPlayer {
         playing?.invalidate()
         status?.invalidate()
         if let timeObserver { avPlayer.removeTimeObserver(timeObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         playing = nil
         status = nil
         timeObserver = nil
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
+        endObserver = nil
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         if let temporary { try? FileManager.default.removeItem(at: temporary) }
@@ -181,34 +183,48 @@ final class VideoPlayer {
     }
 
     private func observe(_ item: AVPlayerItem) {
-        playing = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            guard let self, player.timeControlStatus == .playing, !self.reported else { return }
-            Task { @MainActor in
-                guard !self.reported else { return }
+        let observedGeneration = generation
+        playing = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == observedGeneration,
+                      self.avPlayer.timeControlStatus == .playing, !self.reported else { return }
                 self.reported = true
                 Analytics.shared.capture(.chatVideoPreviewPlayed(nil))
             }
         }
-        status = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            guard let self, item.status == .failed else { return }
-            Task { @MainActor in self.failed = true; Analytics.shared.capture(.chatVideoPreviewPlayed(.playback)) }
+        status = item.observe(\.status, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == observedGeneration,
+                      self.avPlayer.currentItem?.status == .failed else { return }
+                self.failed = true
+                Analytics.shared.capture(.chatVideoPreviewPlayed(.playback))
+            }
         }
         timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
                                                        queue: .main) { [weak self] time in
-            guard let self, let duration = self.avPlayer.currentItem?.duration, duration.seconds > 0 else { return }
-            Task { @MainActor in self.fraction = CGFloat(min(max(time.seconds / duration.seconds, 0), 1)) }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == observedGeneration,
+                      let duration = self.avPlayer.currentItem?.duration,
+                      duration.seconds.isFinite, duration.seconds > 0, time.seconds.isFinite else { return }
+                self.fraction = CGFloat(min(max(time.seconds / duration.seconds, 0), 1))
+            }
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(playedToEnd), name: .AVPlayerItemDidPlayToEndTime, object: item)
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == observedGeneration else { return }
+                self.avPlayer.seek(to: .zero)
+                self.fraction = 0
+            }
+        }
     }
 
-    @objc private func playedToEnd() {
-        avPlayer.seek(to: .zero)
-        fraction = 0
-    }
-
-    deinit {
-        avPlayer.pause()
-        if let temporary { try? FileManager.default.removeItem(at: temporary) }
+    nonisolated deinit {
+        let player = avPlayer
+        let temporary = temporary
+        Task { @MainActor in
+            player.pause()
+            if let temporary { try? FileManager.default.removeItem(at: temporary) }
+        }
     }
 }
 
