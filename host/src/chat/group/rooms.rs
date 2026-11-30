@@ -44,14 +44,16 @@ struct Room {
     /// Remote member currently being awaited in the foreground.
     remote: Option<RemoteActive>,
     epoch_tx: watch::Sender<u64>,
+    user_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<u64>,
 }
 
 impl Default for Room {
     fn default() -> Self {
         let (epoch_tx, _) = watch::channel(0);
+        let (user_epoch_tx, _) = watch::channel(0);
         let (stop_tx, _) = watch::channel(0);
-        Self { epoch: 0, running: None, pending: None, late_turns: 0, remote: None, epoch_tx, stop_tx }
+        Self { epoch: 0, running: None, pending: None, late_turns: 0, remote: None, epoch_tx, user_epoch_tx, stop_tx }
     }
 }
 
@@ -78,13 +80,19 @@ impl Room {
 /// Room turns per group (keyed by its lane's chat).
 pub struct Rooms {
     rooms: Mutex<HashMap<String, Room>>,
-    /// How long the room waits on a member: [`MEMBER_TIMEOUT`].
+    /// How long the room waits on a member: [`MEMBER_TIMEOUT`], overridable via
+    /// `CODYNC_GROUP_MEMBER_TIMEOUT_MS` for end-to-end tests.
     member_timeout: Mutex<Duration>,
 }
 
 impl Default for Rooms {
     fn default() -> Self {
-        Self { rooms: Mutex::default(), member_timeout: Mutex::new(MEMBER_TIMEOUT) }
+        let timeout = std::env::var("CODYNC_GROUP_MEMBER_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map_or(MEMBER_TIMEOUT, Duration::from_millis);
+        Self { rooms: Mutex::default(), member_timeout: Mutex::new(timeout) }
     }
 }
 
@@ -96,6 +104,8 @@ impl Rooms {
         let room = rooms.entry(lane.chat.clone()).or_default();
         room.pending = None;
         room.late_turns = 0;
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
         room.begin(None)
     }
 
@@ -138,6 +148,8 @@ impl Rooms {
         room.pending = None;
         room.late_turns = MAX_LATE_TURNS;
         let _ = room.epoch_tx.send(room.epoch);
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
         let next_stop = *room.stop_tx.borrow() + 1;
         let _ = room.stop_tx.send(next_stop);
         true
@@ -146,6 +158,11 @@ impl Rooms {
     pub(super) fn subscribe_epoch(&self, group: &str) -> watch::Receiver<u64> {
         let mut rooms = self.rooms.locked();
         rooms.entry(group.to_owned()).or_default().epoch_tx.subscribe()
+    }
+
+    pub(super) fn subscribe_user_epoch(&self, group: &str) -> watch::Receiver<u64> {
+        let mut rooms = self.rooms.locked();
+        rooms.entry(group.to_owned()).or_default().user_epoch_tx.subscribe()
     }
 
     pub(super) fn subscribe_stop(&self, group: &str) -> watch::Receiver<u64> {

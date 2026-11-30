@@ -2,11 +2,12 @@
 //! other, routes direct `@name` / `@name@computer` mentions and round-2 handoffs over the wire,
 //! surfaces denials/cancellations as room notices, and aborts cleanly on Stop.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
 mod common;
 
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
@@ -27,9 +28,13 @@ impl Drop for Host {
 
 impl Host {
     async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    async fn start_with(env: &[(&str, &OsStr)]) -> Self {
         let home = std::env::temp_dir().join(format!("codync-group-net-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
-        let (child, base) = common::serve(&home).await;
+        let (child, base) = common::serve_with(&home, env).await;
         let token = std::fs::read_to_string(home.join("token")).unwrap().trim().to_owned();
         Self { child, home, base, token }
     }
@@ -127,7 +132,14 @@ async fn wait_agent_listed(host: &Host, peer_name: &str, agent_id: &str) {
 }
 
 async fn two_computers() -> (Host, Host, String, String) {
-    let (desk, laptop) = (Host::start().await, Host::start().await);
+    two_computers_with(&[], &[]).await
+}
+
+async fn two_computers_with(
+    desk_env: &[(&str, &OsStr)],
+    laptop_env: &[(&str, &OsStr)],
+) -> (Host, Host, String, String) {
+    let (desk, laptop) = (Host::start_with(desk_env).await, Host::start_with(laptop_env).await);
     desk.call("networkCreate", json!({"name": "desk", "connector": "private"})).await;
     let invite = desk.call("networkInvite", json!({})).await["invite"].as_str().unwrap().to_owned();
     laptop.call("networkJoin", json!({"invite": invite, "name": "laptop", "connector": "private"})).await;
@@ -332,4 +344,212 @@ async fn network_qualified_remote_address_for_cloud_peer_works_in_group_and_bare
     let reply = desk.wait_for(&group, |e| is_final(e) && e["data"]["author"] == qualified).await;
     assert_eq!(reply["data"]["text"], "reply: group");
     desk.wait_bot(&group, |b| b["status"] == "idle").await;
+}
+
+#[tokio::test]
+async fn remote_member_timeout_skips_slow_peer_and_continues_turn_rotation() {
+    let (desk, laptop, reviewer, lead) =
+        two_computers_with(&[], &[("CODYNC_GROUP_MEMBER_TIMEOUT_MS", OsStr::new("1500"))]).await;
+    let group = laptop
+        .call(
+            "createBot",
+            json!({
+                "kind": "group",
+                "name": "Timeout Room",
+                "members": ["reviewer@desk", &lead]
+            }),
+        )
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Warm up local Lead first so its fixture session answers well within the shortened timeout.
+    laptop.call("send", json!({"botId": &group, "text": "@lead warmup"})).await;
+    laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == lead).await;
+    laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+
+    // Only Reviewer on desk blocks on "BLOCK"; Lead has a release marker so it answers immediately once reached.
+    std::fs::write(common::folder(&laptop.home, "Lead").join("release"), "").unwrap();
+    laptop.call("send", json!({"botId": &group, "text": "BLOCK check timeout"})).await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if common::folder(&desk.home, "Reviewer").join("prompts.jsonl").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("reviewer@desk never received the prompt");
+
+    // Laptop must time out waiting for reviewer@desk and move on to Lead without blocking.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = laptop.call("history", json!({"botId": &group})).await;
+            let lead_finals = history["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| is_final(e) && e["data"]["author"] == lead)
+                .count();
+            if lead_finals == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Lead never answered after remote member timeout");
+    let settled = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+    assert_eq!(settled["lastMessage"], "Lead: reply: group");
+
+    let history = laptop.call("history", json!({"botId": &group})).await;
+    let entries = history["entries"].as_array().unwrap();
+    assert!(!entries.iter().any(|e| e["kind"] == "notice"), "timeout skips silently: {entries:?}");
+    assert!(
+        !entries.iter().any(|e| is_final(e) && e["data"]["author"] == "reviewer@desk"),
+        "reviewer@desk is still blocked: {entries:?}"
+    );
+
+    // Once unblocked, the overdue remote reply still lands cleanly via answered_late_remote.
+    std::fs::write(common::folder(&desk.home, "Reviewer").join("release"), "").unwrap();
+    let late = laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == "reviewer@desk").await;
+    assert_eq!(late["data"]["text"], "reply: group");
+    desk.wait_bot(&reviewer, |b| b["status"] == "idle").await;
+}
+
+#[tokio::test]
+async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
+    let (desk, laptop, reviewer, lead) = two_computers().await;
+    let group = laptop
+        .call(
+            "createBot",
+            json!({
+                "kind": "group",
+                "name": "Epoch Room",
+                "members": ["reviewer@desk", &lead]
+            }),
+        )
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Only Reviewer on desk should block on "BLOCK"; Lead must answer Epoch 2 immediately.
+    std::fs::write(common::folder(&laptop.home, "Lead").join("release"), "").unwrap();
+
+    // Epoch 1: wait on reviewer@desk while it blocks mid-turn (PING would otherwise trigger a round-2 @b handoff).
+    laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk BLOCK PING first turn"})).await;
+    let working = laptop.wait_bot(&group, |b| b["status"] == "working").await;
+    assert!(working["activity"].as_str().unwrap_or_default().contains("Reviewer on desk"), "{working}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if common::folder(&desk.home, "Reviewer").join("prompts.jsonl").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("reviewer@desk never started working");
+
+    // Epoch 2: a new user message preempts the remote wait; Lead answers the new epoch.
+    laptop.call("send", json!({"botId": &group, "text": "@lead second turn"})).await;
+    let lead_reply = laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == lead).await;
+    assert_eq!(lead_reply["data"]["text"], "reply: group");
+    let settled = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+    assert_eq!(settled["lastMessage"], "Lead: reply: group");
+
+    // Unblock Reviewer on desk so it finishes and sends its stale epoch-1 reply over the wire.
+    std::fs::write(common::folder(&desk.home, "Reviewer").join("release"), "").unwrap();
+    desk.wait_bot(&reviewer, |b| b["status"] == "idle").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let history = laptop.call("history", json!({"botId": &group})).await;
+    let entries = history["entries"].as_array().unwrap();
+    let finals: Vec<&Value> = entries.iter().filter(|e| is_final(e)).collect();
+    assert_eq!(finals.len(), 1, "only epoch-2 reply should be present: {finals:?}");
+    assert_eq!(finals[0]["data"]["author"], lead);
+    assert!(!entries.iter().any(|e| e["data"]["author"] == "reviewer@desk"), "stale remote reply leaked: {entries:?}");
+    assert!(!entries.iter().any(|e| e["kind"] == "notice"), "no error notice expected: {entries:?}");
+    let after = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+    assert_eq!(after["lastMessage"], "Lead: reply: group");
+}
+
+#[tokio::test]
+async fn cross_machine_letter_body_contains_only_group_snapshot_and_no_credentials() {
+    let sensitive_env = [
+        ("ANTHROPIC_API_KEY", OsStr::new("sk-ant-secret-e2e-test-key")),
+        ("OPENAI_API_KEY", OsStr::new("sk-proj-secret-e2e-test-key")),
+        ("AUTHORIZATION", OsStr::new("Bearer secret-auth-header-token")),
+        ("CODYNC_PRIVATE_RELAY_TOKEN", OsStr::new("relay-secret-token-should-not-leak")),
+    ];
+    let (desk, laptop, reviewer, lead) = two_computers_with(&[], &sensitive_env).await;
+
+    // Seed private 1-on-1 context on Lead to verify it never leaks across the wire.
+    laptop.call("send", json!({"botId": &lead, "text": "PRIVATE_DM_SECRET_CONTEXT"})).await;
+    laptop.wait_for(&lead, is_final).await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    let group = laptop
+        .call(
+            "createBot",
+            json!({
+                "kind": "group",
+                "name": "Payload Room",
+                "description": "Verify wire payload hygiene",
+                "members": [&lead, "reviewer@desk"]
+            }),
+        )
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk inspect payload"})).await;
+    laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == "reviewer@desk").await;
+    laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+
+    // Inspect the exact Letter::body received by desk (`data.botMessage.text` on Reviewer's inbox notice).
+    let notice =
+        desk.wait_for(&reviewer, |e| e["kind"] == "notice" && e["data"]["botMessage"]["text"].is_string()).await;
+    let letter_body = notice["data"]["botMessage"]["text"].as_str().unwrap();
+
+    for expected in [
+        "You are Reviewer on desk, one participant in a group chat (\"Payload Room\" — Verify wire payload hygiene)",
+        "Other participants in the room:",
+        "[Group chat: \"Payload Room\" - with Lead]",
+        "New messages in the room (oldest first):",
+        "User: @reviewer@desk inspect payload",
+        "It's your turn, Reviewer.",
+    ] {
+        assert!(letter_body.contains(expected), "missing {expected:?} in Letter::body: {letter_body}");
+    }
+
+    let prompt_log = std::fs::read_to_string(common::folder(&desk.home, "Reviewer").join("prompts.jsonl")).unwrap();
+    for forbidden in [
+        laptop.token.as_str(),
+        desk.token.as_str(),
+        "sk-ant-secret-e2e-test-key",
+        "sk-proj-secret-e2e-test-key",
+        "secret-auth-header-token",
+        "relay-secret-token-should-not-leak",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "Authorization",
+        "Bearer ",
+        "CODYNC_DEVICE_CERT_KEY",
+        "PRIVATE_DM_SECRET_CONTEXT",
+    ] {
+        assert!(
+            !letter_body.contains(forbidden),
+            "credential/private leak {forbidden:?} in Letter::body: {letter_body}"
+        );
+        assert!(
+            !prompt_log.contains(forbidden),
+            "credential/private leak {forbidden:?} in remote prompt: {prompt_log}"
+        );
+    }
 }

@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import type { HostAlert } from '@shared/alerts'
+import type { Bot } from '@shared/models'
 import type { HostEvent, HostTransport } from '../client/host-client'
 
 registerHooks({ resolve(specifier, context, nextResolve) {
@@ -174,7 +175,7 @@ test('groups resolve remote network members and author names without dropping th
       ],
     },
   })
-  const group = {
+  const group: Bot = {
     id: 'grp-1',
     kind: 'group',
     members: ['local-a', 'chief@oracle-sj-node', 'worker@offline-box'],
@@ -225,6 +226,7 @@ test('groups resolve remote network members and author names without dropping th
     work: [],
     maxThreads: null,
     threadWorktrees: null,
+    slowNearLimit: null,
     gitRepo: false,
     projects: [],
     projectGitRepos: [],
@@ -234,6 +236,7 @@ test('groups resolve remote network members and author names without dropping th
     outside: null,
     unread: 0,
     waiting: 0,
+    dot: null,
     lastAt: 0,
   }
   receive({ type: 'bot', bot: { ...group, id: 'local-a', kind: 'agent', members: [], name: 'Alpha' } })

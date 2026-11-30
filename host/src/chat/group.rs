@@ -165,7 +165,9 @@ async fn run_remote_member(
     asked.insert(member.id.clone(), shown);
     let mut stop_rx = hub.groups.subscribe_stop(&group.id);
     let mut epoch_rx = hub.groups.subscribe_epoch(&group.id);
+    let user_epoch_rx = hub.groups.subscribe_user_epoch(&group.id);
     let stop_before = *stop_rx.borrow();
+    let user_epoch_before = *user_epoch_rx.borrow();
     let computer = remote_computer(hub, &member.id).unwrap_or_else(|| "network".to_owned());
     hub.groups.set_remote(&group.id, turn.epoch, &member.id, &format!("Sending to {computer}…"));
     notify_group_runtime(hub, group);
@@ -184,21 +186,13 @@ async fn run_remote_member(
             notify_group_runtime(hub, group);
             return Ok(RemoteStep::Aborted);
         }
-    };
-    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
-        if *stop_rx.borrow() == stop_before {
+        _ = epoch_rx.changed(), if *epoch_rx.borrow() != turn.epoch => {
             hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
             notify_group_runtime(hub, group);
-            tokio::spawn(answered_late_remote(
-                hub.clone(),
-                lane.clone(),
-                member.clone(),
-                dispatch.request_id,
-                dispatch.reply,
-                stop_rx,
-            ));
             return Ok(RemoteStep::Aborted);
         }
+    };
+    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
         crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
         hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
         notify_group_runtime(hub, group);
@@ -233,7 +227,8 @@ async fn run_remote_member(
                 member.clone(),
                 dispatch.request_id,
                 reply,
-                stop_rx,
+                (stop_rx, stop_before),
+                (user_epoch_rx, user_epoch_before),
             ));
             return Ok(RemoteStep::Replied(None));
         }
@@ -244,24 +239,13 @@ async fn run_remote_member(
             return Ok(RemoteStep::Aborted);
         }
         _ = epoch_rx.changed(), if *epoch_rx.borrow() != turn.epoch => {
+            crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
             hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
             notify_group_runtime(hub, group);
-            if *stop_rx.borrow() == stop_before {
-                tokio::spawn(answered_late_remote(
-                    hub.clone(),
-                    lane.clone(),
-                    member.clone(),
-                    dispatch.request_id,
-                    reply,
-                    stop_rx,
-                ));
-            } else {
-                crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
-            }
             return Ok(RemoteStep::Aborted);
         }
     };
-    if *stop_rx.borrow() != stop_before {
+    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
         return Ok(RemoteStep::Aborted);
     }
     match outcome {
@@ -418,27 +402,36 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     Ok(())
 }
 
-/// An overdue remote member's answer, saved if not stopped and followed up if it @-mentions someone.
+/// An overdue remote member's answer, saved if neither stopped nor preempted by a new user message, and
+/// followed up if it @-mentions someone.
 async fn answered_late_remote(
     hub: Arc<Hub>,
     lane: Lane,
     member: BotConfig,
     request_id: String,
     reply: oneshot::Receiver<crate::chat::team::remote::GroupOutcome>,
-    mut stop_rx: tokio::sync::watch::Receiver<u64>,
+    (mut stop_rx, stop_before): (tokio::sync::watch::Receiver<u64>, u64),
+    (mut user_epoch_rx, user_epoch_before): (tokio::sync::watch::Receiver<u64>, u64),
 ) {
-    let stop_before = *stop_rx.borrow();
+    if *stop_rx.borrow() != stop_before || *user_epoch_rx.borrow() != user_epoch_before {
+        crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
+        return;
+    }
     let outcome = tokio::select! {
         res = reply => match res {
             Ok(outcome) => outcome,
             Err(_) => return,
         },
-        _ = stop_rx.changed() => {
+        _ = stop_rx.changed(), if *stop_rx.borrow() != stop_before => {
+            crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
+            return;
+        }
+        _ = user_epoch_rx.changed(), if *user_epoch_rx.borrow() != user_epoch_before => {
             crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
             return;
         }
     };
-    if *stop_rx.borrow() != stop_before {
+    if *stop_rx.borrow() != stop_before || *user_epoch_rx.borrow() != user_epoch_before {
         crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
         return;
     }

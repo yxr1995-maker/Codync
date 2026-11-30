@@ -78,6 +78,8 @@ test('parseRemoteAddress accepts peer addresses and rejects bare @cloud or inval
   assert.equal(parseRemoteAddress('local-uuid'), null)
   assert.equal(parseRemoteAddress('bad address@desk'), null)
   assert.equal(parseRemoteAddress('agent@desk.'), null)
+  assert.equal(parseRemoteAddress('foo@bar@desk'), null)
+  assert.equal(parseRemoteAddress('foo@@desk'), null)
 })
 
 test('remoteAddress qualifies with network when multiple networks exist or computer is named cloud', () => {

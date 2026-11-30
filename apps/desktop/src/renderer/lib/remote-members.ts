@@ -28,6 +28,7 @@ export function parseRemoteAddress(id: string): RemoteAddress | null {
   const at = trimmed.lastIndexOf('@')
   if (at <= 0 || at === trimmed.length - 1) return null
   const agent = trimmed.slice(0, at)
+  if (agent.includes('@')) return null
   const host = trimmed.slice(at + 1)
   const dot = host.indexOf('.')
   const computer = dot >= 0 ? host.slice(0, dot) : host
