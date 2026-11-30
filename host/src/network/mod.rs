@@ -266,6 +266,44 @@ impl Network {
         store.kv_set(KV_HANDLES, &json!(given).to_string()).context("couldn't save the address names")?;
         Ok(true)
     }
+}
+
+/// How a remote member in a group chat looks in this computer's network directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMemberInfo {
+    pub name: String,
+    pub about: String,
+    pub computer: String,
+    pub kind: AgentKind,
+}
+
+impl Network {
+    /// Looks up a remote member (`agent@computer` or `agent@computer.network`) in the current cached directory.
+    pub fn remote_member_info(&self, id: &str) -> Option<RemoteMemberInfo> {
+        let (agent, Some((computer, network))) = split_address(id) else {
+            return None;
+        };
+        let slots = self.slots();
+        let candidates: Vec<&Slot> = match network {
+            Some(net) => slots.iter().filter(|s| s.id == net || s.name.eq_ignore_ascii_case(net)).collect(),
+            None => slots.iter().collect(),
+        };
+        for slot in candidates {
+            for peer in slot.node.directory().into_iter().filter(|p| !p.me) {
+                if peer.name.eq_ignore_ascii_case(computer)
+                    && let Some(found) = peer.agents.into_iter().find(|a| a.id.eq_ignore_ascii_case(agent))
+                {
+                    return Some(RemoteMemberInfo {
+                        name: found.name,
+                        about: found.about,
+                        computer: peer.name,
+                        kind: found.kind,
+                    });
+                }
+            }
+        }
+        None
+    }
 
     /// This computer's bot behind an address name, if any.
     pub fn bot_for(&self, handle: &str) -> Option<String> {
@@ -292,8 +330,24 @@ pub fn split_computer(at: &str) -> (&str, Option<&str>) {
 }
 
 /// `name`, `name@computer` or `name@computer.network`, in parts.
-fn split_address(name: &str) -> (&str, Option<(&str, Option<&str>)>) {
+pub fn split_address(name: &str) -> (&str, Option<(&str, Option<&str>)>) {
     name.rsplit_once('@').map_or((name, None), |(handle, at)| (handle, Some(split_computer(at))))
+}
+
+/// Whether `id` is a valid remote network agent address (`agent@computer` or `agent@computer.network`),
+/// excluding cloud-assistant addresses (`x@cloud`).
+pub fn is_remote_address(id: &str) -> bool {
+    let (agent, Some((computer, network))) = split_address(id) else {
+        return false;
+    };
+    let valid_part = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+    !id.is_empty()
+        && id.len() <= codync_network::MAX_ADDRESS
+        && !agent.contains('@')
+        && valid_part(agent)
+        && valid_part(computer)
+        && network.is_none_or(valid_part)
+        && !(is_cloud(computer) && network.is_none())
 }
 
 /// `a, b and c`.

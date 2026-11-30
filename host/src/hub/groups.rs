@@ -17,10 +17,22 @@ impl Hub {
                     .then(|| (m.clone(), r.clone()))
             })
         };
-        let Some((member, mut r)) = busy else { return Runtime::default() };
-        let name = self.bot_name(&member);
-        r.activity = if r.activity.is_empty() { name } else { format!("{name}: {}", r.activity) };
-        r
+        if let Some((member, mut r)) = busy {
+            let name = self.bot_name(&member);
+            r.activity = if r.activity.is_empty() { name } else { format!("{name}: {}", r.activity) };
+            return r;
+        }
+        if let Some((member, activity, started_at)) = self.groups.remote_runtime(&group.id) {
+            let name = self.bot_name(&member);
+            return Runtime {
+                status: BotStatus::Working,
+                activity: if activity.is_empty() { name } else { format!("{name}: {activity}") },
+                started_at: Some(started_at),
+                lane: Some(crate::store::Lane::main(&group.id)),
+                ..Runtime::default()
+            };
+        }
+        Runtime::default()
     }
 
     /// Takes bot `id` out of every group it was in; what it said there stays. Each group is read again

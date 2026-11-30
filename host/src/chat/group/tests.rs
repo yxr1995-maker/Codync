@@ -497,3 +497,101 @@ fn a_routine_that_ends_in_a_pass_says_nothing() {
         assert!(!ends_in_pass(t), "{t:?}");
     }
 }
+
+#[test]
+fn valid_members_allows_remote_addresses_and_rejects_cloud_and_groups() {
+    let dir = std::env::temp_dir().join(format!("codync-group-valid-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("test.db")).unwrap();
+    store.save_bot(&bot("local", "Local")).unwrap();
+    let mut grp: BotConfig =
+        serde_json::from_value(json!({"id": "other-group", "kind": "group", "name": "Other", "members": ["local"]}))
+            .unwrap();
+    grp.members = vec!["local".into()];
+    store.save_bot(&grp).unwrap();
+
+    let kept = valid_members(
+        &store,
+        "new-group",
+        &[
+            "local".into(),
+            "reviewer@desk".into(),
+            "Reviewer@Desk".into(),
+            "tester@server.work".into(),
+            "assistant@cloud".into(),
+            "missing-local".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(kept, ["local", "reviewer@desk", "tester@server.work"]);
+
+    let err = valid_members(&store, "new-group", &["other-group".into()]).unwrap_err().to_string();
+    assert!(err.contains("group can't be a member"), "{err}");
+    let err = valid_members(&store, "new-group", &["assistant@cloud".into()]).unwrap_err().to_string();
+    assert!(err.contains("at least one bot"), "{err}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn remote_mentions_disambiguate_same_name_across_computers() {
+    let members = [
+        bot("a", "Alice"),
+        bot("chief@oracle-sj-node", "Chief"),
+        bot("chief@macbook-pro", "Chief"),
+        bot("tester@server.work", "QA Bot"),
+    ];
+    let ids =
+        |text: &str| -> Vec<String> { responders(&members, &[said(text)]).into_iter().map(|b| b.id.clone()).collect() };
+    assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
+    assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
+    assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
+    assert_eq!(ids("@tester@server check"), ["tester@server.work"]);
+    assert_eq!(ids("@qa@server check"), ["tester@server.work"]);
+}
+
+#[tokio::test]
+async fn group_with_remote_members_deduplicates_case_insensitively_and_reports_runtime() {
+    let room = Room::with(&["a"]);
+    let group_id = room
+        .hub
+        .create_bot(
+            serde_json::from_value(json!({
+                "id": "",
+                "kind": "group",
+                "name": "Cross",
+                "members": ["a", "reviewer@desk"]
+            }))
+            .unwrap(),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let again = room
+        .hub
+        .create_bot(
+            serde_json::from_value(json!({
+                "id": "",
+                "kind": "group",
+                "name": "Cross Dup",
+                "members": ["Reviewer@Desk", "a"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(again["id"], group_id);
+    assert_eq!(room.hub.bot_name("reviewer@desk"), "reviewer@desk");
+
+    let cfg = room.hub.store.bot(&group_id).unwrap().unwrap().config;
+    let turn = room.hub.groups.start(&Lane::main(&group_id));
+    room.hub.groups.set_remote(&group_id, turn.epoch, "reviewer@desk", "Running on desk…");
+    let runtime = room.hub.group_runtime(&cfg);
+    assert_eq!(runtime.status, BotStatus::Working);
+    assert_eq!(runtime.activity, "reviewer@desk: Running on desk…");
+    room.hub.groups.clear_remote(&group_id, turn.epoch, "reviewer@desk");
+    assert_eq!(room.hub.group_runtime(&cfg).status, BotStatus::Idle);
+    assert!(room.hub.groups.ended(&Lane::main(&group_id), turn.epoch).is_none());
+
+    room.shutdown().await;
+}

@@ -207,7 +207,7 @@ fn entry_lines(out: &mut Built, app: &App, b: &Bot, e: &Entry, info: &HashMap<i6
             let from = out.lines.len();
             let (name, color) = match author {
                 Some(a) => (a.name.clone(), a.color.as_str()),
-                None => ("A deleted bot".to_owned(), "gray"),
+                None => (app.author_name(e.data["author"].as_str()), "gray"),
             };
             out.lines.push(Line::from(vec![
                 Span::styled(format!(" {name}"), name_style(color)),

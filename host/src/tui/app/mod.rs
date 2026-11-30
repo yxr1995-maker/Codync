@@ -398,7 +398,14 @@ impl App {
 
     /// Name of an entry's author (a group reply's bot), as the apps show it.
     pub fn author_name(&self, id: Option<&str>) -> String {
-        id.and_then(|id| self.bots.get(id)).map_or_else(|| "A deleted bot".into(), |b| b.name.clone())
+        let Some(id) = id else { return "A deleted bot".into() };
+        if let Some(b) = self.bots.get(id) {
+            return b.name.clone();
+        }
+        if crate::network::is_remote_address(id) {
+            return id.to_owned();
+        }
+        "A deleted bot".into()
     }
 
     /// The chat's turns, oldest first: the trace steps through these.

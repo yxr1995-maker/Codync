@@ -6,13 +6,16 @@
 
 use super::MEMBER_TIMEOUT;
 use crate::LockExt;
-use crate::store::Lane;
+use crate::store::{Lane, now_ms};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Late room turns per message of the user's, so members handing work back and forth late can't go on forever.
 pub(super) const MAX_LATE_TURNS: u32 = 3;
+/// Grace window when a remote peer is away (`Sent::Queued`) before moving on and waiting in the background.
+const QUEUED_WAIT: Duration = Duration::from_secs(5);
 
 /// A room turn to run.
 pub(super) struct Turn {
@@ -21,7 +24,14 @@ pub(super) struct Turn {
     pub late: Option<i64>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct RemoteActive {
+    epoch: u64,
+    member: String,
+    activity: String,
+    started_at: i64,
+}
+
 struct Room {
     /// Moves with every room turn and with Stop: a turn whose epoch isn't current ends before its next speaker.
     epoch: u64,
@@ -31,12 +41,26 @@ struct Room {
     pending: Option<i64>,
     /// Late room turns since the user's last message.
     late_turns: u32,
+    /// Remote member currently being awaited in the foreground.
+    remote: Option<RemoteActive>,
+    epoch_tx: watch::Sender<u64>,
+    stop_tx: watch::Sender<u64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        let (epoch_tx, _) = watch::channel(0);
+        let (stop_tx, _) = watch::channel(0);
+        Self { epoch: 0, running: None, pending: None, late_turns: 0, remote: None, epoch_tx, stop_tx }
+    }
 }
 
 impl Room {
     fn begin(&mut self, late: Option<i64>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
+        self.remote = None;
+        let _ = self.epoch_tx.send(self.epoch);
         Turn { epoch: self.epoch, late }
     }
 
@@ -95,6 +119,7 @@ impl Rooms {
             return None;
         }
         room.running = None;
+        room.remote = None;
         room.follow_up()
     }
 
@@ -108,13 +133,62 @@ impl Rooms {
         let mut rooms = self.rooms.locked();
         let Some(room) = rooms.get_mut(group) else { return false };
         room.epoch += 1;
+        room.running = None;
+        room.remote = None;
         room.pending = None;
         room.late_turns = MAX_LATE_TURNS;
+        let _ = room.epoch_tx.send(room.epoch);
+        let next_stop = *room.stop_tx.borrow() + 1;
+        let _ = room.stop_tx.send(next_stop);
         true
+    }
+
+    pub(super) fn subscribe_epoch(&self, group: &str) -> watch::Receiver<u64> {
+        let mut rooms = self.rooms.locked();
+        rooms.entry(group.to_owned()).or_default().epoch_tx.subscribe()
+    }
+
+    pub(super) fn subscribe_stop(&self, group: &str) -> watch::Receiver<u64> {
+        let mut rooms = self.rooms.locked();
+        rooms.entry(group.to_owned()).or_default().stop_tx.subscribe()
+    }
+
+    pub(super) fn set_remote(&self, group: &str, epoch: u64, member: &str, activity: &str) {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.entry(group.to_owned()).or_default();
+        if room.epoch != epoch {
+            return;
+        }
+        let started_at = room
+            .remote
+            .as_ref()
+            .filter(|r| r.epoch == epoch && r.member == member)
+            .map_or_else(now_ms, |r| r.started_at);
+        room.remote =
+            Some(RemoteActive { epoch, member: member.to_owned(), activity: activity.to_owned(), started_at });
+    }
+
+    pub(super) fn clear_remote(&self, group: &str, epoch: u64, member: &str) {
+        let mut rooms = self.rooms.locked();
+        if let Some(room) = rooms.get_mut(group)
+            && room.remote.as_ref().is_some_and(|r| r.epoch == epoch && r.member == member)
+        {
+            room.remote = None;
+        }
+    }
+
+    pub(crate) fn remote_runtime(&self, group: &str) -> Option<(String, String, i64)> {
+        let rooms = self.rooms.locked();
+        let r = rooms.get(group)?.remote.as_ref()?;
+        Some((r.member.clone(), r.activity.clone(), r.started_at))
     }
 
     pub(super) fn member_timeout(&self) -> Duration {
         *self.member_timeout.locked()
+    }
+
+    pub(super) fn queued_wait(&self) -> Duration {
+        self.member_timeout().min(QUEUED_WAIT)
     }
 
     #[cfg(test)]

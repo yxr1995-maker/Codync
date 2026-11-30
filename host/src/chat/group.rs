@@ -54,16 +54,19 @@ pub struct GroupTurn {
     pub answers: Vec<String>,
 }
 
-/// Existing, distinct agent bots (not groups, not the group itself).
+/// Existing local agent bots or valid remote network addresses (not groups, not the group itself).
 pub fn valid_members(store: &Store, group_id: &str, ids: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = vec![];
     for id in ids.iter().map(|i| i.trim()) {
-        if id.is_empty() || id == group_id || out.iter().any(|o| o == id) {
+        let remote = crate::network::is_remote_address(id);
+        let duplicate = out.iter().any(|o| if remote { o.eq_ignore_ascii_case(id) } else { o == id });
+        if id.is_empty() || id == group_id || duplicate {
             continue;
         }
         match store.bot(id)? {
             Some(row) if !row.deleted && row.config.kind == BotKind::Agent => out.push(id.to_owned()),
             Some(row) if row.config.is_group() => bail!("a group can't be a member of another group"),
+            None if remote => out.push(id.to_owned()),
             _ => {}
         }
     }
@@ -75,12 +78,17 @@ pub fn valid_members(store: &Store, group_id: &str, ids: &[String]) -> Result<Ve
 
 /// A group whose members are exactly `members`.
 pub fn with_members(store: &Store, members: &[String]) -> Result<Option<String>> {
-    let mut wanted = members.to_vec();
-    wanted.sort();
+    let normalize = |ids: &[String]| -> Vec<String> {
+        let mut v: Vec<String> = ids
+            .iter()
+            .map(|id| if crate::network::is_remote_address(id) { id.to_lowercase() } else { id.clone() })
+            .collect();
+        v.sort();
+        v
+    };
+    let wanted = normalize(members);
     Ok(store.bots()?.into_iter().find_map(|row| {
-        let mut have = row.config.members.clone();
-        have.sort();
-        (!row.deleted && row.config.is_group() && have == wanted).then_some(row.config.id)
+        (!row.deleted && row.config.is_group() && normalize(&row.config.members) == wanted).then_some(row.config.id)
     }))
 }
 
@@ -88,7 +96,9 @@ pub fn with_members(store: &Store, members: &[String]) -> Result<Option<String>>
 pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
     // Every member's dreaming reads the user's words here, also a member that passes or isn't asked.
     for member in &group.members {
-        let _ = hub.send_cmd(member, Cmd::DreamRecount);
+        if !crate::network::is_remote_address(member) {
+            let _ = hub.send_cmd(member, Cmd::DreamRecount);
+        }
     }
     let turn = hub.groups.start(&lane);
     spawn(hub, group.id.clone(), lane, turn);
@@ -100,9 +110,17 @@ pub fn stop(hub: &Hub, group: &str) {
         return;
     }
     let Ok(Some(row)) = hub.store.bot(group) else { return };
+    notify_group_runtime(hub, &row.config);
     for member in &row.config.members {
-        let _ = hub.send_cmd(&thread::id(group, member), Cmd::CancelGroup { chat: group.to_owned() });
+        if !crate::network::is_remote_address(member) {
+            let _ = hub.send_cmd(&thread::id(group, member), Cmd::CancelGroup { chat: group.to_owned() });
+        }
     }
+}
+
+fn notify_group_runtime(hub: &Hub, group: &BotConfig) {
+    hub.emit_bot(&group.id);
+    push::live_activity_update(hub, &group.id, &hub.group_runtime(group));
 }
 
 /// Runs `turn` in the background, then the late room turns that follow it up ([`Rooms::ended`]).
@@ -121,6 +139,146 @@ fn spawn(hub: &Arc<Hub>, group_id: String, lane: Lane, turn: Turn) {
     });
 }
 
+enum RemoteStep {
+    Replied(Option<String>),
+    Error(String),
+    Aborted,
+}
+
+struct RemoteTurnCtx<'a> {
+    group: &'a BotConfig,
+    members: &'a [BotConfig],
+    member: &'a BotConfig,
+    lane: &'a Lane,
+    turn: &'a Turn,
+    round: usize,
+}
+
+async fn run_remote_member(
+    hub: &Arc<Hub>,
+    ctx: RemoteTurnCtx<'_>,
+    asked: &mut HashMap<String, i64>,
+) -> Result<RemoteStep> {
+    let RemoteTurnCtx { group, members, member, lane, turn, round } = ctx;
+    let fresh = hub.store.last_spoke(lane, &member.id) == 0;
+    let (prompt, shown) = ask(hub, group, members, member, lane, fresh)?;
+    asked.insert(member.id.clone(), shown);
+    let mut stop_rx = hub.groups.subscribe_stop(&group.id);
+    let mut epoch_rx = hub.groups.subscribe_epoch(&group.id);
+    let stop_before = *stop_rx.borrow();
+    let computer = remote_computer(hub, &member.id).unwrap_or_else(|| "network".to_owned());
+    hub.groups.set_remote(&group.id, turn.epoch, &member.id, &format!("Sending to {computer}…"));
+    notify_group_runtime(hub, group);
+    let hops = u8::try_from(round).unwrap_or(u8::MAX);
+    let dispatch = tokio::select! {
+        res = crate::chat::team::remote::ask_group(hub, group, &member.id, &prompt, hops) => match res {
+            Ok(d) => d,
+            Err(error) => {
+                hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+                notify_group_runtime(hub, group);
+                return Ok(RemoteStep::Error(format!("{error:#}")));
+            }
+        },
+        _ = stop_rx.changed() => {
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            return Ok(RemoteStep::Aborted);
+        }
+    };
+    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
+        if *stop_rx.borrow() == stop_before {
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            tokio::spawn(answered_late_remote(
+                hub.clone(),
+                lane.clone(),
+                member.clone(),
+                dispatch.request_id,
+                dispatch.reply,
+                stop_rx,
+            ));
+            return Ok(RemoteStep::Aborted);
+        }
+        crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
+        hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+        notify_group_runtime(hub, group);
+        return Ok(RemoteStep::Aborted);
+    }
+    let activity = if dispatch.queued {
+        format!("Waiting for {}…", dispatch.computer)
+    } else {
+        format!("Running on {}…", dispatch.computer)
+    };
+    hub.groups.set_remote(&group.id, turn.epoch, &member.id, &activity);
+    notify_group_runtime(hub, group);
+    let wait_for = if dispatch.queued { hub.groups.queued_wait() } else { hub.groups.member_timeout() };
+    let mut reply = dispatch.reply;
+    let sleep = tokio::time::sleep(wait_for);
+    tokio::pin!(sleep);
+    let outcome = tokio::select! {
+        res = &mut reply => {
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            match res {
+                Ok(outcome) => outcome,
+                Err(_) => return Ok(RemoteStep::Replied(None)),
+            }
+        }
+        () = &mut sleep => {
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            tokio::spawn(answered_late_remote(
+                hub.clone(),
+                lane.clone(),
+                member.clone(),
+                dispatch.request_id,
+                reply,
+                stop_rx,
+            ));
+            return Ok(RemoteStep::Replied(None));
+        }
+        _ = stop_rx.changed() => {
+            crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            return Ok(RemoteStep::Aborted);
+        }
+        _ = epoch_rx.changed(), if *epoch_rx.borrow() != turn.epoch => {
+            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
+            notify_group_runtime(hub, group);
+            if *stop_rx.borrow() == stop_before {
+                tokio::spawn(answered_late_remote(
+                    hub.clone(),
+                    lane.clone(),
+                    member.clone(),
+                    dispatch.request_id,
+                    reply,
+                    stop_rx,
+                ));
+            } else {
+                crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
+            }
+            return Ok(RemoteStep::Aborted);
+        }
+    };
+    if *stop_rx.borrow() != stop_before {
+        return Ok(RemoteStep::Aborted);
+    }
+    match outcome {
+        crate::chat::team::remote::GroupOutcome::Completed(text) => {
+            if is_pass(&text) {
+                return Ok(RemoteStep::Replied(None));
+            }
+            let turn_num = hub.store.max_turn(&group.id) + 1;
+            let data = serde_json::json!({"text": text, "final": true, "author": member.id});
+            hub.add_entry(lane, EntryKind::Agent, turn_num, &data);
+            Ok(RemoteStep::Replied(Some(text)))
+        }
+        crate::chat::team::remote::GroupOutcome::Failed(err)
+        | crate::chat::team::remote::GroupOutcome::Cancelled(err) => Ok(RemoteStep::Error(err)),
+    }
+}
+
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
     let mut replies = 0;
     let mut last_reply: Option<(String, String, String)> = None;
@@ -137,6 +295,24 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             // A full room turn still reports its last reply.
             if replies >= MAX_REPLIES {
                 break 'rounds;
+            }
+            if crate::network::is_remote_address(&member.id) {
+                let ctx = RemoteTurnCtx { group: &group, members: &members, member, lane, turn, round };
+                match run_remote_member(hub, ctx, asked).await? {
+                    RemoteStep::Replied(Some(text)) => {
+                        spoke += 1;
+                        replies += 1;
+                        last_reply = Some((member.id.clone(), member.name.clone(), text));
+                    }
+                    RemoteStep::Replied(None) => {}
+                    RemoteStep::Error(err) => {
+                        let text = format!("{} couldn't answer here: {err}", hub.bot_name(&member.id));
+                        let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
+                        hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+                    }
+                    RemoteStep::Aborted => return Ok(()),
+                }
+                continue;
             }
             // Its reply thread answers, so the member's own chat never holds the room up, nor the room the chat.
             let (thread, fresh) = match thread::ready(hub, group_id, member) {
@@ -242,6 +418,55 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     Ok(())
 }
 
+/// An overdue remote member's answer, saved if not stopped and followed up if it @-mentions someone.
+async fn answered_late_remote(
+    hub: Arc<Hub>,
+    lane: Lane,
+    member: BotConfig,
+    request_id: String,
+    reply: oneshot::Receiver<crate::chat::team::remote::GroupOutcome>,
+    mut stop_rx: tokio::sync::watch::Receiver<u64>,
+) {
+    let stop_before = *stop_rx.borrow();
+    let outcome = tokio::select! {
+        res = reply => match res {
+            Ok(outcome) => outcome,
+            Err(_) => return,
+        },
+        _ = stop_rx.changed() => {
+            crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
+            return;
+        }
+    };
+    if *stop_rx.borrow() != stop_before {
+        crate::chat::team::remote::cancel_group_waiter(&hub, &request_id);
+        return;
+    }
+    match outcome {
+        crate::chat::team::remote::GroupOutcome::Completed(text) => {
+            if is_pass(&text) {
+                return;
+            }
+            let turn_num = hub.store.max_turn(&lane.chat) + 1;
+            let data = serde_json::json!({"text": text, "final": true, "author": member.id});
+            let Some(entry) = hub.add_entry(&lane, EntryKind::Agent, turn_num, &data) else {
+                return;
+            };
+            let Ok(group) = group(&hub, &lane.chat) else { return };
+            let named = named_by(&members(&hub, &group), &member.id, &text).next().is_some();
+            if named && let Some(turn) = hub.groups.late(&lane, entry.seq) {
+                spawn(&hub, group.id, lane, turn);
+            }
+        }
+        crate::chat::team::remote::GroupOutcome::Failed(err)
+        | crate::chat::team::remote::GroupOutcome::Cancelled(err) => {
+            let text = format!("{} couldn't answer here: {err}", hub.bot_name(&member.id));
+            let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
+            hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&lane.chat), &data);
+        }
+    }
+}
+
 /// An overdue member's answer, which the room turn stopped waiting for: who it @-mentions gets a late room turn
 /// ([`Rooms::late`]). The group's Stop, which drops the member's turn, ends this wait.
 async fn answered_late(
@@ -297,13 +522,44 @@ fn ask(
     Ok((member_prompt(hub, group, members, me, lane, fresh)?, shown))
 }
 
+fn remote_computer(hub: &Hub, id: &str) -> Option<String> {
+    if !crate::network::is_remote_address(id) {
+        return None;
+    }
+    if let Some(info) = hub.network.remote_member_info(id) {
+        return Some(info.computer);
+    }
+    let (_, Some((computer, network))) = crate::network::split_address(id) else {
+        return None;
+    };
+    Some(network.map_or_else(|| computer.to_owned(), |net| format!("{computer}.{net}")))
+}
+
+fn remote_member_config(hub: &Hub, id: &str) -> Option<BotConfig> {
+    if !crate::network::is_remote_address(id) {
+        return None;
+    }
+    let (agent, _) = crate::network::split_address(id);
+    let (name, description) = hub
+        .network
+        .remote_member_info(id)
+        .map_or_else(|| (agent.to_owned(), String::new()), |info| (info.name, info.about));
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "name": name,
+        "description": description,
+    }))
+    .ok()
+}
+
 fn members(hub: &Hub, group: &BotConfig) -> Vec<BotConfig> {
     group
         .members
         .iter()
-        .filter_map(|id| hub.store.bot(id).ok().flatten())
-        .filter(|r| !r.deleted)
-        .map(|r| r.config)
+        .filter_map(|id| match hub.store.bot(id).ok().flatten().filter(|r| !r.deleted) {
+            Some(r) => Some(r.config),
+            None => remote_member_config(hub, id),
+        })
         .collect()
 }
 
@@ -385,7 +641,31 @@ fn names_everyone(text: &str) -> bool {
 
 /// `member` @-mentioned in `text`.
 fn names(text: &str, member: &BotConfig) -> bool {
-    handles(&member.name).iter().any(|h| mentions(text, h))
+    let bare = handles(&member.name);
+    if !crate::network::is_remote_address(&member.id) {
+        return bare.iter().any(|h| mentions(text, h));
+    }
+    let (agent, at) = crate::network::split_address(&member.id);
+    let mut bare_all = bare;
+    let agent_lower = agent.to_lowercase();
+    if !bare_all.iter().any(|h| h == &agent_lower) {
+        bare_all.push(agent_lower);
+    }
+    let mut qualified = vec![member.id.to_lowercase()];
+    if let Some((computer, _)) = at {
+        let comp_lower = computer.to_lowercase();
+        let plain_addr = format!("{agent}@{computer}").to_lowercase();
+        if !qualified.contains(&plain_addr) {
+            qualified.push(plain_addr);
+        }
+        for h in &bare_all {
+            let q = format!("{h}@{comp_lower}");
+            if !qualified.contains(&q) {
+                qualified.push(q);
+            }
+        }
+    }
+    qualified.iter().any(|h| mentions(text, h)) || bare_all.iter().any(|h| mentions(text, h))
 }
 
 /// Ways to @-mention a bot: its full name, without spaces, or its first word (lowercased).
@@ -400,14 +680,19 @@ fn handles(name: &str) -> Vec<String> {
     out
 }
 
-/// `@handle` in `text`, not followed by more of a Latin word (`@al` isn't `@alice`).
-/// CJK names are often followed straight by the message, so only ASCII letters end a match early.
+/// `@handle` in `text`, not followed by more of a Latin word (`@al` isn't `@alice`) nor a `@computer` qualifier
+/// when matching a bare `@handle`. CJK names are often followed straight by the message, so only ASCII letters end
+/// a match early.
 fn mentions(text: &str, handle: &str) -> bool {
     let lower = text.to_lowercase();
     let needle = format!("@{handle}");
-    lower
-        .match_indices(&needle)
-        .any(|(i, _)| lower[i + needle.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')))
+    let has_at = handle.contains('@');
+    lower.match_indices(&needle).any(|(i, _)| {
+        lower[i + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || (!has_at && c == '@')))
+    })
 }
 
 fn member_prompt(
@@ -418,38 +703,58 @@ fn member_prompt(
     lane: &Lane,
     fresh: bool,
 ) -> Result<String> {
+    let remote = crate::network::is_remote_address(&me.id);
+    let display = |p: &BotConfig| -> String {
+        remote_computer(hub, &p.id).map_or_else(|| p.name.clone(), |c| format!("{} on {c}", p.name))
+    };
     let peers: Vec<&BotConfig> = members.iter().filter(|m| m.id != me.id).collect();
     let peer_names = if peers.is_empty() {
         "just the user".to_owned()
     } else {
-        peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+        peers.iter().map(|p| display(p)).collect::<Vec<_>>().join(", ")
     };
     let about = group.description.trim();
     let room = if about.is_empty() { format!("\"{}\"", group.name) } else { format!("\"{}\" — {about}", group.name) };
-    let mut out =
-        vec![format!("You are {}, one participant in a group chat ({room}) with the user and {peer_names}.", me.name)];
+    let mut out = vec![format!(
+        "You are {}, one participant in a group chat ({room}) with the user and {peer_names}.",
+        display(me)
+    )];
     if !peers.is_empty() {
         out.push("Other participants in the room:".into());
         for p in &peers {
             let about =
                 if p.description.trim().is_empty() { String::new() } else { format!(" ({})", p.description.trim()) };
-            out.push(format!("- {}{about}", p.name));
+            if let Some(computer) = remote_computer(hub, &p.id) {
+                out.push(format!("- {} on {computer} (@{}){about}", p.name, p.id));
+            } else {
+                out.push(format!("- {}{about}", p.name));
+            }
         }
     }
-    out.push(format!(
-        "You answer this room from a session of your own for it, with your instructions, memory and tools, \
-         apart from your own chat with the user. Do the work first, then answer: your final reply of this turn is \
-         the one message the room sees. Keep it short and conversational. After this round, only the \
-         participants someone @-mentions answer again: @-mention another participant when you need their \
-         answer or action, and only then. If you have nothing new worth adding, reply exactly \"{PASS}\". Never \
-         reveal private one-on-one context. Reactions are rare: react(emoji, to) only where a person would, \
-         never to a question or a request, `to` naming whose newest message (\"user\" or a participant). With \
-         nothing to add, a reaction and \"{PASS}\" agrees without a message."
-    ));
+    if remote {
+        out.push(format!(
+            "You answer this group chat from your own session on your computer. Do the work first, then answer: \
+             your final reply of this turn is posted directly into the group chat. Keep it short and conversational. \
+             After this round, only the participants someone @-mentions answer again: @-mention another participant \
+             when you need their answer or action, and only then. If you have nothing new worth adding, reply \
+             exactly \"{PASS}\". Never reveal private one-on-one context."
+        ));
+    } else {
+        out.push(format!(
+            "You answer this room from a session of your own for it, with your instructions, memory and tools, \
+             apart from your own chat with the user. Do the work first, then answer: your final reply of this turn is \
+             the one message the room sees. Keep it short and conversational. After this round, only the \
+             participants someone @-mentions answer again: @-mention another participant when you need their \
+             answer or action, and only then. If you have nothing new worth adding, reply exactly \"{PASS}\". Never \
+             reveal private one-on-one context. Reactions are rare: react(emoji, to) only where a person would, \
+             never to a question or a request, `to` naming whose newest message (\"user\" or a participant). With \
+             nothing to add, a reaction and \"{PASS}\" agrees without a message."
+        ));
+    }
     out.push(String::new());
 
     let spoke = hub.store.last_spoke(lane, &me.id);
-    if let Some(snapshot) = thread::snapshot(hub, me, spoke) {
+    if !remote && let Some(snapshot) = thread::snapshot(hub, me, spoke) {
         out.push(snapshot);
         out.push(String::new());
     }

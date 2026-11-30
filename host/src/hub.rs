@@ -361,7 +361,16 @@ impl Hub {
     // MARK: bots
 
     pub fn bot_name(&self, id: &str) -> String {
-        self.store.bot(id).ok().flatten().map_or_else(|| "A deleted bot".into(), |b| b.config.name)
+        if let Some(b) = self.store.bot(id).ok().flatten() {
+            return b.config.name;
+        }
+        if let Some(info) = self.network.remote_member_info(id) {
+            return format!("{} on {}", info.name, info.computer);
+        }
+        if crate::network::is_remote_address(id) {
+            return id.to_owned();
+        }
+        "A deleted bot".into()
     }
 
     /// Marks what the user has seen as read. Nothing new there is a no-op (a waiting approval card stays counted
