@@ -198,6 +198,10 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
     public static func isAudio(_ name: String) -> Bool {
         ["mp3", "m4a", "wav", "aac"].contains((name as NSString).pathExtension.lowercased())
     }
+
+    public static func isVideo(_ name: String) -> Bool {
+        ["mp4", "m4v", "mov", "webm"].contains((name as NSString).pathExtension.lowercased())
+    }
 }
 
 

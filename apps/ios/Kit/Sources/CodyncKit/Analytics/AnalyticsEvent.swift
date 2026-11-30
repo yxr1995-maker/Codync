@@ -72,6 +72,8 @@ public enum AnalyticsEvent: Equatable, Sendable {
     case devServerAction(DevServerUse)
     /// A voice note started from its beginning, or which step broke (`nil`: it played); never which note.
     case voiceNotePlayed(VoiceNoteFailure?)
+    /// A chat video's inline preview started from its beginning, or which step broke; never which video.
+    case chatVideoPreviewPlayed(VideoPreviewFailure?)
     /// Find in a conversation opened.
     case conversationFindOpened
     /// A search in the find bar settled: whether it found anything, never the text.
@@ -119,6 +121,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
     public enum PasteFailure: String, Sendable { case unreadable, tooLarge = "too_large" }
     public enum DevServerUse: String, Sendable { case open, copy }
     public enum VoiceNoteFailure: String, Sendable { case load, playback }
+    public enum VideoPreviewFailure: String, Sendable { case load, playback }
     /// One share: how it ended, how many files went, whether it had text, and whether its bot came from Recent.
     /// Codable: the share extension can't send analytics, so it leaves this for the app (`Analytics.queueShare`).
     public struct ShareSent: Codable, Equatable, Sendable {
@@ -297,6 +300,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .whatsNewShown: "whats_new_shown"
         case .devServerAction: "dev_server_action"
         case .voiceNotePlayed: "voice_note_played"
+        case .chatVideoPreviewPlayed: "chat_video_preview_played"
         case .conversationFindOpened: "conversation_find_opened"
         case .conversationFindSearched: "conversation_find_searched"
         case .quoteOpened: "quote_opened"
@@ -361,6 +365,9 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .reviewLinkOpened: return ["source": .string("settings")]
         case let .devServerAction(use): return ["action": .string(use.rawValue)]
         case let .voiceNotePlayed(failure):
+            guard let failure else { return ["outcome": .string("played")] }
+            return ["outcome": .string("failed"), "error": .string(failure.rawValue)]
+        case let .chatVideoPreviewPlayed(failure):
             guard let failure else { return ["outcome": .string("played")] }
             return ["outcome": .string("failed"), "error": .string(failure.rawValue)]
         case let .screenViewed(screen), let .remoteScreenPaused(screen): return ["screen": .string(screen.rawValue)]

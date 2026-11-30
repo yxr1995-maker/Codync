@@ -39,6 +39,15 @@ Files travel in both directions: users attach inputs, and bots explicitly share 
 - Chat: images show as pictures (tap for full size), other files as cards. Other devices fetch a
   sent file with `readUpload {botId, uploadId, offset}` (384 KiB chunks) and cache it; the sender
   caches its own copy at upload.
+- Video previews: the host marks `mp4`, `m4v`, `mov` and `webm` files up to 4 MiB with `videoInChat`. Desktop
+  plays the verified bytes in a native `<video controls preload="metadata">` over a blob URL, iPhone uses AVFoundation's
+  `AVPlayerLayer`, and Android uses the system `MediaPlayer` over its cached file; no new write tool, HTTP file route,
+  runtime decoder or third-party player is added. A client fetches the whole file only when the user asks to play:
+  a 4 MiB raw video becomes about 5.34 MiB of base64, leaving room in the relay's 8 MiB / 10 s budget for JSON,
+  encrypted frames and other traffic; the cap is per file, so concurrent transfers can still hit a rate limit.
+  A larger video stays a download card, and a codec the device can't decode falls back to one. TUI keeps its text-only
+  `▤ name size` line because a terminal can't draw video. The host stamps the flag once when a bot publishes a file,
+  and older clients or hosts that omit it keep the plain card.
 - Desktop opens an image in a large panel that fits the window; a large image shrinks to fit
   below the header without cropping, even when the window is resized, and a small one keeps its
   own size. Sent and bot-shared images use the same viewer.

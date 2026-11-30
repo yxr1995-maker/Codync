@@ -134,15 +134,23 @@ private const val PART_CHARACTERS = 4000
 
 fun isImageName(name: String) = name.substringAfterLast('.', "").lowercase() in listOf("png", "jpg", "jpeg", "heic", "gif", "webp", "tiff", "bmp")
 fun isAudioName(name: String) = name.substringAfterLast('.', "").lowercase() in listOf("mp3", "m4a", "wav", "aac")
+fun isVideoName(name: String) = name.substringAfterLast('.', "").lowercase() in listOf("mp4", "m4v", "mov", "webm")
+
+/** The raw video budget: base64 and channel framing fit in the relay's 8 MiB / 10 s window. */
+private const val INLINE_VIDEO_BYTES = 4L * 1024 * 1024
 
 /** The largest shared image the phone fetches whole to show. */
 private const val INLINE_BYTES = 20L * 1024 * 1024
 
 /** A file a bot shared: immutable on the computer, checked against its SHA-256 once downloaded. */
 /** [playsInChat]: a sound the chat plays in place, as the computer stamps it; missing (an older computer) means a plain file card. */
-@Serializable data class SharedFile(val id: String, val name: String, val size: Long, val sha256: String, val playsInChat: Boolean = false) {
+@Serializable data class SharedFile(val id: String, val name: String, val size: Long, val sha256: String, val playsInChat: Boolean = false, val videoInChat: Boolean = false) {
     /** An image small enough to show in the chat. */
     val showsAsImage: Boolean get() = isImageName(name) && size <= INLINE_BYTES
+
+    /** A video the host marked playable that still fits the phone's inline budget. */
+    val showsAsVideo: Boolean get() =
+        videoInChat && isVideoName(name) && size > 0 && size <= INLINE_VIDEO_BYTES
 
     /** Before any of it is read: a name that can't leave its folder and a hash to check. */
     fun validate() {

@@ -167,6 +167,11 @@ pub enum Reported {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<VoiceNoteFailure>,
     },
+    ChatVideoPreviewPlayed {
+        outcome: VideoPreviewOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<VideoPreviewFailure>,
+    },
     /// `ask`: which invitation (1 for the first); older clients don't say.
     KofiInviteShown {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -583,6 +588,26 @@ pub enum VoiceNoteFailure {
     Other,
 }
 
+/// Whether a chat video's inline preview started or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoPreviewOutcome {
+    Played,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+/// Which step of a chat video's play failed: fetching or opening it, or starting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoPreviewFailure {
+    Load,
+    Playback,
+    #[serde(other)]
+    Other,
+}
+
 /// Why a computer couldn't be added to the account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -694,6 +719,14 @@ mod tests {
             (
                 json!({"event": "voice_note_played", "app": "desktop", "outcome": "failed", "error": "load"}),
                 Event::VoiceNotePlayed,
+            ),
+            (
+                json!({"event": "chat_video_preview_played", "app": "desktop", "outcome": "played"}),
+                Event::ChatVideoPreviewPlayed,
+            ),
+            (
+                json!({"event": "chat_video_preview_played", "app": "desktop", "outcome": "failed", "error": "playback"}),
+                Event::ChatVideoPreviewPlayed,
             ),
             (json!({"event": "screen_viewed", "app": "tui", "screen": "bot_details"}), Event::ScreenViewed),
             (

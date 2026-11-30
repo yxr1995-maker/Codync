@@ -9,6 +9,7 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 
 ## 2.55.0
 ### zh-Hant
+- 小型影片（mp4、mov、m4v 或 webm，最多 4 MiB）可以在聊天中直接播放；點一下才會讀取影片，能否播放取決於裝置支援的編解碼器，較大的影片仍保留下載卡片。
 - 開新 thread 可選工作資料夾和模型；在 thread 裡也能換模型。
 - Thread 裡 Claude Code 在背景執行的指令、workflow 和監看，會在輸入框上方的膠囊顯示正在跑的項目與時間；跑完後 Claude Code 會自己接著處理，最後的回覆就是工作的報告。
 - 選擇工作資料夾時，最近使用的資料夾集中在一張卡片裡，並多了「取消」按鈕。
@@ -24,6 +25,7 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - Routine 的設定畫面改成三組卡片，重複頻率和星期直接點選，下方一句話顯示何時執行和下次執行；逾時改成選單。
 
 ### en-US
+- Small videos (mp4, mov, m4v or webm, up to 4 MiB) can play inside the chat. The video loads only when you tap Play, playback depends on the codecs on your device, and larger videos stay as download cards.
 - New thread picks a folder and model; switch a thread's model in its chat.
 - A thread's background work shows in a capsule above the message box.
 - The folder picker keeps recent folders in one card, with Cancel.

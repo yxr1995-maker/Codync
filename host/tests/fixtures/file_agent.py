@@ -1,4 +1,5 @@
-"""ACP fixture using the real built-in stdio chat MCP, including resumed sessions. `share-image` shares a real PNG."""
+"""ACP fixture using the real built-in stdio chat MCP, including resumed sessions. `share-image` shares a real PNG.
+`share-video` copies the repository's real MP4 into the bot's folder so a client can actually decode it."""
 import json
 import os
 import re
@@ -39,8 +40,22 @@ def prompt(message):
         # Quotes the message it answers, by the id that leads it in the bot's own chat (`reply_to`).
         asked = re.search(r'^\[Codync: message ([^\]]+)\]$', text, re.M)
         quote = {'reply_to': asked.group(1)} if asked else {}
+        message = text.strip().splitlines()[-1].strip()
         results = []
-        if 'share-image' in text:
+        if message == 'share-video':
+            source = Path(__file__).resolve().parents[3] / 'apps/ios/Kit/Sources/CodyncUI/Resources/Announcements/cloud.mp4'
+            Path(session['cwd'], 'clip.mp4').write_bytes(source.read_bytes())
+            results.append(request('tools/call', {'name':'send_file', 'arguments':{'path':'clip.mp4'}}))
+        elif message == 'share-video-oversized':
+            Path(session['cwd'], 'clip.mp4').write_bytes(bytes(4 * 1024 * 1024 + 1))
+            results.append(request('tools/call', {'name':'send_file', 'arguments':{'path':'clip.mp4'}}))
+        elif message == 'share-video-broken':
+            Path(session['cwd'], 'clip.mp4').write_bytes(b'\x00\x00\x00\x20ftypmp42' + bytes(range(256)) * 64)
+            results.append(request('tools/call', {'name':'send_file', 'arguments':{'path':'clip.mp4'}}))
+        elif message == 'share-video-webm':
+            Path(session['cwd'], 'clip.webm').write_bytes(b'\x1aE\xdf\xa3\x9fB\x86\x81\x01B\xf7\x81\x01B\xf2\x81\x04B\xf3\x81\x08B\x82\x84webm video preview')
+            results.append(request('tools/call', {'name':'send_file', 'arguments':{'path':'clip.webm'}}))
+        elif 'share-image' in text:
             Path(session['cwd'], 'chart.png').write_bytes(png(400, 300))
             results.append(request('tools/call', {'name':'send_file', 'arguments':{'path':'chart.png'}}))
         elif 'invalid-files' in text:

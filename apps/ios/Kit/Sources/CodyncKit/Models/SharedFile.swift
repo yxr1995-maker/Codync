@@ -8,26 +8,36 @@ public struct SharedFile: Codable, Hashable, Sendable, Identifiable {
     public let sha256: String
     /// A sound the chat plays in place, as the computer stamps it; missing (an older computer) means a plain file card.
     public let playsInChat: Bool
+    /// A small video the chat plays in place, as the computer stamps it; larger videos stay download cards.
+    public let videoInChat: Bool
 
-    public init(id: String, name: String, size: Int64, sha256: String, playsInChat: Bool = false) {
+    public init(id: String, name: String, size: Int64, sha256: String, playsInChat: Bool = false, videoInChat: Bool = false) {
         self.id = id
         self.name = name
         self.size = size
         self.sha256 = sha256
         self.playsInChat = playsInChat
+        self.videoInChat = videoInChat
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(id: try c.decode(String.self, forKey: .id), name: try c.decode(String.self, forKey: .name),
                   size: try c.decode(Int64.self, forKey: .size), sha256: try c.decode(String.self, forKey: .sha256),
-                  playsInChat: try c.decodeIfPresent(Bool.self, forKey: .playsInChat) ?? false)
+                  playsInChat: try c.decodeIfPresent(Bool.self, forKey: .playsInChat) ?? false,
+                  videoInChat: try c.decodeIfPresent(Bool.self, forKey: .videoInChat) ?? false)
     }
 
     /// The largest shared image the phone fetches whole to show.
     private static let inlineBytes: Int64 = 20 * 1024 * 1024
+    /// The raw video budget: base64 and channel framing fit in the relay's 8 MiB / 10 s window.
+    private static let inlineVideoBytes: Int64 = 4 * 1024 * 1024
     /// An image small enough to show in the chat.
     public var showsAsImage: Bool { Attachment.isImage(name) && size <= Self.inlineBytes }
+    /// A video the host marked playable that still fits the phone's inline budget.
+    public var showsAsVideo: Bool {
+        videoInChat && Attachment.isVideo(name) && size > 0 && size <= Self.inlineVideoBytes
+    }
 
     public func validate() throws {
         guard size >= 0, size <= 100 * 1024 * 1024,
