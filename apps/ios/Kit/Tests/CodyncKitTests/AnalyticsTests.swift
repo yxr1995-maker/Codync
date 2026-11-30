@@ -122,7 +122,7 @@ import Testing
     #expect(AnalyticsEvent.cloudKeyRemoved(.failed, provider: "boat").name == "cloud_key_removed")
     #expect(AnalyticsEvent.chatVideoPreviewPlayed(nil).name == "chat_video_preview_played")
     #expect(try json(.chatVideoPreviewPlayed(nil)) == #"{"outcome":"played"}"#)
-    #expect(try json(.chatVideoPreviewPlayed(.playback)) == #"{"outcome":"failed","error":"playback"}"#)
+    #expect(try json(.chatVideoPreviewPlayed(.playback)) == #"{"error":"playback","outcome":"failed"}"#)
     #expect(AnalyticsEvent.CloudDeleteOutcome(CloudError(status: 409, code: "conflict")) == .refused)
     #expect(AnalyticsEvent.CloudDeleteOutcome(CloudError(status: 503, code: "providerUnavailable")) == .failed)
     #expect(AnalyticsEvent.CloudRemoveOutcome(CloudError(status: 409, code: "conflict")) == .refused)
