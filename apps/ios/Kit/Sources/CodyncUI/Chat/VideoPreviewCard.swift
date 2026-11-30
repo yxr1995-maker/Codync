@@ -218,13 +218,14 @@ final class VideoPlayer {
         }
     }
 
-    nonisolated deinit {
-        let player = avPlayer
-        let temporary = temporary
-        Task { @MainActor in
-            player.pause()
-            if let temporary { try? FileManager.default.removeItem(at: temporary) }
-        }
+    isolated deinit {
+        playing?.invalidate()
+        status?.invalidate()
+        if let timeObserver { avPlayer.removeTimeObserver(timeObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        avPlayer.pause()
+        avPlayer.replaceCurrentItem(with: nil)
+        if let temporary { try? FileManager.default.removeItem(at: temporary) }
     }
 }
 
