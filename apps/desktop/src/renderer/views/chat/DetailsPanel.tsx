@@ -178,24 +178,42 @@ function Identity({ bot }: { bot: Bot }) {
   )
 }
 
-/** A group's bots (Grok Bot's member list); clicking one opens its own chat. */
+/** A group's bots (Grok Bot's member list); clicking a local member opens its own chat. */
 function GroupMembersList({ group, editGroup }: { group: Bot; editGroup: () => void }) {
   const tr = useTr()
   const store = useStore()
   return (
     <div className="details-members">
-      {store.members(group).map((bot) => (
-        <div key={bot.id} className="member-row removable">
-          <button className="member-open press" title={tr("Open {name}'s own chat").replaceAll('{name}', () => bot.name)} onClick={() => store.setSelection(bot.id)}>
-            <BotAvatar bot={bot} size={32} />
+      {store.members(group).map((bot) => {
+        const remote = store.remoteMember(bot.id)
+        const content = (
+          <>
+            <BotAvatar bot={bot} size={32} animated={!remote} />
             <VStack as="span" gap={1} grow>
               <span className="member-name">{bot.name}</span>
-              {isWorking(bot) ? <Text size="compactSecondary" tone="secondary" className="member-name">{tr(bot.activity || 'Working…')}</Text> : null}
+              {remote ? (
+                <Text size="compactSecondary" tone="secondary" className="member-name">
+                  {remote.online ? `@ ${remote.computer}` : `@ ${remote.computer} · ${tr('Offline')}`}
+                </Text>
+              ) : isWorking(bot) ? (
+                <Text size="compactSecondary" tone="secondary" className="member-name">{tr(bot.activity || 'Working…')}</Text>
+              ) : null}
             </VStack>
-          </button>
-          {group.members.length > 1 ? <IconButton title={tr('Remove {name} from the group').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => store.removeMember(group, bot.id)} /> : null}
-        </div>
-      ))}
+          </>
+        )
+        return (
+          <div key={bot.id} className="member-row removable">
+            {remote ? (
+              <div className="member-open">{content}</div>
+            ) : (
+              <button className="member-open press" title={tr("Open {name}'s own chat").replaceAll('{name}', () => bot.name)} onClick={() => store.setSelection(bot.id)}>
+                {content}
+              </button>
+            )}
+            {group.members.length > 1 ? <IconButton title={tr('Remove {name} from the group').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => store.removeMember(group, bot.id)} /> : null}
+          </div>
+        )
+      })}
       <button className="member-row press" onClick={editGroup}>
         <span className="member-add-icon">
           <Icon name="plus" size={16} color="var(--secondary)" />

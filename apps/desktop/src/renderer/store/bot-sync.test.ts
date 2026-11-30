@@ -140,3 +140,108 @@ test("a thread's alert passes on unless that thread is on screen", () => {
   receive({ type: 'alert', alert: { ...alert('b'), threadId: 'thread-2' } })
   assert.deepEqual(passed.map((a) => a.threadId), ['thread-2'])
 })
+
+test('groups resolve remote network members and author names without dropping them', () => {
+  const { store, receive } = storeWithAlerts()
+  receive({
+    type: 'network',
+    network: {
+      joined: true,
+      assistants: false,
+      assistantsAvailable: false,
+      networks: [
+        {
+          id: 'home',
+          name: 'home',
+          computer: 'macbook-pro',
+          role: 'owner',
+          canInvite: true,
+          canRecover: false,
+          connector: 'private',
+          rules: [],
+          computers: [
+            {
+              name: 'oracle-sj-node',
+              role: 'member',
+              me: false,
+              online: true,
+              agents: [{ id: 'chief', name: 'Chief', kind: 'codync' }],
+              canRemove: true,
+              canPromote: false,
+            },
+          ],
+        },
+      ],
+    },
+  })
+  const group = {
+    id: 'grp-1',
+    kind: 'group',
+    members: ['local-a', 'chief@oracle-sj-node', 'worker@offline-box'],
+    name: 'Squad',
+    description: '',
+    avatarColor: 'blue',
+    avatarShape: 'blob',
+    backend: 'custom',
+    cwd: '',
+    managedWorkspace: false,
+    permission: 'ask',
+    mode: null,
+    modelOptions: {},
+    fastMode: false,
+    fastModeSupport: 'unknown',
+    fastModeIssue: null,
+    fallbacks: [],
+    selfFallbacks: null,
+    threadAgent: null,
+    threadFallbacks: null,
+    agentStep: null,
+    agentCommands: [],
+    resting: [],
+    devServers: [],
+    pinned: false,
+    lead: false,
+    position: 0,
+    hidden: false,
+    plain: false,
+    connectors: [],
+    skills: [],
+    computer: false,
+    manageTeam: null,
+    offeredToNetwork: null,
+    reachableByAssistants: null,
+    createdBy: null,
+    sharedMemory: false,
+    harnessMemory: null,
+    harnessMemoryShared: false,
+    compaction: null,
+    compactionTokens: null,
+    memoryRev: 0,
+    autoName: true,
+    createdAt: 0,
+    rev: 1,
+    status: 'idle',
+    activity: '',
+    work: [],
+    maxThreads: null,
+    threadWorktrees: null,
+    gitRepo: false,
+    projects: [],
+    projectGitRepos: [],
+    worktreeMode: null,
+    sharedFolders: null,
+    gitInstalled: true,
+    outside: null,
+    unread: 0,
+    waiting: 0,
+    lastAt: 0,
+  }
+  receive({ type: 'bot', bot: { ...group, id: 'local-a', kind: 'agent', members: [], name: 'Alpha' } })
+  receive({ type: 'bot', bot: group })
+  const resolved = store.members(group)
+  assert.deepEqual(resolved.map((m) => m.name), ['Alpha', 'Chief', 'worker'])
+  assert.equal(store.authorName('chief@oracle-sj-node'), 'Chief on oracle-sj-node')
+  assert.equal(store.authorName('worker@offline-box'), 'worker on offline-box')
+  assert.equal(store.remoteMember('local-a'), null)
+  assert.equal(store.remoteMember('chief@oracle-sj-node')?.computer, 'oracle-sj-node')
+})

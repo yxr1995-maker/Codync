@@ -370,7 +370,10 @@ function GroupIntroCard({ group }: { group: Bot }) {
   const tr = useTr()
   const store = useStore()
   const members = store.members(group)
-  const names = members.map((m) => m.name)
+  const names = members.map((m) => {
+    const remote = store.remoteMember(m.id)
+    return remote ? `${m.name} @ ${remote.computer}` : m.name
+  })
   return (
     <div className="intro-card">
       <GroupAvatar members={members} size={72} />

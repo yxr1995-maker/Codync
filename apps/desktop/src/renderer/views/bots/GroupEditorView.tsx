@@ -10,12 +10,13 @@ import { useStore } from '../../store/context'
 import { errorText } from './drafts'
 import { AutoTextArea } from './parts'
 import './bots.css'
+import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
 import { fill } from '@shared/fill'
 
 
 /**
- * Change a group chat's name, what it's for and who's in it. Bots are added from a
+ * Change a group chat's name, what it's for and who's in it. Local and cross-machine bots are added from a
  * search of the ones not in it yet. New groups start in `NewGroupView`.
  */
 export function GroupEditorView({ group }: { group: Bot }) {
@@ -31,17 +32,40 @@ export function GroupEditorView({ group }: { group: Bot }) {
   const [error, setError] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<Bot | null>(null)
 
-  const picked = members.map((id) => store.bots.get(id)).filter((b): b is Bot => !!b)
-  // Bots that can still join, filtered by the search.
+  const pickedRows = members
+    .map((id) => {
+      const local = store.bots.get(id)
+      if (local) return { id, bot: local, computer: null as string | null, online: true }
+      const remote = resolveRemoteMember(id, store.network)
+      return remote ? { id, bot: remote.bot, computer: remote.computer, online: remote.online } : null
+    })
+    .filter((row): row is NonNullable<typeof row> => row !== null)
+  const picked = pickedRows.map((r) => r.bot)
+  const hasMember = (id: string) => members.some((m) => m.toLowerCase() === id.toLowerCase())
+  // Local and cross-machine bots that can still join, filtered by name, computer, or address.
   const q = query.trim().toLowerCase()
-  const candidates = store.roster.filter((b) => !isGroup(b) && !members.includes(b.id) && (!q || b.name.toLowerCase().includes(q)))
+  const allCandidates = [
+    ...store.roster
+      .filter((b) => !isGroup(b))
+      .map((bot) => ({ id: bot.id, bot, computer: null as string | null, online: true })),
+    ...remoteDirectory(store.network).map((r) => ({ id: r.id, bot: r.bot, computer: r.computer as string | null, online: r.online })),
+  ]
+  const candidates = allCandidates.filter(
+    (c) =>
+      !hasMember(c.id)
+      && (!q || c.bot.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || (c.computer?.toLowerCase().includes(q) ?? false)),
+  )
   const canSave = members.length > 0 && !saving
   // "Alice, Bob" when no name is typed.
   const defaultName = picked.length ? picked.map((b) => b.name).join(', ') : 'Name'
   const current = store.bots.get(group.id)
 
   const toggle = (id: string) => {
-    setMembers((list) => (list.includes(id) ? list.filter((m) => m !== id) : [...list, id]))
+    setMembers((list) =>
+      list.some((m) => m.toLowerCase() === id.toLowerCase())
+        ? list.filter((m) => m.toLowerCase() !== id.toLowerCase())
+        : [...list, id],
+    )
     setQuery('')
   }
 
@@ -67,11 +91,18 @@ export function GroupEditorView({ group }: { group: Bot }) {
           </div>
           <VStack>
             <div className="group-section-title">{tr('Members')}</div>
-            {picked.map((bot) => (
-              <div key={bot.id} className="member-row fade-in">
+            {pickedRows.map(({ id, bot, computer, online }) => (
+              <div key={id} className="member-row fade-in">
                 <BotAvatar bot={bot} size={32} animated={false} />
-                <span className="member-name">{bot.name}</span>
-                <IconButton title={tr('Remove {name}').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => toggle(bot.id)} />
+                <VStack gap={1} grow>
+                  <span className="member-name">{bot.name}</span>
+                  {computer ? (
+                    <Text size="compactSecondary" tone="secondary" className="member-name">
+                      {online ? `@ ${computer}` : `@ ${computer} · ${tr('Offline')}`}
+                    </Text>
+                  ) : null}
+                </VStack>
+                <IconButton title={tr('Remove {name}').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => toggle(id)} />
               </div>
             ))}
             {adding ? (
@@ -87,10 +118,17 @@ export function GroupEditorView({ group }: { group: Bot }) {
                     if (e.key === 'Escape') setAdding(false)
                   }}
                 />
-                {candidates.map((bot) => (
-                  <button key={bot.id} className="member-row press fade-in" aria-label={tr('Add {name}').replaceAll('{name}', () => bot.name)} onClick={() => toggle(bot.id)}>
+                {candidates.map(({ id, bot, computer, online }) => (
+                  <button key={id} className="member-row press fade-in" aria-label={tr('Add {name}').replaceAll('{name}', () => bot.name)} onClick={() => toggle(id)}>
                     <BotAvatar bot={bot} size={32} animated={false} />
-                    <Text tone="secondary" className="member-name">{bot.name}</Text>
+                    <VStack as="span" gap={1} grow>
+                      <Text tone="secondary" className="member-name">{bot.name}</Text>
+                      {computer ? (
+                        <Text size="compactSecondary" tone="tertiary" className="member-name">
+                          {online ? `@ ${computer}` : `@ ${computer} · ${tr('Offline')}`}
+                        </Text>
+                      ) : null}
+                    </VStack>
                     <Icon name="plus.circle" size={18} color="var(--secondary)" />
                   </button>
                 ))}

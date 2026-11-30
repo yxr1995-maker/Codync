@@ -10,7 +10,7 @@ test('a mention starts after a space and stays short and on one line', () => {
   assert.deepEqual(suggested('@', 'Ada', 'Bo'), ['Ada', 'Bo'])
   assert.deepEqual(suggested('hi @AD', 'Ada', 'Bo'), ['Ada'])
   assert.deepEqual(suggested('mail@host', 'host'), [])
-  assert.deepEqual(suggested(`@${'x'.repeat(25)}`, 'x'.repeat(30)), [])
+  assert.deepEqual(suggested(`@${'x'.repeat(81)}`, 'x'.repeat(90)), [])
   assert.deepEqual(suggested('@Ada\nnext', 'Ada\nnext'), [])
 })
 
@@ -31,6 +31,26 @@ test('a full name and its space end the list, but a longer name can still be typ
 test('picking replaces the @partial and leaves room for the message', () => {
   assert.equal(withMention('@', member('Ada')), '@Ada ')
   assert.equal(withMention('ask me@home then @ad', member('Ada')), 'ask me@home then @Ada ')
+})
+
+test('remote members match by address and disambiguate shared display names', () => {
+  const localChief = normalizeBot({ id: 'chief-local', name: 'Chief' })
+  const oracleChief = normalizeBot({ id: 'chief@oracle-sj-node', name: 'Chief', cwd: 'oracle-sj-node' })
+  const macReviewer = normalizeBot({ id: 'reviewer@macbook-pro', name: 'Reviewer', cwd: 'macbook-pro' })
+  const members = [localChief, oracleChief, macReviewer]
+
+  assert.deepEqual(
+    mentionSuggestions('@oracle', members).map((m) => m.id),
+    ['chief@oracle-sj-node'],
+  )
+  assert.deepEqual(
+    mentionSuggestions('@chi', members).map((m) => m.id),
+    ['chief-local', 'chief@oracle-sj-node'],
+  )
+  assert.deepEqual(mentionSuggestions('@chief@oracle-sj-node ', members), [])
+  assert.equal(withMention('@chi', oracleChief, members), '@chief@oracle-sj-node ')
+  assert.equal(withMention('@chi', localChief, members), '@Chief ')
+  assert.equal(withMention('@rev', macReviewer, members), '@Reviewer ')
 })
 
 test('Return picks a member, but sends a whole @all or @everyone', () => {

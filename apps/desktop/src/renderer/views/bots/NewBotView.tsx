@@ -6,6 +6,7 @@ import { ModalHeader, useDismiss } from '../../components/Overlay'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
+import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
 import type { ComputerChoice } from '../computer-choice'
 import { errorText, fillDefaults, newDraft } from './drafts'
@@ -46,14 +47,17 @@ export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
   )
 }
 
-/** A new group chat, laid out like a new bot: its face, an optional name, then the bots to put in it. */
+/** A new group chat, laid out like a new bot: its face, an optional name, then local and cross-machine bots to put in it. */
 export function NewGroupView({ computer }: { computer: ComputerChoice | null }) {
   const tr = useTr()
   const store = useStore()
   const [name, setName] = useState('')
   const [members, setMembers] = useState<string[]>([])
   const bots = store.roster.filter((b) => !isGroup(b))
-  const picked = members.map((id) => store.bots.get(id)).filter((b): b is Bot => !!b)
+  const remoteBots = remoteDirectory(store.network)
+  const picked = members
+    .map((id) => store.bots.get(id) ?? resolveRemoteMember(id, store.network)?.bot)
+    .filter((b): b is Bot => !!b)
   // "Alice, Bob" when no name is typed.
   const defaultName = picked.map((b) => b.name).join(', ')
 
@@ -73,20 +77,43 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
       computer={computer}
       create={create}
     >
-      {bots.length ? (
-        <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
-          {bots.map((bot) => {
-            const on = members.includes(bot.id)
-            return (
-              <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
-                <span className={`swatch ${on ? 'on' : ''}`}>
-                  <BotAvatar bot={bot} size={44} animated={false} />
-                </span>
-                <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
-              </button>
-            )
-          })}
-        </HStack>
+      {bots.length || remoteBots.length ? (
+        <VStack align="center" gap={12} className="create-members">
+          {bots.length ? (
+            <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
+              {bots.map((bot) => {
+                const on = members.includes(bot.id)
+                return (
+                  <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
+                    <span className={`swatch ${on ? 'on' : ''}`}>
+                      <BotAvatar bot={bot} size={44} animated={false} />
+                    </span>
+                    <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
+                  </button>
+                )
+              })}
+            </HStack>
+          ) : null}
+          {remoteBots.length ? (
+            <VStack align="center" gap={6} className="create-members">
+              <Text size="caption" weight="semibold" tone="tertiary">{tr('Network')}</Text>
+              <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
+                {remoteBots.map((remote) => {
+                  const on = members.includes(remote.id)
+                  return (
+                    <button key={remote.id} className="press create-member" aria-pressed={on} title={`${remote.name} @ ${remote.computer}`} onClick={() => toggle(remote.id)}>
+                      <span className={`swatch ${on ? 'on' : ''}`}>
+                        <BotAvatar bot={remote.bot} size={44} animated={false} />
+                      </span>
+                      <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{remote.name}</Text>
+                      <Text size="caption2" tone="tertiary" truncate className="create-member-name">{remote.computer}</Text>
+                    </button>
+                  )
+                })}
+              </HStack>
+            </VStack>
+          ) : null}
+        </VStack>
       ) : (
         <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
       )}

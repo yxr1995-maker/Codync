@@ -31,6 +31,7 @@ import { fromOldBot, fromOldEntry } from '@shared/old-host'
 import { wireMaxThreads } from '@shared/work'
 import { loadIconCache, saveIconCache } from '../lib/icon-cache'
 import { trNow } from '../lib/tr-now.ts'
+import { resolveRemoteMember, type RemoteMemberInfo } from '../lib/remote-members.ts'
 import { ThreadTranscripts } from './thread-transcripts'
 import { OlderThreads } from './older-threads'
 import type { AgentModels } from '@shared/agent-models'
@@ -339,13 +340,26 @@ export class BotMirror extends Observable {
     return !this.refetched && canLoadHistory(this.allEntries(botId), this.historyComplete.has(botId))
   }
 
-  members(group: Bot) {
-    return group.members.map((id) => this.bots.get(id)).filter((b): b is Bot => !!b)
+  remoteMember(id: string | null | undefined): RemoteMemberInfo | null {
+    if (!id || this.bots.has(id)) return null
+    return resolveRemoteMember(id, this.network)
   }
 
-  /** A bot's name; `fallback` for one that isn't this computer's (a bot on another computer). */
+  members(group: Bot) {
+    return group.members
+      .map((id) => this.bots.get(id) ?? resolveRemoteMember(id, this.network)?.bot)
+      .filter((b): b is Bot => !!b)
+  }
+
+  /** A bot's name; resolves remote network addresses or uses `fallback` before falling back to deleted bot. */
   authorName(id: string | null | undefined, fallback?: string) {
-    return (id && this.bots.get(id)?.name) || fallback || trNow('A deleted bot')
+    if (id) {
+      const local = this.bots.get(id)
+      if (local) return local.name
+      const remote = resolveRemoteMember(id, this.network)
+      if (remote) return `${remote.name} on ${remote.computer}`
+    }
+    return fallback || trNow('A deleted bot')
   }
 
   get connectionLabel() {

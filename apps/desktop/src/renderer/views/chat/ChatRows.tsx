@@ -105,14 +105,24 @@ function LiveDecision({ entry }: { entry: Entry }) {
   )
 }
 
-/** Who wrote a message: their avatar and name in their color, or `name` for a bot on another computer. */
+/** Who wrote a message: their avatar and name in their color, or remote member info / `name` for a bot on another computer. */
 export function AuthorLabel({ botId, name }: { botId?: string | null; name?: string }) {
   const store = useStore()
   const bot = botId ? store.bots.get(botId) : undefined
+  const remote = !bot && botId ? store.remoteMember(botId) : null
+  const avatarBot = bot ?? remote?.bot
   return (
     <HStack gap={8}>
-      {bot ? <BotAvatar bot={bot} size={26} animated={false} /> : null}
-      <Text size="subheadline" weight="medium" tone="secondary" style={bot ? { color: avatarColor(bot.avatarColor) } : undefined}>{store.authorName(botId, name)}</Text>
+      {avatarBot ? <BotAvatar bot={avatarBot} size={26} animated={false} /> : null}
+      <Text
+        size="subheadline"
+        weight="medium"
+        tone="secondary"
+        style={avatarBot ? { color: avatarColor(avatarBot.avatarColor) } : undefined}
+      >
+        {remote ? remote.name : store.authorName(botId, name)}
+      </Text>
+      {remote ? <Text size="caption" tone="tertiary">{`@ ${remote.computer}`}</Text> : null}
     </HStack>
   )
 }

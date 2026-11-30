@@ -10,7 +10,7 @@ export interface NetworkComputer {
   me: boolean
   online: boolean
   /** The bots it offers, by address name and display name. */
-  agents: { id: string; name: string }[]
+  agents: { id: string; name: string; kind?: string }[]
   /** What this computer may do to it; the host decides. */
   canRemove: boolean
   canPromote: boolean

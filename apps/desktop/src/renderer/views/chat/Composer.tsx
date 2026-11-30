@@ -122,7 +122,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
 
   const suggestions = mentionSuggestions(draft, members)
   const mention = (member: Bot) => {
-    setDraft(withMention(draft, member))
+    setDraft(withMention(draft, member, members))
     field.current?.focus()
   }
   const mentionMenu = useComposerMenu(draft, suggestions, mention, returnMentions)
