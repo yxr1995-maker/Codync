@@ -78,13 +78,14 @@ impl App {
             detail: bot.dev_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>().join(", "),
             action: SlashAction::DevServers,
         });
+        let side_detail =
+            "Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)";
         let side =
             self.bot().filter(|bot| !bot.group && crate::compat::at_least(&self.host_version, SIDE_SINCE)).map(|_| {
                 SlashCommand {
                     name: "side".into(),
                     title: "Side question".into(),
-                    detail: "Ask one question about the chat so far, without tools or a new turn (Claude Code bots)"
-                        .into(),
+                    detail: side_detail.into(),
                     action: SlashAction::Side,
                 }
             });

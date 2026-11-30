@@ -4,9 +4,9 @@
 //! shouldn't wait in that queue or talk the bot into a new turn. `/side` takes the chat's recent messages as a
 //! snapshot and asks a throwaway agent of the bot's harness (see [`crate::chat::oneshot`]) — its own session, no
 //! tools, nothing kept: the answer lands in the chat as a notice, and the bot's own turn, session and memory never
-//! see it. Only a Claude Code bot can run this way — its session can be opened with no tools at all — so a bot on
-//! another harness says so instead of answering with tools it can't put down. The same text without the command is
-//! an ordinary message, and a group has no single bot to ask.
+//! see it. Only Claude Code and `CodeBuddy` Code bots can run this way — their sessions can be opened with no tools
+//! at all — so a bot on another harness says so instead of answering with tools it can't put down. The same text
+//! without the command is an ordinary message, and a group has no single bot to ask.
 
 use crate::agent::bot::NoticeStyle;
 use crate::hub::Hub;
@@ -83,8 +83,8 @@ async fn ask(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str
 }
 
 /// What the user is told when the bot's harness can't open a session without tools.
-const NEEDS_CLAUDE: &str =
-    "Side questions need a bot on Claude Code: it is the only agent Codync can open without tools.";
+const UNSUPPORTED: &str =
+    "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.";
 
 /// Answers `question` (a reply to `quote`) in the background, as a notice in `cfg`'s chat: the bot's own turn never sees it.
 fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
@@ -105,7 +105,7 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
                 crate::analytics::SideOutcome::Failed,
             ),
             Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
-                (NEEDS_CLAUDE.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
+                (UNSUPPORTED.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
             }
             Err(error) => {
                 tracing::warn!(bot = %cfg.id, error = format!("{error:#}"), "side question failed");

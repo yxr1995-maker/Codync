@@ -437,6 +437,8 @@
   "Turn off and return to standard speed": "전원을 끄고 표준 속도로 돌아갑니다.",
   "Side question": "사이드 질문",
   "Ask one question about the chat so far, without tools or a new turn (Claude Code bots)": "지금까지의 대화에 대해 질문 하나를 합니다. 도구나 새 턴 없이(Claude Code 봇)",
+  "Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)": "지금까지의 대화에 대해 질문 하나를 합니다. 도구나 새 턴 없이(Claude Code, CodeBuddy Code)",
+  "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.": "사이드 질문에는 Claude Code 또는 CodeBuddy Code 봇이 필요합니다. 다른 에이전트는 도구 없이 세션을 열 수 없습니다.",
   "Turn on for every bot here: faster replies and more usage": "여기에서 모든 봇을 활성화하세요: 더 빠른 응답과 더 많은 사용량",
   "Turn off for every bot here and return to standard speed": "여기의 모든 봇을 끄고 표준 속도로 돌아갑니다.",
   "Let the bot change its fallbacks": "봇이 대체 항목을 변경하도록 허용",

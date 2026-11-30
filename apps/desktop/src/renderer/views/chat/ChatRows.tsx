@@ -31,7 +31,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, openAgent, openArtifact }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -39,6 +39,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openTrace?: () => void
   /** Quotes this message in the composer, or the part of it that is selected; absent where the computer can't take replies. */
   onReply?: (quote: ReplyQuote) => void
+  /** Starts a `/side` question quoting this message (or the part selected in it). */
+  onSideQuestion?: (quote: ReplyQuote) => void
   /** Opens a bot's Agent settings (a failure notice's "Add a fallback"). */
   openAgent?: (botId: string) => void
   /** Opens an artifact card's artifact over the chat. */
@@ -46,12 +48,14 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
 }) {
   const store = useStore()
   const selected = useSelectedPart()
-  const reply = onReply && isReplyable(entry) ? () => onReply(quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')) : undefined
+  const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
+  const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
+  const sideQuestion = onSideQuestion && isReplyable(entry) ? () => onSideQuestion(quote()) : undefined
   switch (entry.kind) {
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} />
+          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} />
           <ReactionsRow entry={entry} />
         </VStack>
       )
@@ -59,7 +63,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       return (
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
-          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} openArtifact={openArtifact} />
+          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} />
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
           </VStack>
@@ -188,7 +192,7 @@ export function TimeSeparator({ date }: { date: number }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply }: { entry: Entry; reply?: () => void }) {
+export function UserBubble({ entry, reply, sideQuestion }: { entry: Entry; reply?: () => void; sideQuestion?: () => void }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
@@ -205,6 +209,7 @@ export function UserBubble({ entry, reply }: { entry: Entry; reply?: () => void 
             items={() => [
               { title: 'Copy', icon: 'square.on.square', action: () => copyMessageText(entry) },
               ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+              ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
             ]}
           >
             {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps /> : null}
@@ -242,7 +247,7 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, openArtifact, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; openArtifact?: (artifactId: string) => void; plain?: boolean }) {
+export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)
@@ -263,7 +268,13 @@ export function AgentBubble({ entry, openTrace, reply, openArtifact, plain = fal
         <Bubble
           className={!voiceNote && (entry.data.files?.length || entry.data.artifact) ? 'file-message' : 'bubble agent'}
           reactions={reactions}
-          items={() => [...messageCopyItems(store, entry), ...(voiceNote ? [download(voiceNote)] : []), ...rest()]}
+          items={() => [
+            ...messageCopyItems(store, entry),
+            ...(voiceNote ? [download(voiceNote)] : []),
+            ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+            ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
+            ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
+          ]}
         >
           {entry.data.artifact ? (
             <ArtifactCard botId={entry.botId} card={entry.data.artifact} open={() => openArtifact?.(entry.data.artifact!.id)} />

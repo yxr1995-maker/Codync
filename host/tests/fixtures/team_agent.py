@@ -19,6 +19,7 @@ permission = threading.Event()
 permission_reply = None
 servers = []
 session_params = {}
+model_requests = []
 
 
 def send(value):
@@ -83,6 +84,19 @@ def prompt(request):
             pass
         reply = f"tools: {'none' if offered == [] else offered} servers: {len(session_params.get('mcpServers') or [])} attempted: {attempted}"
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+    if text.split("\n\n")[-1].strip() == "TRY_INSPECT":
+        reply = json.dumps({
+            "options": session_params.get("_meta", {}).get("claudeCode", {}).get("options"),
+            "mcpServers": session_params.get("mcpServers"),
+            "modelRequests": model_requests,
+        })
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+    if text.split("\n\n")[-1].startswith("Question: TRY_ECHO"):
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
     if "ROOM_DECISION" in text and "[Group chat" in text:
@@ -274,6 +288,7 @@ for line in sys.stdin:
     elif method in ("session/new", "session/load"):
         servers = request["params"]["mcpServers"]
         session_params = request["params"]
+        model_requests = []
         with open("sessions.jsonl", "a") as log:
             log.write(json.dumps(request) + "\n")
         pathlib.Path("servers.json").write_text(json.dumps(request["params"]["mcpServers"]))
@@ -290,6 +305,9 @@ for line in sys.stdin:
     elif method == "session/set_mode":
         with open("modes.jsonl", "a") as log:
             log.write(json.dumps(request["params"]["modeId"]) + "\n")
+        send({"id": request["id"], "result": {}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        model_requests.append({"method": method, "params": request["params"]})
         send({"id": request["id"], "result": {}})
     elif request.get("id") == "permission":
         permission_reply = request.get("result")

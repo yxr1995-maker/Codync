@@ -437,6 +437,8 @@
   "Turn off and return to standard speed": "关闭，回到正常速度",
   "Side question": "旁问",
   "Ask one question about the chat so far, without tools or a new turn (Claude Code bots)": "就目前的对话问一个问题，不用工具、不开新回合（Claude Code bot）",
+  "Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)": "就目前的对话问一个问题，不用工具、不开新回合（Claude Code、CodeBuddy Code）",
+  "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.": "旁问需要运行在 Claude Code 或 CodeBuddy Code 上的 Bot：其他智能体无法在不带工具的情况下打开会话。",
   "Turn on for every bot here: faster replies and more usage": "给这里的每个 Bot 打开：回复更快，用量也更高",
   "Turn off for every bot here and return to standard speed": "给这里的每个 Bot 关闭，回到正常速度",
   "Let the bot change its fallbacks": "让 Bot 自己改备用列表",

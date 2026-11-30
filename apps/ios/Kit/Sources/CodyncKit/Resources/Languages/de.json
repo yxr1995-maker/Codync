@@ -437,6 +437,8 @@
   "Turn off and return to standard speed": "Deaktivieren und zur normalen Geschwindigkeit zurückkehren",
   "Side question": "Nebenfrage",
   "Ask one question about the chat so far, without tools or a new turn (Claude Code bots)": "Eine Frage zum bisherigen Chat stellen, ohne Werkzeuge und ohne neuen Durchgang (Claude-Code-Bots)",
+  "Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)": "Eine Frage zum bisherigen Chat stellen, ohne Werkzeuge und ohne neuen Durchgang (Claude Code, CodeBuddy Code)",
+  "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.": "Nebenfragen erfordern einen Bot auf Claude Code oder CodeBuddy Code: Andere Agenten können keine Sitzung ohne Werkzeuge öffnen.",
   "Turn on for every bot here: faster replies and more usage": "Für alle Bots hier aktivieren: schnellere Antworten und höherer Verbrauch",
   "Turn off for every bot here and return to standard speed": "Für alle Bots hier deaktivieren und zur normalen Geschwindigkeit zurückkehren",
   "Let the bot change its fallbacks": "Dem Bot erlauben, seine Ersatzagenten zu ändern",

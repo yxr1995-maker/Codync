@@ -28,13 +28,29 @@ export function slashQuery(draft: string): string | null {
 /** The first host that answers `/side` off to the side; an older one would run it as a turn of the bot's. */
 const SIDE_HOST = '2.55.0'
 
+/** Whether a side question (`/side`) is offered for `bot` on `hostVersion` (a bot's own chat, never a group). */
+export function canSideQuestion(bot: Bot | null, hostVersion: string | undefined): boolean {
+  return !!bot && bot.kind !== 'group' && (!hostVersion || !isBelow(hostVersion, SIDE_HOST))
+}
+
+/** Prefixes `draft` with `/side ` unless it already starts with `/side`. */
+export function withSidePrefix(draft: string): string {
+  const trimmed = draft.trimStart()
+  const rest = trimmed.startsWith('/side') ? trimmed.slice(5) : null
+  if (rest !== null && (rest === '' || /^\s/.test(rest))) {
+    return rest.trim() === '' ? '/side ' : trimmed
+  }
+  return trimmed ? `/side ${trimmed}` : '/side '
+}
+
 /** The bot's built-in commands; a group's Fast mode is its members' (`groupFastMode`). */
 function builtIn(bot: Bot, members: Bot[], hostVersion: string | undefined): SlashCommand[] {
   const fast = bot.kind === 'group' ? groupFastMode(members) : ownFastMode(bot)
   const fastCommand = fast ? [{ name: 'fast', icon: 'bolt', title: 'Fast mode', detail: fast.detail, warning: fast.state === 'refused', action: { kind: 'fast' as const } }] : []
   // `/side` is a host command: one read-only question from the chat so far. Only a bot's own chat, never a group.
-  const side = bot.kind !== 'group' && (!hostVersion || !isBelow(hostVersion, SIDE_HOST))
-  const sideCommand = side ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn (Claude Code bots)', warning: false, action: { kind: 'side' as const } }] : []
+  const sideCommand = canSideQuestion(bot, hostVersion)
+    ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)', warning: false, action: { kind: 'side' as const } }]
+    : []
   return [...fastCommand, ...sideCommand]
 }
 

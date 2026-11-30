@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { groupFastMode } from '../../../shared/fast-mode.ts'
 import { normalizeBot } from '../../../shared/models.ts'
-import { builtInCommand, returnRuns, slashCommands, slashQuery } from './slash-commands.ts'
+import { builtInCommand, canSideQuestion, returnRuns, slashCommands, slashQuery, withSidePrefix } from './slash-commands.ts'
 
 const installed = [
   { id: 'pdf', name: 'PDF', description: 'PDFs' },
@@ -92,4 +92,24 @@ test('side question is listed in a bot chat, not in a group, and fills the draft
   assert.equal(slashCommands(bot, 'side', installed, [], '2.54.0').length, 0, 'an older host would run it as a turn')
   assert.equal(builtInCommand(bot, '/side', [], '2.54.0'), null)
   assert.equal(builtInCommand(bot, '/side', [], '2.55.0')?.action.kind, 'side')
+})
+
+test('side question helper gates on single-bot chats and modern hosts, and prefixes drafts without duplicating', () => {
+  const bot = normalizeBot({ id: 'b' })
+  const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
+  assert.equal(canSideQuestion(null, '2.55.0'), false)
+  assert.equal(canSideQuestion(group, '2.55.0'), false)
+  assert.equal(canSideQuestion(bot, '2.54.9'), false)
+  assert.equal(canSideQuestion(bot, '2.55.0'), true)
+  assert.equal(canSideQuestion(bot, undefined), true)
+
+  assert.equal(withSidePrefix(''), '/side ')
+  assert.equal(withSidePrefix('   '), '/side ')
+  assert.equal(withSidePrefix('why did this fail?'), '/side why did this fail?')
+  assert.equal(withSidePrefix('  why did this fail?'), '/side why did this fail?')
+  assert.equal(withSidePrefix('/side'), '/side ')
+  assert.equal(withSidePrefix('/side   '), '/side ')
+  assert.equal(withSidePrefix('/side why?'), '/side why?')
+  assert.equal(withSidePrefix('  /side why?'), '/side why?')
+  assert.equal(withSidePrefix('/sidebar'), '/side /sidebar')
 })

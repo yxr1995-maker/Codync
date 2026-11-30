@@ -197,7 +197,7 @@ async fn a_bot_that_cannot_run_without_tools_is_told_so() {
         .unwrap();
 
     let answer = side_notice(&hub, "a").await.data["text"].as_str().unwrap().to_owned();
-    assert_eq!(answer, NEEDS_CLAUDE);
+    assert_eq!(answer, UNSUPPORTED);
     assert!(!cwd.join("prompts.jsonl").exists(), "no session ran, so there was no tool to use");
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
@@ -279,6 +279,33 @@ async fn a_threads_slash_side_is_an_ordinary_message() {
     let e = crate::chat::messages::save(&hub, &thread, json!({"text": "/side what's left?"})).unwrap();
     assert!(e.data["side"].is_null(), "a thread's words go to its agent as written");
     assert_eq!(e.data["status"], "queued");
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_side_question_with_selected_part_quotes_only_that_part() {
+    let dir = temp();
+    let cwd = dir.join("a");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg = bot(&cwd, "a");
+    let hub = hub(&dir, &cfg);
+    let target = hub
+        .add_entry(&Lane::main("a"), EntryKind::Agent, 1, &json!({"text": "alpha beta gamma", "final": true}))
+        .unwrap();
+    let sent = crate::api::dispatch(
+        &hub,
+        &Caller::Local,
+        "send",
+        json!({"botId": "a", "text": "/side TRY_ECHO why?", "replyTo": target.id, "replyPart": "beta"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["entry"]["data"]["replyTo"]["text"], "beta");
+    assert_eq!(sent["entry"]["data"]["replyTo"]["part"], true);
+
+    let answer = side_notice(&hub, "a").await.data["text"].as_str().unwrap().to_owned();
+    assert!(answer.contains("The question replies to this message:\nbeta\n\nQuestion: TRY_ECHO why?"), "{answer}");
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }
