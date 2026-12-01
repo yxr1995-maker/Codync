@@ -100,6 +100,60 @@ pub fn approvals_sync_failed(hub: &Hub, stage: ApprovalsStage) {
     capture(hub, Event::ApprovalsSyncFailed, Map::from_iter([("stage".into(), stage.into())]));
 }
 
+/// PII-free lifecycle actions recorded for `Event::PluginLifecycle`.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLifecycleAction {
+    Started,
+    Enabled,
+    Disabled,
+    Reloaded,
+    Uninstalled,
+    Crashed,
+    Degraded,
+}
+
+/// PII-free failure categories recorded for `Event::PluginHookFailed`.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginHookFailReason {
+    Timeout,
+    Crashed,
+    InvalidVerdict,
+    RpcError,
+}
+
+/// Reports a plugin lifecycle transition without PII, file paths, or plugin secrets.
+pub fn plugin_lifecycle(hub: &Hub, action: PluginLifecycleAction, crash_count: u32) {
+    let action = match action {
+        PluginLifecycleAction::Started => "started",
+        PluginLifecycleAction::Enabled => "enabled",
+        PluginLifecycleAction::Disabled => "disabled",
+        PluginLifecycleAction::Reloaded => "reloaded",
+        PluginLifecycleAction::Uninstalled => "uninstalled",
+        PluginLifecycleAction::Crashed => "crashed",
+        PluginLifecycleAction::Degraded => "degraded",
+    };
+    capture(
+        hub,
+        Event::PluginLifecycle,
+        Map::from_iter([("action".into(), action.into()), ("crash_count".into(), crash_count.into())]),
+    );
+}
+
+/// Reports an L2 plugin hook fail-open event without PII, prompts, or file paths.
+pub fn plugin_hook_failed(hub: &Hub, event: &str, reason: PluginHookFailReason) {
+    let reason = match reason {
+        PluginHookFailReason::Timeout => "timeout",
+        PluginHookFailReason::Crashed => "crashed",
+        PluginHookFailReason::InvalidVerdict => "invalid_verdict",
+        PluginHookFailReason::RpcError => "rpc_error",
+    };
+    capture(
+        hub,
+        Event::PluginHookFailed,
+        Map::from_iter([("hook_event".into(), event.into()), ("reason".into(), reason.into())]),
+    );
+}
+
 /// What a coding agent's session did with its Network mailbox.
 #[derive(Clone, Copy)]
 pub enum SessionAction {

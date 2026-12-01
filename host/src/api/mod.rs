@@ -12,6 +12,7 @@ mod http;
 mod marketplace;
 mod mcp;
 mod network;
+mod plugins;
 mod remote;
 mod workflows;
 
@@ -21,6 +22,7 @@ pub use http::router;
 use crate::api::devices::{Caller, Forbidden};
 use crate::hub::Hub;
 use crate::market;
+use crate::plugins::{PluginNotFoundError, UiAssetError};
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -41,8 +43,10 @@ impl std::error::Error for UnknownMethod {}
 
 /// HTTP status and message for a failed call; channels send the same pair in `err`.
 pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
-    if e.is::<UnknownMethod>() {
+    if e.is::<UnknownMethod>() || e.is::<PluginNotFoundError>() {
         (StatusCode::NOT_FOUND, e.to_string())
+    } else if let Some(ui_err) = e.downcast_ref::<UiAssetError>() {
+        plugins::ui_error_status(ui_err)
     } else if e.is::<Forbidden>() {
         (StatusCode::FORBIDDEN, e.to_string())
     } else if e.is::<crate::remote::cloud::Conflict>() {
@@ -95,6 +99,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         return files::read(hub, &b).await;
     }
     // Each method group answers its own methods and hands the body back otherwise.
+    let b = match plugins::call(hub, method, b).await? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
     let b = match host::call(hub, caller, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,

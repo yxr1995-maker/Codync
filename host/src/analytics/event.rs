@@ -297,6 +297,10 @@ pub enum Event {
     AssistantTool,
     /// `codync-host network setup` set up (or removed) one agent (`reported::SetupOutcome`).
     NetworkSetup,
+    /// A plugin changed lifecycle state (`action`, `crash_count`); never carries paths, prompts, or secrets.
+    PluginLifecycle,
+    /// A plugin L2 hook failed and failed open (`event`, `reason`); never carries paths, prompts, or secrets.
+    PluginHookFailed,
     /// Error tracking (`errors`): a panic or an uncaught error.
     Exception,
 }
@@ -478,6 +482,8 @@ impl Event {
             Self::AssistantClient => "assistant_client",
             Self::AssistantTool => "assistant_tool",
             Self::NetworkSetup => "network_setup",
+            Self::PluginLifecycle => "plugin_lifecycle",
+            Self::PluginHookFailed => "plugin_hook_failed",
             Self::Exception => "$exception",
         }
     }
