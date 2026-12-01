@@ -84,7 +84,42 @@ impl Inner {
                 Response::Hello { roster: self.roster().unwrap_or(roster), agents: self.offered() }
             }
             Request::Deliver { envelope } => self.take(peer, envelope).await,
+            Request::Manage { from_agent, payload } => self.handle_manage(peer, &roster, from_agent, payload).await,
             Request::Join { .. } => unreachable!("handled above"),
+        }
+    }
+
+    async fn handle_manage(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        roster: &crate::roster::Roster,
+        from_agent: String,
+        payload: serde_json::Value,
+    ) -> Response {
+        if !self.ready.load(Ordering::Acquire) {
+            return refuse("this computer is still starting");
+        }
+        let from_agent = from_agent.trim().to_owned();
+        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS {
+            return refuse("invalid sender agent");
+        }
+        let peer_name = roster.name(&peer);
+        let access = if peer == self.me() {
+            Access::Allow
+        } else {
+            let default = *locked(&self.default_access);
+            rules::access(&locked(&self.rules), default, &peer_name, &from_agent, "*")
+        };
+        if access == Access::Deny {
+            return refuse(format!("this computer doesn't accept manage requests from {from_agent}@{peer_name}"));
+        }
+        let Some(handler) = locked(&self.manage_handler).clone() else {
+            return refuse("this computer does not support cross-computer team management");
+        };
+        let req = super::ManageRequest { peer, computer: peer_name, from_agent, access, payload };
+        match handler(req).await {
+            Ok(payload) => Response::Manage { payload },
+            Err(reason) => refuse(reason),
         }
     }
 
@@ -329,6 +364,62 @@ mod tests {
         for node in [&desk, &laptop] {
             node.shutdown().await;
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn manage_rpc_checks_rules_and_fails_fast_when_offline_or_unknown() {
+        use crate::rules::Rule;
+        use serde_json::json;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("codync-network-manage-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        desk.set_default_access(Access::Auto);
+        desk.set_agents([agent("lead")]);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_agents([agent("lead")]);
+        laptop.set_manage_handler(|req| async move {
+            Ok(json!({"from": req.from_agent, "computer": req.computer, "access": req.access, "echo": req.payload}))
+        });
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        desk.peers().await.expect("hear laptop");
+
+        let reply = desk
+            .manage_call("laptop", "lead", json!({"op": "ping"}), Duration::from_secs(10))
+            .await
+            .expect("online manage RPC");
+        assert_eq!(reply["from"], "lead");
+        assert_eq!(reply["computer"], "desk");
+        assert_eq!(reply["echo"]["op"], "ping");
+
+        // Unknown host fails fast without queueing.
+        let unknown = desk
+            .manage_call("ghost", "lead", json!({"op": "ping"}), Duration::from_secs(5))
+            .await
+            .expect_err("unknown host");
+        assert!(unknown.to_string().contains("unknown target host"), "{unknown}");
+
+        // Access::Deny refuses immediately.
+        laptop.set_rules(vec![Rule::new(Access::Deny, "lead@desk", "*").expect("deny rule")]).expect("rules");
+        let denied = desk
+            .manage_call("laptop", "lead", json!({"op": "ping"}), Duration::from_secs(5))
+            .await
+            .expect_err("denied");
+        assert!(denied.to_string().contains("doesn't accept manage requests"), "{denied}");
+
+        // Offline peer fails cleanly without queueing.
+        laptop.shutdown().await;
+        let _ = desk.peers().await;
+        let offline = desk
+            .manage_call("laptop", "lead", json!({"op": "ping"}), Duration::from_secs(5))
+            .await
+            .expect_err("offline host");
+        assert!(offline.to_string().contains("offline"), "{offline}");
+
+        desk.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

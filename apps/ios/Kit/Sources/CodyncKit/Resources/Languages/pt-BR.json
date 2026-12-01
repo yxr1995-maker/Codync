@@ -2622,5 +2622,6 @@
   "New plugin UI available": "Nova interface do plugin disponível",
   "Back to Bots": "Voltar aos bots",
   "Open Plugin Settings": "Abrir configurações do plugin",
-  "Reload": "Recarregar"
+  "Reload": "Recarregar",
+  "Deployment Node": "Nó de implantação"
 }

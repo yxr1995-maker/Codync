@@ -17,8 +17,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId};
+use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -29,6 +32,19 @@ pub const INVITE_FOR: Duration = Duration::from_hours(1);
 const INBOX_SIZE: usize = 256;
 /// Letters whose handoff count a reply may need, and requests an answer may come back to, newest kept.
 const HEARD_MAX: usize = 1000;
+
+/// Incoming cross-computer team-management RPC request handed to the host's manage handler.
+pub struct ManageRequest {
+    pub peer: EndpointId,
+    pub computer: String,
+    pub from_agent: String,
+    pub access: rules::Access,
+    pub payload: Value,
+}
+
+type ManageHandler = Arc<
+    dyn Fn(ManageRequest) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>> + Send + Sync,
+>;
 
 pub struct Node {
     inner: Arc<Inner>,
@@ -62,6 +78,8 @@ struct Inner {
     asked: Mutex<VecDeque<(String, EndpointId, String)>>,
     outbox: Mutex<Vec<outbox::Queued>>,
     inbox: mpsc::Sender<Message>,
+    /// Optional host handler for incoming `Request::Manage` RPCs.
+    manage_handler: Mutex<Option<ManageHandler>>,
     /// The open connection to each other computer, whichever side opened it ([`conns`]).
     conns: Mutex<HashMap<EndpointId, Connection>>,
     /// One connection attempt at a time per computer.
@@ -106,6 +124,7 @@ impl Node {
             asked: Mutex::default(),
             outbox: Mutex::default(),
             inbox: tx,
+            manage_handler: Mutex::default(),
             conns: Mutex::default(),
             dialing: Mutex::default(),
             reply_command: Mutex::new("codync-network".into()),
@@ -376,6 +395,43 @@ impl Node {
                 tracing::info!(to = %name(&id), error = format!("{e:#}"), "queued for a computer that is away");
                 self.inner.queue(id, envelope)?;
                 Ok(Sent::Queued)
+            }
+        }
+    }
+
+    /// Registers a handler for incoming cross-computer `Request::Manage` RPCs.
+    pub fn set_manage_handler<F, Fut>(&self, handler: F)
+    where
+        F: Fn(ManageRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Value, String>> + Send + 'static,
+    {
+        *locked(&self.inner.manage_handler) = Some(Arc::new(move |req| Box::pin(handler(req))));
+    }
+
+    /// Sends a synchronous team-management RPC to `computer`, failing immediately without queueing if
+    /// `computer` is unknown, removed, or offline.
+    pub async fn manage_call(&self, computer: &str, from_agent: &str, payload: Value, timeout: Duration) -> Result<Value> {
+        let roster = self.inner.roster()?;
+        let id = roster.find(computer).ok_or_else(|| anyhow!("unknown target host '{computer}'"))?;
+        let peer_name = roster.name(&id);
+        if id == self.id() {
+            bail!("'{peer_name}' is this computer");
+        }
+        if self.inner.is_known_offline(id) {
+            bail!("target host '{peer_name}' is offline");
+        }
+        let from_agent = from_agent.trim();
+        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS {
+            bail!("invalid sender agent name");
+        }
+        let request = Request::Manage { from_agent: from_agent.to_owned(), payload };
+        match self.inner.call_within(id, &request, timeout).await {
+            Ok(Response::Manage { payload }) => Ok(payload),
+            Ok(Response::Refused { reason } | Response::Later { reason }) => bail!("{reason}"),
+            Ok(_) => bail!("{peer_name} gave an unexpected answer"),
+            Err(e) => {
+                self.inner.saw(id, None);
+                bail!("target host '{peer_name}' is offline or unreachable: {e:#}");
             }
         }
     }

@@ -49,7 +49,7 @@ import { WorkflowsView, type WorkflowFocus } from './workflows/WorkflowsView'
 import { WorkflowList, type WorkflowPlace } from './workflows/WorkflowList'
 import { computerSymbol } from './ComputerBadge'
 import { canOpenWorkflows } from './workflows/pins'
-import { computerChoice, firstAmong } from './computer-choice'
+import { computerChoice, deploymentChoice, firstAmong } from './computer-choice'
 import { AccountWelcomeView, useWelcomeGate } from './AccountWelcomeView'
 import { ComputerAccessView } from './computer-access/ComputerAccessView'
 import { AccessOnboarding } from './computer-access/AccessOnboarding'
@@ -220,10 +220,11 @@ interface EditTarget {
   store: BotStore
 }
 
-/** A new bot or group chat being made, and the computer it goes to. */
+/** A new bot or group chat being made, and the computer or paired network host it goes to. */
 interface CreateTarget {
   kind: 'bot' | 'group'
   computerId: string
+  targetHost?: string
 }
 
 function ChatSplitView() {
@@ -296,7 +297,9 @@ function ChatSplitView() {
   const onlineStores = shownStores.filter((s) => s.connection.kind === 'online' && !s.mismatch)
   const selectedStore = app.selectedStore
   const screenStore = app.screenComputer ? (app.store(app.screenComputer) ?? null) : null
-  const createStore = creating ? app.store(creating.computerId) : null
+  const createStore = creating
+    ? app.store(creating.targetHost && app.local ? app.local.computer.id : creating.computerId)
+    : null
   const localOnline = !!app.local && onlineStores.includes(app.local)
   const roster = useComputerRoster(app, shown)
   const visibleRoster = roster.items
@@ -377,7 +380,19 @@ function ChatSplitView() {
     const target = firstAmong(onlineStores, [selectedStore, app.local])
     if (target) setCreating({ kind, computerId: target.computer.id })
   }
-  const newChoice = creating ? computerChoice(onlineStores, creating.computerId, (computerId) => setCreating({ ...creating, computerId })) : null
+  const newChoice = creating ? computerChoice(onlineStores, creating.computerId, (computerId) => setCreating({ ...creating, computerId, targetHost: undefined })) : null
+  const newDeployment = creating?.kind === 'bot'
+    ? deploymentChoice(
+      onlineStores,
+      localOnline ? app.local?.network : null,
+      creating.targetHost ? `network:${creating.targetHost}` : `store:${creating.computerId}`,
+      (target) => setCreating(
+        target.kind === 'store'
+          ? { kind: 'bot', computerId: target.computerId }
+          : { kind: 'bot', computerId: app.local?.computer.id ?? creating.computerId, targetHost: target.targetHost },
+      ),
+    )
+    : null
 
   useEffect(
     () =>
@@ -756,7 +771,7 @@ function ChatSplitView() {
         {creating && createStore ? (
           <StoreContext.Provider value={createStore}>
             {/* A group's bots belong to its computer: another computer starts it over. */}
-            {creating.kind === 'bot' ? <NewBotView computer={newChoice} /> : <NewGroupView key={creating.computerId} computer={newChoice} />}
+            {creating.kind === 'bot' ? <NewBotView computer={newChoice} deployment={newDeployment} /> : <NewGroupView key={creating.computerId} computer={newChoice} />}
           </StoreContext.Provider>
         ) : null}
       </Sheet>

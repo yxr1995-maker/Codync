@@ -1,6 +1,8 @@
 use super::*;
+use crate::LockExt;
 use crate::remote::identity::Identity;
 use crate::store::{Permission, Store};
+use std::collections::BTreeMap;
 
 fn hub(dir: &std::path::Path) -> Arc<Hub> {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
@@ -257,4 +259,451 @@ async fn the_team_lock_refuses_a_change_whose_card_went_stale_and_names_who_chan
     assert!(writing.check_roster(&writes::roster(&hub.store).unwrap(), &roster, "lead").is_err());
     drop(writing);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn delete_bot_blocks_lead_and_self_and_deletes_ordinary_bots() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-del-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    for (id, lead, manage) in [("lead", true, true), ("mgr", false, true), ("dev", false, false)] {
+        let cfg: BotConfig = serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "backend": "claude",
+            "cwd": dir.to_string_lossy(),
+            "lead": lead,
+            "manageTeam": manage,
+            "connectors": [],
+            "skills": [],
+            "permission": "auto",
+            "mode": "auto"
+        }))
+        .unwrap();
+        store.save_bot(&cfg).unwrap();
+    }
+    let hub = Hub::new(store, "manage-del-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+    hub.start().unwrap();
+    let thread =
+        BotConfig { id: "thread-mgr".into(), thread_of: Some("mgr".into()), ..agent_bot(&hub, "mgr").unwrap() };
+    hub.store.save_bot(&thread).unwrap();
+
+    // Hardcoded guardrails: cannot delete lead bot (even by another manager) and cannot delete self/owner.
+    let err = call(&hub, "mgr", "delete_bot", &json!({"botId": "lead"})).await.unwrap_err().to_string();
+    assert!(err.contains("cannot delete the lead bot"), "{err}");
+    let err = call(&hub, "lead", "delete_bot", &json!({"botId": "lead"})).await.unwrap_err().to_string();
+    assert!(err.contains("cannot delete yourself"), "{err}");
+    let err = call(&hub, "mgr", "delete_bot", &json!({"botId": "mgr"})).await.unwrap_err().to_string();
+    assert!(err.contains("cannot delete yourself"), "{err}");
+    let err = call(&hub, "thread-mgr", "delete_bot", &json!({"botId": "mgr"})).await.unwrap_err().to_string();
+    assert!(err.contains("cannot delete yourself"), "{err}");
+    assert!(hub.store.bot("lead").unwrap().is_some_and(|r| !r.deleted));
+
+    // Ordinary non-lead bot deletes cleanly and records a notice.
+    let deleted = call(&hub, "lead", "delete_bot", &json!({"botId": "dev", "reason": "retired"})).await.unwrap();
+    assert_eq!(deleted["deleted"], json!(true));
+    assert_eq!(deleted["botId"], json!("dev"));
+    assert!(hub.store.bot("dev").unwrap().is_none_or(|r| r.deleted));
+    assert!(notices(&hub, "lead").contains(&json!("Deleted bot dev (retired)")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn create_bot_validates_computer_skills_connectors_without_escalation() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-bounds-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let mgr: BotConfig = serde_json::from_value(json!({
+        "id": "mgr",
+        "name": "Manager",
+        "backend": "claude",
+        "cwd": dir.to_string_lossy(),
+        "manageTeam": true,
+        "computer": false,
+        "connectors": ["echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store.save_bot(&mgr).unwrap();
+    let root_mgr: BotConfig = serde_json::from_value(json!({
+        "id": "root-mgr",
+        "name": "Root Manager",
+        "backend": "claude",
+        "cwd": dir.to_string_lossy(),
+        "manageTeam": true,
+        "computer": true,
+        "connectors": ["echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store.save_bot(&root_mgr).unwrap();
+
+    let hub = Hub::new(store, "manage-bounds".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+    hub.start().unwrap();
+
+    // Cannot escalate computer access, connectors, or skills beyond own permissions, nor attach 1password.
+    let err = call(&hub, "mgr", "create_bot", &json!({"name": "Esc", "computer": true})).await.unwrap_err().to_string();
+    assert!(err.contains("computer access"), "{err}");
+    let err = call(&hub, "mgr", "create_bot", &json!({"name": "Esc", "connectors": ["1password"]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("1password"), "{err}");
+    let err = call(&hub, "mgr", "create_bot", &json!({"name": "Esc", "connectors": ["github"]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not have access"), "{err}");
+    let err = call(&hub, "mgr", "create_bot", &json!({"name": "Esc", "skills": ["secret-skill"]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not have access"), "{err}");
+
+    // Subset or equal bounds succeed; computer=true succeeds when caller has computer=true.
+    let ok = call(
+        &hub,
+        "root-mgr",
+        "create_bot",
+        &json!({"name": "Scoped", "computer": true, "connectors": ["echo-mcp"], "skills": ["lint"]}),
+    )
+    .await
+    .unwrap();
+    let cfg = hub.store.bot(ok["bot"]["id"].as_str().unwrap()).unwrap().unwrap().config;
+    assert!(cfg.computer);
+    assert_eq!(cfg.connectors, vec!["echo-mcp".to_owned()]);
+    assert_eq!(cfg.skills, vec!["lint".to_owned()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn setup_test_connectors_and_skills(store: &Store) {
+    *store.secret_key.locked() = Some(zeroize::Zeroizing::new(vec![7u8; 32]));
+    let op = crate::market::Connector {
+        id: "1password".into(),
+        name: "1Password".into(),
+        description: "Vault".into(),
+        registry_name: None,
+        command: Some("op-mcp".into()),
+        args: vec![],
+        env: [("OP_SERVICE_ACCOUNT_TOKEN".into(), "secret-token".into())].into(),
+        url: None,
+        headers: BTreeMap::default(),
+        oauth: None,
+        auth_revision: String::new(),
+    };
+    let gh = crate::market::Connector {
+        id: "github".into(),
+        name: "GitHub".into(),
+        description: "GitHub".into(),
+        registry_name: None,
+        command: Some("gh-mcp".into()),
+        args: vec![],
+        env: [("GITHUB_TOKEN".into(), "ghp_secret".into())].into(),
+        url: None,
+        headers: BTreeMap::default(),
+        oauth: None,
+        auth_revision: String::new(),
+    };
+    let echo = crate::market::Connector {
+        id: "echo-mcp".into(),
+        name: "Echo".into(),
+        description: "Safe local tool".into(),
+        registry_name: None,
+        command: Some("echo-mcp".into()),
+        args: vec![],
+        env: BTreeMap::default(),
+        url: None,
+        headers: BTreeMap::default(),
+        oauth: None,
+        auth_revision: String::new(),
+    };
+    crate::market::save_connectors(store, &[op, gh, echo]).unwrap();
+    store
+        .kv_set(
+            "skills",
+            &json!([{"id": "lint", "name": "Lint", "description": "Lint code", "source": "custom"}]).to_string(),
+        )
+        .unwrap();
+}
+
+async fn answer_next_permission(hub: &Arc<Hub>, bot_id: &str, option: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entries = hub.store.history(bot_id, i64::MAX, 20).unwrap();
+        if let Some(card) =
+            entries.into_iter().find(|e| e.kind == EntryKind::Permission.as_str() && e.data["status"] == "pending")
+        {
+            let detail = card.data["detail"].as_str().unwrap_or_default().to_owned();
+            hub.send_cmd(bot_id, Cmd::Permission { entry_id: card.id, option_id: Some(option.to_owned()) }).unwrap();
+            return detail;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for permission card on {bot_id}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
+    let root = std::env::temp_dir().join(format!("codync-manage-quic-{}", uuid::Uuid::new_v4()));
+    let dir_a = root.join("host-a");
+    let dir_b = root.join("host-b");
+    let peer_dir_a = root.join("net-a");
+    let peer_dir_b = root.join("net-b");
+    for d in [&dir_a, &dir_b, &peer_dir_a, &peer_dir_b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let store_a = Store::open(std::path::Path::new(":memory:")).unwrap();
+    setup_test_connectors_and_skills(&store_a);
+    let mut mgr_a: BotConfig = serde_json::from_value(json!({
+        "id": "lead-a",
+        "name": "Lead A",
+        "backend": "claude",
+        "cwd": dir_a.to_string_lossy(),
+        "lead": true,
+        "manageTeam": true,
+        "computer": false,
+        "connectors": ["1password", "echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    mgr_a.lead = true;
+    store_a.save_bot(&mgr_a).unwrap();
+
+    let store_b = Store::open(std::path::Path::new(":memory:")).unwrap();
+    setup_test_connectors_and_skills(&store_b);
+    let mut lead_b: BotConfig = serde_json::from_value(json!({
+        "id": "lead-b",
+        "name": "Lead B",
+        "backend": "claude",
+        "cwd": dir_b.to_string_lossy(),
+        "lead": true,
+        "manageTeam": true,
+        "connectors": ["1password", "github", "echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    lead_b.lead = true;
+    store_b.save_bot(&lead_b).unwrap();
+    let worker_b: BotConfig = serde_json::from_value(json!({
+        "id": "worker-b",
+        "name": "Worker B",
+        "backend": "claude",
+        "cwd": dir_b.to_string_lossy(),
+        "manageTeam": false,
+        "connectors": ["echo-mcp"],
+        "skills": [],
+        "permission": "ask",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store_b.save_bot(&worker_b).unwrap();
+
+    let hub_a = Hub::new(store_a, "host-a".into(), Identity::load_or_create(&dir_a).unwrap(), "test".into(), 0);
+    let hub_b = Hub::new(store_b, "host-b".into(), Identity::load_or_create(&dir_b).unwrap(), "test".into(), 0);
+    hub_a.start().unwrap();
+    hub_b.start().unwrap();
+
+    let (node_a, _rx_a) = codync_network::Node::start(&peer_dir_a, &codync_network::Connector::Private).await.unwrap();
+    let (node_b, _rx_b) = codync_network::Node::start(&peer_dir_b, &codync_network::Connector::Private).await.unwrap();
+    node_a.create("mac-studio").unwrap();
+    let invite = node_a.invite().unwrap();
+    node_b.join(&invite, "sj-node").await.unwrap();
+    node_a.peers().await.unwrap();
+    node_b.peers().await.unwrap();
+
+    node_a.set_network_name(Some("team".into()));
+    node_b.set_network_name(Some("team".into()));
+    node_b.set_default_access(codync_network::Access::Allow);
+    let slot_a = crate::network::attach_test_node(&hub_a, "team", "team", node_a);
+    let slot_b = crate::network::attach_test_node(&hub_b, "team", "team", node_b);
+
+    // 1. Remote list_team returns sanitized setup without secrets, while local list_team stays local.
+    let local_team = call(&hub_a, "lead-a", "list_team", &json!({})).await.unwrap();
+    assert_eq!(local_team["bots"].as_array().unwrap().len(), 1);
+    let remote_team = call(&hub_a, "lead-a", "list_team", &json!({"targetHost": "sj-node"})).await.unwrap();
+    let remote_bots = remote_team["bots"].as_array().unwrap();
+    assert_eq!(remote_bots.len(), 2);
+    assert!(remote_bots.iter().any(|b| b["id"] == "lead-b" && b["lead"] == true));
+    assert!(remote_bots.iter().any(|b| b["id"] == "worker-b" && b["lead"] == false));
+    let wire_dump = remote_team.to_string();
+    assert!(!wire_dump.contains("secret-token") && !wire_dump.contains("ghp_secret"));
+
+    // 2. Cross-computer create_bot defaults to minimal safe connectors ([]), NEVER auto-attaching 1password/github!
+    let made = call(
+        &hub_a,
+        "lead-a",
+        "create_bot",
+        &json!({
+            "targetHost": "sj-node",
+            "name": "Remote Analyst",
+            "instructions": "Inspect remote build logs.",
+            "agent": "claude"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made["targetHost"], json!("sj-node"));
+    let created_id = made["bot"]["id"].as_str().unwrap().to_owned();
+    let created_cfg = hub_b.store.bot(&created_id).unwrap().unwrap().config;
+    assert_eq!(created_cfg.name, "Remote Analyst");
+    assert_eq!(created_cfg.connectors, Vec::<String>::new(), "must default to empty safe connectors");
+    assert_eq!(created_cfg.skills, Vec::<String>::new());
+    assert!(!created_cfg.manage_team);
+    assert!(!created_cfg.computer);
+    assert_eq!(created_cfg.permission, Permission::Ask);
+
+    // 3. Cross-computer create_bot blocks 1password, credential connectors, unknown skills, and computer escalation.
+    for (args, needle) in [
+        (json!({"targetHost": "sj-node", "name": "Bad1", "connectors": ["1password"]}), "blocked"),
+        (json!({"targetHost": "sj-node", "name": "Bad2", "connectors": ["github"]}), "credentials"),
+        (json!({"targetHost": "sj-node", "name": "Bad3", "skills": ["nonexistent"]}), "not installed"),
+        (json!({"targetHost": "sj-node", "name": "Bad4", "computer": true}), "computer access"),
+    ] {
+        let err = call(&hub_a, "lead-a", "create_bot", &args).await.unwrap_err().to_string();
+        assert!(err.contains(needle), "expected {needle:?} in {err}");
+    }
+
+    // 4. Cross-computer create_bot accepts explicitly allowed non-credential connector and installed skill.
+    let scoped = call(
+        &hub_a,
+        "lead-a",
+        "create_bot",
+        &json!({
+            "targetHost": "sj-node",
+            "name": "Echo Bot",
+            "connectors": ["echo-mcp"],
+            "skills": ["lint"]
+        }),
+    )
+    .await
+    .unwrap();
+    let scoped_id = scoped["bot"]["id"].as_str().unwrap().to_owned();
+    let scoped_cfg = hub_b.store.bot(&scoped_id).unwrap().unwrap().config;
+    assert_eq!(scoped_cfg.connectors, vec!["echo-mcp".to_owned()]);
+    assert_eq!(scoped_cfg.skills, vec!["lint".to_owned()]);
+
+    // 5. Cross-computer update_bot creates and then updates a routine by id cleanly.
+    let updated = call(
+        &hub_a,
+        "lead-a",
+        "update_bot",
+        &json!({
+            "targetHost": "sj-node",
+            "botId": created_id,
+            "instructions": "Updated remote instructions.",
+            "routines": [{"name": "Heartbeat", "instruction": "Ping", "triggers": [{"type": "interval", "seconds": 1800}]}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["bot"]["instructions"], json!("Updated remote instructions."));
+    let routine_id = updated["routines"][0]["id"].as_str().unwrap().to_owned();
+    let updated2 = call(
+        &hub_a,
+        "lead-a",
+        "update_bot",
+        &json!({
+            "targetHost": "sj-node",
+            "botId": created_id,
+            "routines": [{"id": routine_id, "name": "Heartbeat", "instruction": "Ping v2", "triggers": [{"type": "interval", "seconds": 1800}]}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated2["routines"][0]["instruction"], json!("Ping v2"));
+
+    // 6. Cross-computer delete_bot targeting target's lead bot is hardcoded forbidden.
+    let err = call(&hub_a, "lead-a", "delete_bot", &json!({"targetHost": "sj-node", "botId": "lead-b"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot delete the lead bot"), "{err}");
+
+    // 7. Cross-computer delete_bot ALWAYS asks target host owner confirmation: deny keeps bot, allow deletes it.
+    let hub_b_deny = hub_b.clone();
+    let responder_deny = tokio::spawn(async move { answer_next_permission(&hub_b_deny, "lead-b", "deny").await });
+    let denied = call(
+        &hub_a,
+        "lead-a",
+        "delete_bot",
+        &json!({"targetHost": "sj-node", "botId": created_id, "reason": "cleanup"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    let card_detail = responder_deny.await.unwrap();
+    assert!(card_detail.contains("Remote Analyst") && card_detail.contains("cleanup"), "{card_detail}");
+    assert!(denied.contains("didn't allow"), "{denied}");
+    assert!(hub_b.store.bot(&created_id).unwrap().is_some_and(|r| !r.deleted));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hub_b.runtime("lead-b").status, crate::hub::BotStatus::Idle);
+
+    let hub_b_allow = hub_b.clone();
+    let responder_allow = tokio::spawn(async move { answer_next_permission(&hub_b_allow, "lead-b", "allow").await });
+    let deleted = call(
+        &hub_a,
+        "lead-a",
+        "delete_bot",
+        &json!({"targetHost": "sj-node", "botId": created_id, "reason": "cleanup"}),
+    )
+    .await
+    .unwrap();
+    responder_allow.await.unwrap();
+    assert_eq!(deleted["deleted"], json!(true));
+    assert!(hub_b.store.bot(&created_id).unwrap().is_none_or(|r| r.deleted));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hub_b.runtime("lead-b").status, crate::hub::BotStatus::Idle);
+
+    // 8. Desktop API path (`remote_create_from_client`) enforces minimal safe connectors under target Ask rule.
+    slot_b
+        .node
+        .set_rules(vec![codync_network::Rule {
+            from_computer: "*".into(),
+            from_agent: "*".into(),
+            to_agent: "*".into(),
+            access: codync_network::Access::Ask,
+        }])
+        .unwrap();
+    let hub_b_ui = hub_b.clone();
+    let responder_ui = tokio::spawn(async move { answer_next_permission(&hub_b_ui, "lead-b", "allow").await });
+    let ui_created = remote_create_from_client(
+        &hub_a,
+        "sj-node",
+        &json!({"name": "UI Deployed", "avatarColor": "blue", "avatarShape": "blob"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ui_detail = responder_ui.await.unwrap();
+    assert!(ui_detail.contains("Codync Desktop"), "{ui_detail}");
+    let ui_id = ui_created["bot"]["id"].as_str().unwrap();
+    let ui_cfg = hub_b.store.bot(ui_id).unwrap().unwrap().config;
+    assert_eq!(ui_cfg.connectors, Vec::<String>::new(), "UI cross-computer create must keep connectors empty");
+    assert!(!ui_cfg.computer);
+
+    // 9. Unknown or offline targetHost fails fast (never queued).
+    let err = call(&hub_a, "lead-a", "create_bot", &json!({"targetHost": "ghost", "name": "X"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not paired"), "{err}");
+
+    slot_b.node.shutdown().await;
+    let _ = slot_a.node.peers().await;
+    let err = call(&hub_a, "lead-a", "list_team", &json!({"targetHost": "sj-node"})).await.unwrap_err().to_string();
+    assert!(err.contains("offline") || err.contains("closed"), "{err}");
+
+    slot_a.node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
 }

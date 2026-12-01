@@ -2622,5 +2622,6 @@
   "New plugin UI available": "新しいプラグイン UI があります",
   "Back to Bots": "ボットに戻る",
   "Open Plugin Settings": "プラグイン設定を開く",
-  "Reload": "再読み込み"
+  "Reload": "再読み込み",
+  "Deployment Node": "デプロイノード"
 }

@@ -2622,5 +2622,6 @@
   "New plugin UI available": "有新的插件界面可用",
   "Back to Bots": "返回机器人",
   "Open Plugin Settings": "打开插件设置",
-  "Reload": "重新加载"
+  "Reload": "重新加载",
+  "Deployment Node": "部署节点"
 }

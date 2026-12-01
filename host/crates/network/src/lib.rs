@@ -31,7 +31,7 @@ pub mod sessions;
 mod types;
 mod wire;
 
-pub use node::{INVITE_FOR, Node};
+pub use node::{INVITE_FOR, ManageRequest, Node};
 pub use reach::{Reach, post_to_own_claude_session};
 pub use roster::Role;
 pub use rules::{Access, Rule};

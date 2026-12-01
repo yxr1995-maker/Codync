@@ -190,6 +190,13 @@ textarea.field-box {
 .create-footer {
   padding: 12px 20px 20px;
 }
+.create-node-row {
+  width: 100%;
+  max-width: 100%;
+}
+.create-node-row .choice-picker {
+  min-width: 0;
+}
 /* A long computer name (a cloud computer's) shortens; Cancel and Create stay whole. */
 .create-footer .choice-picker {
   min-width: 0;

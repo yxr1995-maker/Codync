@@ -19,8 +19,17 @@ impl Inner {
     /// Asks `id` over the open connection, or over a new one when there is none or the open one
     /// stopped answering (the other computer restarted or moved).
     pub(super) async fn call(self: &Arc<Self>, id: EndpointId, request: &Request) -> Result<Response> {
+        self.call_within(id, request, CALL_TIMEOUT).await
+    }
+
+    pub(super) async fn call_within(
+        self: &Arc<Self>,
+        id: EndpointId,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<Response> {
         if let Some(conn) = self.open(id) {
-            match ask(&conn, request).await {
+            match ask_within(&conn, request, timeout).await {
                 Ok(answer) => return Ok(self.answered(&conn, request, answer)),
                 Err(e) => {
                     tracing::debug!(peer = %id.fmt_short(), error = format!("{e:#}"), "the open connection stopped answering");
@@ -29,7 +38,7 @@ impl Inner {
             }
         }
         let conn = self.connect(id).await?;
-        let answer = ask(&conn, request).await?;
+        let answer = ask_within(&conn, request, timeout).await?;
         Ok(self.answered(&conn, request, answer))
     }
 
@@ -78,7 +87,7 @@ impl Inner {
         self.others().into_iter().filter(|id| self.open(*id).is_none()).collect()
     }
 
-    fn open(&self, id: EndpointId) -> Option<Connection> {
+    pub(super) fn open(&self, id: EndpointId) -> Option<Connection> {
         locked(&self.conns).get(&id).filter(|c| c.close_reason().is_none()).cloned()
     }
 
@@ -127,7 +136,11 @@ pub(super) async fn dial(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Conn
 
 /// One request and its answer, within [`CALL_TIMEOUT`].
 pub(super) async fn ask(conn: &Connection, request: &Request) -> Result<Response> {
-    tokio::time::timeout(CALL_TIMEOUT, wire::call(conn, request)).await?
+    ask_within(conn, request, CALL_TIMEOUT).await
+}
+
+pub(super) async fn ask_within(conn: &Connection, request: &Request, timeout: Duration) -> Result<Response> {
+    tokio::time::timeout(timeout, wire::call(conn, request)).await?
 }
 
 #[cfg(test)]

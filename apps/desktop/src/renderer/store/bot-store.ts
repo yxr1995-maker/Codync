@@ -747,6 +747,12 @@ export class BotStore extends BotSync {
     return bot
   }
 
+  /** Creates a bot on a paired online Codync Network peer through this host (`targetHost`). */
+  async createRemoteBot(targetHost: string, draft: BotDraft) {
+    const client = await this.ready()
+    return client.call<{ bot: Bot; targetHost: string }>('createBot', { ...draft, targetHost }, 300_000)
+  }
+
   /** Shows the agent list a call answered with. */
   private showBackends(backends: Hello['backends']) {
     if (!this.hello) return

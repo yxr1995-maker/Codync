@@ -9,7 +9,7 @@ import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
 import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
-import type { ComputerChoice } from '../computer-choice'
+import type { ComputerChoice, DeploymentChoice } from '../computer-choice'
 import { errorText, fillDefaults, lastPathComponent, newDraft } from './drafts'
 import { FolderPicker } from './FolderPicker'
 import { AvatarPicker } from './parts'
@@ -19,11 +19,21 @@ import './bots.css'
  * A new bot from its looks and an optional name (Grok Bot's "Create New Bot"); the rest starts on
  * the defaults and changes in its Settings. Unnamed, the host names it after its first conversations.
  */
-export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
+export function NewBotView({ computer, deployment }: { computer: ComputerChoice | null; deployment?: DeploymentChoice | null }) {
   const store = useStore()
+  const tr = useTr()
   const [draft, setDraft] = useState(newDraft)
 
   const create = async () => {
+    if (deployment?.selectedTarget.kind === 'network') {
+      await store.createRemoteBot(deployment.selectedTarget.targetHost, {
+        ...draft,
+        name: draft.name.trim(),
+        backend: '',
+        cwd: '',
+      })
+      return
+    }
     const bot = await store.save(fillDefaults(store, { ...draft, name: draft.name.trim() }))
     store.setSelection(bot.id)
   }
@@ -36,7 +46,7 @@ export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
       placeholder="Name your bot"
       onName={(name) => setDraft((d) => ({ ...d, name }))}
       canCreate
-      computer={computer}
+      computer={deployment ? null : computer}
       create={create}
     >
       <AvatarPicker
@@ -45,6 +55,12 @@ export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
         onShape={(avatarShape) => setDraft((d) => ({ ...d, avatarShape }))}
         onColor={(avatarColor) => setDraft((d) => ({ ...d, avatarColor }))}
       />
+      {deployment ? (
+        <HStack gap={8} justify="center" align="center" className="create-node-row">
+          <Text size="footnote" tone="secondary">{tr('Deployment Node')}</Text>
+          <ChoicePicker selection={deployment.selection} options={deployment.options} onChange={deployment.onChange} />
+        </HStack>
+      ) : null}
     </CreateLayout>
   )
 }

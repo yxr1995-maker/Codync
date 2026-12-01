@@ -83,6 +83,12 @@ pub struct Target {
     pub address: Address,
 }
 
+/// Where a cross-computer `manage` call (`targetHost`) points.
+pub enum ManageTarget {
+    Here,
+    There { slot: Slot, computer: String },
+}
+
 impl Network {
     pub fn slots(&self) -> Vec<Slot> {
         self.slots.locked().clone()
@@ -195,6 +201,58 @@ impl Network {
             many => {
                 let names: Vec<String> = many.iter().map(|t| self.full_address(t)).collect();
                 bail!("more than one network has {name}: {}; use the full address", list(&names))
+            }
+        }
+    }
+
+    /// Resolves `target_host` (`"<computer>"` or `"<computer>.<network>"`) for cross-computer `manage` calls.
+    /// Rejects unknown, unpaired, ambiguous, or offline hosts cleanly without queueing.
+    pub fn manage_target(&self, target_host: &str) -> Result<ManageTarget> {
+        let raw = target_host.trim();
+        if raw.is_empty() || raw.contains(['@', '/', ' ']) {
+            bail!("invalid targetHost: '{target_host}'");
+        }
+        let (computer, network) = split_computer(raw);
+        if computer.is_empty() || is_cloud(computer) {
+            bail!("invalid targetHost: '{target_host}'");
+        }
+        let slots = match network {
+            Some(n) => vec![self.slot(Some(n))?],
+            None => self.slots(),
+        };
+        if slots.iter().any(|s| s.node.name().is_some_and(|me| me.eq_ignore_ascii_case(computer))) {
+            return Ok(ManageTarget::Here);
+        }
+        let mut matches: Vec<(Slot, Peer)> = Vec::new();
+        for slot in &slots {
+            for peer in slot.node.directory().into_iter().filter(|p| !p.me) {
+                if peer.name.eq_ignore_ascii_case(computer) {
+                    matches.push((slot.clone(), peer));
+                }
+            }
+        }
+        if matches.is_empty()
+            && network.is_none()
+            && (computer.eq_ignore_ascii_case("local")
+                || computer.eq_ignore_ascii_case("localhost")
+                || (slots.is_empty() && computer.eq_ignore_ascii_case(&default_name())))
+        {
+            return Ok(ManageTarget::Here);
+        }
+        match matches.as_slice() {
+            [] if slots.is_empty() => {
+                bail!("unknown target host '{target_host}': this computer isn't in a network")
+            }
+            [] => bail!("unknown target host '{target_host}': not paired in this network"),
+            [(slot, peer)] => {
+                if !peer.online {
+                    bail!("target host '{}' is offline", peer.name);
+                }
+                Ok(ManageTarget::There { slot: slot.clone(), computer: peer.name.clone() })
+            }
+            many => {
+                let names: Vec<String> = many.iter().map(|(s, p)| qualified(&p.name, &s.name)).collect();
+                bail!("more than one network has {computer}: {}; use '<computer>.<network>'", list(&names))
             }
         }
     }
@@ -430,6 +488,7 @@ fn take_in(
         tracing::warn!(error = format!("{error:#}"), "couldn't apply the network's rules; none apply");
     }
     node.set_network_name(Some(saved.name.clone()));
+    register_manage_handler(hub, &node);
     let (id, name, connector) = (saved.id.clone(), saved.name.clone(), saved.connector.clone());
     let slot = Slot { id, name, connector, node: Arc::new(node) };
     hub.network.slots.locked().push(slot.clone());
@@ -437,6 +496,28 @@ fn take_in(
     publish(hub);
     tokio::spawn(crate::chat::team::remote::listen(hub.clone(), slot.id.clone(), inbox));
     tracing::info!(network = slot.name, computer = slot.node.name().as_deref().unwrap_or("(none yet)"), "network on");
+    slot
+}
+
+pub(crate) fn register_manage_handler(hub: &Arc<Hub>, node: &Node) {
+    let weak = Arc::downgrade(hub);
+    node.set_manage_handler(move |req| {
+        let weak = weak.clone();
+        async move {
+            let Some(hub) = weak.upgrade() else {
+                return Err("host is shutting down".to_owned());
+            };
+            crate::chat::manage::handle_remote(&hub, req).await.map_err(|e| format!("{e:#}"))
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node) -> Slot {
+    register_manage_handler(hub, &node);
+    let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
+    hub.network.slots.locked().push(slot.clone());
+    publish(hub);
     slot
 }
 

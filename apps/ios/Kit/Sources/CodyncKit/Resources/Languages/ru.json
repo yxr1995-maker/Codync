@@ -2622,5 +2622,6 @@
   "New plugin UI available": "Доступен новый интерфейс плагина",
   "Back to Bots": "Назад к ботам",
   "Open Plugin Settings": "Открыть настройки плагина",
-  "Reload": "Перезагрузить"
+  "Reload": "Перезагрузить",
+  "Deployment Node": "Узел развёртывания"
 }

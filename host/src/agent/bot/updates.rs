@@ -227,9 +227,6 @@ impl Actor {
 
     /// `Cmd::Approve`: Allow or Deny on a card, with what the tool will do in its details.
     pub(super) fn ask_approval(&mut self, title: &str, detail: &str, reply: oneshot::Sender<bool>) {
-        if self.turn.is_none() {
-            return; // dropping `reply` refuses: no turn waits on it
-        }
         let data = json!({
             "title": title, "toolKind": "other", "command": Value::Null, "detail": detail, "diffs": [],
             "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
@@ -243,7 +240,8 @@ impl Actor {
     /// its bot's chat, named by the task it works on.
     pub(super) fn add_for_user(&self, kind: EntryKind, mut data: Value) -> Option<Entry> {
         let Some(mark) = crate::chat::work::mark(&self.hub.store, &self.cfg) else {
-            return self.add(kind, self.turn.unwrap_or(0), data);
+            let turn = self.turn.unwrap_or_else(|| self.hub.store.max_turn(&self.cfg.id));
+            return self.add(kind, turn, data);
         };
         mark.apply(&mut data);
         self.hub.add_entry(&Lane::main(&mark.bot), kind, self.hub.store.max_turn(&mark.bot), &data)
@@ -318,11 +316,18 @@ impl Actor {
             e.data["selected"] = option_id.into();
             self.hub.set_entry(entry_id, &e.data);
         }
-        if self.perms.is_empty() && self.asked.is_empty() && self.turn.is_some() {
-            self.hub.set_runtime(&self.cfg.id, |r| {
-                r.status = BotStatus::Working;
-                r.activity = "Continuing…".into();
-            });
+        if self.perms.is_empty() && self.asked.is_empty() {
+            if self.turn.is_some() {
+                self.hub.set_runtime(&self.cfg.id, |r| {
+                    r.status = BotStatus::Working;
+                    r.activity = "Continuing…".into();
+                });
+            } else {
+                self.hub.set_runtime(&self.cfg.id, |r| {
+                    r.status = BotStatus::Idle;
+                    r.activity.clear();
+                });
+            }
         }
     }
 

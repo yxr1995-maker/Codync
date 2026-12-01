@@ -2622,5 +2622,6 @@
   "New plugin UI available": "有新的外掛介面可用",
   "Back to Bots": "返回機器人",
   "Open Plugin Settings": "開啟外掛設定",
-  "Reload": "重新載入"
+  "Reload": "重新載入",
+  "Deployment Node": "部署節點"
 }

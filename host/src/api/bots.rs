@@ -267,6 +267,11 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let mut b = b;
             // Only a bot's `create_bot` records who made one.
             b["createdBy"] = Value::Null;
+            if let Some(target) = b["targetHost"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(res) = crate::chat::manage::remote_create_from_client(hub, target, &b).await?
+            {
+                return Ok(ControlFlow::Break(res));
+            }
             let cfg = crate::agent::new_bot::with_defaults(hub, b).await?;
             let hub = hub.clone();
             json!({"bot": tokio::task::spawn_blocking(move || hub.create_bot(cfg)).await??})

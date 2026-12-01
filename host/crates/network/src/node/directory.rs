@@ -60,6 +60,10 @@ impl Inner {
         }
     }
 
+    pub(super) fn is_known_offline(&self, id: EndpointId) -> bool {
+        locked(&self.seen).get(&id).is_some_and(|s| !s.answered) && self.open(id).is_none()
+    }
+
     /// This computer, then every other member as last heard, by name.
     pub(super) fn directory(&self) -> Vec<Peer> {
         let me = self.me();

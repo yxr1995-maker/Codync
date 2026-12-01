@@ -142,6 +142,11 @@ pub enum Request {
     Deliver {
         envelope: Envelope,
     },
+    /// Synchronous team-management RPC (`create_bot`, `update_bot`, `delete_bot`, `list_team`).
+    Manage {
+        from_agent: String,
+        payload: Value,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,6 +160,9 @@ pub enum Response {
         agents: Vec<Agent>,
     },
     Stored,
+    Manage {
+        payload: Value,
+    },
     Refused {
         reason: String,
     },

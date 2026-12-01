@@ -102,4 +102,9 @@ impl Routines {
         checked.folder.clone().applied(old.and_then(|r| r.folder))?;
         Ok(checked)
     }
+
+    /// Checks a routine draft before sending it to a remote host (without checking local routine ownership or local disk).
+    pub fn check_remote(body: &Value) -> Result<Checked> {
+        Checked::parse(body)
+    }
 }
