@@ -33,8 +33,20 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/plugins/{id}/disable", post(super::plugins::disable))
         .route("/api/plugins/{id}/reload", post(super::plugins::reload))
         .route("/api/plugins/{id}/uninstall", post(super::plugins::uninstall))
+        .route("/api/plugins/{id}/bridge-token", post(super::plugins::issue_bridge_token))
         .route("/api/plugins/{id}/ui/{hash}", get(super::plugins::ui_index))
         .route("/api/plugins/{id}/ui/{hash}/{*path}", get(super::plugins::ui_asset))
+        .route("/api/plugins/bridge/bots", get(super::plugins::bridge_bots))
+        .route("/api/plugins/bridge/routines", get(super::plugins::bridge_routines))
+        .route("/api/plugins/bridge/storage", get(super::plugins::bridge_kv_list))
+        .route(
+            "/api/plugins/bridge/storage/{key}",
+            get(super::plugins::bridge_kv_get)
+                .put(super::plugins::bridge_kv_set)
+                .post(super::plugins::bridge_kv_set)
+                .delete(super::plugins::bridge_kv_remove),
+        )
+        .route("/api/plugins/bridge/call", post(super::plugins::bridge_http_call))
         .route("/api/{method}", post(command))
         .route("/api/setIcon", post(icon_command).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/term/{id}", get(term_stream))
@@ -60,7 +72,7 @@ async fn icon_command(
 }
 
 /// Loopback, also as an IPv4-mapped IPv6 address (`::ffff:127.0.0.1` under `--bind ::`).
-fn is_loopback(ip: IpAddr) -> bool {
+pub(super) fn is_loopback(ip: IpAddr) -> bool {
     ip.to_canonical().is_loopback()
 }
 

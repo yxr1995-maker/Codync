@@ -172,11 +172,12 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                     "replies": replies,
                 }),
             };
-            if let crate::plugins::HookVerdict::Fuse { reason } =
-                hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await
-            {
-                tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
-                continue;
+            match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await {
+                crate::plugins::HookVerdict::Fuse { reason } => {
+                    tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
+                    continue;
+                }
+                other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other),
             }
             let (prompt, shown) = ask(hub, &group, &members, member, lane, fresh)?;
             asked.insert(member.id.clone(), shown);
@@ -216,10 +217,11 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                         }),
                     };
                     tokio::spawn(async move {
-                        let _ = after_hub
+                        let verdict = after_hub
                             .plugins
                             .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
                             .await;
+                        crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_AFTER_REPLY, &verdict);
                     });
                     last_reply = Some((member.id.clone(), member.name.clone(), text));
                 }

@@ -9,6 +9,7 @@ import { chatWindowMinHeight, chatWindowMinWidth } from '../shared/chat-layout'
 import { devPort, HostController } from './host-controller'
 import { registerFileSaves } from './file-saves'
 import { keepArtifactsInFrame, registerArtifacts, registerArtifactScheme } from './artifacts'
+import { keepPluginsInFrame, registerPlugins, registerPluginScheme } from './plugins'
 import { registerRemoteKeyboard } from './remote-keyboard'
 import { registerHostProxy } from './host-proxy'
 import { readClipboardFiles, readFiles } from './files'
@@ -113,6 +114,7 @@ function openChat() {
   chat.on('closed', () => (chat = null))
   watchAttention(chat)
   keepArtifactsInFrame(chat.webContents)
+  keepPluginsInFrame(chat.webContents)
   void chat.loadURL(rendererURL('chat'))
   return chat
 }
@@ -232,6 +234,7 @@ if (yieldsToInstall()) {
 } else {
   registerSchemes()
   registerArtifactScheme()
+  registerPluginScheme()
   app.on('second-instance', (_e, argv) => {
     const url = urlFromArgv(argv)
     if (url) handleURL(url)
@@ -263,6 +266,7 @@ if (yieldsToInstall()) {
     registerCloud(account)
     registerCloudAccess(account)
     registerChannels(account)
+    registerPlugins(account)
     registerSSH(() => BrowserWindow.getAllWindows(), () => track(host, { event: 'ssh_step_after_disconnect' }))
     registerSSHConfig()
     // Calls use the microphone (realtime voice); nothing else asks for permissions.

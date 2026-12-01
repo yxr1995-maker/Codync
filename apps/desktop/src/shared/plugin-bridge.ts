@@ -1,0 +1,348 @@
+import type { PluginSummary } from './models'
+
+export const PLUGIN_SCHEME = 'codync-plugin'
+export const PLUGIN_BRIDGE_API_VERSION = 'codync/bridge/v1'
+export const PLUGIN_BRIDGE_SDK_PATH = '_codync/bridge.js'
+export const PLUGIN_BRIDGE_MESSAGE_KIND = 'codync-plugin-bridge'
+
+export const PLUGIN_BRIDGE_METHODS = [
+  'host.getBots',
+  'host.getRoutines',
+  'host.get',
+  'host.watch',
+  'host.unwatch',
+  'storage.get',
+  'storage.set',
+  'storage.remove',
+  'storage.list',
+  'ui.getTheme',
+  'ui.openBot',
+  'ui.openLink',
+  'ui.notify',
+] as const
+
+export type PluginBridgeMethod = (typeof PLUGIN_BRIDGE_METHODS)[number]
+
+const ALLOWED_METHODS = new Set<string>(PLUGIN_BRIDGE_METHODS)
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,62}$/
+
+export function isValidPluginId(id: string): boolean {
+  return PLUGIN_ID_RE.test(id)
+}
+
+export function pluginOrigin(pluginId: string): string {
+  return `${PLUGIN_SCHEME}://${pluginId}`
+}
+
+export function isPluginURL(url: string | null | undefined): boolean {
+  return typeof url === 'string' && url.startsWith(`${PLUGIN_SCHEME}://`)
+}
+
+export function buildPluginFrameURL(pluginId: string, bundleHash: string, entry: string): string {
+  const cleanEntry = entry.replace(/^\/+/, '')
+  return `${PLUGIN_SCHEME}://${pluginId}/${encodeURIComponent(bundleHash)}/${cleanEntry}`
+}
+
+export interface PluginNavSlotEntry {
+  key: string
+  computerId: string
+  pluginId: string
+  bundleHash: string
+  entry: string
+  title: string
+  icon: string
+}
+
+export function extractMainNavSlots(computerId: string, plugins: readonly PluginSummary[]): PluginNavSlotEntry[] {
+  const entries: PluginNavSlotEntry[] = []
+  for (const plugin of plugins) {
+    if (plugin.state !== 'running' || !plugin.ui?.bundleHash || !isValidPluginId(plugin.id)) continue
+    const explicitSlots = (plugin.slots ?? []).filter((s) => s && s.slot === 'main-nav')
+    if (explicitSlots.length > 0) {
+      for (const slot of explicitSlots) {
+        entries.push({
+          key: `plugin:${computerId}:${plugin.id}`,
+          computerId,
+          pluginId: plugin.id,
+          bundleHash: plugin.ui.bundleHash,
+          entry: slot.entry || plugin.ui.entry || 'index.html',
+          title: slot.title || plugin.name || plugin.id,
+          icon: slot.icon || 'puzzlepiece',
+        })
+      }
+      continue
+    }
+    if (plugin.ui.slots?.includes('main-nav')) {
+      entries.push({
+        key: `plugin:${computerId}:${plugin.id}`,
+        computerId,
+        pluginId: plugin.id,
+        bundleHash: plugin.ui.bundleHash,
+        entry: plugin.ui.entry || 'index.html',
+        title: plugin.name || plugin.id,
+        icon: 'puzzlepiece',
+      })
+    }
+  }
+  return entries
+}
+
+export interface BridgeRequestMessage {
+  kind: typeof PLUGIN_BRIDGE_MESSAGE_KIND
+  apiVersion: typeof PLUGIN_BRIDGE_API_VERSION
+  id: string
+  method: PluginBridgeMethod
+  params?: Record<string, unknown>
+}
+
+export interface BridgeResponseMessage {
+  kind: typeof PLUGIN_BRIDGE_MESSAGE_KIND
+  apiVersion: typeof PLUGIN_BRIDGE_API_VERSION
+  id: string
+  ok: boolean
+  result?: unknown
+  error?: { status: number; message: string }
+}
+
+export interface BridgeEventMessage {
+  kind: typeof PLUGIN_BRIDGE_MESSAGE_KIND
+  apiVersion: typeof PLUGIN_BRIDGE_API_VERSION
+  event: string
+  payload: unknown
+}
+
+export function isAllowedBridgeMethod(method: string): method is PluginBridgeMethod {
+  return ALLOWED_METHODS.has(method)
+}
+
+export interface ValidatedBridgeRequest {
+  id: string
+  method: PluginBridgeMethod
+  params: Record<string, unknown>
+}
+
+/**
+ * Strictly validates the payload shape, API version, and method allowlist.
+ */
+export function validateBridgePayload(data: unknown): ValidatedBridgeRequest | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const msg = data as Record<string, unknown>
+  if (msg.kind !== PLUGIN_BRIDGE_MESSAGE_KIND) return null
+  if (msg.apiVersion !== PLUGIN_BRIDGE_API_VERSION) return null
+  if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 128) return null
+  if (typeof msg.method !== 'string' || !isAllowedBridgeMethod(msg.method)) return null
+  const params = msg.params
+  if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) return null
+  return {
+    id: msg.id,
+    method: msg.method,
+    params: (params as Record<string, unknown> | undefined) ?? {},
+  }
+}
+
+/**
+ * Strictly validates an incoming postMessage from a sandboxed plugin iframe:
+ * rejects mismatched `event.source`, mismatched `event.origin` (against exact `codync-plugin://<id>`),
+ * wrong API version, or any method outside the `PLUGIN_BRIDGE_METHODS` allowlist.
+ */
+export function validateBridgePostMessage(
+  event: { source: unknown; origin: string; data: unknown },
+  expectedSource: unknown,
+  expectedPluginOrigin: string,
+): ValidatedBridgeRequest | null {
+  if (!expectedSource || event.source !== expectedSource) return null
+  if (event.origin !== expectedPluginOrigin) return null
+  return validateBridgePayload(event.data)
+}
+
+export function injectBridgeScriptTag(html: string, bundleHash: string): string {
+  const src = `/${encodeURIComponent(bundleHash)}/${PLUGIN_BRIDGE_SDK_PATH}`
+  if (html.includes(PLUGIN_BRIDGE_SDK_PATH)) return html
+  const tag = `<script src="${src}"></script>`
+  const headClose = /<\/head>/i
+  if (headClose.test(html)) return html.replace(headClose, `  ${tag}\n</head>`)
+  const bodyOpen = /<body\b[^>]*>/i
+  if (bodyOpen.test(html)) return html.replace(bodyOpen, (m) => `${m}\n${tag}`)
+  return `${tag}\n${html}`
+}
+
+/**
+ * Generates the locked-down JS SDK (`window.codync`, `apiVersion: "codync/bridge/v1"`)
+ * loaded inside the plugin sandbox iframe via `<script src="/<hash>/_codync/bridge.js">`.
+ * Never receives any Bridge Token or Hub Bearer Token.
+ */
+export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
+  const idLit = JSON.stringify(pluginId)
+  const hashLit = JSON.stringify(uiHash)
+  const verLit = JSON.stringify(PLUGIN_BRIDGE_API_VERSION)
+  const kindLit = JSON.stringify(PLUGIN_BRIDGE_MESSAGE_KIND)
+  return `(function () {
+  'use strict';
+  if (window.codync && window.codync.apiVersion === ${verLit}) return;
+
+  var API_VERSION = ${verLit};
+  var KIND = ${kindLit};
+  var PLUGIN_ID = ${idLit};
+  var UI_HASH = ${hashLit};
+  var pending = new Map();
+  var watchers = new Map();
+  var seq = 0;
+  var parentOrigin = null;
+  var bridgePort = null;
+
+  function safeTargetOrigin() {
+    if (parentOrigin && /^https?:\\/\\//i.test(parentOrigin)) return parentOrigin;
+    return null;
+  }
+
+  function dispatchMessage(payload) {
+    if (bridgePort) {
+      bridgePort.postMessage(payload);
+      return true;
+    }
+    var targetOrigin = safeTargetOrigin();
+    if (targetOrigin && window.parent) {
+      window.parent.postMessage(payload, targetOrigin);
+      return true;
+    }
+    return false;
+  }
+
+  var earlyQueue = [];
+  function postToHost(payload) {
+    if (!dispatchMessage(payload)) {
+      earlyQueue.push(payload);
+    }
+  }
+
+  function flushEarlyQueue() {
+    while (earlyQueue.length > 0) {
+      var next = earlyQueue[0];
+      if (!dispatchMessage(next)) break;
+      earlyQueue.shift();
+    }
+  }
+
+  function handleIncoming(eventOrigin, source, data, ports) {
+    if (!data || typeof data !== 'object') return;
+    if (data.kind === KIND && data.type === 'init' && data.apiVersion === API_VERSION) {
+      if (typeof data.parentOrigin === 'string' && data.parentOrigin !== '*' && data.parentOrigin !== 'null') {
+        parentOrigin = data.parentOrigin;
+      }
+      if (ports && ports[0]) {
+        bridgePort = ports[0];
+        bridgePort.onmessage = function (ev) {
+          handleIncoming(parentOrigin || 'file://', bridgePort, ev.data, null);
+        };
+        if (typeof bridgePort.start === 'function') bridgePort.start();
+      }
+      flushEarlyQueue();
+      return;
+    }
+    if (data.kind !== KIND || data.apiVersion !== API_VERSION) return;
+    if (typeof data.event === 'string') {
+      var set = watchers.get(data.event);
+      if (set) {
+        set.forEach(function (fn) {
+          try { fn(data.payload); } catch (e) { console.error('[codync bridge] watcher error', e); }
+        });
+      }
+      return;
+    }
+    if (typeof data.id === 'string' && pending.has(data.id)) {
+      var entry = pending.get(data.id);
+      pending.delete(data.id);
+      if (data.ok) entry.resolve(data.result);
+      else {
+        var msg = (data.error && data.error.message) || 'Bridge call failed';
+        var err = new Error(msg);
+        if (data.error && typeof data.error.status === 'number') err.status = data.error.status;
+        entry.reject(err);
+      }
+    }
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    if (parentOrigin && event.origin !== parentOrigin) return;
+    handleIncoming(event.origin, event.source, event.data, event.ports);
+  });
+
+  function call(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = 'req_' + (++seq) + '_' + Math.random().toString(36).slice(2, 8);
+      var timer = setTimeout(function () {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error('Bridge request timed out: ' + method));
+        }
+      }, 20000);
+      pending.set(id, {
+        resolve: function (v) { clearTimeout(timer); resolve(v); },
+        reject: function (e) { clearTimeout(timer); reject(e); }
+      });
+      postToHost({
+        kind: KIND,
+        apiVersion: API_VERSION,
+        id: id,
+        method: method,
+        params: params || {}
+      });
+    });
+  }
+
+  var codyncApi = Object.freeze({
+    apiVersion: API_VERSION,
+    pluginId: PLUGIN_ID,
+    uiHash: UI_HASH,
+    host: Object.freeze({
+      getBots: function () { return call('host.getBots', {}); },
+      getRoutines: function (botId) { return call('host.getRoutines', botId ? { botId: botId } : {}); },
+      get: function (resource, params) { return call('host.get', Object.assign({ resource: resource }, params || {})); },
+      watch: function (topic, callback) {
+        if (typeof callback !== 'function') throw new TypeError('watch callback must be a function');
+        var set = watchers.get(topic);
+        var first = !set;
+        if (!set) {
+          set = new Set();
+          watchers.set(topic, set);
+        }
+        set.add(callback);
+        if (first) void call('host.watch', { topic: topic }).catch(function () {});
+        return function () {
+          var cur = watchers.get(topic);
+          if (!cur) return;
+          cur.delete(callback);
+          if (cur.size === 0) {
+            watchers.delete(topic);
+            void call('host.unwatch', { topic: topic }).catch(function () {});
+          }
+        };
+      }
+    }),
+    storage: Object.freeze({
+      get: function (key) { return call('storage.get', { key: key }); },
+      set: function (key, value) { return call('storage.set', { key: key, value: value }); },
+      remove: function (key) { return call('storage.remove', { key: key }); },
+      list: function () { return call('storage.list', {}); }
+    }),
+    ui: Object.freeze({
+      getTheme: function () { return call('ui.getTheme', {}); },
+      openBot: function (botId) { return call('ui.openBot', { botId: botId }); },
+      openLink: function (url) { return call('ui.openLink', { url: url }); },
+      notify: function (messageOrOpts) {
+        var params = typeof messageOrOpts === 'string' ? { message: messageOrOpts } : (messageOrOpts || {});
+        return call('ui.notify', params);
+      }
+    })
+  });
+
+  Object.defineProperty(window, 'codync', {
+    value: codyncApi,
+    writable: false,
+    configurable: false,
+    enumerable: true
+  });
+})();
+`
+}

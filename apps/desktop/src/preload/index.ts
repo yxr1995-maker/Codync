@@ -159,6 +159,35 @@ const bridge: CodyncBridge = {
     show: (id, html) => ipcRenderer.invoke('artifacts:show', id, html),
     openInBrowser: (id, html) => ipcRenderer.invoke('artifacts:openInBrowser', id, html),
   },
+  plugins: {
+    registerTarget: (computerId, target) => ipcRenderer.send('plugins:registerTarget', computerId, target),
+    unregisterTarget: (computerId) => ipcRenderer.send('plugins:unregisterTarget', computerId),
+    noteSnapshot: (computerId, plugins) => ipcRenderer.send('plugins:noteSnapshot', computerId, plugins),
+    activateFrame: (computerId, pluginId, bundleHash) => ipcRenderer.send('plugins:activateFrame', computerId, pluginId, bundleHash),
+    invalidateSession: (computerId, pluginId) => ipcRenderer.send('plugins:invalidateSession', computerId, pluginId),
+    async list(computerId, sinceRev) {
+      const result = (await ipcRenderer.invoke('plugins:list', computerId, sinceRev)) as
+        | { ok: true; value: import('../shared/models').PluginsSnapshot | { unchanged: true } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async action(computerId, pluginId, action) {
+      const result = (await ipcRenderer.invoke('plugins:action', computerId, pluginId, action)) as
+        | { ok: true; value: unknown }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async bridgeCall(computerId, pluginId, uiHash, method, params) {
+      const result = (await ipcRenderer.invoke('plugins:bridgeCall', computerId, pluginId, uiHash, method, params)) as
+        | { ok: true; value: unknown }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    openExternal: (url) => ipcRenderer.send('plugins:openExternal', url),
+  },
   files: {
     begin: (file) => ipcRenderer.invoke('files:begin', file),
     write: (id, offset, data) => ipcRenderer.invoke('files:write', id, offset, data),

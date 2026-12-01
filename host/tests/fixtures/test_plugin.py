@@ -100,6 +100,10 @@ def main() -> None:
             context = params.get("context")
             append_event({"event": hook_event, "context": context})
 
+            delay_ms = float(mode.get("delayMs", 0))
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+
             hook_mode = mode.get("hookMode", "allow")
             if hook_mode == "sleep":
                 time.sleep(float(mode.get("sleepSecs", 2.0)))
@@ -116,6 +120,10 @@ def main() -> None:
                 reply(req_id, {"verdict": "fuse", "reason": "blocked-by-fixture"})
             elif hook_mode == "skip":
                 reply(req_id, {"verdict": "skip", "reason": "skipped-by-fixture"})
+            elif hook_mode == "modify":
+                reply(req_id, {"verdict": "modify", "reason": "modified-by-fixture", "payload": {"patch": True}})
+            elif hook_mode == "defer":
+                reply(req_id, {"verdict": "defer", "reason": "deferred-by-fixture"})
             else:
                 reply(req_id, {"verdict": "allow"})
 

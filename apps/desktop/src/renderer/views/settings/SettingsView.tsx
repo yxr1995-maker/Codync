@@ -26,10 +26,11 @@ import { ComputerAccessView } from '../computer-access/ComputerAccessView'
 import { FormSheet } from '../marketplace/pieces'
 import { AnalyticsSheet } from './AnalyticsSheet'
 import { HiddenBotsSection } from './HiddenBotsSection'
+import { PluginsSettingsView } from './PluginsSettingsView'
 
 /** The chat window's settings pages. Computers, Network and Usage are each an entry of the window's rail; the rest
  * are the Settings entry's, listed in its sidebar (ChatGPT's settings layout). */
-export type SettingsPage = 'general' | 'computers' | 'network' | 'access' | 'voice' | 'usage' | 'updates'
+export type SettingsPage = 'general' | 'computers' | 'network' | 'access' | 'plugins' | 'voice' | 'usage' | 'updates'
 
 const thisComputer = isMac ? 'This Mac' : 'This computer'
 const pages: { id: SettingsPage; title: string; group: string; icon: string }[] = [
@@ -37,13 +38,14 @@ const pages: { id: SettingsPage; title: string; group: string; icon: string }[] 
   { id: 'computers', title: 'Computers & devices', group: thisComputer, icon: 'desktopcomputer' },
   { id: 'network', title: 'Network', group: thisComputer, icon: 'codync.network' },
   { id: 'access', title: 'Computer access', group: thisComputer, icon: 'hand.raised' },
+  { id: 'plugins', title: 'Plugins', group: thisComputer, icon: 'puzzlepiece' },
   { id: 'voice', title: 'Voice chat', group: 'Personal', icon: 'waveform' },
   { id: 'usage', title: 'Usage', group: 'Personal', icon: 'gauge.with.dots.needle.33percent' },
   { id: 'updates', title: 'Updates', group: thisComputer, icon: 'arrow.down.circle' },
 ]
 
 /** Each page as `screen_viewed` names it; Computer access and Voice chat report themselves. */
-const pageScreens: Record<SettingsPage, Screen | null> = { general: 'settings', updates: 'settings', computers: 'computers', network: 'settings', usage: 'usage', access: null, voice: null }
+const pageScreens: Record<SettingsPage, Screen | null> = { general: 'settings', updates: 'settings', computers: 'computers', network: 'settings', usage: 'usage', plugins: 'settings', access: null, voice: null }
 
 /** The pages with an entry of their own in the window's rail: each shows alone, without the sidebar. */
 const OWN_ENTRY: readonly SettingsPage[] = ['computers', 'network', 'usage']
@@ -92,6 +94,8 @@ function PageContent({ page }: { page: SettingsPage }) {
   switch (page) {
     case 'access':
       return <ComputerAccessView />
+    case 'plugins':
+      return <PluginsSettingsView />
     case 'general':
       return <GeneralSettings />
     case 'computers':

@@ -1,5 +1,5 @@
 import type { SignInFailure, SignInProvider } from './analytics'
-import type { SharedFile } from './models'
+import type { SharedFile, PluginSummary, PluginsSnapshot } from './models'
 import type { SSHBridge } from './ssh'
 import type { ScreenAgentState } from './computer-access'
 import type { AlertKind, DesktopAlert } from './alerts'
@@ -7,6 +7,10 @@ import type { IslandRect, IslandScreen, IslandSummary } from './island'
 import type { VoiceKey, VoiceShortcut } from './voice-shortcut'
 import type { ErrorReport } from './error-report'
 import type { Appearance } from './appearance'
+
+export type PluginHostTarget =
+  | { kind: 'loopback'; baseURL: string; token: string }
+  | { kind: 'channel'; computerId: string; signKey: string }
 
 // The bridge between the main process (host lifecycle, loopback HTTP, tray, windows)
 // and the renderer (stores and UI). Exposed as `window.codync` by the preload script.
@@ -308,6 +312,18 @@ export interface CodyncBridge {
     /** Makes `codync-artifact://<id>` serve this HTML. */
     show(id: string, html: Uint8Array): Promise<void>
     openInBrowser(id: string, html: Uint8Array): Promise<void>
+  }
+  /** Host-managed plugins (`main/plugins.ts`): tokens remain strictly in main process. */
+  plugins: {
+    registerTarget(computerId: string, target: PluginHostTarget): void
+    unregisterTarget(computerId: string): void
+    noteSnapshot(computerId: string, plugins: PluginSummary[]): void
+    activateFrame(computerId: string, pluginId: string, bundleHash: string): void
+    invalidateSession(computerId: string, pluginId?: string): void
+    list(computerId: string, sinceRev?: number): Promise<PluginsSnapshot | { unchanged: true }>
+    action(computerId: string, pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall'): Promise<unknown>
+    bridgeCall(computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>): Promise<unknown>
+    openExternal(url: string): void
   }
   files: {
     begin(file: SharedFile): Promise<string | null>

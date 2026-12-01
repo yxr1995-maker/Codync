@@ -2446,7 +2446,7 @@
   "Terminal": "ターミナル",
   "New terminal": "新しいターミナル",
   "No agent here takes login profiles yet.": "ここにはまだログインプロファイルを使えるエージェントがありません。",
-  "Opens the agent\u2019s setup.": "エージェントのセットアップを開きます。",
+  "Opens the agent’s setup.": "エージェントのセットアップを開きます。",
   "{count} besides the default one": "デフォルト以外に {count} 件",
   "Each agent runs on the login {name} already has, or on a login profile of its own: another account or an API key.": "各エージェントは {name} に既にあるログイン、または専用のログインプロファイル（別のアカウントや API キー）で動きます。",
   "Other accounts or API keys this agent can run on. A bot picks one under Agent in its settings.": "このエージェントが使える他のアカウントや API キー。ボットは設定の「エージェント」で選びます。",
@@ -2610,5 +2610,11 @@
   "Running one thread at a time: near the usage limit": "使用上限が近いため、スレッドは一度に1つ",
   "Rename thread": "スレッド名を変更",
   "Thread name": "スレッド名",
-  "R renames": "R で名前を変更"
+  "R renames": "R で名前を変更",
+  "Loading plugins…": "プラグインを読み込み中…",
+  "No plugins installed yet. Place plugin directories in ~/.codync/plugins/.": "プラグインはまだインストールされていません。~/.codync/plugins/ に配置してください。",
+  "Plugin bundle updated on host.": "ホスト上のプラグインバンドルが更新されました。",
+  "Plugin unavailable": "プラグインを利用できません",
+  "Scopes:": "スコープ：",
+  "{count} crashes": "{count} 回のクラッシュ"
 }

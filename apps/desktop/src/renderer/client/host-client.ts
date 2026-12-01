@@ -1,4 +1,4 @@
-import type { CallError, RelayAbsence, RelayPresence } from '@shared/ipc'
+import type { CallError, PluginHostTarget, RelayAbsence, RelayPresence } from '@shared/ipc'
 import { parseAgentSetups, type AgentSetup } from '@shared/agent-setups'
 import {
   normalizeBot,
@@ -9,6 +9,7 @@ import {
   type Entry,
   type Hello,
   type PairingRequest,
+  type PluginSummary,
   type ReplyQuote,
   type ScreenState,
   type Usage,
@@ -54,6 +55,8 @@ export interface HostTransport {
   stream(path: string, onData: (line: string) => void, onEnd: (error: HostError | null) => void): () => void
   /** Each presence the relay tells of the computer, through the relay only. */
   onPresence?(cb: (presence: RelayPresence) => void): () => void
+  /** Connection metadata for main-process plugin fetches and Bridge token isolation. */
+  pluginTarget?(): PluginHostTarget
 }
 
 export class LoopbackTransport implements HostTransport {
@@ -63,6 +66,10 @@ export class LoopbackTransport implements HostTransport {
     readonly baseURL: string,
     private token: string,
   ) {}
+
+  pluginTarget(): PluginHostTarget {
+    return { kind: 'loopback', baseURL: this.baseURL, token: this.token }
+  }
 
   async call(method: string, body: unknown, timeoutMs: number) {
     try {
@@ -89,6 +96,10 @@ export class ChannelTransport implements HostTransport {
     private signKey: string,
   ) {}
 
+  pluginTarget(): PluginHostTarget {
+    return { kind: 'channel', computerId: this.computerId, signKey: this.signKey }
+  }
+
   async call(method: string, body: unknown, timeoutMs: number) {
     try {
       return await window.codync.channel.call(this.computerId, this.signKey, method, body, timeoutMs)
@@ -111,7 +122,9 @@ const channelError = (e: CallError) => new HostError(e.status ?? 0, e.message, e
 export type HostEvent =
   | { type: 'icons'; iconsRevision: number; icons: import('@shared/custom-icons').CustomIcons }
   /** `network` is null from hosts before the network view, `agentSetups` from hosts before background installs. `catchUp` events follow before the live ones (null from hosts before 2.32.0). `workflows` is absent on older hosts. */
-  | { type: 'hello'; hostId: string; rev: number; usage: Usage; screen: ScreenState | null; network: NetworkView | null; agentSetups: AgentSetup[] | null; icons?: import('@shared/custom-icons').CustomIcons; catchUp: number | null; workflows?: boolean }
+  | { type: 'hello'; hostId: string; rev: number; pluginsRev?: number; pluginCapabilities?: string[]; usage: Usage; screen: ScreenState | null; network: NetworkView | null; agentSetups: AgentSetup[] | null; icons?: import('@shared/custom-icons').CustomIcons; catchUp: number | null; workflows?: boolean }
+  | { type: 'pluginsSnapshot'; rev: number; plugins: PluginSummary[] }
+  | { type: 'pluginsChanged'; rev: number; pluginId?: string; state?: PluginSummary['state']; plugin?: PluginSummary }
   | { type: 'bot'; bot: Bot }
   /** Live only: a bot is done, needs you or failed (never replayed in a catch-up). */
   | { type: 'alert'; alert: HostAlert }
@@ -165,6 +178,8 @@ export function parseEvent(line: string): HostEvent | null {
         type,
         hostId: (raw.hostId as string) ?? '',
         rev: (raw.rev as number) ?? 0,
+        pluginsRev: typeof raw.pluginsRev === 'number' ? raw.pluginsRev : undefined,
+        pluginCapabilities: Array.isArray(raw.pluginCapabilities) ? (raw.pluginCapabilities as string[]) : undefined,
         usage: (raw.usage as Usage) ?? { providers: [] },
         screen: normalizeScreen(raw.screen as ScreenState | undefined),
         network: (raw.network as NetworkView | undefined) ?? null,
@@ -172,6 +187,18 @@ export function parseEvent(line: string): HostEvent | null {
         workflows: raw.workflows === true,
         icons: raw.icons as import('@shared/custom-icons').CustomIcons | undefined,
         catchUp: typeof raw.catchUp === 'number' ? raw.catchUp : null,
+      }
+    case 'plugins.snapshot':
+      return Array.isArray(raw.plugins)
+        ? { type: 'pluginsSnapshot', rev: typeof raw.rev === 'number' ? raw.rev : 0, plugins: raw.plugins as PluginSummary[] }
+        : null
+    case 'plugins.changed':
+      return {
+        type: 'pluginsChanged',
+        rev: typeof raw.rev === 'number' ? raw.rev : 0,
+        pluginId: typeof raw.pluginId === 'string' ? raw.pluginId : undefined,
+        state: typeof raw.state === 'string' ? (raw.state as PluginSummary['state']) : undefined,
+        plugin: raw.plugin && typeof raw.plugin === 'object' ? (raw.plugin as PluginSummary) : undefined,
       }
     case 'bot': {
       const bot = raw.bot as (Bot & { deleted?: boolean }) | undefined

@@ -2446,7 +2446,7 @@
   "Terminal": "터미널",
   "New terminal": "새 터미널",
   "No agent here takes login profiles yet.": "아직 로그인 프로필을 쓸 수 있는 에이전트가 없습니다.",
-  "Opens the agent\u2019s setup.": "에이전트 설정을 엽니다.",
+  "Opens the agent’s setup.": "에이전트 설정을 엽니다.",
   "{count} besides the default one": "기본 외 {count}개",
   "Each agent runs on the login {name} already has, or on a login profile of its own: another account or an API key.": "각 에이전트는 {name}에 이미 있는 로그인이나 자체 로그인 프로필(다른 계정 또는 API 키)로 실행됩니다.",
   "Other accounts or API keys this agent can run on. A bot picks one under Agent in its settings.": "이 에이전트가 쓸 수 있는 다른 계정이나 API 키입니다. 봇은 설정의 에이전트에서 고릅니다.",
@@ -2610,5 +2610,11 @@
   "Running one thread at a time: near the usage limit": "사용 한도에 가까워 스레드를 한 번에 하나만 실행 중",
   "Rename thread": "스레드 이름 변경",
   "Thread name": "스레드 이름",
-  "R renames": "R 이름 변경"
+  "R renames": "R 이름 변경",
+  "Loading plugins…": "플러그인을 불러오는 중…",
+  "No plugins installed yet. Place plugin directories in ~/.codync/plugins/.": "설치된 플러그인이 없습니다. ~/.codync/plugins/에 플러그인 디렉터리를 넣으세요.",
+  "Plugin bundle updated on host.": "호스트의 플러그인 번들이 업데이트되었습니다.",
+  "Plugin unavailable": "플러그인을 사용할 수 없음",
+  "Scopes:": "권한 범위:",
+  "{count} crashes": "충돌 {count}회"
 }

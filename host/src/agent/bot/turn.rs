@@ -306,10 +306,9 @@ impl Actor {
                 "isRoom": self.cfg.is_room(),
             }),
         };
-        if let crate::plugins::HookVerdict::Fuse { reason } =
-            self.hub.plugins.invoke_hook(Some(&self.hub), crate::plugins::EVENT_BEFORE_TURN, &hook_ctx).await
-        {
-            return Err(anyhow!("turn blocked by plugin: {reason}"));
+        match self.hub.plugins.invoke_hook(Some(&self.hub), crate::plugins::EVENT_BEFORE_TURN, &hook_ctx).await {
+            crate::plugins::HookVerdict::Fuse { reason } => return Err(anyhow!("turn blocked by plugin: {reason}")),
+            other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_BEFORE_TURN, &other),
         }
         // The bot's own folder is saved as it is, so what this turn changes there is a version of its own.
         self.versions.before(&self.hub, &self.cfg, text).await;

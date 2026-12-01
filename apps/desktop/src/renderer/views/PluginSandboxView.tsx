@@ -1,0 +1,356 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  buildPluginFrameURL,
+  PLUGIN_BRIDGE_API_VERSION,
+  PLUGIN_BRIDGE_MESSAGE_KIND,
+  pluginOrigin,
+  validateBridgePayload,
+  validateBridgePostMessage,
+  type BridgeEventMessage,
+  type BridgeResponseMessage,
+  type ValidatedBridgeRequest,
+} from '@shared/plugin-bridge'
+import { Button } from '../components/Controls'
+import { Icon } from '../components/Icon'
+import { HStack, Spacer } from '../components/Stack'
+import { Text } from '../components/Text'
+import { useModel } from '../lib/observable'
+import { useTr } from '../lib/use-language'
+import type { BotRef } from '../store/app-model'
+import type { BotStore } from '../store/bot-store'
+import {
+  hasBundleUpdate,
+  isExternalHttpOrMailto,
+  resolvePluginSandboxState,
+  sanitizeWatchTopic,
+  type BridgeWatchTopic,
+} from './plugin-sandbox'
+import './plugin-sandbox.css'
+
+interface Props {
+  computerId: string
+  pluginId: string
+  expectedEntry?: string
+  store: BotStore | null
+  onOpenSettings: () => void
+  onBackToBots: () => void
+  onOpenBot: (ref: BotRef) => void
+}
+
+function resolveTheme(): 'dark' | 'light' {
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark'
+  }
+  return 'light'
+}
+
+export function PluginSandboxView({
+  computerId,
+  pluginId,
+  expectedEntry,
+  store,
+  onOpenSettings,
+  onBackToBots,
+  onOpenBot,
+}: Props) {
+  const tr = useTr()
+  const model = useModel(store)
+  const online = !!model && model.connection.kind === 'online' && !model.mismatch
+  const plugin = model?.plugins.find((p) => p.id === pluginId) ?? null
+  const resolution = resolvePluginSandboxState(online, plugin, expectedEntry)
+
+  const [mountedHash, setMountedHash] = useState<string | null>(() =>
+    resolution.status === 'ready' ? resolution.bundleHash : null,
+  )
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [toast, setToast] = useState<string | null>(null)
+
+  const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const portRef = useRef<MessagePort | null>(null)
+  const watchedTopicsRef = useRef(new Set<BridgeWatchTopic>())
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const effectiveHash = resolution.status === 'ready' ? (mountedHash ?? resolution.bundleHash) : null
+  const expectedOrigin = pluginOrigin(pluginId)
+
+  const closePort = useCallback(() => {
+    if (portRef.current) {
+      portRef.current.onmessage = null
+      try {
+        portRef.current.close()
+      } catch {}
+      portRef.current = null
+    }
+  }, [])
+
+  // Immediately invalidate cached bridge tokens and close ports when plugin goes unavailable.
+  useEffect(() => {
+    if (resolution.status !== 'ready') {
+      window.codync.plugins.invalidateSession(computerId, pluginId)
+      watchedTopicsRef.current.clear()
+      closePort()
+      setMountedHash(null)
+    } else if (mountedHash === null) {
+      setMountedHash(resolution.bundleHash)
+    }
+  }, [closePort, computerId, mountedHash, pluginId, resolution])
+
+  // Inform main process which host computer owns active plugin UI fetches.
+  useEffect(() => {
+    if (resolution.status === 'ready' && effectiveHash) {
+      window.codync.plugins.activateFrame(computerId, pluginId, effectiveHash)
+    }
+  }, [computerId, effectiveHash, pluginId, resolution.status])
+
+  useEffect(() => {
+    return () => {
+      closePort()
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    }
+  }, [closePort])
+
+  const sendToFrame = useCallback(
+    (payload: BridgeResponseMessage | BridgeEventMessage) => {
+      if (portRef.current) {
+        try {
+          portRef.current.postMessage(payload)
+          return
+        } catch {}
+      }
+      const win = iframeRef.current?.contentWindow
+      if (win) {
+        win.postMessage(payload, expectedOrigin)
+      }
+    },
+    [expectedOrigin],
+  )
+
+  const showToast = useCallback((message: string) => {
+    setToast(message)
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000)
+  }, [])
+
+  const handleBridgeRequest = useCallback(
+    async (req: ValidatedBridgeRequest) => {
+      const replyOk = (result: unknown) => {
+        sendToFrame({
+          kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+          apiVersion: PLUGIN_BRIDGE_API_VERSION,
+          id: req.id,
+          ok: true,
+          result,
+        })
+      }
+      const replyErr = (status: number, message: string) => {
+        sendToFrame({
+          kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+          apiVersion: PLUGIN_BRIDGE_API_VERSION,
+          id: req.id,
+          ok: false,
+          error: { status, message },
+        })
+      }
+
+      if (resolution.status !== 'ready' || !effectiveHash) {
+        replyErr(403, 'Plugin is not active.')
+        return
+      }
+
+      try {
+        switch (req.method) {
+          case 'host.watch': {
+            const topic = sanitizeWatchTopic(req.params.topic)
+            if (!topic) return replyErr(400, 'Unsupported watch topic')
+            watchedTopicsRef.current.add(topic)
+            return replyOk({ ok: true, topic })
+          }
+          case 'host.unwatch': {
+            const topic = sanitizeWatchTopic(req.params.topic)
+            if (!topic) return replyErr(400, 'Unsupported watch topic')
+            watchedTopicsRef.current.delete(topic)
+            return replyOk({ ok: true, topic })
+          }
+          case 'ui.getTheme':
+            return replyOk({ resolved: resolveTheme() })
+          case 'ui.openBot': {
+            const botId = req.params.botId
+            if (typeof botId !== 'string' || !botId.trim()) {
+              return replyErr(400, '`botId` is required')
+            }
+            onOpenBot({ computerId, botId: botId.trim() })
+            return replyOk({ ok: true })
+          }
+          case 'ui.openLink': {
+            const url = req.params.url
+            if (!isExternalHttpOrMailto(url)) {
+              return replyErr(400, 'Only https, http, and mailto links are allowed')
+            }
+            window.codync.plugins.openExternal(url)
+            return replyOk({ ok: true })
+          }
+          case 'ui.notify': {
+            const msg = typeof req.params.message === 'string' ? req.params.message.trim() : ''
+            if (!msg) return replyErr(400, '`message` is required')
+            showToast(msg)
+            return replyOk({ ok: true })
+          }
+          default: {
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method,
+              req.params,
+            )
+            return replyOk(result)
+          }
+        }
+      } catch (error) {
+        const err = error as { status?: number; message?: string }
+        replyErr(typeof err?.status === 'number' ? err.status : 500, err?.message ?? 'Bridge request failed')
+      }
+    },
+    [computerId, effectiveHash, onOpenBot, pluginId, resolution.status, sendToFrame, showToast],
+  )
+
+  // Listen to direct window.parent.postMessage calls from the sandbox iframe with strict source + origin + method check.
+  useEffect(() => {
+    const onMessage = (event: MessageEvent<unknown>) => {
+      const req = validateBridgePostMessage(event, iframeRef.current?.contentWindow, expectedOrigin)
+      if (!req) return
+      void handleBridgeRequest(req)
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [expectedOrigin, handleBridgeRequest])
+
+  // Notify watched `bots` / `plugins` topics on store changes.
+  useEffect(() => {
+    if (!model || resolution.status !== 'ready') return
+    if (watchedTopicsRef.current.has('bots')) {
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'bots',
+        payload: { rev: model.bots.size },
+      })
+    }
+    if (watchedTopicsRef.current.has('plugins')) {
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'plugins',
+        payload: { rev: model.pluginsRev },
+      })
+    }
+  }, [model, model?.bots, model?.pluginsRev, resolution.status, sendToFrame])
+
+  // Notify watched `theme` topic on OS color-scheme switches.
+  useEffect(() => {
+    const mq = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-color-scheme: dark)') : null
+    if (!mq) return
+    const onTheme = () => {
+      if (watchedTopicsRef.current.has('theme')) {
+        sendToFrame({
+          kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+          apiVersion: PLUGIN_BRIDGE_API_VERSION,
+          event: 'theme',
+          payload: { resolved: resolveTheme() },
+        })
+      }
+    }
+    mq.addEventListener('change', onTheme)
+    return () => mq.removeEventListener('change', onTheme)
+  }, [sendToFrame])
+
+  const sendInit = useCallback(() => {
+    const win = iframeRef.current?.contentWindow
+    if (!win) return
+    closePort()
+    const channel = new MessageChannel()
+    channel.port1.onmessage = (ev: MessageEvent<unknown>) => {
+      const req = validateBridgePayload(ev.data)
+      if (req) void handleBridgeRequest(req)
+    }
+    channel.port1.start?.()
+    portRef.current = channel.port1
+    win.postMessage(
+      {
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        type: 'init',
+        parentOrigin: window.location.origin,
+      },
+      expectedOrigin,
+      [channel.port2],
+    )
+  }, [closePort, expectedOrigin, handleBridgeRequest])
+
+  if (resolution.status !== 'ready' || !effectiveHash) {
+    return (
+      <div className="plugin-sandbox-shell" data-plugin-fallback={pluginId}>
+        <div className="plugin-sandbox-fallback">
+          <div className="plugin-sandbox-fallback-icon">
+            <Icon name="puzzlepiece" size={24} />
+          </div>
+          <Text as="div" size="title2" weight="semibold">
+            {tr('Plugin unavailable')}
+          </Text>
+          <Text as="div" tone="secondary" style={{ maxWidth: 420 }}>
+            {tr(resolution.status === 'unavailable' ? resolution.reason : 'Plugin is not active.')}
+          </Text>
+          <HStack gap={10}>
+            <Button kind="secondary" onClick={onBackToBots}>
+              Back to Bots
+            </Button>
+            <Button kind="primary" onClick={onOpenSettings}>
+              Open Plugin Settings
+            </Button>
+          </HStack>
+        </div>
+      </div>
+    )
+  }
+
+  const updateAvailable = hasBundleUpdate(effectiveHash, resolution.bundleHash)
+  const frameSrc = buildPluginFrameURL(pluginId, effectiveHash, resolution.entry)
+
+  return (
+    <div className="plugin-sandbox-shell" data-plugin-sandbox={pluginId}>
+      {updateAvailable ? (
+        <div className="plugin-sandbox-banner" data-plugin-update-banner={pluginId}>
+          <Icon name="arrow.clockwise.circle" size={16} color="var(--accent)" />
+          <Text size="callout" tone="text">
+            {tr('Plugin bundle updated on host.')}
+          </Text>
+          <Spacer />
+          <Button
+            kind="primary"
+            onClick={() => {
+              closePort()
+              setMountedHash(resolution.bundleHash)
+              setReloadNonce((n) => n + 1)
+            }}
+          >
+            Reload UI
+          </Button>
+        </div>
+      ) : null}
+      <iframe
+        key={`${computerId}:${pluginId}:${effectiveHash}:${reloadNonce}`}
+        ref={iframeRef}
+        className="plugin-sandbox-frame"
+        sandbox="allow-scripts allow-same-origin"
+        title={plugin?.name || pluginId}
+        src={frameSrc}
+        onLoad={sendInit}
+      />
+      {toast ? (
+        <div className="plugin-sandbox-toast" role="status">
+          <Text size="callout" tone="text">{toast}</Text>
+        </div>
+      ) : null}
+    </div>
+  )
+}

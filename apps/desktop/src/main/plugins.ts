@@ -1,0 +1,538 @@
+import { app, ipcMain, protocol, shell, type WebContents } from 'electron'
+import type { CallError, PluginHostTarget } from '../shared/ipc'
+import type { PluginSummary, PluginsSnapshot } from '../shared/models'
+import {
+  generateBridgeSdkJs,
+  injectBridgeScriptTag,
+  isAllowedBridgeMethod,
+  isPluginURL,
+  isValidPluginId,
+  PLUGIN_BRIDGE_SDK_PATH,
+  PLUGIN_SCHEME,
+} from '../shared/plugin-bridge'
+import type { AccountService } from './account'
+import { callChannel } from './channel'
+
+const PLUGIN_FRAME_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+
+const MAX_ASSET_CACHE = 256
+
+interface CachedAsset {
+  bytes: Uint8Array
+  contentType: string
+  cacheControl: string
+}
+
+interface BridgeSession {
+  token: string
+  bundleHash: string
+  scopes: string[]
+  expiresAt: number
+}
+
+const targets = new Map<string, PluginHostTarget>()
+const bundleOwners = new Map<string, string>() // `${pluginId}:${bundleHash}` -> computerId
+const activeFrames = new Map<string, { computerId: string; bundleHash: string }>()
+const assetCache = new Map<string, CachedAsset>() // `${computerId}:${pluginId}:${bundleHash}:${path}`
+const bridgeSessions = new Map<string, BridgeSession>() // `${computerId}:${pluginId}`
+
+function isLoopback(url: string): boolean {
+  try {
+    const host = new URL(url).hostname
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+  } catch {
+    return false
+  }
+}
+
+function recordSnapshotTargets(computerId: string, plugins: readonly PluginSummary[]) {
+  for (const plugin of plugins) {
+    if (plugin.ui?.bundleHash && isValidPluginId(plugin.id)) {
+      bundleOwners.set(`${plugin.id}:${plugin.ui.bundleHash}`, computerId)
+    }
+    if (plugin.state !== 'running') {
+      bridgeSessions.delete(`${computerId}:${plugin.id}`)
+    } else {
+      const existing = bridgeSessions.get(`${computerId}:${plugin.id}`)
+      if (existing && existing.bundleHash !== (plugin.ui?.bundleHash ?? '')) {
+        bridgeSessions.delete(`${computerId}:${plugin.id}`)
+      }
+    }
+  }
+}
+
+function clearComputerState(computerId: string) {
+  targets.delete(computerId)
+  for (const key of bridgeSessions.keys()) {
+    if (key.startsWith(`${computerId}:`)) bridgeSessions.delete(key)
+  }
+  for (const [k, owner] of bundleOwners) {
+    if (owner === computerId) bundleOwners.delete(k)
+  }
+  for (const [pluginId, frame] of activeFrames) {
+    if (frame.computerId === computerId) activeFrames.delete(pluginId)
+  }
+}
+
+function cachePut(key: string, asset: CachedAsset) {
+  assetCache.delete(key)
+  assetCache.set(key, asset)
+  while (assetCache.size > MAX_ASSET_CACHE) {
+    const oldest = assetCache.keys().next().value
+    if (!oldest) break
+    assetCache.delete(oldest)
+  }
+}
+
+async function fetchHttpJson(url: string, init: RequestInit, timeoutMs: number): Promise<{ status: number; headers: Headers; body: unknown }> {
+  let res: Response
+  try {
+    res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+  } catch {
+    throw { status: 0, message: "Can't reach your computer. Is it on and connected to the internet?" } satisfies CallError
+  }
+  const text = await res.text()
+  if (res.status === 304) return { status: 304, headers: res.headers, body: null }
+  if (!res.ok) {
+    let message = `Host error ${res.status}`
+    try {
+      message = (JSON.parse(text) as { error?: string }).error ?? message
+    } catch {}
+    throw { status: res.status, message } satisfies CallError
+  }
+  return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : {} }
+}
+
+function targetFor(computerId: string): PluginHostTarget {
+  const target = targets.get(computerId)
+  if (!target) throw { status: 0, message: 'Host target unavailable.' } satisfies CallError
+  return target
+}
+
+async function fetchUiAsset(
+  account: AccountService,
+  computerId: string,
+  pluginId: string,
+  bundleHash: string,
+  assetPath: string,
+): Promise<CachedAsset | null> {
+  const cacheKey = `${computerId}:${pluginId}:${bundleHash}:${assetPath}`
+  const cached = assetCache.get(cacheKey)
+  if (cached) {
+    // Refresh LRU order.
+    cachePut(cacheKey, cached)
+    return cached
+  }
+
+  const target = targets.get(computerId)
+  if (!target) return null
+
+  if (target.kind === 'loopback') {
+    if (!isLoopback(target.baseURL)) return null
+    const encodedPath = assetPath.split('/').map(encodeURIComponent).join('/')
+    const url = `${target.baseURL}/api/plugins/${encodeURIComponent(pluginId)}/ui/${encodeURIComponent(bundleHash)}/${encodedPath}`
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${target.token}` },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) return null
+    const rawBytes = new Uint8Array(await res.arrayBuffer())
+    const contentType = res.headers.get('content-type') || 'application/octet-stream'
+    const cacheControl = res.headers.get('cache-control') || 'public, max-age=31536000, immutable'
+    const asset = maybeInjectBridge(rawBytes, contentType, cacheControl, bundleHash)
+    cachePut(cacheKey, asset)
+    return asset
+  }
+
+  const ok = (await callChannel(
+    account,
+    target.computerId,
+    target.signKey,
+    'pluginUiAsset',
+    { id: pluginId, hash: bundleHash, path: assetPath },
+    20_000,
+  )) as { contentType?: string; cacheControl?: string; body?: string }
+  if (!ok || typeof ok.body !== 'string') return null
+  const rawBytes = new Uint8Array(Buffer.from(ok.body, 'base64'))
+  const contentType = ok.contentType || 'application/octet-stream'
+  const cacheControl = ok.cacheControl || 'public, max-age=31536000, immutable'
+  const asset = maybeInjectBridge(rawBytes, contentType, cacheControl, bundleHash)
+  cachePut(cacheKey, asset)
+  return asset
+}
+
+function maybeInjectBridge(rawBytes: Uint8Array, contentType: string, cacheControl: string, bundleHash: string): CachedAsset {
+  if (contentType.toLowerCase().startsWith('text/html')) {
+    const html = new TextDecoder().decode(rawBytes)
+    const patched = injectBridgeScriptTag(html, bundleHash)
+    return {
+      bytes: new TextEncoder().encode(patched),
+      contentType,
+      cacheControl,
+    }
+  }
+  return { bytes: rawBytes, contentType, cacheControl }
+}
+
+async function issueBridgeSession(
+  account: AccountService,
+  computerId: string,
+  pluginId: string,
+  expectedHash: string,
+): Promise<BridgeSession> {
+  const target = targetFor(computerId)
+  let issued: { token: string; scopes?: string[]; uiBundleHash?: string | null; expiresAt: number }
+  if (target.kind === 'loopback') {
+    if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+    const res = await fetchHttpJson(
+      `${target.baseURL}/api/plugins/${encodeURIComponent(pluginId)}/bridge-token`,
+      { method: 'POST', headers: { Authorization: `Bearer ${target.token}` } },
+      15_000,
+    )
+    issued = res.body as typeof issued
+  } else {
+    issued = (await callChannel(
+      account,
+      target.computerId,
+      target.signKey,
+      'pluginBridgeToken',
+      { id: pluginId },
+      15_000,
+    )) as typeof issued
+  }
+  if (!issued?.token) throw { status: 401, message: 'Host did not issue a bridge token.' } satisfies CallError
+  const actualHash = issued.uiBundleHash ?? ''
+  if (expectedHash && actualHash && actualHash !== expectedHash) {
+    throw { status: 409, message: 'Plugin bundle updated; reload required.' } satisfies CallError
+  }
+  const session: BridgeSession = {
+    token: issued.token,
+    bundleHash: expectedHash || actualHash,
+    scopes: issued.scopes ?? [],
+    expiresAt: issued.expiresAt,
+  }
+  bridgeSessions.set(`${computerId}:${pluginId}`, session)
+  return session
+}
+
+async function getBridgeSession(
+  account: AccountService,
+  computerId: string,
+  pluginId: string,
+  expectedHash: string,
+): Promise<BridgeSession> {
+  const key = `${computerId}:${pluginId}`
+  const existing = bridgeSessions.get(key)
+  if (existing && existing.bundleHash === expectedHash && Date.now() < existing.expiresAt - 30_000) {
+    return existing
+  }
+  return issueBridgeSession(account, computerId, pluginId, expectedHash)
+}
+
+function mapBridgeMethodToHost(method: string, params: Record<string, unknown>): { hostMethod: string; hostParams: Record<string, unknown>; unwrap: (v: Record<string, unknown>) => unknown } {
+  switch (method) {
+    case 'host.getBots':
+      return { hostMethod: 'bots.list', hostParams: {}, unwrap: (v) => v.bots ?? [] }
+    case 'host.getRoutines':
+      return {
+        hostMethod: 'routines.list',
+        hostParams: typeof params.botId === 'string' && params.botId ? { botId: params.botId } : {},
+        unwrap: (v) => v.routines ?? [],
+      }
+    case 'host.get': {
+      const resource = params.resource
+      if (resource === 'bots') return { hostMethod: 'bots.list', hostParams: {}, unwrap: (v) => v.bots ?? [] }
+      if (resource === 'routines') {
+        return {
+          hostMethod: 'routines.list',
+          hostParams: typeof params.botId === 'string' && params.botId ? { botId: params.botId } : {},
+          unwrap: (v) => v.routines ?? [],
+        }
+      }
+      throw { status: 400, message: `Unsupported host resource: ${String(resource)}` } satisfies CallError
+    }
+    case 'storage.get':
+      return {
+        hostMethod: 'storage.get',
+        hostParams: { key: params.key },
+        unwrap: (v) => (v.found ? v.value : null),
+      }
+    case 'storage.set':
+      return {
+        hostMethod: 'storage.set',
+        hostParams: { key: params.key, value: params.value },
+        unwrap: (v) => v,
+      }
+    case 'storage.remove':
+      return {
+        hostMethod: 'storage.remove',
+        hostParams: { key: params.key },
+        unwrap: (v) => v,
+      }
+    case 'storage.list':
+      return {
+        hostMethod: 'storage.list',
+        hostParams: {},
+        unwrap: (v) => v.keys ?? [],
+      }
+    default:
+      throw { status: 400, message: `Unsupported bridge method: ${method}` } satisfies CallError
+  }
+}
+
+async function executeHostBridgeCall(
+  account: AccountService,
+  computerId: string,
+  pluginId: string,
+  uiHash: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  if (!isAllowedBridgeMethod(method)) {
+    throw { status: 403, message: `Bridge method not allowed: ${method}` } satisfies CallError
+  }
+  const { hostMethod, hostParams, unwrap } = mapBridgeMethodToHost(method, params)
+  const target = targetFor(computerId)
+
+  const invokeWith = async (session: BridgeSession) => {
+    if (target.kind === 'loopback') {
+      if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+      const res = await fetchHttpJson(
+        `${target.baseURL}/api/plugins/bridge/call`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bridge ${session.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ method: hostMethod, params: hostParams }),
+        },
+        20_000,
+      )
+      return unwrap((res.body ?? {}) as Record<string, unknown>)
+    }
+    const raw = (await callChannel(
+      account,
+      target.computerId,
+      target.signKey,
+      'pluginBridgeCall',
+      { token: session.token, method: hostMethod, params: hostParams },
+      20_000,
+    )) as Record<string, unknown>
+    return unwrap(raw ?? {})
+  }
+
+  const session = await getBridgeSession(account, computerId, pluginId, uiHash)
+  try {
+    return await invokeWith(session)
+  } catch (error) {
+    const err = error as Partial<CallError>
+    if (err.status === 401) {
+      bridgeSessions.delete(`${computerId}:${pluginId}`)
+      const fresh = await issueBridgeSession(account, computerId, pluginId, uiHash)
+      return await invokeWith(fresh)
+    }
+    throw error
+  }
+}
+
+/** Before app.whenReady(). */
+export function registerPluginScheme() {
+  protocol.registerSchemesAsPrivileged([{ scheme: PLUGIN_SCHEME, privileges: { standard: true, secure: true } }])
+}
+
+/**
+ * Registers the `codync-plugin://` protocol handler and main-process plugin lifecycle/Bridge proxy.
+ * Bridge Tokens are held exclusively inside main process `bridgeSessions` and never sent to renderer JS or plugin JS.
+ */
+export function registerPlugins(account: AccountService) {
+  protocol.handle(PLUGIN_SCHEME, async (request) => {
+    let url: URL
+    try {
+      url = new URL(request.url)
+    } catch {
+      return new Response('Bad plugin URL', { status: 400 })
+    }
+    const pluginId = url.hostname
+    if (!isValidPluginId(pluginId)) return new Response('Invalid plugin id', { status: 400 })
+
+    const rawPath = url.pathname.replace(/^\/+/, '')
+    const slash = rawPath.indexOf('/')
+    if (slash <= 0) return new Response('Not found', { status: 404 })
+    const bundleHash = decodeURIComponent(rawPath.slice(0, slash))
+    const rawAssetPath = rawPath.slice(slash + 1)
+    const assetPath = rawAssetPath === '' || rawAssetPath.endsWith('/') ? `${rawAssetPath}index.html` : rawAssetPath
+
+    if (!bundleHash || bundleHash.includes('/') || bundleHash === '.' || bundleHash === '..') {
+      return new Response('Invalid bundle hash', { status: 400 })
+    }
+    const segments = assetPath.split('/')
+    if (segments.some((s) => s === '' || s === '.' || s === '..' || s.includes('\\'))) {
+      return new Response('Invalid asset path', { status: 400 })
+    }
+
+    if (assetPath === PLUGIN_BRIDGE_SDK_PATH) {
+      return new Response(generateBridgeSdkJs(pluginId, bundleHash), {
+        status: 200,
+        headers: {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'public, max-age=31536000, immutable',
+          'content-security-policy': PLUGIN_FRAME_CSP,
+          'x-content-type-options': 'nosniff',
+        },
+      })
+    }
+
+    const active = activeFrames.get(pluginId)
+    const computerId =
+      (active && active.bundleHash === bundleHash ? active.computerId : null) ??
+      bundleOwners.get(`${pluginId}:${bundleHash}`) ??
+      active?.computerId
+
+    if (!computerId) return new Response('Plugin host unavailable', { status: 404 })
+
+    try {
+      const asset = await fetchUiAsset(account, computerId, pluginId, bundleHash, assetPath)
+      if (!asset) return new Response('Not found', { status: 404 })
+      return new Response(asset.bytes as Uint8Array<ArrayBuffer>, {
+        status: 200,
+        headers: {
+          'content-type': asset.contentType,
+          'cache-control': asset.cacheControl,
+          'content-security-policy': PLUGIN_FRAME_CSP,
+          'x-content-type-options': 'nosniff',
+        },
+      })
+    } catch {
+      return new Response('Plugin UI fetch failed', { status: 502 })
+    }
+  })
+
+  ipcMain.on('plugins:registerTarget', (_e, computerId: string, target: PluginHostTarget) => {
+    targets.set(computerId, target)
+  })
+
+  ipcMain.on('plugins:unregisterTarget', (_e, computerId: string) => {
+    clearComputerState(computerId)
+  })
+
+  ipcMain.on('plugins:noteSnapshot', (_e, computerId: string, plugins: PluginSummary[]) => {
+    if (Array.isArray(plugins)) recordSnapshotTargets(computerId, plugins)
+  })
+
+  ipcMain.on('plugins:activateFrame', (_e, computerId: string, pluginId: string, bundleHash: string) => {
+    activeFrames.set(pluginId, { computerId, bundleHash })
+    bundleOwners.set(`${pluginId}:${bundleHash}`, computerId)
+  })
+
+  ipcMain.on('plugins:invalidateSession', (_e, computerId: string, pluginId?: string) => {
+    if (pluginId) {
+      bridgeSessions.delete(`${computerId}:${pluginId}`)
+    } else {
+      for (const key of bridgeSessions.keys()) {
+        if (key.startsWith(`${computerId}:`)) bridgeSessions.delete(key)
+      }
+    }
+  })
+
+  ipcMain.handle('plugins:list', async (_e, computerId: string, sinceRev?: number) => {
+    try {
+      const target = targetFor(computerId)
+      if (target.kind === 'loopback') {
+        if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+        const qs = typeof sinceRev === 'number' && sinceRev > 0 ? `?since_rev=${sinceRev}` : ''
+        const res = await fetchHttpJson(
+          `${target.baseURL}/api/plugins${qs}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${target.token}` } },
+          15_000,
+        )
+        if (res.status === 304) return { ok: true, value: { unchanged: true } }
+        const snap = res.body as PluginsSnapshot
+        recordSnapshotTargets(computerId, snap.plugins ?? [])
+        return { ok: true, value: snap }
+      }
+      const res = (await callChannel(
+        account,
+        target.computerId,
+        target.signKey,
+        'pluginsSnapshot',
+        typeof sinceRev === 'number' && sinceRev > 0 ? { sinceRev } : {},
+        15_000,
+      )) as PluginsSnapshot & { unchanged?: boolean }
+      if (!res?.unchanged && Array.isArray(res?.plugins)) recordSnapshotTargets(computerId, res.plugins)
+      return { ok: true, value: res }
+    } catch (error) {
+      const err = error as Partial<CallError>
+      return { ok: false, error: { status: err.status ?? 0, message: err.message ?? 'Could not list plugins' } satisfies CallError }
+    }
+  })
+
+  ipcMain.handle('plugins:action', async (_e, computerId: string, pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall') => {
+    try {
+      if (!isValidPluginId(pluginId)) throw { status: 400, message: 'Invalid plugin id' } satisfies CallError
+      const target = targetFor(computerId)
+      if (target.kind !== 'loopback') {
+        throw { status: 403, message: 'Plugin management is available only on this computer.' } satisfies CallError
+      }
+      if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+      const res = await fetchHttpJson(
+        `${target.baseURL}/api/plugins/${encodeURIComponent(pluginId)}/${action}`,
+        { method: 'POST', headers: { Authorization: `Bearer ${target.token}` } },
+        15_000,
+      )
+      if (action !== 'enable') bridgeSessions.delete(`${computerId}:${pluginId}`)
+      return { ok: true, value: res.body }
+    } catch (error) {
+      const err = error as Partial<CallError>
+      return { ok: false, error: { status: err.status ?? 0, message: err.message ?? `Plugin ${action} failed` } satisfies CallError }
+    }
+  })
+
+  ipcMain.handle(
+    'plugins:bridgeCall',
+    async (_e, computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>) => {
+      try {
+        const value = await executeHostBridgeCall(account, computerId, pluginId, uiHash, method, params ?? {})
+        return { ok: true, value }
+      } catch (error) {
+        const err = error as Partial<CallError>
+        return {
+          ok: false,
+          error: { status: err.status ?? 500, message: err.message ?? 'Bridge call failed' } satisfies CallError,
+        }
+      }
+    },
+  )
+
+  ipcMain.on('plugins:openExternal', (_e, url: string) => {
+    if (typeof url === 'string' && /^(https?|mailto):/i.test(url)) void shell.openExternal(url)
+  })
+
+  app.on('will-quit', () => {
+    bridgeSessions.clear()
+    assetCache.clear()
+  })
+}
+
+/**
+ * Prevents any sandboxed `codync-plugin://` frame from navigating outside its own `codync-plugin://<id>` origin
+ * and prevents top-level window navigation to `codync-plugin://`.
+ */
+export function keepPluginsInFrame(contents: WebContents) {
+  contents.on('will-navigate', (event, url) => {
+    if (isPluginURL(url)) event.preventDefault()
+  })
+  contents.on('will-frame-navigate', (event) => {
+    const { frame } = event
+    if (!isPluginURL(frame?.url)) return
+    try {
+      const curOrigin = new URL(frame!.url).origin
+      const nextOrigin = new URL(event.url).origin
+      if (curOrigin !== nextOrigin) event.preventDefault()
+    } catch {
+      event.preventDefault()
+    }
+  })
+}
