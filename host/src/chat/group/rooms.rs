@@ -20,8 +20,10 @@ const QUEUED_WAIT: Duration = Duration::from_secs(5);
 /// A room turn to run.
 pub(super) struct Turn {
     pub epoch: u64,
-    /// A late turn: the `seq` of the oldest late answer it follows up (`None`: the user's message started it).
+    /// A late turn: the `seq` of the oldest late answer it follows up (`None`: started directly).
     pub late: Option<i64>,
+    /// A bot-initiated turn (`message_group`): the `seq` of the entry that triggered it (`None`: user's last message).
+    pub since: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -58,12 +60,12 @@ impl Default for Room {
 }
 
 impl Room {
-    fn begin(&mut self, late: Option<i64>) -> Turn {
+    fn begin(&mut self, late: Option<i64>, since: Option<i64>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
         self.remote = None;
         let _ = self.epoch_tx.send(self.epoch);
-        Turn { epoch: self.epoch, late }
+        Turn { epoch: self.epoch, late, since }
     }
 
     /// The late room turn for the pending late answers, while the allowance lasts.
@@ -73,7 +75,7 @@ impl Room {
             return None;
         }
         self.late_turns += 1;
-        Some(self.begin(Some(late)))
+        Some(self.begin(Some(late), None))
     }
 }
 
@@ -106,7 +108,18 @@ impl Rooms {
         room.late_turns = 0;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
-        room.begin(None)
+        room.begin(None, None)
+    }
+
+    /// A bot posted into `lane` via `message_group` at `seq`: its room turn starts from that entry.
+    pub(super) fn start_from(&self, lane: &Lane, seq: i64) -> Turn {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.entry(lane.chat.clone()).or_default();
+        room.pending = None;
+        room.late_turns = 0;
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
+        room.begin(None, Some(seq))
     }
 
     /// A member's answer that @-mentions someone landed at `seq` after its room turn stopped waiting: the late

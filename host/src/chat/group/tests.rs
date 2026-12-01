@@ -595,3 +595,72 @@ async fn group_with_remote_members_deduplicates_case_insensitively_and_reports_r
 
     room.shutdown().await;
 }
+
+#[test]
+fn bot_initiated_trigger_excludes_sender_and_matches_structured_mentions() {
+    let members = [bot("a", "Alice"), bot("b", "Bob"), bot("reviewer@desk", "Reviewer")];
+    let agent_msg = |author: &str, text: &str, mentions: Option<serde_json::Value>| Entry {
+        seq: 10,
+        kind: "agent".into(),
+        data: match mentions {
+            Some(m) => json!({"text": text, "author": author, "mentions": m}),
+            None => json!({"text": text, "author": author}),
+        },
+        ..said(text)
+    };
+    let ids =
+        |entry: Entry| -> Vec<String> { responders(&members, &[entry]).into_iter().map(|b| b.id.clone()).collect() };
+
+    assert_eq!(ids(agent_msg("a", "hello", None)), ["b", "reviewer@desk"]);
+    assert_eq!(ids(agent_msg("a", "please check", Some(json!(["reviewer@desk"])))), ["reviewer@desk"]);
+    assert_eq!(ids(agent_msg("a", "hello @a", None)), ["b", "reviewer@desk"], "never wakes sender itself");
+    assert_eq!(ids(agent_msg("a", "heads up", Some(json!(["all"])))), ["b", "reviewer@desk"]);
+}
+
+#[tokio::test]
+async fn message_group_wakes_targeted_member_without_leaking_private_chat() {
+    let room = Room::with(&["a", "b"]);
+    let main = Lane::main(&room.group);
+
+    // Seed private 1-on-1 history on `a` so we can verify none of it leaks into the group.
+    crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": "a", "text": "PRIVATE_DM_SECRET_123"}))
+        .await
+        .unwrap();
+    room.settle().await;
+
+    let res = crate::chat::team::call_async(
+        &room.hub,
+        "a",
+        "a",
+        "message_group",
+        &json!({
+            "groupId": &room.group,
+            "message": "TRIGGER_REPLY please inspect",
+            "mentions": ["b"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["author"], "a");
+    assert_eq!(res["mentions"], json!(["b"]));
+
+    room.until(|| room.replies(&main).len() == 2, "b replies to message_group").await;
+    room.settle().await;
+
+    assert_eq!(
+        room.replies(&main),
+        [("a".to_owned(), "TRIGGER_REPLY please inspect".to_owned()), ("b".to_owned(), "reply: group".to_owned()),]
+    );
+
+    // Sender `a`'s group reply thread was NOT woken by its own message_group post.
+    let a_prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
+    assert!(!a_prompts.contains("[Group chat"), "sender should not reply to itself: {a_prompts}");
+
+    // Target `b` saw `a: TRIGGER_REPLY please inspect` (not `User:`) and never saw `a`'s private DM.
+    let b_prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
+    assert!(b_prompts.contains("a: TRIGGER_REPLY please inspect"), "{b_prompts}");
+    assert!(!b_prompts.contains("User: TRIGGER_REPLY"), "{b_prompts}");
+    assert!(!b_prompts.contains("PRIVATE_DM_SECRET_123"), "{b_prompts}");
+
+    room.shutdown().await;
+}

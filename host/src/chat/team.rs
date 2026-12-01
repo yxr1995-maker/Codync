@@ -42,9 +42,10 @@ const STOPPED: &str = "Stopped by the user before finishing. Partial work may ha
 pub const INSTRUCTIONS: &str = "Use list_bots to find the user's other Codync bots: on this computer and, when it is \
 in a network, on the user's other computers (their ids are name@computer). When you don't know who can help, search \
 with list_bots' query before listing everyone. \
-Use list_groups to inspect existing group chats on this computer, and create_group or update_group (in your own chat \
+Use list_groups to inspect existing group chats on this computer, create_group or update_group (in your own chat \
 with the user) to form or update a group with local bot IDs and/or cross-computer remote addresses (such as \
-name@computer from list_bots). \
+name@computer from list_bots), and message_group (in your own chat when you are a member or lead) to post a \
+self-contained message directly into a group chat under your own identity. \
 Use message_bot when the user requests another bot's help or its specialty is useful. It returns as soon as \
 the request is queued, and the recipient's reply comes back to you later as a new turn in your own chat: don't \
 wait or poll for it. Finish your turn (tell the user what you asked for) or go on with other work. Message \
@@ -528,7 +529,7 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
                 Recipient::Here(_) => call(hub, from, turn, name, args),
             }
         }
-        "list_groups" | "create_group" | "update_group" => {
+        "list_groups" | "create_group" | "update_group" | "message_group" => {
             visible_bot(hub, from)?;
             if !hub.network.slots().is_empty() {
                 let _ = hub.network.directory().await;
@@ -559,6 +560,7 @@ fn call(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args: &Value) -> Res
         "list_groups" => groups::list(hub),
         "create_group" => groups::create(hub, &source, turn, args),
         "update_group" => groups::update(hub, &source, turn, args),
+        "message_group" => groups::message(hub, &source, turn, args),
         _ => bail!("unknown team tool: {name}"),
     }
 }

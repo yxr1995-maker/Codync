@@ -52,6 +52,8 @@ pub struct GroupTurn {
     pub reply: oneshot::Sender<Result<Option<String>>>,
     /// The user's message the room turn answers: one a voice call carried makes the reply the call's (`chat::calls`).
     pub answers: Vec<String>,
+    /// A bot-initiated turn (`message_group`): the `seq` of the entry that triggered it (`None`: user's last message).
+    pub since: Option<i64>,
 }
 
 /// Existing local agent bots or valid remote network addresses (not groups, not the group itself).
@@ -101,6 +103,12 @@ pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
         }
     }
     let turn = hub.groups.start(&lane);
+    spawn(hub, group.id.clone(), lane, turn);
+}
+
+/// A bot posted into a group lane via `message_group` at `seq`: start a room turn from that entry.
+pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
+    let turn = hub.groups.start_from(&lane, seq);
     spawn(hub, group.id.clone(), lane, turn);
 }
 
@@ -269,7 +277,10 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     'rounds: for round in 0..MAX_ROUNDS {
         let group = group(hub, group_id)?;
         let members = members(hub, &group);
-        let since_user = since_last_user_message(hub, lane)?;
+        let since_user = match turn.since {
+            Some(seq) => hub.store.messages_after(lane, seq - 1, HISTORY_LINES)?,
+            None => since_last_user_message(hub, lane)?,
+        };
         let since_late = turn.late.map(|seq| hub.store.messages_after(lane, seq - 1, HISTORY_LINES)).transpose()?;
         let mut spoke = 0;
         for member in speakers(&members, &since_user, since_late.as_deref(), round, asked) {
@@ -350,6 +361,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 fresh,
                 reply,
                 answers: answers(&since_user),
+                since: turn.since,
             };
             if hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
                 continue;
@@ -493,7 +505,11 @@ pub fn refresh(hub: &Hub, turn: &mut GroupTurn, me: &str) -> Result<()> {
     let members = members(hub, &group);
     let me = members.iter().find(|m| m.id == me).ok_or_else(|| anyhow!("no longer in the group"))?;
     (turn.prompt, turn.shown) = ask(hub, &group, &members, me, &turn.lane, turn.fresh)?;
-    turn.answers = answers(&since_last_user_message(hub, &turn.lane)?);
+    let trigger = match turn.since {
+        Some(seq) => hub.store.messages_after(&turn.lane, seq - 1, HISTORY_LINES)?,
+        None => since_last_user_message(hub, &turn.lane)?,
+    };
+    turn.answers = answers(&trigger);
     Ok(())
 }
 
@@ -545,7 +561,7 @@ fn remote_member_config(hub: &Hub, id: &str) -> Option<BotConfig> {
     .ok()
 }
 
-fn members(hub: &Hub, group: &BotConfig) -> Vec<BotConfig> {
+pub(crate) fn members(hub: &Hub, group: &BotConfig) -> Vec<BotConfig> {
     group
         .members
         .iter()
@@ -590,14 +606,41 @@ fn speakers<'a>(
     out
 }
 
-/// Who answers the user: the members @-mentioned or replied to since the user's last message, or
-/// everyone when nobody (or `@all` / `@everyone`) is.
+/// Who answers the user (or a `message_group` sender): the eligible members @-mentioned, listed in `mentions`,
+/// or replied to since the trigger message, or all eligible members when nobody (or `@all` / `@everyone`) is.
 fn responders<'a>(members: &'a [BotConfig], messages: &[Entry]) -> Vec<&'a BotConfig> {
+    let sender =
+        messages.first().filter(|e| e.kind == EntryKind::Agent.as_str()).and_then(|e| e.data["author"].as_str());
+    let eligible: Vec<&BotConfig> = members.iter().filter(|m| sender.is_none_or(|s| m.id != s)).collect();
     let texts: Vec<&str> = messages.iter().filter_map(|e| e.data["text"].as_str()).collect();
-    let everyone = texts.iter().any(|t| names_everyone(t));
+    let everyone = texts.iter().any(|t| names_everyone(t)) || messages.iter().any(mentions_everyone_in_data);
     let replied = |m: &BotConfig| messages.iter().any(|e| e.data["replyTo"]["author"] == m.id.as_str());
-    let named: Vec<&BotConfig> = members.iter().filter(|m| replied(m) || texts.iter().any(|t| names(t, m))).collect();
-    if everyone || named.is_empty() { members.iter().collect() } else { named }
+    let named: Vec<&BotConfig> = eligible
+        .iter()
+        .copied()
+        .filter(|m| replied(m) || texts.iter().any(|t| names(t, m)) || messages.iter().any(|e| mentioned_in_data(e, m)))
+        .collect();
+    if everyone || named.is_empty() { eligible } else { named }
+}
+
+fn mentions_everyone_in_data(entry: &Entry) -> bool {
+    entry.data.get("mentions").and_then(serde_json::Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|target| target.eq_ignore_ascii_case("all") || target.eq_ignore_ascii_case("everyone"))
+    })
+}
+
+fn mentioned_in_data(entry: &Entry, member: &BotConfig) -> bool {
+    let Some(arr) = entry.data.get("mentions").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let remote = crate::network::is_remote_address(&member.id);
+    arr.iter().filter_map(serde_json::Value::as_str).any(|target| {
+        target.eq_ignore_ascii_case("all")
+            || target.eq_ignore_ascii_case("everyone")
+            || if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }
+    })
 }
 
 /// Who answers in a later round: the members another member @-mentioned since the user's last
@@ -633,7 +676,7 @@ fn names_everyone(text: &str) -> bool {
 }
 
 /// `member` @-mentioned in `text`.
-fn names(text: &str, member: &BotConfig) -> bool {
+pub(crate) fn names(text: &str, member: &BotConfig) -> bool {
     let bare = handles(&member.name);
     if !crate::network::is_remote_address(&member.id) {
         return bare.iter().any(|h| mentions(text, h));

@@ -1,16 +1,16 @@
-//! Group chat tools in the `team` MCP server: `list_groups`, `create_group` and `update_group`.
+//! Group chat tools in the `team` MCP server: `list_groups`, `create_group`, `update_group`, and `message_group`.
 
 use crate::chat::naming::MAX_NAME_CHARS;
 use crate::chat::profile::{MAX_INSTRUCTIONS_CHARS, checked_instructions, checked_name};
 use crate::hub::Hub;
 use crate::network::Recipient;
-use crate::store::{BotConfig, BotKind, BotRow};
+use crate::store::{BotConfig, BotKind, BotRow, EntryKind, Lane};
 use anyhow::{Context, Result, anyhow, bail};
 use codync_network::AgentKind;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(super) fn tools() -> [Value; 3] {
+pub(super) fn tools() -> [Value; 4] {
     [
         json!({
             "name": "list_groups",
@@ -69,6 +69,26 @@ pub(super) fn tools() -> [Value; 3] {
                     },
                 },
                 "required": ["groupId"],
+            },
+            "annotations": {"readOnlyHint": false, "idempotentHint": false},
+            "_meta": {"anthropic/alwaysLoad": true},
+        }),
+        json!({
+            "name": "message_group",
+            "description": "Post a message directly into an existing group chat under your own identity, without leaving your current chat. Use `@name` (or `@name@computer`) in the message or pass `mentions` to wake specific local or cross-computer members (or omit mentions / use `@all` to ask all other members). Only available in your own 1-on-1 chat when you are a member of the group or a lead bot. Post only what you intend the group to see: your private 1-on-1 context is never shared automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "groupId": {"type": "string", "description": "The group's ID from list_groups."},
+                    "message": {"type": "string", "description": "Self-contained message text to post into the group chat."},
+                    "mentions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Optional member IDs, names, remote addresses (e.g. reviewer@desk), or \"all\" to wake in the group.",
+                    },
+                },
+                "required": ["groupId", "message"],
             },
             "annotations": {"readOnlyHint": false, "idempotentHint": false},
             "_meta": {"anthropic/alwaysLoad": true},
@@ -195,12 +215,145 @@ pub(super) fn update(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     Ok(group_json(hub, &updated.config))
 }
 
+pub(super) fn message(hub: &Arc<Hub>, source: &BotConfig, turn: &str, args: &Value) -> Result<Value> {
+    check_write(hub, turn, "message_group")?;
+    let group_id = args
+        .get("groupId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("groupId is required"))?;
+    let row = hub
+        .store
+        .bot(group_id)?
+        .filter(|r| !r.deleted && r.config.is_group())
+        .ok_or_else(|| anyhow!("unknown group: {group_id}"))?;
+
+    let is_member = row.config.members.iter().any(|m| m == &source.id);
+    if !is_member && !source.lead {
+        bail!("bot {:?} is not a member of group \"{}\" ({group_id})", source.id, row.config.name);
+    }
+
+    let message = args.get("message").and_then(Value::as_str).unwrap_or_default().trim();
+    super::check_message(message)?;
+
+    let mentions = if args.get("mentions").is_some_and(|v| !v.is_null()) {
+        let raw_mentions = parse_string_array(args, "mentions", false)?;
+        resolve_mentions(hub, source, &row.config, &raw_mentions)?
+    } else {
+        Vec::new()
+    };
+
+    let lane = Lane::main(&row.config.id);
+    let turn_num = hub.store.max_turn(&row.config.id) + 1;
+    let mut data = json!({
+        "text": message,
+        "final": true,
+        "author": source.id,
+    });
+    if !mentions.is_empty() {
+        data["mentions"] = json!(mentions);
+    }
+    let entry = hub
+        .add_entry(&lane, EntryKind::Agent, turn_num, &data)
+        .ok_or_else(|| anyhow!("couldn't save group message"))?;
+    hub.emit_bot(&row.config.id);
+    crate::chat::group::start_from(hub, &row.config, lane, entry.seq);
+
+    Ok(json!({
+        "groupId": row.config.id,
+        "groupName": row.config.name,
+        "entryId": entry.id,
+        "seq": entry.seq,
+        "author": source.id,
+        "mentions": mentions,
+        "status": "posted",
+        "note": "Posted to the group chat. Replies stay in the group chat rather than returning to your 1-on-1 chat.",
+    }))
+}
+
+fn resolve_mentions(hub: &Hub, source: &BotConfig, group: &BotConfig, raw_mentions: &[String]) -> Result<Vec<String>> {
+    let members = crate::chat::group::members(hub, group);
+    let mut resolved = Vec::new();
+    let push_unique = |out: &mut Vec<String>, target: String| {
+        let remote = crate::network::is_remote_address(&target);
+        let duplicate = out
+            .iter()
+            .any(|existing| if remote { existing.eq_ignore_ascii_case(&target) } else { existing == &target });
+        if !duplicate {
+            out.push(target);
+        }
+    };
+
+    for raw in raw_mentions {
+        let token = raw.trim().trim_start_matches('@').trim();
+        if token.is_empty() {
+            bail!("mention target cannot be empty");
+        }
+        if token.eq_ignore_ascii_case("all") || token.eq_ignore_ascii_case("everyone") {
+            push_unique(&mut resolved, "all".to_owned());
+            continue;
+        }
+
+        let mut matched: Vec<&BotConfig> = members
+            .iter()
+            .filter(|m| {
+                if crate::network::is_remote_address(&m.id) { m.id.eq_ignore_ascii_case(token) } else { m.id == token }
+            })
+            .collect();
+
+        if matched.is_empty() {
+            match hub.network.recipient(token) {
+                Ok(Recipient::Here(local_id)) => {
+                    matched = members.iter().filter(|m| m.id == local_id).collect();
+                }
+                Ok(Recipient::There(target)) => {
+                    let addr = target.address.to_string();
+                    matched = members
+                        .iter()
+                        .filter(|m| crate::network::is_remote_address(&m.id) && m.id.eq_ignore_ascii_case(&addr))
+                        .collect();
+                }
+                Err(_) => {}
+            }
+        }
+
+        if matched.is_empty()
+            && let Some(local_id) = hub.network.bot_for(token)
+        {
+            matched = members.iter().filter(|m| m.id == local_id).collect();
+        }
+
+        if matched.is_empty() {
+            let probe = format!("@{token}");
+            matched = members.iter().filter(|m| crate::chat::group::names(&probe, m)).collect();
+        }
+
+        if matched.is_empty() {
+            bail!("unknown or non-member mention {raw:?} in group {}", group.id);
+        }
+
+        let non_self: Vec<&BotConfig> = matched.iter().copied().filter(|m| m.id != source.id).collect();
+        if non_self.is_empty() {
+            bail!("a bot cannot mention itself in message_group");
+        }
+        for m in non_self {
+            push_unique(&mut resolved, m.id.clone());
+        }
+    }
+
+    Ok(resolved)
+}
+
 fn check_write(hub: &Hub, turn: &str, tool: &str) -> Result<()> {
     hub.ceilings.check_tool(turn, tool)?;
     if hub.team.answering(turn) {
         bail!("{tool} isn't available while answering another bot's request: say what you need in your reply");
     }
     if hub.runtime(turn).lane.is_some_and(|lane| lane.chat != turn) {
+        if tool == "message_group" {
+            bail!("{tool} isn't available in a group chat: reply directly in the room instead");
+        }
         bail!("{tool} isn't available in a group chat: manage groups from your own chat instead");
     }
     Ok(())
@@ -571,6 +724,7 @@ mod tests {
         for (tool, args) in [
             ("create_group", json!({"name": "Blocked", "members": ["a"]})),
             ("update_group", json!({"groupId": &group_id, "name": "Blocked"})),
+            ("message_group", json!({"groupId": &group_id, "message": "Blocked"})),
         ] {
             let err = dispatch(
                 &f.hub,
@@ -583,6 +737,11 @@ mod tests {
             assert!(err.to_string().contains("a computer the user trusts less"), "{tool}: {err}");
             assert!(call(&f.hub, "a", "a", tool, &args).is_err(), "direct call also refuses {tool}");
         }
+        f.hub.ceilings.set("a", Access::Ask);
+        assert!(
+            call(&f.hub, "a", "a", "message_group", &json!({"groupId": &group_id, "message": "AskBlocked"})).is_err(),
+            "Access::Ask ceiling also refuses message_group"
+        );
         f.hub.ceilings.set("a", Access::Allow);
 
         // 2. Answering another bot's request (Turn::Request): list_groups allowed, writes refused.
@@ -591,6 +750,7 @@ mod tests {
         for (tool, args) in [
             ("create_group", json!({"name": "FromReq", "members": ["a"]})),
             ("update_group", json!({"groupId": &group_id, "name": "FromReq"})),
+            ("message_group", json!({"groupId": &group_id, "message": "FromReq"})),
         ] {
             let err = call(&f.hub, "a", "a", tool, &args).unwrap_err();
             assert!(err.to_string().contains("answering another bot's request"), "{tool}: {err}");
@@ -602,11 +762,98 @@ mod tests {
         for (tool, args) in [
             ("create_group", json!({"name": "FromRoom", "members": ["a"]})),
             ("update_group", json!({"groupId": &group_id, "name": "FromRoom"})),
+            ("message_group", json!({"groupId": &group_id, "message": "FromRoom"})),
         ] {
             let err = call(&f.hub, "a", "a", tool, &args).unwrap_err();
             assert!(err.to_string().contains("group chat"), "{tool}: {err}");
         }
 
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn message_group_validates_membership_targets_and_persists_sender_identity() {
+        let f = Fixture::new();
+        let created =
+            call(&f.hub, "a", "a", "create_group", &json!({"name": "Target Room", "members": ["a", "reviewer@desk"]}))
+                .unwrap();
+        let group_id = created["id"].as_str().unwrap().to_owned();
+
+        // Member `a` posts with a remote mention (`@Reviewer@desk`).
+        let posted = call(
+            &f.hub,
+            "a",
+            "a",
+            "message_group",
+            &json!({
+                "groupId": &group_id,
+                "message": "please review this diff",
+                "mentions": ["@Reviewer@desk"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(posted["groupId"], group_id);
+        assert_eq!(posted["author"], "a");
+        assert_eq!(posted["mentions"], json!(["reviewer@desk"]));
+        assert_eq!(posted["status"], "posted");
+
+        let entry = f.hub.store.entry(posted["entryId"].as_str().unwrap()).unwrap();
+        assert_eq!(entry.kind, "agent");
+        assert_eq!(entry.data["author"], "a");
+        assert_eq!(entry.data["final"], true);
+        assert_eq!(entry.data["text"], "please review this diff");
+        assert_eq!(entry.data["mentions"], json!(["reviewer@desk"]));
+
+        // `mentions: ["all"]` normalizes to `["all"]`.
+        let all_post = call(
+            &f.hub,
+            "a",
+            "a",
+            "message_group",
+            &json!({"groupId": &group_id, "message": "heads up", "mentions": ["@everyone"]}),
+        )
+        .unwrap();
+        assert_eq!(all_post["mentions"], json!(["all"]));
+
+        // Non-member non-lead bot `b` (even with manageTeam: true) is rejected.
+        let err = call(&f.hub, "b", "b", "message_group", &json!({"groupId": &group_id, "message": "intrude"}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a member"), "{err}");
+
+        // Lead bot `b` may post to the group even when not in `members`.
+        let mut lead_b = f.hub.store.bot("b").unwrap().unwrap().config;
+        lead_b.lead = true;
+        f.hub.store.save_bot(&lead_b).unwrap();
+        let lead_post = call(
+            &f.hub,
+            "b",
+            "b",
+            "message_group",
+            &json!({"groupId": &group_id, "message": "lead announcement", "mentions": ["a"]}),
+        )
+        .unwrap();
+        assert_eq!(lead_post["author"], "b");
+        assert_eq!(lead_post["mentions"], json!(["a"]));
+
+        // Invalid arguments, unknown/non-group groupId, invalid/non-member/self mentions are rejected.
+        for bad_args in [
+            json!({"groupId": "", "message": "hi"}),
+            json!({"groupId": "no-such-group", "message": "hi"}),
+            json!({"groupId": "b", "message": "hi"}),
+            json!({"groupId": &group_id, "message": "   "}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": []}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": [123]}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": [""]}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": ["c"]}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": ["missing@desk"]}),
+            json!({"groupId": &group_id, "message": "hi", "mentions": ["a"]}),
+        ] {
+            assert!(call(&f.hub, "a", "a", "message_group", &bad_args).is_err(), "should fail: {bad_args}");
+        }
+
+        // Stop any triggered room turn before teardown.
+        crate::chat::group::stop(&f.hub, &group_id);
         f.shutdown().await;
     }
 }

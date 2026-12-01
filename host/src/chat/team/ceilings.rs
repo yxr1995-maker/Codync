@@ -112,6 +112,7 @@ mod tests {
         assert!(refused.to_string().contains("a computer the user trusts less"), "{refused}");
         assert!(ceilings.check_tool("a", "create_group").is_err(), "creating a group is held under a ceiling");
         assert!(ceilings.check_tool("a", "update_group").is_err(), "updating a group is held under a ceiling");
+        assert!(ceilings.check_tool("a", "message_group").is_err(), "posting to a group is held under a ceiling");
         assert!(ceilings.check_tool("a", "list_groups").is_ok(), "reading groups changes nothing");
         assert!(ceilings.check_tool("a", "a_tool_added_later").is_err(), "held until it is listed");
         let refused = ceilings.check_tool("a", "save_routine").expect_err("it would run without the ceiling");
@@ -123,5 +124,6 @@ mod tests {
         assert!(ceilings.check_tool("a", "save_routine").is_ok());
         assert!(ceilings.check_tool("a", "create_group").is_ok());
         assert!(ceilings.check_tool("a", "update_group").is_ok());
+        assert!(ceilings.check_tool("a", "message_group").is_ok());
     }
 }

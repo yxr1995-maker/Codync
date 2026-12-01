@@ -644,3 +644,133 @@ async fn bot_creates_and_updates_cross_machine_group_via_team_mcp_and_routes_gro
     assert_eq!(b_reply["data"]["text"], "reply: group");
     laptop.wait_bot(&group_id, |b| b["status"] == "idle").await;
 }
+
+#[tokio::test]
+async fn bot_posts_to_cross_machine_group_via_message_group_and_wakes_remote_member() {
+    let (desk, laptop, _reviewer, lead) = two_computers().await;
+    let _b_remote = desk.bot("B").await;
+    wait_agent_listed(&laptop, "desk", "b").await;
+    let bystander = laptop.bot("Bystander").await;
+
+    // Seed private 1-on-1 context on Lead to verify message_group never leaks it to the group.
+    laptop.call("send", json!({"botId": &lead, "text": "PRIVATE_1ON1_SECRET_PAYLOAD"})).await;
+    laptop.wait_for(&lead, is_final).await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    // Lead creates a cross-machine group with [Lead, reviewer@desk, b@desk].
+    let create_cmd = format!(
+        "TEAM create_group {}",
+        json!({
+            "name": "Bridge Room",
+            "title": "Cross-machine bot-to-group bridge",
+            "members": [&lead, "reviewer@desk", "b@desk"]
+        })
+    );
+    laptop.call("send", json!({"botId": &lead, "text": create_cmd})).await;
+    let created_reply = laptop
+        .wait_for(&lead, |e| is_final(e) && e["data"]["text"].as_str().unwrap_or_default().starts_with("Done: "))
+        .await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+    let created_json: Value =
+        serde_json::from_str(created_reply["data"]["text"].as_str().unwrap().trim_start_matches("Done: ")).unwrap();
+    let group_id = created_json["id"].as_str().unwrap().to_owned();
+
+    // Non-member non-lead bot `Bystander` is rejected.
+    let unauthorized_cmd =
+        format!("TEAM message_group {}", json!({"groupId": &group_id, "message": "TRIGGER_REPLY unauthorized"}));
+    laptop.call("send", json!({"botId": &bystander, "text": unauthorized_cmd})).await;
+    let denied_reply = laptop
+        .wait_for(&bystander, |e| {
+            is_final(e) && e["data"]["text"].as_str().unwrap_or_default().starts_with("Refused: ")
+        })
+        .await;
+    assert!(denied_reply["data"]["text"].as_str().unwrap().contains("not a member"), "{denied_reply}");
+    laptop.wait_bot(&bystander, |b| b["status"] == "idle").await;
+
+    // Unknown groupId and self-mention are rejected.
+    let bad_group_cmd =
+        format!("TEAM message_group {}", json!({"groupId": "nonexistent-group", "message": "TRIGGER_REPLY missing"}));
+    laptop.call("send", json!({"botId": &lead, "text": bad_group_cmd})).await;
+    let bad_group_reply = laptop
+        .wait_for(&lead, |e| is_final(e) && e["data"]["text"].as_str().unwrap_or_default().starts_with("Refused: "))
+        .await;
+    assert!(bad_group_reply["data"]["text"].as_str().unwrap().contains("unknown group"), "{bad_group_reply}");
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    let self_mention_cmd =
+        format!("TEAM message_group {}", json!({"groupId": &group_id, "message": "self ping", "mentions": [&lead]}));
+    laptop.call("send", json!({"botId": &lead, "text": self_mention_cmd})).await;
+    let self_refused = laptop
+        .wait_for(&lead, |e| {
+            let text = e["data"]["text"].as_str().unwrap_or_default();
+            is_final(e) && text.starts_with("Refused: ") && text.contains("cannot mention itself")
+        })
+        .await;
+    assert!(self_refused["data"]["text"].as_str().unwrap().contains("cannot mention itself"));
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    // Lead posts the opening message via `message_group` targeting `reviewer@desk`.
+    let msg_cmd = format!(
+        "TEAM message_group {}",
+        json!({
+            "groupId": &group_id,
+            "message": "TRIGGER_REPLY check PR #656",
+            "mentions": ["reviewer@desk"]
+        })
+    );
+    laptop.call("send", json!({"botId": &lead, "text": msg_cmd})).await;
+    let posted_ack = laptop
+        .wait_for(&lead, |e| {
+            let text = e["data"]["text"].as_str().unwrap_or_default();
+            is_final(e) && text.starts_with("Done: ") && text.contains("\"posted\"")
+        })
+        .await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+    let posted_json: Value =
+        serde_json::from_str(posted_ack["data"]["text"].as_str().unwrap().trim_start_matches("Done: ")).unwrap();
+    assert_eq!(posted_json["groupId"], group_id);
+    assert_eq!(posted_json["author"], lead);
+    assert_eq!(posted_json["mentions"], json!(["reviewer@desk"]));
+    assert_eq!(posted_json["status"], "posted");
+
+    // Cross-machine reply from reviewer@desk lands in the group.
+    let remote_reply = laptop.wait_for(&group_id, |e| is_final(e) && e["data"]["author"] == "reviewer@desk").await;
+    assert_eq!(remote_reply["data"]["text"], "reply: group");
+    let settled = laptop.wait_bot(&group_id, |b| b["status"] == "idle").await;
+    assert_eq!(settled["lastMessage"], "Reviewer on desk: reply: group");
+
+    // Group transcript holds Lead's post as EntryKind::Agent (`author == lead`), never impersonating User.
+    let history = laptop.call("history", json!({"botId": &group_id})).await;
+    let entries = history["entries"].as_array().unwrap();
+    assert!(!entries.iter().any(|e| e["kind"] == "user"), "must not impersonate User: {entries:?}");
+    assert!(
+        entries.iter().any(|e| {
+            is_final(e)
+                && e["data"]["author"] == lead
+                && e["data"]["text"] == "TRIGGER_REPLY check PR #656"
+                && e["data"]["mentions"] == json!(["reviewer@desk"])
+        }),
+        "missing Lead's persisted group entry: {entries:?}"
+    );
+
+    // Reviewer saw `Lead: TRIGGER_REPLY check PR #656` (never `User:` and never Lead's 1-on-1 secret); B stayed idle.
+    let reviewer_prompts =
+        std::fs::read_to_string(common::folder(&desk.home, "Reviewer").join("prompts.jsonl")).unwrap();
+    assert!(reviewer_prompts.contains("Lead: TRIGGER_REPLY check PR #656"), "{reviewer_prompts}");
+    assert!(!reviewer_prompts.contains("User: TRIGGER_REPLY"), "{reviewer_prompts}");
+    assert!(!reviewer_prompts.contains("PRIVATE_1ON1_SECRET_PAYLOAD"), "{reviewer_prompts}");
+    assert!(!common::folder(&desk.home, "B").join("prompts.jsonl").exists(), "unmentioned b@desk should stay idle");
+
+    // Inline `@b@desk` in `message` body without `mentions` array also wakes `b@desk`.
+    let inline_cmd = format!(
+        "TEAM message_group {}",
+        json!({"groupId": &group_id, "message": "@b@desk TRIGGER_REPLY please verify inline mention"})
+    );
+    laptop.call("send", json!({"botId": &lead, "text": inline_cmd})).await;
+    let b_reply = laptop.wait_for(&group_id, |e| is_final(e) && e["data"]["author"] == "b@desk").await;
+    assert_eq!(b_reply["data"]["text"], "reply: group");
+    laptop.wait_bot(&group_id, |b| b["status"] == "idle").await;
+    let reviewer_prompts_after =
+        std::fs::read_to_string(common::folder(&desk.home, "Reviewer").join("prompts.jsonl")).unwrap();
+    assert_eq!(reviewer_prompts_after.lines().count(), 1, "reviewer should not be woken again");
+}

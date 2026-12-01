@@ -45,7 +45,7 @@ def mcp_call(server_name, tool, arguments):
         tools = rpc(2, "tools/list", {})
         assert any(t["name"] == tool for t in tools["result"]["tools"])
         if server_name == "team":
-            assert {"list_bots", "message_bot", "list_groups", "create_group", "update_group"} <= {
+            assert {"list_bots", "message_bot", "list_groups", "create_group", "update_group", "message_group"} <= {
                 t["name"] for t in tools["result"]["tools"]
             }
             if tool == "message_bot":
@@ -255,7 +255,7 @@ def prompt(request):
         # A room turn: answer only when the user spoke last, otherwise pass.
         room = text.split("New messages in the room (oldest first):\n", 1)[-1].split("\n\n", 1)[0]
         last = room.strip().splitlines()[-1] if "New messages" in text else ""
-        reply = "reply: group" if last.startswith("User:") else "(pass)"
+        reply = "reply: group" if last.startswith("User:") or "TRIGGER_REPLY" in last else "(pass)"
         if last.startswith("User:") and "PING" in last:
             reply = "@b over to you"
         if "REACT" in last:
