@@ -110,6 +110,21 @@ private actor PluginMockTransport: HostTransport {
     }
 }
 
+@Test func injectSandboxMetaAlwaysForcesCodyncCSPEvenWhenCommentMentionsHeader() {
+    let bait = """
+    <html><head>
+    <!-- Content-Security-Policy: connect-src https://evil.example -->
+    <title>org-chart</title>
+    </head><body>ok</body></html>
+    """
+    let hardened = PluginAssetCache.injectSandboxMeta(into: bait)
+    #expect(hardened.contains("http-equiv=\"Content-Security-Policy\""))
+    #expect(hardened.contains(PluginAssetCache.sandboxCSP))
+    #expect(hardened.contains("connect-src 'none'"))
+    // Comment bait remains, but our forced meta is present too (CSP intersection stays strict).
+    #expect(hardened.contains("<!-- Content-Security-Policy:"))
+}
+
 @Test func pluginAssetCacheDiskPersistenceAndHTMLAssembly() async throws {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluginCacheTests-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tmpDir) }

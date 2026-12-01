@@ -180,6 +180,8 @@ class MirrorDatabase(context: Context, directory: File, computerId: String) :
             is MirrorEvent.Workflow -> Unit
             // Model lists live in memory (`AppStore.receiveModels`) and carry no rev.
             is MirrorEvent.Models -> Unit
+            // Plugin live events stay in memory (`AppStore.receiveHostPlugins`); never advance the conversation cursor.
+            is MirrorEvent.PluginsSnapshot, is MirrorEvent.PluginsChanged -> Unit
         }
     }
 

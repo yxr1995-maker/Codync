@@ -247,11 +247,11 @@ public actor PluginAssetCache {
 
     // MARK: - HTML Rewriting Helpers
 
+    /// Always injects Codync's sandbox CSP. Multiple CSP policies combine as an intersection of
+    /// the most restrictive rules, so an existing plugin CSP (or a comment that merely mentions
+    /// the header name) cannot skip `connect-src 'none'`.
     static func injectSandboxMeta(into html: String) -> String {
         let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(sandboxCSP)\">"
-        if html.range(of: "Content-Security-Policy", options: .caseInsensitive) != nil {
-            return html
-        }
         if let headRange = html.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
             var copy = html
             copy.insert(contentsOf: "\n  \(cspMeta)", at: headRange.upperBound)

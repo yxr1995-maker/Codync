@@ -253,6 +253,41 @@ class MirrorDatabaseTest {
     private fun chat(bot: String, seq: Long): Entry = Entry("e-$bot-$seq", seq, bot, rev = seq, kind = "user",
         data = buildJsonObject { put("text", "$bot-$seq"); put("clientNonce", "n-$bot-$seq") })
 
+    @Test fun pluginLiveEventsDoNotAdvanceTheConversationRevision() {
+        mirror.apply(MirrorEvent.Hello("host-plugins", 10, JsonObject(emptyMap()), null))
+        mirror.apply(MirrorEvent.EntryChanged(entry(4)))
+        assertEquals(4, mirror.revision())
+
+        mirror.apply(
+            MirrorEvent.PluginsSnapshot(
+                rev = 99,
+                plugins = listOf(
+                    PluginSummary(
+                        id = "org-chart",
+                        name = "Org Chart",
+                        state = "running",
+                        enabled = true,
+                        scopes = listOf("bots:read"),
+                        slots = emptyList(),
+                        ui = PluginUiSummary(entry = "index.html", bundleHash = "hash_v1", slots = listOf("main-nav")),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(4, mirror.revision())
+
+        mirror.apply(
+            MirrorEvent.PluginsChanged(
+                PluginsChangedEvent(
+                    rev = 100,
+                    pluginId = "org-chart",
+                    state = "disabled",
+                ),
+            ),
+        )
+        assertEquals(4, mirror.revision())
+    }
+
     @Test fun upgradingTheMirrorFetchesTheConversationAgainAndKeepsUnsentMessages() {
         mirror.close()
         val path = File(directory, "mirror-$computer.db")
