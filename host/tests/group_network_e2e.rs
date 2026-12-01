@@ -553,3 +553,94 @@ async fn cross_machine_letter_body_contains_only_group_snapshot_and_no_credentia
         );
     }
 }
+
+#[tokio::test]
+async fn bot_creates_and_updates_cross_machine_group_via_team_mcp_and_routes_group_turns() {
+    let (desk, laptop, _reviewer, lead) = two_computers().await;
+    let _b_remote = desk.bot("B").await;
+    wait_agent_listed(&laptop, "desk", "b").await;
+
+    // 1. Lead creates a cross-machine group via the built-in `team` MCP tool (`create_group`).
+    let create_cmd = format!(
+        "TEAM create_group {}",
+        json!({
+            "name": "MCP Cross Room",
+            "title": "Created by Lead",
+            "members": [&lead, "reviewer@desk"]
+        })
+    );
+    laptop.call("send", json!({"botId": &lead, "text": create_cmd})).await;
+    let created_reply = laptop
+        .wait_for(&lead, |e| is_final(e) && e["data"]["text"].as_str().unwrap_or_default().starts_with("Done: "))
+        .await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    let created_json: Value =
+        serde_json::from_str(created_reply["data"]["text"].as_str().unwrap().trim_start_matches("Done: ")).unwrap();
+    let group_id = created_json["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_json["name"], "MCP Cross Room");
+    assert_eq!(created_json["title"], "Created by Lead");
+    assert_eq!(created_json["members"], json!([&lead, "reviewer@desk"]));
+    assert_eq!(created_json["hasRemoteMembers"], true);
+    assert_eq!(created_json["alreadyExisted"], false);
+    assert_eq!(created_json["memberDetails"][1]["computer"], "desk");
+    assert_eq!(created_json["memberDetails"][1]["name"], "Reviewer");
+
+    // 2. Lead verifies the group via `list_groups`.
+    laptop.call("send", json!({"botId": &lead, "text": "TEAM list_groups {}"})).await;
+    let list_reply = laptop
+        .wait_for(&lead, |e| {
+            let text = e["data"]["text"].as_str().unwrap_or_default();
+            is_final(e) && text.starts_with("Done: ") && text.contains("\"groups\"") && text.contains(&group_id)
+        })
+        .await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+    let listed: Value =
+        serde_json::from_str(list_reply["data"]["text"].as_str().unwrap().trim_start_matches("Done: ")).unwrap();
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["groups"][0]["id"], group_id);
+
+    // 3. First group message routes over codync-network to reviewer@desk and delivers its reply.
+    laptop.call("send", json!({"botId": &group_id, "text": "@reviewer@desk hello from mcp group"})).await;
+    let reply = laptop.wait_for(&group_id, |e| is_final(e) && e["data"]["author"] == "reviewer@desk").await;
+    assert_eq!(reply["data"]["text"], "reply: group");
+    laptop.wait_bot(&group_id, |b| b["status"] == "idle").await;
+
+    // 4. Reject invalid member (`assistant@cloud`) via `update_group` over MCP.
+    let bad_update = format!("TEAM update_group {}", json!({"groupId": &group_id, "addMembers": ["assistant@cloud"]}));
+    laptop.call("send", json!({"botId": &lead, "text": bad_update})).await;
+    let refused_reply = laptop
+        .wait_for(&lead, |e| is_final(e) && e["data"]["text"].as_str().unwrap_or_default().starts_with("Refused: "))
+        .await;
+    assert!(refused_reply["data"]["text"].as_str().unwrap().contains("cloud"), "{refused_reply}");
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+
+    // 5. Update group name & swap remote member from reviewer@desk to b@desk, then verify routing.
+    let update_cmd = format!(
+        "TEAM update_group {}",
+        json!({
+            "groupId": &group_id,
+            "name": "MCP Cross Room v2",
+            "addMembers": ["b@desk"],
+            "removeMembers": ["Reviewer@Desk"]
+        })
+    );
+    laptop.call("send", json!({"botId": &lead, "text": update_cmd})).await;
+    let updated_reply = laptop
+        .wait_for(&lead, |e| {
+            is_final(e)
+                && e["data"]["text"].as_str().unwrap_or_default().starts_with("Done: ")
+                && e["data"]["text"].as_str().unwrap_or_default().contains("MCP Cross Room v2")
+        })
+        .await;
+    laptop.wait_bot(&lead, |b| b["status"] == "idle").await;
+    let updated: Value =
+        serde_json::from_str(updated_reply["data"]["text"].as_str().unwrap().trim_start_matches("Done: ")).unwrap();
+    assert_eq!(updated["name"], "MCP Cross Room v2");
+    assert_eq!(updated["members"], json!([&lead, "b@desk"]));
+
+    laptop.call("send", json!({"botId": &group_id, "text": "@b@desk hello after update"})).await;
+    let b_reply = laptop.wait_for(&group_id, |e| is_final(e) && e["data"]["author"] == "b@desk").await;
+    assert_eq!(b_reply["data"]["text"], "reply: group");
+    laptop.wait_bot(&group_id, |b| b["status"] == "idle").await;
+}

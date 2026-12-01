@@ -13,7 +13,7 @@ use std::sync::Mutex;
 /// (a routine, background work, a follow-up, a message to another bot, the bot's instructions, skills, fallbacks or
 /// memory, a dev server, the team) could act later or elsewhere without the ceiling, so it is refused, and so is any
 /// tool added after this list: a new tool is held until it is listed here.
-const UNDER_CEILING: [&str; 18] = [
+const UNDER_CEILING: [&str; 19] = [
     "send_message",
     "send_file",
     "request_decision",
@@ -28,6 +28,7 @@ const UNDER_CEILING: [&str; 18] = [
     "list_routines",
     "read_progress",
     "list_bots",
+    "list_groups",
     "list_team",
     "search_memory",
     "search_history",
@@ -109,6 +110,9 @@ mod tests {
         ceilings.set("a", Access::Ask);
         let refused = ceilings.check_tool("a", "message_bot").expect_err("its text would travel on");
         assert!(refused.to_string().contains("a computer the user trusts less"), "{refused}");
+        assert!(ceilings.check_tool("a", "create_group").is_err(), "creating a group is held under a ceiling");
+        assert!(ceilings.check_tool("a", "update_group").is_err(), "updating a group is held under a ceiling");
+        assert!(ceilings.check_tool("a", "list_groups").is_ok(), "reading groups changes nothing");
         assert!(ceilings.check_tool("a", "a_tool_added_later").is_err(), "held until it is listed");
         let refused = ceilings.check_tool("a", "save_routine").expect_err("it would run without the ceiling");
         assert!(refused.to_string().contains("save_routine isn't available"), "{refused}");
@@ -117,5 +121,7 @@ mod tests {
         ceilings.set("a", Access::Allow);
         assert!(!ceilings.holds("a"));
         assert!(ceilings.check_tool("a", "save_routine").is_ok());
+        assert!(ceilings.check_tool("a", "create_group").is_ok());
+        assert!(ceilings.check_tool("a", "update_group").is_ok());
     }
 }

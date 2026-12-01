@@ -20,6 +20,7 @@ mod ceilings;
 mod cloud_mail;
 pub mod control;
 mod directory;
+mod groups;
 pub mod limit;
 pub mod mailbox;
 pub mod remote;
@@ -41,6 +42,9 @@ const STOPPED: &str = "Stopped by the user before finishing. Partial work may ha
 pub const INSTRUCTIONS: &str = "Use list_bots to find the user's other Codync bots: on this computer and, when it is \
 in a network, on the user's other computers (their ids are name@computer). When you don't know who can help, search \
 with list_bots' query before listing everyone. \
+Use list_groups to inspect existing group chats on this computer, and create_group or update_group (in your own chat \
+with the user) to form or update a group with local bot IDs and/or cross-computer remote addresses (such as \
+name@computer from list_bots). \
 Use message_bot when the user requests another bot's help or its specialty is useful. It returns as soon as \
 the request is queued, and the recipient's reply comes back to you later as a new turn in your own chat: don't \
 wait or poll for it. Finish your turn (tell the user what you asked for) or go on with other work. Message \
@@ -52,8 +56,8 @@ asking for edits in a shared project. Native subagents are managed by your own h
 collaborating with the user's existing bots.";
 
 pub fn tools() -> Value {
-    json!([
-        {
+    let mut list = vec![
+        json!({
             "name": "list_bots",
             "description": "List the Codync bots you can message, with their IDs, kinds, specialties and status: this computer's first, then the coding agents' sessions here (tier pull: they read their mail themselves, so an answer may take a while or not come; tier turn: their hook tells them of it at their next step; tier push: told as soon as a letter comes, an idle session starts a turn), then those on the user's other computers (where Claude Code sessions and Codex threads can be offered too). Narrow it with query (words in a bot's name or description), computer, kind, or online; it returns at most limit at a time, with next for the rest.",
             "inputSchema": {
@@ -71,8 +75,8 @@ pub fn tools() -> Value {
             // Always in the agent's prompt: Claude Code defers MCP tools behind tool search, and a bot then called
             // these without their schema ("botId is required").
             "_meta": {"anthropic/alwaysLoad": true},
-        },
-        {
+        }),
+        json!({
             "name": "message_bot",
             "description": "Send a self-contained request to another Codync bot and return as soon as it is queued. The recipient works with its own tools, folder and permissions; its final reply (or why it couldn't finish) comes back to you later as a new turn in your own chat, with replies that arrive while you are busy taken together. Don't wait or poll for it. Stopping you does not cancel accepted requests; stopping the recipient does, and you hear so. After a host restart a request that hadn't started is sent again, and one that was running comes back as failed (check its partial work before asking again); a request to a coding agent's session (it reads its mail itself) isn't sent again: its notice ends, the letter stays in that session's inbox, and an answer after the restart reaches you as a new request.",
             "inputSchema": {
@@ -85,8 +89,10 @@ pub fn tools() -> Value {
             },
             "annotations": {"readOnlyHint": false, "idempotentHint": false},
             "_meta": {"anthropic/alwaysLoad": true},
-        }
-    ])
+        }),
+    ];
+    list.extend(groups::tools());
+    Value::Array(list)
 }
 
 /// Why a request got no reply, as the asking bot reads it: the same from a turn in the recipient's chat and from an
@@ -522,6 +528,13 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
                 Recipient::Here(_) => call(hub, from, turn, name, args),
             }
         }
+        "list_groups" | "create_group" | "update_group" => {
+            visible_bot(hub, from)?;
+            if !hub.network.slots().is_empty() {
+                let _ = hub.network.directory().await;
+            }
+            call(hub, from, turn, name, args)
+        }
         _ => call(hub, from, turn, name, args),
     }
 }
@@ -543,6 +556,9 @@ fn call(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args: &Value) -> Res
                 Recipient::There(target) => bail!("{} is on another computer", target.address),
             }
         }
+        "list_groups" => groups::list(hub),
+        "create_group" => groups::create(hub, &source, turn, args),
+        "update_group" => groups::update(hub, &source, turn, args),
         _ => bail!("unknown team tool: {name}"),
     }
 }
