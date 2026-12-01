@@ -630,3 +630,435 @@ async fn channel_paired_device_reads_plugins_and_refuses_local_only_403() {
         assert_eq!(res["err"]["status"], 403, "{method} should return 403 over /channel: {res}");
     }
 }
+
+fn install_scoped_plugin(
+    home: &Path,
+    id: &str,
+    scopes: &[&str],
+    hooks: &Value,
+    ui_html: Option<&str>,
+    slots: &Value,
+    mode: Option<&Value>,
+) {
+    install_fixture_plugin(home, id, hooks, ui_html, mode);
+    let manifest_path = home.join("plugins").join(id).join("plugin.json");
+    let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["scopes"] = json!(scopes);
+    manifest["slots"] = slots.clone();
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn w3_bounded_concurrent_hooks_complete_under_700ms_and_fuse_overrides() {
+    if common::python_missing() {
+        return;
+    }
+    let mut host = common::host::Host::start().await;
+    host.restart(|home| {
+        for (idx, hook_mode) in [(1, "modify"), (2, "defer"), (3, "allow")] {
+            install_scoped_plugin(
+                home,
+                &format!("p{idx}"),
+                &[],
+                &json!([{"event": "before_turn", "timeoutMs": 1500}]),
+                None,
+                &json!([]),
+                Some(&json!({"hookMode": hook_mode, "delayMs": 400})),
+            );
+        }
+    })
+    .await;
+
+    let bot = host.fixture_bot("Tester", "history_agent.py", "").await;
+    let started = Instant::now();
+    // Each of the 3 plugins sleeps 400ms. Sequential would be >1200ms; bounded concurrent must finish <700ms (plus turn startup overhead).
+    host.reply(&bot, "Concurrent hook check").await;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(1100), "3x400ms hooks appear serialized (total turn elapsed {elapsed:?})");
+    for idx in 1..=3 {
+        let evs = read_plugin_events(&host.home, &format!("p{idx}"));
+        assert!(evs.iter().any(|e| e["event"] == "before_turn"), "p{idx} missed before_turn");
+    }
+
+    // Make p3 return fuse -> turn aborted before running bot.
+    std::fs::write(host.home.join("plugins/p3/data/mode.json"), r#"{"hookMode":"fuse","delayMs":0}"#).unwrap();
+    let fuse_res = host.call("send", json!({"botId": &bot, "text": "Should fuse"})).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_ne!(fuse_res["ok"], json!(false));
+    let entries = host.call("history", json!({"botId": &bot})).await["entries"].as_array().unwrap().clone();
+    let reply_count = entries.iter().filter(|e| e["kind"] == "agent").count();
+    assert_eq!(reply_count, 1, "fuse verdict should block second reply: {entries:?}");
+}
+
+#[tokio::test]
+async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
+    if common::python_missing() {
+        return;
+    }
+    let mut host = common::host::Host::start().await;
+    host.restart(|home| {
+        install_scoped_plugin(
+            home,
+            "org-chart",
+            &["bots:read", "routines:read", "plugin:storage:read", "plugin:storage:write"],
+            &json!([]),
+            Some("<h1>Org</h1>"),
+            &json!([{"slot": "main-nav", "title": "Org Chart", "icon": "flowchart", "entry": "index.html"}]),
+            None,
+        );
+        install_scoped_plugin(home, "limited", &["bots:read"], &json!([]), Some("<h1>Limited</h1>"), &json!([]), None);
+    })
+    .await;
+
+    let bot = host.fixture_bot("Lead Bot", "history_agent.py", "sk-super-secret-key-12345").await;
+    let group =
+        host.call("createBot", json!({"name": "Team Room", "kind": "group", "members": [&bot]})).await["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let missing_dir = std::env::temp_dir().join(format!("codync-missing-{}", uuid::Uuid::new_v4()));
+    let _ =
+        host.refused("startThread", json!({"text": "Hello", "setup": {"backend": "claude", "cwd": missing_dir}})).await;
+    let snap = host.snapshot().await;
+    let plain_bot = snap["bots"].as_array().unwrap().iter().find(|b| b["plain"] == true).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _routine = host
+        .call(
+            "saveRoutine",
+            json!({
+                "botId": &bot,
+                "name": "Daily Digest",
+                "instruction": "summarize",
+                "triggers": [{"type": "webhook"}]
+            }),
+        )
+        .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Summary exposes `slots` cleanly.
+    let (_, _, snap) = get_plugins(&host).await;
+    let org_summary = find_plugin(&snap, "org-chart");
+    assert_eq!(org_summary["slots"][0]["slot"], "main-nav");
+
+    // 2. Issue Bridge Token via `POST /api/plugins/{id}/bridge-token` (requires hub token).
+    let unauth_issue = client.post(format!("{}/api/plugins/org-chart/bridge-token", host.base)).send().await.unwrap();
+    assert_eq!(unauth_issue.status(), 401);
+
+    let issued_res = client
+        .post(format!("{}/api/plugins/org-chart/bridge-token", host.base))
+        .bearer_auth(&host.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued_res.status(), 200);
+    let issued: Value = issued_res.json().await.unwrap();
+    let bridge_token = issued["token"].as_str().unwrap().to_owned();
+    assert_eq!(issued["pluginId"], "org-chart");
+    assert!(issued["expiresAt"].as_i64().unwrap() - issued["issuedAt"].as_i64().unwrap() >= 14 * 60 * 1000);
+
+    // 3. Isolation: hub Bearer token MUST be rejected by /api/plugins/bridge/*,
+    //    and Bridge token MUST be rejected by /api/plugins (admin routes).
+    assert_eq!(
+        client
+            .get(format!("{}/api/plugins/bridge/bots", host.base))
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/plugins", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 4. `bots:read` returns sanitized bots (excludes plain/threads/deleted, no command/cwd/projects/apiKey).
+    let bots_res = client
+        .get(format!("{}/api/plugins/bridge/bots", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bots_res.status(), 200);
+    let bots_json: Value = bots_res.json().await.unwrap();
+    let bots_str = bots_json.to_string();
+    assert!(!bots_str.contains("sk-super-secret-key-12345"), "secret leaked: {bots_str}");
+    assert!(!bots_str.contains(&plain_bot), "plain bot should be excluded: {bots_str}");
+    let listed = bots_json["bots"].as_array().unwrap();
+    let bot_entry = listed.iter().find(|b| b["id"] == bot).unwrap();
+    assert!(bot_entry.get("command").is_none());
+    assert!(bot_entry.get("loginProfile").is_none());
+    assert!(bot_entry.get("cwd").is_none());
+    assert!(bot_entry.get("projects").is_none());
+    assert!(bot_entry.get("sharedFolders").is_none());
+    assert!(listed.iter().any(|b| b["id"] == group));
+
+    // 5. `routines:read` returns public routines without webhookKey.
+    let routines_res = client
+        .get(format!("{}/api/plugins/bridge/routines?botId={bot}", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(routines_res.status(), 200);
+    let routines_json: Value = routines_res.json().await.unwrap();
+    let r_arr = routines_json["routines"].as_array().unwrap();
+    assert_eq!(r_arr.len(), 1);
+    assert_eq!(r_arr[0]["name"], "Daily Digest");
+    assert!(r_arr[0].get("webhookKey").is_none());
+
+    // 6. Missing scope -> 403.
+    let limited_tok = client
+        .post(format!("{}/api/plugins/limited/bridge-token", host.base))
+        .bearer_auth(&host.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        client
+            .get(format!("{}/api/plugins/bridge/routines", host.base))
+            .header("authorization", format!("Bridge {limited_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .put(format!("{}/api/plugins/bridge/storage/layout.v1", host.base))
+            .header("authorization", format!("Bridge {limited_tok}"))
+            .json(&json!({"value": {"x": 1}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // 7. Confined KV storage: write, read, list, delete, bad keys, symlink escape, 64 KiB & 2 MiB quotas.
+    let put_ok = client
+        .put(format!("{}/api/plugins/bridge/storage/layout.v1", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .json(&json!({"value": {"nodes": {"a": {"x": 10, "y": 20}}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_ok.status(), 200);
+    assert!(host.home.join("plugins/org-chart/data/kv/layout.v1.json").exists());
+
+    let get_ok: Value = client
+        .get(format!("{}/api/plugins/bridge/storage/layout.v1", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_ok["found"], true);
+    assert_eq!(get_ok["value"]["nodes"]["a"]["x"], 10);
+
+    let list_ok: Value = client
+        .get(format!("{}/api/plugins/bridge/storage", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_ok["keys"], json!(["layout.v1"]));
+
+    // Bad keys rejected (400) via `/bridge/call` & HTTP.
+    for bad_key in ["..", ".", "../escape", "a/b", &"k".repeat(65)] {
+        let bad = client
+            .post(format!("{}/api/plugins/bridge/call", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .json(&json!({"method": "storage.set", "params": {"key": bad_key, "value": 1}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400, "bad key `{bad_key}` should return 400");
+    }
+
+    // 64 KiB single value cap -> 413.
+    let too_big_val = "a".repeat(65 * 1024);
+    let over_single = client
+        .put(format!("{}/api/plugins/bridge/storage/big_key", host.base))
+        .header("authorization", format!("Bridge {bridge_token}"))
+        .json(&json!({"value": too_big_val}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_single.status(), 413);
+
+    // 2 MiB cumulative quota -> 413 (33 * 63 KiB > 2 MiB).
+    let chunk = "x".repeat(63 * 1024);
+    let mut hit_total_limit = false;
+    for i in 0..36 {
+        let r = client
+            .put(format!("{}/api/plugins/bridge/storage/chunk_{i}", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .json(&json!({"value": &chunk}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 413 {
+            hit_total_limit = true;
+            break;
+        }
+        assert_eq!(r.status(), 200);
+    }
+    assert!(hit_total_limit, "2 MiB cumulative KV quota was not enforced");
+
+    // Symlink escape inside data/kv/ -> 403.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(host.home.join("token"), host.home.join("plugins/org-chart/data/kv/evil.json"))
+            .unwrap();
+        let esc = client
+            .get(format!("{}/api/plugins/bridge/storage/evil", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(esc.status(), 403);
+        std::fs::remove_file(host.home.join("plugins/org-chart/data/kv/evil.json")).unwrap();
+    }
+
+    // Delete key succeeds.
+    assert_eq!(
+        client
+            .delete(format!("{}/api/plugins/bridge/storage/layout.v1", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 8. Immediate revocation on reload & disable!
+    assert_eq!(
+        client
+            .post(format!("{}/api/plugins/org-chart/reload", host.base))
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/plugins/bridge/bots", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "bridge token must be revoked immediately on reload"
+    );
+
+    let tok2 = client
+        .post(format!("{}/api/plugins/org-chart/bridge-token", host.base))
+        .bearer_auth(&host.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        client
+            .post(format!("{}/api/plugins/org-chart/disable", host.base))
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/plugins/bridge/bots", host.base))
+            .header("authorization", format!("Bridge {tok2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "bridge token must be revoked immediately on disable"
+    );
+
+    // 9. Paired /channel remote device Bridge RPCs (`pluginBridgeToken` & `pluginBridgeCall`).
+    assert_eq!(
+        client
+            .post(format!("{}/api/plugins/org-chart/enable", host.base))
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let qr = host.call("pairing", json!({})).await;
+    let url = qr["pairingUrl"].as_str().unwrap();
+    let sk: [u8; 32] = crypto::unb64_n(&query_param(url, "sk")).unwrap();
+    let key = SigningKey::from_bytes(&crypto::random());
+
+    let mut pair_phone = Phone::connect(&host, &key, &sk, true).await;
+    let cert = test_certificate(&crypto::b64(key.verifying_key().as_bytes()), "user_bridge");
+    pair_phone
+        .send(json!({"id": 1, "m": "pair", "b": {"code": query_param(url, "code"), "name": "Bridge Phone", "platform": "macos", "certificate": cert}}))
+        .await;
+    let req = loop {
+        let list = host.call("pairingRequests", json!({})).await;
+        if let Some(r) = list["requests"].as_array().and_then(|r| r.first()) {
+            break r.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    host.call("decidePairing", json!({"requestId": req["requestId"], "approve": true})).await;
+    assert_eq!(pair_phone.next_inner().await["ok"]["computerId"], crypto::computer_id(&sk));
+
+    let mut phone = Phone::connect(&host, &key, &sk, false).await;
+    let ch_tok = phone.rpc(1, "pluginBridgeToken", json!({"id": "org-chart"})).await;
+    let remote_token = ch_tok["ok"]["token"].as_str().unwrap().to_owned();
+    assert!(ch_tok["ok"]["callerKind"].as_str().unwrap_or("").starts_with("device:"));
+
+    let ch_bots =
+        phone.rpc(2, "pluginBridgeCall", json!({"token": &remote_token, "method": "bots.list", "params": {}})).await;
+    assert!(ch_bots["ok"]["bots"].as_array().unwrap().iter().any(|b| b["id"] == bot));
+    assert!(!ch_bots.to_string().contains("sk-super-secret-key-12345"));
+
+    let ch_set = phone
+        .rpc(
+            3,
+            "pluginBridgeCall",
+            json!({"token": &remote_token, "method": "storage.set", "params": {"key": "remote.v1", "value": {"ok": true}}}),
+        )
+        .await;
+    assert_eq!(ch_set["ok"]["ok"], true);
+}

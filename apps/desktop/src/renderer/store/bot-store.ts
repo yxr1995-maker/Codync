@@ -861,6 +861,30 @@ export class BotStore extends BotSync {
     return found
   }
 
+  async enablePlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'enable')
+    await this.syncPlugins(true)
+  }
+
+  async disablePlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'disable')
+    await this.syncPlugins(true)
+  }
+
+  async reloadPlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'reload')
+    await this.syncPlugins(true)
+  }
+
   setSelection(id: string | null) {
     this.selection = id
     this.changed()

@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  buildPluginFrameURL,
+  extractMainNavSlots,
+  generateBridgeSdkJs,
+  injectBridgeScriptTag,
+  PLUGIN_BRIDGE_API_VERSION,
+  PLUGIN_BRIDGE_MESSAGE_KIND,
+  pluginOrigin,
+  validateBridgePostMessage,
+} from './plugin-bridge.ts'
+import type { PluginSummary } from './models.ts'
+
+test('extractMainNavSlots returns running plugins declaring main-nav slots', () => {
+  const plugins: PluginSummary[] = [
+    {
+      id: 'org-chart',
+      name: 'Org Chart',
+      version: '0.1.0',
+      apiVersion: 'codync/plugin/v1',
+      state: 'running',
+      enabled: true,
+      crashCount: 0,
+      slots: [{ slot: 'main-nav', title: 'Org Chart', icon: 'flowchart', entry: 'index.html' }],
+      ui: { bundleHash: 'abc123', entry: 'index.html', slots: ['main-nav'] },
+    },
+    {
+      id: 'disabled-plugin',
+      name: 'Disabled',
+      version: '0.1.0',
+      apiVersion: 'codync/plugin/v1',
+      state: 'disabled',
+      enabled: false,
+      crashCount: 0,
+      slots: [{ slot: 'main-nav', title: 'Hidden' }],
+      ui: { bundleHash: 'def456', entry: 'index.html', slots: ['main-nav'] },
+    },
+    {
+      id: 'legacy-slot',
+      name: 'Legacy',
+      version: '0.1.0',
+      apiVersion: 'codync/plugin/v1',
+      state: 'running',
+      enabled: true,
+      crashCount: 0,
+      ui: { bundleHash: 'ghi789', entry: 'home.html', slots: ['main-nav'] },
+    },
+  ]
+
+  const slots = extractMainNavSlots('comp-1', plugins)
+  assert.equal(slots.length, 2)
+  assert.deepEqual(slots[0], {
+    key: 'plugin:comp-1:org-chart',
+    computerId: 'comp-1',
+    pluginId: 'org-chart',
+    bundleHash: 'abc123',
+    entry: 'index.html',
+    title: 'Org Chart',
+    icon: 'flowchart',
+  })
+  assert.equal(slots[1]?.pluginId, 'legacy-slot')
+  assert.equal(slots[1]?.icon, 'puzzlepiece')
+  assert.equal(buildPluginFrameURL('org-chart', 'abc123', 'index.html'), 'codync-plugin://org-chart/abc123/index.html')
+})
+
+test('validateBridgePostMessage rejects mismatched source, origin, apiVersion, or non-allowlisted method', () => {
+  const frameWin = { id: 'iframe-window' }
+  const otherWin = { id: 'attacker-window' }
+  const expectedOrigin = pluginOrigin('org-chart')
+
+  const validData = {
+    kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+    apiVersion: PLUGIN_BRIDGE_API_VERSION,
+    id: 'req-1',
+    method: 'host.getBots',
+    params: {},
+  }
+
+  assert.ok(validateBridgePostMessage({ source: frameWin, origin: expectedOrigin, data: validData }, frameWin, expectedOrigin))
+  assert.equal(validateBridgePostMessage({ source: otherWin, origin: expectedOrigin, data: validData }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: 'codync-plugin://other-plugin', data: validData }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: 'https://evil.example', data: validData }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: expectedOrigin, data: { ...validData, apiVersion: 'v0' } }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: expectedOrigin, data: { ...validData, method: 'shell.exec' } }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: expectedOrigin, data: { ...validData, method: 'host.call' } }, frameWin, expectedOrigin), null)
+  assert.equal(validateBridgePostMessage({ source: frameWin, origin: expectedOrigin, data: { ...validData, params: ['bad'] } }, frameWin, expectedOrigin), null)
+})
+
+test('injectBridgeScriptTag and generateBridgeSdkJs never embed secrets or wildcard postMessage', () => {
+  const html = '<!doctype html><html><head><title>Org</title></head><body></body></html>'
+  const injected = injectBridgeScriptTag(html, 'deadbeef')
+  assert.match(injected, /<script src="\/deadbeef\/_codync\/bridge\.js"><\/script>/)
+
+  const sdk = generateBridgeSdkJs('org-chart', 'deadbeef')
+  assert.match(sdk, /codync\/bridge\/v1/)
+  assert.doesNotMatch(sdk, /postMessage\([^)]*['"]\*['"]/)
+  assert.doesNotMatch(sdk, /bridgeToken|hubToken|ipcRenderer/)
+})

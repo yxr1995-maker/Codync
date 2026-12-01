@@ -9,6 +9,7 @@ import {
   type Entry,
   type Hello,
   type PairingRequest,
+  type PluginSummary,
   type ScreenState,
   type Usage,
   normalizeBot,
@@ -135,6 +136,10 @@ export class BotMirror extends Observable {
   /** The host predates `workflowStep`: a solo step's event can't be read back, while every other workflow method works. */
   workflowStepMissing = false
   workflowDeleted: string | null = null
+  plugins: PluginSummary[] = []
+  pluginsRev = 0
+  pluginsLoaded = false
+  pluginError: string | null = null
   /** A kit view selected a bot on this store (new bot or group, editor); the account picks it up. */
   selection: string | null = null
   /** Permission cards whose answer is on its way, with the chosen option. */
@@ -470,6 +475,13 @@ export class BotMirror extends Observable {
       this.quietError = false
       this.lastError = null
     }
+  }
+
+  protected resetPluginMirror() {
+    this.plugins = []
+    this.pluginsRev = 0
+    this.pluginsLoaded = false
+    this.pluginError = null
   }
 
   /** Where the installs stand now; answers whether one of them just finished, so the agent list is read again. */

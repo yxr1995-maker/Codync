@@ -1,11 +1,16 @@
 //! Codync plugin runtime: manifest verification, process supervision, UI bundle serving, and L2 hooks.
 
+pub mod bridge;
 pub mod hooks;
 pub mod manifest;
 pub mod rpc;
 pub mod supervisor;
 pub mod ui;
 
+pub use bridge::{
+    ALL_BRIDGE_SCOPES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ, SCOPE_ROUTINES_READ,
+    SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE,
+};
 pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
 pub use ui::{UiAsset, UiAssetError};
 
@@ -24,6 +29,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+use self::bridge::BridgeRegistry;
 use self::manifest::{API_VERSION, VerifiedManifest, load_and_verify, validate_plugin_id};
 use self::rpc::RpcClient;
 use self::supervisor::{MAX_CONSECUTIVE_CRASHES, RunningHandle};
@@ -63,6 +69,8 @@ pub struct PluginSummary {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<PluginUiSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +102,7 @@ pub(crate) struct HookSubscriber {
     pub rpc: RpcClient,
 }
 
-struct RuntimeSlot {
+pub(crate) struct RuntimeSlot {
     state: PluginState,
     verified: Option<VerifiedManifest>,
     ui_bundle_hash: Option<String>,
@@ -103,12 +111,12 @@ struct RuntimeSlot {
     running: Option<RunningHandle>,
 }
 
-struct PluginEntry {
-    id: String,
+pub(crate) struct PluginEntry {
+    pub(crate) id: String,
     dir: PathBuf,
     lifecycle_lock: tokio::sync::Mutex<()>,
     next_generation: AtomicU64,
-    runtime: Mutex<RuntimeSlot>,
+    pub(crate) runtime: Mutex<RuntimeSlot>,
 }
 
 impl PluginEntry {
@@ -149,6 +157,7 @@ impl PluginEntry {
                 crash_count: record.crash_count,
                 scopes: verified.manifest.scopes.clone(),
                 hooks: verified.manifest.hooks.iter().map(|h| h.event.clone()).collect(),
+                slots: verified.manifest.slots.clone(),
                 ui,
                 last_error: rt.last_error.clone(),
             }
@@ -163,6 +172,7 @@ impl PluginEntry {
                 crash_count: record.crash_count,
                 scopes: Vec::new(),
                 hooks: Vec::new(),
+                slots: Vec::new(),
                 ui: None,
                 last_error: rt.last_error.clone(),
             }
@@ -173,9 +183,10 @@ impl PluginEntry {
 pub struct PluginManager {
     root: PathBuf,
     events: broadcast::Sender<Value>,
-    entries: Mutex<BTreeMap<String, Arc<PluginEntry>>>,
+    pub(crate) entries: Mutex<BTreeMap<String, Arc<PluginEntry>>>,
     hub_ref: Mutex<Option<Weak<Hub>>>,
     shutting_down: AtomicBool,
+    pub(crate) bridge: BridgeRegistry,
 }
 
 impl PluginManager {
@@ -186,6 +197,7 @@ impl PluginManager {
             entries: Mutex::new(BTreeMap::new()),
             hub_ref: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            bridge: BridgeRegistry::default(),
         })
     }
 
@@ -267,6 +279,7 @@ impl PluginManager {
     /// Stops every running plugin safely using bounded `Draining` + process-group `killpg`.
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.bridge.revoke_all();
         let entries: Vec<Arc<PluginEntry>> = self.entries.locked().values().cloned().collect();
         let tasks = entries.into_iter().map(|entry| async move {
             let _guard = entry.lifecycle_lock.lock().await;
@@ -340,6 +353,7 @@ impl PluginManager {
 
     /// Disables a plugin: drains/stops its process group cleanly, persists `enabled = false`, and broadcasts.
     pub async fn disable(&self, hub: &Arc<Hub>, id: &str) -> Result<PluginSummary> {
+        self.bridge.revoke_plugin(id);
         let entry = self.get_entry(id)?;
         let _guard = entry.lifecycle_lock.lock().await;
 
@@ -370,6 +384,7 @@ impl PluginManager {
 
     /// Hot-reloads a plugin: drains/stops the old process group (3s budget), refreshes manifest & UI hash, resets crashes, and starts.
     pub async fn reload(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<PluginSummary> {
+        self.bridge.revoke_plugin(id);
         *self.hub_ref.locked() = Some(Arc::downgrade(hub));
         let entry = self.entry_or_rescan(hub, id)?;
         let _guard = entry.lifecycle_lock.lock().await;
@@ -400,6 +415,7 @@ impl PluginManager {
     /// Stops and removes a plugin directory ONLY after canonical direct-child verification under `self.root`.
     pub async fn uninstall(&self, hub: &Arc<Hub>, id: &str) -> Result<PluginsSnapshot> {
         validate_plugin_id(id)?;
+        self.bridge.revoke_plugin(id);
         let entry = self.get_entry(id)?;
         let _guard = entry.lifecycle_lock.lock().await;
 
@@ -465,6 +481,91 @@ impl PluginManager {
             .as_deref()
             .ok_or_else(|| UiAssetError::NotFound("plugin UI bundle hash unavailable".into()))?;
         ui::read_asset(&ui_spec.canon_dir, &verified.canon_plugin_dir, active_hash, &ui_spec.entry_rel, hash, path)
+    }
+
+    /// Issues a short-lived (15 min) scoped Bridge token bound to `(plugin_id, granted_scopes, ui_bundle_hash, caller_kind)`.
+    pub fn issue_bridge_token(
+        &self,
+        id: &str,
+        caller_kind: &str,
+        caller_allowed_scopes: &[&str],
+    ) -> Result<IssuedBridgeToken> {
+        let entry = self.get_entry(id)?;
+        self.bridge.issue(&entry, caller_kind, caller_allowed_scopes).map_err(anyhow::Error::new)
+    }
+
+    pub fn authenticate_bridge(
+        &self,
+        raw_token: &str,
+        required_scope: &str,
+    ) -> std::result::Result<BridgeAuth, BridgeError> {
+        self.bridge.authenticate(self, raw_token, required_scope)
+    }
+
+    pub fn bridge_bots(&self, hub: &Hub, raw_token: &str) -> std::result::Result<Value, BridgeError> {
+        let _auth = self.authenticate_bridge(raw_token, SCOPE_BOTS_READ)?;
+        BridgeRegistry::read_bots(hub)
+    }
+
+    pub fn bridge_routines(
+        &self,
+        hub: &Hub,
+        raw_token: &str,
+        bot_id: Option<&str>,
+    ) -> std::result::Result<Value, BridgeError> {
+        let _auth = self.authenticate_bridge(raw_token, SCOPE_ROUTINES_READ)?;
+        Ok(BridgeRegistry::read_routines(hub, bot_id))
+    }
+
+    pub fn bridge_kv_list(&self, raw_token: &str) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_READ)?;
+        self.bridge.kv_list(&auth.canon_plugin_dir)
+    }
+
+    pub fn bridge_kv_get(&self, raw_token: &str, key: &str) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_READ)?;
+        self.bridge.kv_get(&auth.canon_plugin_dir, key)
+    }
+
+    pub fn bridge_kv_set(&self, raw_token: &str, key: &str, value: &Value) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
+        self.bridge.kv_set(&auth.canon_plugin_dir, key, value)
+    }
+
+    pub fn bridge_kv_remove(&self, raw_token: &str, key: &str) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
+        self.bridge.kv_remove(&auth.canon_plugin_dir, key)
+    }
+
+    pub fn bridge_call(
+        &self,
+        hub: &Hub,
+        raw_token: &str,
+        method: &str,
+        params: &Value,
+    ) -> std::result::Result<Value, BridgeError> {
+        match method {
+            "bots.list" => self.bridge_bots(hub, raw_token),
+            "routines.list" => {
+                let bot_id = params["botId"].as_str().or_else(|| params["bot_id"].as_str());
+                self.bridge_routines(hub, raw_token, bot_id)
+            }
+            "storage.list" => self.bridge_kv_list(raw_token),
+            "storage.get" => {
+                let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                self.bridge_kv_get(raw_token, key)
+            }
+            "storage.set" => {
+                let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                let value = params.get("value").ok_or_else(|| BridgeError::BadRequest("`value` is required".into()))?;
+                self.bridge_kv_set(raw_token, key, value)
+            }
+            "storage.remove" => {
+                let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                self.bridge_kv_remove(raw_token, key)
+            }
+            _ => Err(BridgeError::BadRequest(format!("unknown bridge method `{method}`"))),
+        }
     }
 
     /// Dispatches an L2 hook across all `Running` plugins subscribed to `event`. Always Fail-open on failure/timeout.
@@ -546,11 +647,13 @@ impl PluginManager {
                 }
             };
             if !record.enabled {
+                self.bridge.revoke_plugin(&entry.id);
                 let mut rt = entry.runtime.locked();
                 rt.state = PluginState::Disabled;
                 return;
             }
             if record.crash_count >= MAX_CONSECUTIVE_CRASHES {
+                self.bridge.revoke_plugin(&entry.id);
                 let mut rt = entry.runtime.locked();
                 rt.state = PluginState::Degraded;
                 return;
@@ -560,6 +663,7 @@ impl PluginManager {
                 rt.verified.clone()
             };
             let Some(verified) = verified else {
+                self.bridge.revoke_plugin(&entry.id);
                 let mut rt = entry.runtime.locked();
                 rt.state = PluginState::Degraded;
                 return;
@@ -603,6 +707,7 @@ impl PluginManager {
                         Err(_) => record.crash_count.saturating_add(1),
                     };
                     if new_count >= MAX_CONSECUTIVE_CRASHES {
+                        self.bridge.revoke_plugin(&entry.id);
                         {
                             let mut rt = entry.runtime.locked();
                             rt.state = PluginState::Degraded;
@@ -653,6 +758,7 @@ impl PluginManager {
                 }
                 rt.running = None;
             }
+            self.bridge.revoke_plugin(&id);
 
             let err_msg = code
                 .map_or_else(|| "plugin terminated by signal".to_owned(), |c| format!("plugin exited with status {c}"));
@@ -730,4 +836,65 @@ fn refresh_entry_manifest(entry: &PluginEntry, record: &PluginKvRecord) {
 #[allow(dead_code, reason = "helper used by tests")]
 pub(crate) fn _root_exists(root: &Path) -> bool {
     root.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::manifest::{PluginManifest, VerifiedManifest};
+
+    #[test]
+    fn bridge_token_expiry_returns_unauthorized_and_summary_exposes_slots() {
+        let root = std::env::temp_dir().join(format!("codync-plugin-mod-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin_dir = root.join("org-chart");
+        let entry_file = plugin_dir.join("run.sh");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(&entry_file, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let (tx, _rx) = broadcast::channel(8);
+        let mgr = PluginManager::new(root.clone(), tx);
+        let entry = PluginEntry::new("org-chart".into(), plugin_dir.clone());
+        let slot_val = json!({"slot": "main-nav", "title": "Org Chart", "icon": "flowchart", "entry": "index.html"});
+        {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Running;
+            rt.ui_bundle_hash = Some("abc123".into());
+            rt.verified = Some(VerifiedManifest {
+                manifest: PluginManifest {
+                    id: "org-chart".into(),
+                    name: "Org Chart".into(),
+                    version: "0.1.0".into(),
+                    api_version: API_VERSION.into(),
+                    entry: "run.sh".into(),
+                    description: None,
+                    scopes: vec![SCOPE_BOTS_READ.into(), SCOPE_STORAGE_READ.into()],
+                    hooks: vec![],
+                    tools: vec![],
+                    slots: vec![slot_val.clone()],
+                    ui: None,
+                },
+                plugin_dir: plugin_dir.clone(),
+                canon_plugin_dir: std::fs::canonicalize(&plugin_dir).unwrap(),
+                canon_entry: std::fs::canonicalize(&entry_file).unwrap(),
+                ui: None,
+            });
+        }
+
+        let summary = entry.summary(&PluginKvRecord::default());
+        assert_eq!(summary.slots, vec![slot_val]);
+
+        mgr.entries.locked().insert("org-chart".into(), Arc::clone(&entry));
+
+        let issued = mgr.issue_bridge_token("org-chart", "local", &[SCOPE_BOTS_READ, SCOPE_STORAGE_WRITE]).unwrap();
+        assert_eq!(issued.scopes, vec![SCOPE_BOTS_READ.to_owned()]);
+        assert!(issued.expires_at - issued.issued_at >= 14 * 60 * 1000);
+        assert!(mgr.authenticate_bridge(&issued.token, SCOPE_BOTS_READ).is_ok());
+        assert!(matches!(mgr.authenticate_bridge(&issued.token, SCOPE_STORAGE_READ), Err(BridgeError::Forbidden(_))));
+
+        mgr.bridge.force_expire_for_test(&issued.token);
+        assert!(matches!(mgr.authenticate_bridge(&issued.token, SCOPE_BOTS_READ), Err(BridgeError::Unauthorized(_))));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

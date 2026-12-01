@@ -2446,7 +2446,7 @@
   "Terminal": "Terminal",
   "New terminal": "Neues Terminal",
   "No agent here takes login profiles yet.": "Hier nimmt noch kein Agent Anmeldeprofile an.",
-  "Opens the agent\u2019s setup.": "Öffnet die Einrichtung des Agenten.",
+  "Opens the agent’s setup.": "Öffnet die Einrichtung des Agenten.",
   "{count} besides the default one": "{count} neben dem Standardprofil",
   "Each agent runs on the login {name} already has, or on a login profile of its own: another account or an API key.": "Jeder Agent läuft mit der Anmeldung, die {name} schon hat, oder mit einem eigenen Anmeldeprofil: einem anderen Konto oder einem API-Schlüssel.",
   "Other accounts or API keys this agent can run on. A bot picks one under Agent in its settings.": "Andere Konten oder API-Schlüssel, mit denen dieser Agent laufen kann. Ein Bot wählt eines unter „Agent“ in seinen Einstellungen.",
@@ -2610,5 +2610,11 @@
   "Running one thread at a time: near the usage limit": "Ein Thread nach dem anderen: Nutzungslimit fast erreicht",
   "Rename thread": "Thread umbenennen",
   "Thread name": "Thread-Name",
-  "R renames": "R benennt um"
+  "R renames": "R benennt um",
+  "Loading plugins…": "Plugins werden geladen…",
+  "No plugins installed yet. Place plugin directories in ~/.codync/plugins/.": "Noch keine Plugins installiert. Lege Plugin-Ordner in ~/.codync/plugins/ ab.",
+  "Plugin bundle updated on host.": "Plugin-Paket auf dem Host aktualisiert.",
+  "Plugin unavailable": "Plugin nicht verfügbar",
+  "Scopes:": "Bereiche:",
+  "{count} crashes": "{count} Abstürze"
 }

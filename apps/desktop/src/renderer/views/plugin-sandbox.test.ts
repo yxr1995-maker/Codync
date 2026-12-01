@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict'
+import ts from 'typescript'
+import { existsSync, readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { test } from 'node:test'
+import type { PluginSummary } from '@shared/models'
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@shared/')) return nextResolve(new URL(`../../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+    if (specifier.startsWith('.') && context.parentURL && !/\.[a-z]+$/.test(specifier)) {
+      const url = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(url)) return nextResolve(url.href, context)
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
+          compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+        }).outputText,
+      }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const {
+  hasBundleUpdate,
+  isExternalHttpOrMailto,
+  isPluginPage,
+  parsePluginPageKey,
+  pluginPageKey,
+  resolvePluginSandboxState,
+  sanitizeWatchTopic,
+} = await import('./plugin-sandbox.ts')
+
+const makePlugin = (overrides: Partial<PluginSummary> = {}): PluginSummary => ({
+  id: 'org-chart',
+  name: 'Org Chart',
+  version: '0.1.0',
+  apiVersion: '1.0',
+  state: 'running',
+  enabled: true,
+  scopes: ['bots:read'],
+  slots: [{ slot: 'main-nav', title: 'Org Chart', icon: 'flowchart', entry: 'index.html' }],
+  ui: { entry: 'index.html', bundleHash: 'abc123', slots: ['main-nav'] },
+  crashCount: 0,
+  lastError: null,
+  ...overrides,
+})
+
+test('pluginPageKey roundtrips computerId and pluginId', () => {
+  const key = pluginPageKey('comp_1', 'org-chart')
+  assert.equal(key, 'plugin:comp_1:org-chart')
+  assert.equal(isPluginPage(key), true)
+  assert.equal(isPluginPage('bots'), false)
+  assert.deepEqual(parsePluginPageKey(key), { computerId: 'comp_1', pluginId: 'org-chart' })
+})
+
+test('resolvePluginSandboxState handles running, hot-unplug disabled/degraded, and offline host', () => {
+  const ready = resolvePluginSandboxState(true, makePlugin(), 'app.html')
+  assert.deepEqual(ready, { status: 'ready', bundleHash: 'abc123', entry: 'app.html' })
+
+  const disabled = resolvePluginSandboxState(true, makePlugin({ state: 'disabled' }))
+  assert.equal(disabled.status, 'unavailable')
+  if (disabled.status === 'unavailable') assert.match(disabled.reason, /disabled/i)
+
+  const degraded = resolvePluginSandboxState(true, makePlugin({ state: 'degraded', lastError: 'crashed 3 times' }))
+  assert.equal(degraded.status, 'unavailable')
+  if (degraded.status === 'unavailable') assert.match(degraded.reason, /crashed 3 times/)
+
+  const offline = resolvePluginSandboxState(false, makePlugin())
+  assert.equal(offline.status, 'unavailable')
+  if (offline.status === 'unavailable') assert.match(offline.reason, /offline/i)
+})
+
+test('hasBundleUpdate detects bundleHash mismatch cleanly', () => {
+  assert.equal(hasBundleUpdate('hash1', 'hash1'), false)
+  assert.equal(hasBundleUpdate('hash1', 'hash2'), true)
+  assert.equal(hasBundleUpdate(null, 'hash2'), false)
+})
+
+test('watch topics and external link checks reject unsafe inputs', () => {
+  assert.equal(sanitizeWatchTopic('bots'), 'bots')
+  assert.equal(sanitizeWatchTopic('theme'), 'theme')
+  assert.equal(sanitizeWatchTopic('secrets'), null)
+
+  assert.equal(isExternalHttpOrMailto('https://example.com'), true)
+  assert.equal(isExternalHttpOrMailto('mailto:team@example.com'), true)
+  assert.equal(isExternalHttpOrMailto('javascript:alert(1)'), false)
+  assert.equal(isExternalHttpOrMailto('file:///etc/passwd'), false)
+})

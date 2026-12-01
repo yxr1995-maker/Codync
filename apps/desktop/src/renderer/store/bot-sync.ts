@@ -1,4 +1,4 @@
-import { isChat, unseen, type AccessRequest, type CloudStatus, type Entry, type Hello, type PairingRequest } from '@shared/models'
+import { isChat, unseen, type AccessRequest, type CloudStatus, type Entry, type Hello, type PairingRequest, type PluginSummary } from '@shared/models'
 import { isOutsideLoadedWindow, snapshotFloors } from '@shared/mirror-window'
 import { clearsOnOpen } from '@shared/dot'
 import { HostClient, HostError, type HostEvent } from '../client/host-client'
@@ -43,6 +43,10 @@ function syncStamp(hello: Hello) {
   return `${MIRROR_FORMAT}:${hello.schema == null ? hello.version : `schema ${hello.schema}`}`
 }
 
+function pluginBridgeApi() {
+  return typeof window === 'undefined' ? undefined : window.codync?.plugins
+}
+
 /**
  * The link half of `BotStore`: the events stream (catch-up since `rev`, then live), connection
  * graces, waiting for the link before an action, and read acknowledgements.
@@ -65,6 +69,7 @@ export class BotSync extends BotMirror {
   private requestedSince = 0
   private floors = new Map<string, number>()
   private readingViews = new Map<string, string>()
+  private pluginSyncSeq = 0
 
   // MARK: lifecycle
 
@@ -72,6 +77,8 @@ export class BotSync extends BotMirror {
     this.retired = true
     this.composerDrafts.retire()
     this.stopTransport()
+    pluginBridgeApi()?.unregisterTarget(this.computer.id)
+    this.resetPluginMirror()
     if (this.saveTimer) clearTimeout(this.saveTimer)
     this.onRosterChanged = null
     this.onAlert = null
@@ -93,6 +100,8 @@ export class BotSync extends BotMirror {
     const transport = this.makeTransport()
     this.client = new HostClient(transport, this.hostVersion?.version)
     this.hostRoute = transport.route ?? null
+    const target = transport.pluginTarget?.()
+    if (target) pluginBridgeApi()?.registerTarget(this.computer.id, target)
     // The relay says at once when the computer is away or on its way; a waiting call only says so when it gives up.
     this.closePresence = transport.onPresence?.((p) => this.setConnection(p === 'online' ? { kind: 'connecting' } : absent(p))) ?? null
     this.runEvents(this.client)
@@ -157,6 +166,9 @@ export class BotSync extends BotMirror {
           this.heldDrop = null
           if (held && !this.retired) {
             this.connection = held
+            if (held.kind !== 'online' && held.kind !== 'connecting') {
+              pluginBridgeApi()?.invalidateSession(this.computer.id)
+            }
             this.changed()
           }
         }, grace)
@@ -168,6 +180,9 @@ export class BotSync extends BotMirror {
     this.heldDrop = null
     if (!same(next, this.connection)) {
       this.connection = next
+      if (next.kind !== 'online' && next.kind !== 'connecting') {
+        pluginBridgeApi()?.invalidateSession(this.computer.id)
+      }
       this.changed()
     }
     if (recovering) for (const botId of new Set(this.readingViews.values())) this.markRead(botId)
@@ -259,6 +274,9 @@ export class BotSync extends BotMirror {
     this.olderThreads.reset()
     if (h.workflows === true) void this.reloadWorkflowMirror()
     else this.workflows = []
+    if (!this.pluginsLoaded || (typeof h.pluginsRev === 'number' && h.pluginsRev !== this.pluginsRev)) {
+      void this.syncPlugins()
+    }
     this.applyIcons(h.icons ?? {}, h.iconsRevision)
     this.noteSyncStamp(syncStamp(h))
     this.noteHostVersion({ version: h.version, minApp: h.minApp })
@@ -297,11 +315,20 @@ export class BotSync extends BotMirror {
         // A run that ended while this app was away is no news: only changes seen live are.
         this.resyncAgentSetups(event.agentSetups ?? [])
         this.runsSetups = event.agentSetups !== null
-        if (this.hello) this.hello = { ...this.hello, workflows: event.workflows }
+        if (this.hello) this.hello = { ...this.hello, workflows: event.workflows, pluginsRev: event.pluginsRev ?? this.hello.pluginsRev, pluginCapabilities: event.pluginCapabilities ?? this.hello.pluginCapabilities }
         if (event.workflows) void this.reloadWorkflowMirror()
         else this.workflows = []
+        if (event.pluginsRev !== undefined && (!this.pluginsLoaded || event.pluginsRev !== this.pluginsRev)) {
+          void this.syncPlugins()
+        }
         if (event.rev < this.rev) this.rev = 0
         this.floors = snapshotFloors(this.entries, this.rev === 0 ? 0 : this.requestedSince)
+        break
+      case 'pluginsSnapshot':
+        this.applyPluginSnapshot(event.rev, event.plugins)
+        break
+      case 'pluginsChanged':
+        this.applyPluginsChanged(event)
         break
       case 'bot':
         this.putHostBot(event.bot)
@@ -384,6 +411,7 @@ export class BotSync extends BotMirror {
       case 'resync':
         this.restartEvents()
         if (this.hello?.workflows === true) void this.loadWorkflowSummaries()
+        void this.syncPlugins(true)
         break
       case 'workflow':
         this.ingestWorkflow(event)
@@ -418,6 +446,8 @@ export class BotSync extends BotMirror {
     this.floors = new Map()
     this.screen = null
     this.refetched = null
+    this.resetPluginMirror()
+    pluginBridgeApi()?.invalidateSession(this.computer.id)
     this.saveCache()
   }
 
@@ -427,6 +457,81 @@ export class BotSync extends BotMirror {
     this.refetched = new Set()
     this.historyComplete = new Set()
     this.resetWorkflowMirror()
+    void this.syncPlugins(true)
+  }
+
+  async syncPlugins(force = false) {
+    const api = pluginBridgeApi()
+    if (this.retired || !api) return
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    const seq = ++this.pluginSyncSeq
+    try {
+      const since = !force && this.pluginsLoaded ? this.pluginsRev : undefined
+      const res = await api.list(this.computer.id, since)
+      if (this.retired || seq !== this.pluginSyncSeq) return
+      if ('unchanged' in res && res.unchanged) {
+        this.pluginsLoaded = true
+        this.pluginError = null
+        this.changed()
+        return
+      }
+      if ('plugins' in res && Array.isArray(res.plugins)) {
+        this.applyPluginSnapshot(res.rev ?? this.pluginsRev, res.plugins)
+      }
+    } catch (error) {
+      if (this.retired || seq !== this.pluginSyncSeq) return
+      const err = error as Partial<HostError>
+      if (err.status === 404 || err.message === 'unknown method') {
+        this.plugins = []
+        this.pluginsLoaded = true
+        this.pluginError = null
+      } else {
+        this.pluginError = err.message ?? 'Could not load plugins'
+      }
+      this.changed()
+    }
+  }
+
+  protected applyPluginSnapshot(rev: number, nextPlugins: PluginSummary[]) {
+    const api = pluginBridgeApi()
+    const nextById = new Map(nextPlugins.map((p) => [p.id, p]))
+    for (const prev of this.plugins) {
+      const next = nextById.get(prev.id)
+      if (!next || next.state !== 'running' || next.ui?.bundleHash !== prev.ui?.bundleHash) {
+        api?.invalidateSession(this.computer.id, prev.id)
+      }
+    }
+    api?.noteSnapshot(this.computer.id, nextPlugins)
+    this.plugins = nextPlugins
+    this.pluginsRev = rev
+    this.pluginsLoaded = true
+    this.pluginError = null
+    this.changed()
+  }
+
+  private applyPluginsChanged(event: Extract<HostEvent, { type: 'pluginsChanged' }>) {
+    const api = pluginBridgeApi()
+    if (event.pluginId) {
+      const prev = this.plugins.find((p) => p.id === event.pluginId)
+      const nextState = event.plugin?.state ?? event.state
+      if (prev && (nextState !== 'running' || (event.plugin && event.plugin.ui?.bundleHash !== prev.ui?.bundleHash))) {
+        api?.invalidateSession(this.computer.id, event.pluginId)
+      }
+      if (event.plugin) {
+        const idx = this.plugins.findIndex((p) => p.id === event.pluginId)
+        const updated = [...this.plugins]
+        if (idx >= 0) updated[idx] = event.plugin
+        else updated.push(event.plugin)
+        this.applyPluginSnapshot(Math.max(this.pluginsRev, event.rev), updated)
+        return
+      }
+      if (nextState) {
+        const updated = this.plugins.map((p) => (p.id === event.pluginId ? { ...p, state: nextState } : p))
+        this.applyPluginSnapshot(Math.max(this.pluginsRev, event.rev), updated)
+      }
+    }
+    void this.syncPlugins(true)
   }
 
   /** Reconnects have no live-workflow replay: refresh the summary plus the open detail and run. */

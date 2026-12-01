@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Org Chart</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="org-shell">
+      <header class="toolbar" role="toolbar" aria-label="Org Chart Controls">
+        <div class="toolbar-brand">
+          <span class="toolbar-dot" aria-hidden="true"></span>
+          <span class="toolbar-title">Org Chart</span>
+          <span id="summary-pill" class="summary-pill">0 bots</span>
+        </div>
+        <div class="toolbar-hint" id="toolbar-hint">
+          Drag cards · Bottom dot adds hierarchy · Side dot adds collab
+        </div>
+        <div class="toolbar-actions">
+          <button id="btn-fit" class="tool-btn" type="button" title="Fit graph to view">Fit</button>
+          <button id="btn-reset-layout" class="tool-btn" type="button" title="Auto-arrange all cards">Arrange</button>
+          <div class="zoom-group" role="group" aria-label="Zoom">
+            <button id="btn-zoom-out" class="tool-btn tool-icon" type="button" aria-label="Zoom out">-</button>
+            <span id="zoom-label" class="zoom-label">100%</span>
+            <button id="btn-zoom-in" class="tool-btn tool-icon" type="button" aria-label="Zoom in">+</button>
+          </div>
+        </div>
+      </header>
+
+      <main id="viewport" class="viewport" tabindex="0" aria-label="Organization canvas">
+        <div id="world" class="world">
+          <svg id="edges-svg" class="edges-svg" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker
+                id="hierarchy-arrow"
+                viewBox="0 0 12 12"
+                refX="10"
+                refY="6"
+                markerWidth="8"
+                markerHeight="8"
+                orient="auto-start-reverse"
+              >
+                <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#475569" />
+              </marker>
+              <marker
+                id="hierarchy-arrow-selected"
+                viewBox="0 0 12 12"
+                refX="10"
+                refY="6"
+                markerWidth="8"
+                markerHeight="8"
+                orient="auto-start-reverse"
+              >
+                <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#d97706" />
+              </marker>
+              <marker
+                id="preview-arrow"
+                viewBox="0 0 12 12"
+                refX="10"
+                refY="6"
+                markerWidth="8"
+                markerHeight="8"
+                orient="auto-start-reverse"
+              >
+                <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#d97706" />
+              </marker>
+            </defs>
+            <g id="edges-layer"></g>
+            <path id="edge-preview" class="edge-preview hidden" d="" />
+          </svg>
+          <div id="nodes-layer" class="nodes-layer"></div>
+        </div>
+
+        <div id="empty-state" class="empty-state hidden">
+          <div class="empty-card">
+            <div class="empty-title">No bots available</div>
+            <div class="empty-sub">Create a bot in Codync to visualize its reporting hierarchy and collaborations.</div>
+          </div>
+        </div>
+
+        <div id="edge-chip" class="edge-chip hidden">
+          <span id="edge-chip-label">Link</span>
+          <button id="btn-delete-edge" class="edge-chip-del" type="button">Remove</button>
+        </div>
+
+        <div id="status-toast" class="status-toast hidden" role="status"></div>
+      </main>
+
+      <aside id="drawer" class="drawer hidden" aria-label="Bot details">
+        <div class="drawer-header">
+          <div class="drawer-avatar" id="drawer-avatar">B</div>
+          <div class="drawer-title-wrap">
+            <div class="drawer-name-row">
+              <h2 id="drawer-name" class="drawer-name">Bot</h2>
+              <span id="drawer-lead-badge" class="lead-badge hidden">LEAD</span>
+            </div>
+            <div id="drawer-meta" class="drawer-meta"></div>
+          </div>
+          <button id="btn-close-drawer" class="drawer-close" type="button" aria-label="Close drawer">×</button>
+        </div>
+
+        <div class="drawer-body">
+          <div class="drawer-status-row">
+            <span id="drawer-status-pill" class="status-pill">idle</span>
+            <span id="drawer-activity" class="drawer-activity"></span>
+          </div>
+          <p id="drawer-description" class="drawer-description"></p>
+
+          <div class="drawer-actions">
+            <button id="btn-open-chat" class="primary-btn" type="button">Open Chat</button>
+          </div>
+
+          <section class="drawer-section">
+            <div class="drawer-section-title">Topology Links</div>
+            <div id="drawer-links" class="drawer-links"></div>
+          </section>
+
+          <section class="drawer-section">
+            <div class="drawer-section-title">Routines</div>
+            <div id="drawer-routines" class="drawer-routines"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <script src="graph.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -182,6 +182,8 @@ const map: Record<string, IconNode> = {
   'plus.square.on.square': L.CopyPlus,
   'point.3.connected.trianglepath.dotted': L.Waypoints,
   power: L.Power,
+  puzzlepiece: L.Puzzle,
+  'puzzlepiece.extension': L.Puzzle,
   qrcode: L.QrCode,
   'questionmark.circle': L.CircleQuestionMark,
   'record.circle': L.CircleDot,

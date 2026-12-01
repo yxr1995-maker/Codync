@@ -1,10 +1,13 @@
-//! HTTP REST and `/channel` RPC handlers for plugin management, snapshots, and UI bundle assets.
+//! HTTP REST and `/channel` RPC handlers for plugin management, snapshots, UI bundle assets,
+//! and scoped short-lived Bridge Token / Bridge API access.
 
-use super::http::{ApiError, authorized, unauthorized};
+use super::devices::Caller;
+use super::http::{ApiError, authorized, is_loopback, unauthorized};
 use super::{error_status, str_arg};
 use crate::hub::Hub;
-use crate::plugins::UiAssetError;
-use anyhow::Result;
+use crate::plugins::{ALL_BRIDGE_SCOPES, BridgeError, UiAssetError};
+use crate::store::Scope;
+use anyhow::{Result, anyhow};
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -19,6 +22,14 @@ use std::sync::Arc;
 #[derive(Default, Deserialize)]
 pub(super) struct ListQuery {
     since_rev: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoutinesQuery {
+    bot_id: Option<String>,
+    #[serde(rename = "bot_id")]
+    bot_id_snake: Option<String>,
 }
 
 fn etag_matches(headers: &HeaderMap, rev: u64) -> bool {
@@ -143,6 +154,128 @@ pub(super) async fn uninstall(
         })
 }
 
+pub(super) async fn issue_bridge_token(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    if !authorized(&hub, &headers, peer) {
+        return Err(unauthorized());
+    }
+    hub.plugins
+        .issue_bridge_token(&id, "local", ALL_BRIDGE_SCOPES)
+        .and_then(|issued| Ok(Json(serde_json::to_value(issued)?)))
+        .map_err(|e| {
+            let (status, msg) = error_status(&e);
+            ApiError(status, msg)
+        })
+}
+
+/// Extracts `Authorization: Bridge <token>` on loopback only. NEVER accepts `Bearer <hub.token>`.
+fn bridge_token_from_headers(headers: &HeaderMap, peer: SocketAddr) -> Result<&str, ApiError> {
+    if !is_loopback(peer.ip()) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "bridge endpoint requires loopback".into()));
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bridge "))
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing or invalid bridge token".into()))
+}
+
+pub(super) fn bridge_error_status(err: &BridgeError) -> (StatusCode, String) {
+    match err {
+        BridgeError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
+        BridgeError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+        BridgeError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+        BridgeError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
+        BridgeError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+        BridgeError::Internal(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")),
+    }
+}
+
+fn map_bridge_result(res: std::result::Result<Value, BridgeError>) -> Result<Json<Value>, ApiError> {
+    res.map(Json).map_err(|e| {
+        let (status, msg) = bridge_error_status(&e);
+        ApiError(status, msg)
+    })
+}
+
+pub(super) async fn bridge_bots(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    map_bridge_result(hub.plugins.bridge_bots(&hub, token))
+}
+
+pub(super) async fn bridge_routines(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<RoutinesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    let bot_id = q.bot_id.as_deref().or(q.bot_id_snake.as_deref());
+    map_bridge_result(hub.plugins.bridge_routines(&hub, token, bot_id))
+}
+
+pub(super) async fn bridge_kv_list(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    map_bridge_result(hub.plugins.bridge_kv_list(token))
+}
+
+pub(super) async fn bridge_kv_get(
+    State(hub): State<Arc<Hub>>,
+    Path(key): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    map_bridge_result(hub.plugins.bridge_kv_get(token, &key))
+}
+
+pub(super) async fn bridge_kv_set(
+    State(hub): State<Arc<Hub>>,
+    Path(key): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    let value = body.get("value").unwrap_or(&body);
+    map_bridge_result(hub.plugins.bridge_kv_set(token, &key, value))
+}
+
+pub(super) async fn bridge_kv_remove(
+    State(hub): State<Arc<Hub>>,
+    Path(key): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    map_bridge_result(hub.plugins.bridge_kv_remove(token, &key))
+}
+
+pub(super) async fn bridge_http_call(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let token = bridge_token_from_headers(&headers, peer)?;
+    let method =
+        body["method"].as_str().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "`method` is required".into()))?;
+    map_bridge_result(hub.plugins.bridge_call(&hub, token, method, &body["params"]))
+}
+
 pub(super) async fn ui_index(
     State(hub): State<Arc<Hub>>,
     Path((id, hash)): Path<(String, String)>,
@@ -189,8 +322,19 @@ pub(super) fn ui_error_status(err: &UiAssetError) -> (StatusCode, String) {
     }
 }
 
+fn caller_bridge_profile(caller: &Caller) -> (String, &'static [&'static str]) {
+    match caller {
+        Caller::Local => ("local".to_owned(), ALL_BRIDGE_SCOPES),
+        Caller::Device { key, scopes } => {
+            let allowed = if scopes.contains(&Scope::Control) { ALL_BRIDGE_SCOPES } else { &[] };
+            (format!("device:{key}"), allowed)
+        }
+        Caller::Pairing { key } => (format!("pairing:{key}"), &[]),
+    }
+}
+
 /// RPC dispatch for `/channel` and `/api/<method>`.
-pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<ControlFlow<Value, Value>> {
+pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Result<ControlFlow<Value, Value>> {
     Ok(ControlFlow::Break(match method {
         "pluginsSnapshot" => {
             let snap = hub.plugins.snapshot(&hub.store)?;
@@ -239,6 +383,19 @@ pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<Contr
             let id = str_arg(&b, "id")?;
             let snap = hub.plugins.uninstall(hub, id).await?;
             json!({"type": "plugins.snapshot", "rev": snap.rev, "plugins": snap.plugins})
+        }
+        "pluginBridgeToken" => {
+            let id = str_arg(&b, "id")?;
+            let (caller_kind, allowed_scopes) = caller_bridge_profile(caller);
+            serde_json::to_value(hub.plugins.issue_bridge_token(id, &caller_kind, allowed_scopes)?)?
+        }
+        "pluginBridgeCall" => {
+            let token = b["bridgeToken"]
+                .as_str()
+                .or_else(|| b["token"].as_str())
+                .ok_or_else(|| anyhow!("`bridgeToken` is required"))?;
+            let bridge_method = str_arg(&b, "method")?;
+            hub.plugins.bridge_call(hub, token, bridge_method, &b["params"]).map_err(anyhow::Error::new)?
         }
         _ => return Ok(ControlFlow::Continue(b)),
     }))

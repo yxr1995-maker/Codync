@@ -779,6 +779,52 @@ export interface Hello {
   threadAgent?: boolean
   /** A thread can be renamed (`renameWork`). */
   renameThreads?: boolean
+  /** Plugin snapshot revision on the host. */
+  pluginsRev?: number
+  /** Running plugin capabilities (`<id>@<apiVersion>`). */
+  pluginCapabilities?: string[]
+}
+
+export type PluginState =
+  | 'installed'
+  | 'verified'
+  | 'running'
+  | 'draining'
+  | 'disabled'
+  | 'degraded'
+  | 'uninstalled'
+
+export interface PluginUiSummary {
+  bundleHash: string
+  entry: string
+  slots?: string[]
+}
+
+export interface PluginSlot {
+  slot: string
+  title?: string
+  icon?: string
+  entry?: string
+}
+
+export interface PluginSummary {
+  id: string
+  name: string
+  version: string
+  apiVersion: string
+  state: PluginState
+  enabled: boolean
+  crashCount: number
+  scopes?: string[]
+  hooks?: string[]
+  slots?: PluginSlot[]
+  ui?: PluginUiSummary | null
+  lastError?: string | null
+}
+
+export interface PluginsSnapshot {
+  rev: number
+  plugins: PluginSummary[]
 }
 
 export interface PairingInfo {

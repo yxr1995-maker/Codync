@@ -305,6 +305,11 @@ mod tests {
             assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
         }
         assert!(permit(&control, "pluginsSnapshot").is_ok() && permit(&control, "pluginUiAsset").is_ok());
+        assert!(permit(&control, "pluginBridgeToken").is_ok() && permit(&control, "pluginBridgeCall").is_ok());
+        assert!(
+            permit(&Caller::Local, "pluginBridgeToken").is_ok() && permit(&Caller::Local, "pluginBridgeCall").is_ok()
+        );
+        assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, "pluginBridgeToken").is_err());
         assert!(permit(&control, "mcpClients").is_ok() && permit(&control, "mcpClientRevoke").is_ok());
         assert!(permit(&both, "screenOffer").is_ok());
         assert!(permit(&both, "screenPrepare").is_ok());

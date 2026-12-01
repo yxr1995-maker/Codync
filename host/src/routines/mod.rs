@@ -271,6 +271,18 @@ impl Routines {
             "followUps": follow_ups})
     }
 
+    /// Sanitized routine projection for plugin Bridge (`routines:read`): excludes deleted rows and `webhook_key`.
+    pub fn list_public(&self, bot_id: Option<&str>) -> Value {
+        let state = self.state.locked();
+        let routines: Vec<Value> = state
+            .routines
+            .iter()
+            .filter(|r| !r.deleted && bot_id.is_none_or(|id| r.bot_id == id))
+            .map(public)
+            .collect();
+        json!({ "routines": routines })
+    }
+
     pub fn owns(&self, bot: &str, id: &str) -> bool {
         self.state.locked().routines.iter().any(|r| r.is(bot, id))
     }

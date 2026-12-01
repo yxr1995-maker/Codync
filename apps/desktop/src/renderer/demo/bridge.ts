@@ -123,6 +123,17 @@ const bridge: CodyncBridge = {
   },
   updates: { state: async () => updates, onChange: none, check() {}, install() {}, setAutoCheck() {}, setAutoDownload() {} },
   artifacts: { show: async () => {}, openInBrowser: unavailable },
+  plugins: {
+    registerTarget() {},
+    unregisterTarget() {},
+    noteSnapshot() {},
+    activateFrame() {},
+    invalidateSession() {},
+    list: async () => ({ rev: 0, plugins: [] }),
+    action: unavailable,
+    bridgeCall: unavailable,
+    openExternal() {},
+  },
   files: { begin: unavailable, write: async () => {}, finish: async () => {}, cancel: async () => {} },
   app: {
     attended: async () => true,

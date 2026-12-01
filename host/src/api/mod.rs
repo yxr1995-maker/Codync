@@ -22,7 +22,7 @@ pub use http::router;
 use crate::api::devices::{Caller, Forbidden};
 use crate::hub::Hub;
 use crate::market;
-use crate::plugins::{PluginNotFoundError, UiAssetError};
+use crate::plugins::{BridgeError, PluginNotFoundError, UiAssetError};
 use anyhow::{Result, anyhow};
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -45,6 +45,8 @@ impl std::error::Error for UnknownMethod {}
 pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
     if e.is::<UnknownMethod>() || e.is::<PluginNotFoundError>() {
         (StatusCode::NOT_FOUND, e.to_string())
+    } else if let Some(bridge_err) = e.downcast_ref::<BridgeError>() {
+        plugins::bridge_error_status(bridge_err)
     } else if let Some(ui_err) = e.downcast_ref::<UiAssetError>() {
         plugins::ui_error_status(ui_err)
     } else if e.is::<Forbidden>() {
@@ -99,7 +101,7 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         return files::read(hub, &b).await;
     }
     // Each method group answers its own methods and hands the body back otherwise.
-    let b = match plugins::call(hub, method, b).await? {
+    let b = match plugins::call(hub, caller, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };
