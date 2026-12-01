@@ -2623,5 +2623,17 @@
   "Back to Bots": "봇으로 돌아가기",
   "Open Plugin Settings": "플러그인 설정 열기",
   "Reload": "다시 로드",
-  "Deployment Node": "배포 노드"
+  "Deployment Node": "배포 노드",
+  "Workspace folder (optional)": "작업 공간 폴더(선택 사항)",
+  "No workspace folder selected": "선택된 작업 공간 폴더 없음",
+  "Choose folder": "폴더 선택",
+  "Change": "변경",
+  "Clear workspace": "작업 공간 지우기",
+  "Remote workspace access": "원격 작업 공간 접근",
+  "Bind one folder on this computer so remote agents in this group can access it through controlled RPC.": "이 컴퓨터의 폴더 하나를 연결하면 그룹의 원격 에이전트가 제어된 RPC를 통해 접근할 수 있습니다.",
+  "Read & write": "읽기 및 쓰기",
+  "Remote agents cannot access this workspace folder.": "원격 에이전트는 이 작업 공간 폴더에 접근할 수 없습니다.",
+  "Remote agents can list, read, and search files in this folder.": "원격 에이전트는 이 폴더의 파일을 나열, 읽기, 검색할 수 있습니다.",
+  "Remote agents can also create, edit, and delete files in this folder.": "원격 에이전트는 이 폴더의 파일을 생성, 편집, 삭제할 수도 있습니다.",
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "읽기 및 쓰기를 선택하면 그룹의 원격 에이전트가 선택한 폴더 내 파일을 수정하고 삭제할 수 있습니다."
 }

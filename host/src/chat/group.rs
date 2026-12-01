@@ -54,6 +54,8 @@ pub struct GroupTurn {
     pub answers: Vec<String>,
     /// A bot-initiated turn (`message_group`): the `seq` of the entry that triggered it (`None`: user's last message).
     pub since: Option<i64>,
+    /// Optional remote workspace scope bound to this room turn.
+    pub remote_workspace: Option<crate::store::RemoteGroupWorkspace>,
 }
 
 /// Existing local agent bots or valid remote network addresses (not groups, not the group itself).
@@ -63,6 +65,15 @@ pub fn valid_members(store: &Store, group_id: &str, ids: &[String]) -> Result<Ve
         let remote = crate::network::is_remote_address(id);
         let duplicate = out.iter().any(|o| if remote { o.eq_ignore_ascii_case(id) } else { o == id });
         if id.is_empty() || id == group_id || duplicate {
+            continue;
+        }
+        if id.contains('@') {
+            if id.len() <= codync_network::MAX_ADDRESS
+                && !id.chars().any(char::is_whitespace)
+                && id.parse::<codync_network::Address>().is_ok()
+            {
+                out.push(id.to_owned());
+            }
             continue;
         }
         match store.bot(id)? {
@@ -357,6 +368,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             let (prompt, shown) = ask(hub, &group, &members, member, lane, fresh)?;
             asked.insert(member.id.clone(), shown);
             let (reply, answer) = oneshot::channel();
+            let remote_workspace = hub.remote_workspace_for(&thread);
             let group_turn = GroupTurn {
                 lane: lane.clone(),
                 prompt,
@@ -366,6 +378,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 reply,
                 answers: answers(&since_user),
                 since: turn.since,
+                remote_workspace,
             };
             if hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
                 continue;

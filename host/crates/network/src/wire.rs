@@ -1,6 +1,7 @@
 //! What computers say to each other: one JSON request and one JSON answer per QUIC stream.
 
 use crate::roster::Roster;
+use crate::workspace::{MAX_WORKSPACE_PAYLOAD, WorkspaceRequest, WorkspaceResponse};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,7 +20,7 @@ const MAX_META: usize = 16 * 1024;
 pub const MAX_ADDRESS: usize = 256;
 /// The longest letter id (`random_hex(12)` makes 24).
 pub(crate) const MAX_ID: usize = 64;
-const MAX_FRAME: usize = 1024 * 1024;
+const MAX_FRAME: usize = 2 * 1024 * 1024;
 const TICKET_PREFIX: &str = "codync-network:";
 
 /// An agent a computer offers to the network.
@@ -166,6 +167,11 @@ pub enum Request {
         from_agent: String,
         payload: Value,
     },
+    WorkspaceOp {
+        caller_agent: String,
+        group_id: String,
+        op: WorkspaceRequest,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -196,6 +202,7 @@ pub enum Response {
     Later {
         reason: String,
     },
+    Workspace(WorkspaceResponse),
 }
 
 /// An invite: where to find the inviting computer and the one-time secret it waits for.
@@ -291,6 +298,36 @@ pub fn check(envelope: &Envelope) -> Result<()> {
     Ok(())
 }
 
+pub fn check_workspace_op(caller_agent: &str, group_id: &str, op: &WorkspaceRequest) -> Result<()> {
+    if caller_agent.is_empty()
+        || caller_agent.len() > MAX_ADDRESS
+        || caller_agent.contains(['@', '/', '\0'])
+        || caller_agent.chars().any(char::is_whitespace)
+    {
+        bail!("caller_agent must be a valid local agent id");
+    }
+    if group_id.is_empty() || group_id.len() > MAX_ADDRESS || group_id.contains('\0') {
+        bail!("group_id must be 1–{MAX_ADDRESS} bytes");
+    }
+    if op.rel_path().len() > 4096 {
+        bail!("rel_path is too long");
+    }
+    match op {
+        WorkspaceRequest::WriteFile { content, .. } if content.len() > MAX_WORKSPACE_PAYLOAD => {
+            bail!("write_file content exceeds {MAX_WORKSPACE_PAYLOAD} bytes");
+        }
+        WorkspaceRequest::EditFile { old_text, new_text, .. }
+            if old_text.len() > MAX_WORKSPACE_PAYLOAD || new_text.len() > MAX_WORKSPACE_PAYLOAD =>
+        {
+            bail!("edit_file payload exceeds {MAX_WORKSPACE_PAYLOAD} bytes");
+        }
+        WorkspaceRequest::SearchFiles { query, .. } if query.is_empty() || query.len() > 1024 => {
+            bail!("search query must be 1–1024 bytes");
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +371,27 @@ mod tests {
         for kind in AgentKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn workspace_op_checks_identity_and_payload_bounds() {
+        let ok_op = WorkspaceRequest::ReadFile {
+            rel_path: "src/main.rs".into(),
+            offset_bytes: None,
+            max_bytes: None,
+            start_line: None,
+            line_count: None,
+        };
+        assert!(check_workspace_op("coder", "grp-1", &ok_op).is_ok());
+        assert!(check_workspace_op("coder@laptop", "grp-1", &ok_op).is_err());
+        assert!(check_workspace_op("", "grp-1", &ok_op).is_err());
+        assert!(check_workspace_op("coder", "", &ok_op).is_err());
+        let big_write = WorkspaceRequest::WriteFile {
+            rel_path: "big.txt".into(),
+            content: "a".repeat(MAX_WORKSPACE_PAYLOAD + 1),
+            expected_sha256: None,
+            create_parents: None,
+        };
+        assert!(check_workspace_op("coder", "grp-1", &big_write).is_err());
     }
 }

@@ -13,6 +13,7 @@ use crate::roster::{self, Change, Role, Roster};
 use crate::rules::{self, Rule};
 use crate::types::{Address, Connector, Letter, Message, Peer, Sent};
 use crate::wire::{self, ALPN, Agent, Request, Response, Ticket};
+use crate::workspace::{WorkspaceErrorCode, WorkspaceHandler, WorkspaceRequest, WorkspaceRequestContext, WorkspaceResponse};
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
@@ -25,7 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 /// How long an invite stays good.
 pub const INVITE_FOR: Duration = Duration::from_hours(1);
@@ -112,6 +113,10 @@ struct Inner {
     conns: Mutex<HashMap<EndpointId, Connection>>,
     /// One connection attempt at a time per computer.
     dialing: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Host handler for authenticated `WorkspaceOp` RPC calls.
+    workspace_handler: Mutex<Option<Arc<dyn WorkspaceHandler>>>,
+    /// Per-peer concurrency limiters for inbound `WorkspaceOp` calls.
+    workspace_semaphores: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
     /// The command an agent the network knocks on runs to answer.
     reply_command: Mutex<String>,
     /// What the app calls this network; invites carry it (`set_network_name`).
@@ -155,6 +160,8 @@ impl Node {
             manage_handler: Mutex::default(),
             conns: Mutex::default(),
             dialing: Mutex::default(),
+            workspace_handler: Mutex::default(),
+            workspace_semaphores: Mutex::default(),
             reply_command: Mutex::new("codync-network".into()),
             network_name: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -571,6 +578,58 @@ impl Node {
                 self.inner.saw(id, None);
                 bail!("target host '{peer_name}' is offline or unreachable: {e:#}");
             }
+    /// Registers the host handler for inbound cross-machine workspace RPC calls.
+    pub fn set_workspace_handler(&self, handler: Arc<dyn WorkspaceHandler>) {
+        *locked(&self.inner.workspace_handler) = Some(handler);
+    }
+
+    /// Removes the inbound workspace handler.
+    pub fn clear_workspace_handler(&self) {
+        *locked(&self.inner.workspace_handler) = None;
+    }
+
+    /// Sends a synchronous workspace operation to `computer` on behalf of `caller_agent` in `group_id`.
+    pub async fn workspace_op(
+        &self,
+        computer: &str,
+        caller_agent: &str,
+        group_id: &str,
+        op: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse> {
+        wire::check_workspace_op(caller_agent, group_id, &op)?;
+        let roster = self.inner.roster()?;
+        let target_id = roster.find(computer).ok_or_else(|| anyhow!("no computer called {computer}"))?;
+        let my_id = self.id();
+        if target_id == my_id {
+            let handler = locked(&self.inner.workspace_handler).clone();
+            let Some(handler) = handler else {
+                return Ok(WorkspaceResponse::err(
+                    WorkspaceErrorCode::WorkspaceNotBound,
+                    "workspace handler is not registered on this node",
+                ));
+            };
+            let peer_name = roster.name(&my_id);
+            let ctx = WorkspaceRequestContext {
+                peer_id: my_id,
+                peer_name,
+                caller_agent: caller_agent.to_owned(),
+                group_id: group_id.to_owned(),
+                op,
+            };
+            return Ok(handler.handle(ctx).await);
+        }
+        let request = Request::WorkspaceOp {
+            caller_agent: caller_agent.to_owned(),
+            group_id: group_id.to_owned(),
+            op,
+        };
+        let target_name = roster.name(&target_id);
+        match self.inner.call_workspace(target_id, &request).await? {
+            Response::Workspace(resp) => Ok(resp),
+            Response::Refused { reason } => {
+                Ok(WorkspaceResponse::err(WorkspaceErrorCode::UnauthorizedPeer, reason))
+            }
+            _ => bail!("{target_name} gave an unexpected answer to workspace_op"),
         }
     }
 

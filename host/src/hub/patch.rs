@@ -46,6 +46,15 @@ pub(crate) fn patched(stored: &BotConfig, patch: &Value) -> Result<BotConfig> {
     {
         cfg.worktree_mode = stored.worktree_mode.with_switch(on);
     }
+    if cfg.is_group()
+        && patch.get("projects").is_none()
+        && let Some(dir_val) = patch.get("projectDir")
+    {
+        match dir_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => cfg.projects = vec![dir.to_owned()],
+            None => cfg.projects.clear(),
+        }
+    }
     if cfg.kind != stored.kind {
         bail!("a bot can't become a group, or a group a bot");
     }

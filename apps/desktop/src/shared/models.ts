@@ -123,6 +123,8 @@ export interface Bot {
   sharedFolders: Record<string, string[]> | null
   /** Git is on the bot's computer; a host that doesn't say counts as having it. */
   gitInstalled: boolean
+  /** Remote workspace access level on a group (`off` | `readOnly` | `readWrite`); null from an older host. */
+  remoteWorkspaceAccess: RemoteWorkspaceAccess | null
   /** How it stands outside its chat (`outsideStatus`); null from a host before it. `status` is the chat's alone. */
   outside: OutsideStatus | null
   unread: number
@@ -209,6 +211,7 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     worktreeMode: raw.worktreeMode ?? null,
     sharedFolders: raw.sharedFolders ?? null,
     gitInstalled: raw.gitInstalled ?? true,
+    remoteWorkspaceAccess: raw.remoteWorkspaceAccess ?? null,
     outside: normalizeOutside(raw.outside),
     unread: raw.unread ?? 0,
     waiting: raw.waiting ?? 0,
@@ -275,6 +278,9 @@ export const folderName = (b: Bot, tr: (text: string) => string) => {
 
 /** When a bot's threads get a git worktree of their own, in a project that is a git repository. */
 export type WorktreeMode = 'off' | 'sideBySide' | 'always'
+
+/** Controlled remote workspace access level for a group chat's workspace directory. */
+export type RemoteWorkspaceAccess = 'off' | 'readOnly' | 'readWrite'
 
 /** A subagent, as its launching call reports it: the totals once it finished in the foreground. */
 export interface Subagent {
@@ -1055,4 +1061,6 @@ export interface GroupDraft {
   members: string[]
   projects?: string[]
   pinned?: boolean
+  projects?: string[]
+  remoteWorkspaceAccess?: RemoteWorkspaceAccess
 }

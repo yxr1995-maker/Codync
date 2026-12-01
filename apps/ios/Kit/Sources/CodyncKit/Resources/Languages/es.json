@@ -2623,5 +2623,17 @@
   "Back to Bots": "Volver a Bots",
   "Open Plugin Settings": "Abrir ajustes del plugin",
   "Reload": "Recargar",
-  "Deployment Node": "Nodo de implementación"
+  "Deployment Node": "Nodo de implementación",
+  "Workspace folder (optional)": "Carpeta de espacio de trabajo (opcional)",
+  "No workspace folder selected": "No hay ninguna carpeta seleccionada",
+  "Choose folder": "Elegir carpeta",
+  "Change": "Cambiar",
+  "Clear workspace": "Quitar espacio de trabajo",
+  "Remote workspace access": "Acceso remoto al espacio de trabajo",
+  "Bind one folder on this computer so remote agents in this group can access it through controlled RPC.": "Vincula una carpeta de este equipo para que los agentes remotos de este grupo accedan por RPC controlado.",
+  "Read & write": "Lectura y escritura",
+  "Remote agents cannot access this workspace folder.": "Los agentes remotos no pueden acceder a esta carpeta.",
+  "Remote agents can list, read, and search files in this folder.": "Los agentes remotos pueden listar, leer y buscar archivos en esta carpeta.",
+  "Remote agents can also create, edit, and delete files in this folder.": "Los agentes remotos también pueden crear, editar y eliminar archivos en esta carpeta.",
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Lectura y escritura permite a los agentes remotos de este grupo modificar y eliminar archivos dentro de la carpeta seleccionada."
 }

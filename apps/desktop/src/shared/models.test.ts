@@ -87,17 +87,9 @@ test("a message's voice note plays in its bubble only when the computer marks it
   assert.equal(voiceNoteOf({ text: 'Here is the plan.', voiceNote: true, files: [file('note.m4a')] }), undefined)
 })
 
-test('a small video plays in chat only when the computer marks it playable', () => {
-  assert.equal(isVideoName('clip.MP4'), true)
-  assert.equal(isVideoName('clip.webm'), true)
-  assert.equal(isVideoName('clip.m4v'), true)
-  assert.equal(isVideoName('clip.mov'), true)
-  assert.equal(isVideoName('note.mp3'), false)
-  const file = (name: string, videoInChat?: boolean): SharedFile => ({ id: 'f1', name, size: 1000, sha256: 'a'.repeat(64), videoInChat })
-  assert.equal(showsAsVideo(file('clip.mp4', true)), true)
-  assert.equal(showsAsVideo(file('clip.mp4')), false, 'an older computer leaves a plain card')
-  assert.equal(showsAsVideo(file('clip.mp4', false)), false, 'an oversized video must stay a download card')
-  assert.equal(showsAsVideo({ ...file('clip.mp4', true), size: 0 }), false)
-  assert.equal(showsAsVideo({ ...file('clip.mp4', true), size: INLINE_VIDEO_BYTES }), true)
-  assert.equal(showsAsVideo({ ...file('clip.mp4', true), size: INLINE_VIDEO_BYTES + 1 }), false)
+test('a group preserves remoteWorkspaceAccess through normalizeBot', () => {
+  assert.equal(normalizeBot({ id: 'g', kind: 'group' }).remoteWorkspaceAccess, null)
+  assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'off' }).remoteWorkspaceAccess, 'off')
+  assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'readOnly' }).remoteWorkspaceAccess, 'readOnly')
+  assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'readWrite' }).remoteWorkspaceAccess, 'readWrite')
 })

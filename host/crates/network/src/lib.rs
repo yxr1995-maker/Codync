@@ -30,10 +30,17 @@ pub mod rules;
 pub mod sessions;
 mod types;
 mod wire;
+mod workspace;
 
+pub use iroh::EndpointId;
 pub use node::{INVITE_FOR, ManageRequest, Node};
 pub use reach::{Reach, post_to_own_claude_session};
 pub use roster::Role;
 pub use rules::{Access, Rule};
 pub use types::{Address, Connector, Letter, Message, Peer, Sent};
 pub use wire::{Agent, AgentKind, InviteInfo, MAX_ADDRESS, MAX_BODY, ManageCaller, read_invite};
+pub use workspace::{
+    MAX_CONCURRENT_OPS_PER_PEER, MAX_WORKSPACE_PAYLOAD, WORKSPACE_OP_TIMEOUT, WorkspaceDirEntry, WorkspaceEntryKind,
+    WorkspaceErrorCode, WorkspaceHandler, WorkspacePayload, WorkspaceRequest, WorkspaceRequestContext,
+    WorkspaceResponse, WorkspaceSearchMatch, random_endpoint_id,
+};

@@ -112,6 +112,10 @@ impl Actor {
         saved.map(Into::into)
     }
 
+    fn effective_remote_workspace(&self) -> Option<crate::store::RemoteGroupWorkspace> {
+        self.hub.remote_workspace_for(&self.cfg.id).or_else(|| self.cfg.remote_group_workspace.clone())
+    }
+
     /// ACP connectors, team collaboration, and optional team management and computer control.
     pub(super) fn mcp_servers(&self) -> Result<Value> {
         // An agent on its own (`BotConfig::plain`) has its own tools only, and a thread building a workflow its tools.
@@ -137,6 +141,8 @@ impl Actor {
         // request keep both, as that turn had them in the chat (a run saves its progress, sets follow-ups and may ask a
         // bot; an asked bot runs its own routine, and its `message_bot` is refused with why).
         let bots_own = !self.cfg.is_thread() || !self.task_source.own();
+        let remote_workspace =
+            self.cfg.is_room() && self.effective_remote_workspace().as_ref().is_some_and(|w| w.access.is_enabled());
         let builtin = [
             Some("connectors"),
             Some("chat"),
@@ -147,6 +153,7 @@ impl Actor {
             Some("workflows"),
             self.cfg.computer.then_some("computer"),
             composio.then_some("composio"),
+            remote_workspace.then_some("group-workspace"),
         ];
         for name in builtin.into_iter().flatten() {
             // A thread's `memory` server is the thread's too: it reads and writes its bot's memory (`memory::tool_call`),
@@ -201,6 +208,10 @@ impl Actor {
         {
             crate::market::vault::unlock(self.hub.clone()).await?;
         }
+        let current_ws = self.effective_remote_workspace();
+        if self.conn.is_some() && self.launched_remote_workspace != current_ws {
+            self.restart_before_turn = true;
+        }
         // A stale process starts again and resumes its session. One that can't resume keeps its process and session:
         // its next new session gets the new tools.
         if std::mem::take(&mut self.restart_before_turn)
@@ -243,6 +254,7 @@ impl Actor {
             conn.on_profile = on_profile;
             conn.codex_home =
                 env.iter().find(|(key, home)| key == "CODEX_HOME" && !home.is_empty()).map(|(_, home)| home.clone());
+            self.launched_remote_workspace = current_ws;
             self.conn = Some(conn);
         }
         if self.conn.as_ref().is_some_and(|c| c.adapter() == Adapter::Codex) {
@@ -455,4 +467,141 @@ fn drop_replay(conn: &mut Conn) -> Vec<Update> {
         }
     }
     about_agent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::bot::{BotConfig, FastModeSupport, Hub, Lane, Reacted, Seg, codex_section, fallback, files};
+    use crate::store::{RemoteGroupWorkspace, RemoteWorkspaceAccess};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::Arc;
+
+    fn actor_with(cfg: BotConfig, hub: Arc<Hub>) -> Actor {
+        let dreamer = tokio::sync::mpsc::unbounded_channel().0;
+        let lane = Lane::main(&cfg.id);
+        Actor {
+            hub,
+            base: cfg.clone(),
+            cfg,
+            conn: None,
+            session_id: None,
+            run_sessions: HashMap::new(),
+            lane,
+            turn_session: None,
+            active_group: None,
+            active_routine: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            routine_completion: None,
+            session_fresh: false,
+            unfiled: codex_section::Unfiled::default(),
+            profile_resend: HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            applied_system: HashMap::new(),
+            dreamer,
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            announce: None,
+            first_prompt: None,
+            turn: None,
+            queue: VecDeque::new(),
+            steers_in_flight: HashMap::new(),
+            held_done: None,
+            active_request: None,
+            task_source: crate::chat::work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: Seg::None,
+            tools: HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            joined_failure: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            sent: Vec::new(),
+            reacted: Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: files::FileShares::default(),
+            perms: HashMap::new(),
+            asked: HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            exit_tail: None,
+            agent_error: None,
+            restart_before_turn: false,
+            restart_after_turn: false,
+            launched_remote_workspace: None,
+            fast_support: FastModeSupport::default(),
+            idle_checked: Instant::now(),
+            relay: fallback::Relay::default(),
+            prompt_id: None,
+        }
+    }
+
+    #[test]
+    fn group_workspace_mcp_injected_only_on_bound_room_threads() {
+        let dir = std::env::temp_dir().join(format!("codync-session-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Arc::clone(&Hub::new(
+            store,
+            "test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+            "tok".into(),
+            0,
+        ));
+        let ws = RemoteGroupWorkspace {
+            host_computer: "macbook".into(),
+            group_id: "grp-1".into(),
+            access: RemoteWorkspaceAccess::ReadWrite,
+        };
+        let has_gw = |actor: &Actor| -> bool {
+            actor.mcp_servers().unwrap().as_array().unwrap().iter().any(|s| s["name"] == "group-workspace")
+        };
+
+        // Normal DM bot with same field set -> NOT injected.
+        let mut dm = crate::chat::calls::context::tests::bot("b1", "Coder", "/tmp");
+        dm.connectors.clear();
+        dm.remote_group_workspace = Some(ws.clone());
+        assert!(!has_gw(&actor_with(dm, hub.clone())));
+
+        // Task thread (`thread-...`) -> NOT injected.
+        let mut task_thread = crate::chat::calls::context::tests::bot("thread-1", "Coder", "/tmp");
+        task_thread.connectors.clear();
+        task_thread.thread_of = Some("b1".into());
+        task_thread.remote_group_workspace = Some(ws.clone());
+        assert!(!has_gw(&actor_with(task_thread, hub.clone())));
+
+        // Group reply thread (`thread-room-<group>.<member>`) with Off -> NOT injected.
+        let room_id = crate::chat::group::thread::id("grp-1", "b1");
+        let mut room_off = crate::chat::calls::context::tests::bot(&room_id, "Coder", "/tmp");
+        room_off.connectors.clear();
+        room_off.thread_of = Some("b1".into());
+        room_off.remote_group_workspace =
+            Some(RemoteGroupWorkspace { access: RemoteWorkspaceAccess::Off, ..ws.clone() });
+        assert!(!has_gw(&actor_with(room_off, hub.clone())));
+
+        // Group reply thread with ReadWrite -> injected!
+        let mut room_on = crate::chat::calls::context::tests::bot(&room_id, "Coder", "/tmp");
+        room_on.connectors.clear();
+        room_on.thread_of = Some("b1".into());
+        room_on.remote_group_workspace = Some(ws);
+        assert!(has_gw(&actor_with(room_on, hub)));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

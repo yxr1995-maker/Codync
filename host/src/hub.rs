@@ -7,12 +7,12 @@ use crate::remote::identity::Identity;
 use crate::remote::push;
 use crate::screen::Screen;
 use crate::service;
-use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
+use crate::store::{BotConfig, Entry, EntryKind, Lane, RemoteGroupWorkspace, Store};
 use crate::usage::Usage;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -178,6 +178,10 @@ pub struct Hub {
     pub dev_servers: crate::dev_servers::DevServers,
     /// Host-managed plugins runtime, manifest verification, and L2 hook dispatch.
     pub plugins: Arc<crate::plugins::PluginManager>,
+    /// Bounded in-memory audit ring buffer for remote group workspace operations.
+    workspace_audit: Mutex<VecDeque<crate::network::workspace_proxy::WorkspaceAuditEntry>>,
+    /// Active remote group workspace binding per room thread bot id (`room.<group>.<member>`).
+    remote_workspaces: Mutex<HashMap<String, RemoteGroupWorkspace>>,
 }
 
 /// What tells clients of a saved entry. A thread bot's transcript goes out under a type of its own: an app from before
@@ -243,6 +247,8 @@ impl Hub {
             model_lists: crate::agent::auth::InFlight::default(),
             dev_servers: crate::dev_servers::DevServers::default(),
             plugins: crate::plugins::PluginManager::new(service::data_dir().join("plugins"), events_for_plugins),
+            workspace_audit: Mutex::default(),
+            remote_workspaces: Mutex::default(),
         })
     }
 
@@ -668,5 +674,34 @@ impl Hub {
 
     pub fn phone_connected(&self) -> bool {
         self.phone_clients.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn record_workspace_audit(&self, entry: crate::network::workspace_proxy::WorkspaceAuditEntry) {
+        const MAX_AUDIT_ENTRIES: usize = 200;
+        let mut guard = self.workspace_audit.locked();
+        if guard.len() >= MAX_AUDIT_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn workspace_audit_entries(&self) -> Vec<crate::network::workspace_proxy::WorkspaceAuditEntry> {
+        self.workspace_audit.locked().iter().cloned().collect()
+    }
+
+    pub fn set_remote_workspace(&self, bot_id: &str, ws: Option<RemoteGroupWorkspace>) {
+        let mut guard = self.remote_workspaces.locked();
+        match ws {
+            Some(ws) => {
+                guard.insert(bot_id.to_owned(), ws);
+            }
+            None => {
+                guard.remove(bot_id);
+            }
+        }
+    }
+
+    pub fn remote_workspace_for(&self, bot_id: &str) -> Option<RemoteGroupWorkspace> {
+        self.remote_workspaces.locked().get(bot_id).cloned()
     }
 }

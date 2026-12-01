@@ -116,6 +116,9 @@ impl Actor {
                 let _ = self.dreamer.send(memory::DreamEvent::Flush);
             }
             Cmd::Reconfigure(mut base) => {
+                if self.cfg.is_room() && base.remote_group_workspace.is_none() {
+                    base.remote_group_workspace = self.hub.remote_workspace_for(&self.cfg.id);
+                }
                 // A task thread's folder is its own (`enter_worktree`): its bot's changes (`work::bot_changed`)
                 // keep it. A group reply thread answers in its bot's.
                 if self.cfg.in_box() {
@@ -155,6 +158,7 @@ impl Actor {
                     || cfg.connectors != self.cfg.connectors
                     || cfg.computer != self.cfg.computer
                     || cfg.manage_team != self.cfg.manage_team
+                    || cfg.remote_group_workspace != self.cfg.remote_group_workspace
                     || memory_changed;
                 // Live sessions switch before their next turn (see `fast_mode`); the running turn's mode right away.
                 let fast_changed = cfg.fast_mode != self.cfg.fast_mode;
@@ -477,6 +481,14 @@ impl Actor {
                     if let Err(error) = crate::chat::group::refresh(&self.hub, &mut turn, self.cfg.owner()) {
                         tracing::warn!(bot = self.cfg.id, error = format!("{error:#}"), "room turn dropped");
                         continue;
+                    }
+                    if self.cfg.is_room() {
+                        let next_ws =
+                            turn.remote_workspace.clone().or_else(|| self.hub.remote_workspace_for(&self.cfg.id));
+                        self.cfg.remote_group_workspace = next_ws;
+                        if self.conn.is_some() && self.launched_remote_workspace != self.cfg.remote_group_workspace {
+                            self.restart_before_turn = true;
+                        }
                     }
                     let (lane, prompt) = (turn.lane.clone(), turn.prompt.clone());
                     self.active_group = Some(turn);

@@ -5,6 +5,7 @@
 use super::{Inner, inbound, locked};
 use crate::roster::Roster;
 use crate::wire::{self, ALPN, Request, Response};
+use crate::workspace::WORKSPACE_OP_TIMEOUT;
 use anyhow::Result;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -19,17 +20,22 @@ impl Inner {
     /// Asks `id` over the open connection, or over a new one when there is none or the open one
     /// stopped answering (the other computer restarted or moved).
     pub(super) async fn call(self: &Arc<Self>, id: EndpointId, request: &Request) -> Result<Response> {
-        self.call_within(id, request, CALL_TIMEOUT).await
+        self.call_with_timeout(id, request, CALL_TIMEOUT).await
     }
 
-    pub(super) async fn call_within(
+    /// Asks `id` a workspace RPC within [`WORKSPACE_OP_TIMEOUT`].
+    pub(super) async fn call_workspace(self: &Arc<Self>, id: EndpointId, request: &Request) -> Result<Response> {
+        self.call_with_timeout(id, request, WORKSPACE_OP_TIMEOUT).await
+    }
+
+    async fn call_with_timeout(
         self: &Arc<Self>,
         id: EndpointId,
         request: &Request,
         timeout: Duration,
     ) -> Result<Response> {
         if let Some(conn) = self.open(id) {
-            match ask_within(&conn, request, timeout).await {
+            match ask_with_timeout(&conn, request, timeout).await {
                 Ok(answer) => return Ok(self.answered(&conn, request, answer)),
                 Err(e) => {
                     tracing::debug!(peer = %id.fmt_short(), error = format!("{e:#}"), "the open connection stopped answering");
@@ -38,7 +44,7 @@ impl Inner {
             }
         }
         let conn = self.connect(id).await?;
-        let answer = ask_within(&conn, request, timeout).await?;
+        let answer = ask_with_timeout(&conn, request, timeout).await?;
         Ok(self.answered(&conn, request, answer))
     }
 
@@ -76,6 +82,7 @@ impl Inner {
         locked(&self.sent_hello_gen).retain(|id, _| roster.is_member(id));
         // A dial under way keeps its own lock.
         locked(&self.dialing).retain(|id, _| roster.is_member(id));
+        locked(&self.workspace_semaphores).retain(|id, _| roster.is_member(id));
     }
 
     /// Keeps `conn` when none is open to its computer: one that wasn't a member yet when it
@@ -142,10 +149,11 @@ pub(super) async fn dial(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Conn
 
 /// One request and its answer, within [`CALL_TIMEOUT`].
 pub(super) async fn ask(conn: &Connection, request: &Request) -> Result<Response> {
-    ask_within(conn, request, CALL_TIMEOUT).await
+    ask_with_timeout(conn, request, CALL_TIMEOUT).await
 }
 
-pub(super) async fn ask_within(conn: &Connection, request: &Request, timeout: Duration) -> Result<Response> {
+/// One request and its answer, within `timeout`.
+pub(super) async fn ask_with_timeout(conn: &Connection, request: &Request, timeout: Duration) -> Result<Response> {
     tokio::time::timeout(timeout, wire::call(conn, request)).await?
 }
 

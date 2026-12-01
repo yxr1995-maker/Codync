@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { isGroup, type Bot } from '@shared/models'
 import { BotAvatar, CharacterAvatar, GroupAvatar } from '../../components/Avatar'
-import { Button, ChoicePicker, IconButton, Spinner } from '../../components/Controls'
+import { Button, ChoicePicker, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { ModalHeader, Sheet, useDismiss } from '../../components/Overlay'
 import { HStack, Spacer, VStack } from '../../components/Stack'
@@ -12,6 +12,13 @@ import { useTr } from '../../lib/use-language'
 import type { ComputerChoice, DeploymentChoice } from '../computer-choice'
 import { errorText, fillDefaults, lastPathComponent, newDraft } from './drafts'
 import { FolderPicker } from './FolderPicker'
+import {
+  REMOTE_WORKSPACE_ACCESS_OPTIONS,
+  REMOTE_WORKSPACE_WRITE_WARNING,
+  buildGroupWorkspaceDraftFields,
+  nextAccessForPickedWorkspace,
+} from './group-workspace'
+import type { RemoteWorkspaceAccess } from '@shared/models'
 import { AvatarPicker } from './parts'
 import './bots.css'
 
@@ -72,6 +79,7 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
   const [name, setName] = useState('')
   const [members, setMembers] = useState<string[]>([])
   const [workspace, setWorkspace] = useState<string | null>(null)
+  const [remoteWorkspaceAccess, setRemoteWorkspaceAccess] = useState<RemoteWorkspaceAccess>('off')
   const [pickingFolder, setPickingFolder] = useState(false)
   const bots = store.roster.filter((b) => !isGroup(b))
   const remoteBots = remoteDirectory(store.network)
@@ -83,7 +91,8 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
 
   const toggle = (id: string) => setMembers((list) => (list.includes(id) ? list.filter((m) => m !== id) : [...list, id]))
   const create = async () => {
-    await store.createGroup(name.trim() || defaultName, '', members, workspace ? [workspace] : [])
+    const wsFields = buildGroupWorkspaceDraftFields(workspace, remoteWorkspaceAccess)
+    await store.createGroup(name.trim() || defaultName, '', members, wsFields.projects, wsFields.remoteWorkspaceAccess)
   }
 
   return (
@@ -138,25 +147,46 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
         ) : (
           <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
         )}
-        <div className="create-workspace">
+        <div className="group-workspace-card">
+          <HStack gap={8} align="center">
+            <Icon name="folder" size={14} color="var(--secondary)" />
+            {workspace ? (
+              <VStack gap={2} grow shrink>
+                <Text size="callout" weight="medium" truncate>{lastPathComponent(workspace)}</Text>
+                <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
+              </VStack>
+            ) : (
+              <Text size="callout" tone="secondary" grow>{tr('Workspace folder (optional)')}</Text>
+            )}
+            <Button kind="secondary" onClick={() => setPickingFolder(true)}>
+              {tr(workspace ? 'Change' : 'Choose folder')}
+            </Button>
+            {workspace ? (
+              <IconButton
+                title={tr('Clear workspace')}
+                icon="xmark"
+                onClick={() => {
+                  setWorkspace(null)
+                  setRemoteWorkspaceAccess('off')
+                }}
+              />
+            ) : null}
+          </HStack>
           {workspace ? (
-            <HStack gap={8} align="center" className="create-workspace-row">
-              <button type="button" className="member-open press" title={workspace} onClick={() => setPickingFolder(true)}>
-                <Icon name="folder" size={15} color="var(--secondary)" />
-                <VStack gap={1} align="flex-start" grow shrink>
-                  <Text size="callout" truncate>{lastPathComponent(workspace)}</Text>
-                  <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
-                </VStack>
-              </button>
-              <IconButton title="Remove" icon="xmark" size={24} onClick={() => setWorkspace(null)} />
-            </HStack>
-          ) : (
-            <button type="button" className="press create-workspace-pick" onClick={() => setPickingFolder(true)}>
-              <Icon name="folder" size={14} color="var(--secondary)" />
-              <Text size="callout" tone="secondary" truncate>{tr('Choose workspace')}</Text>
-              <Text size="caption" tone="tertiary">{tr('Optional')}</Text>
-            </button>
-          )}
+            <VStack gap={6} className="group-workspace-access">
+              <Text size="caption" tone="secondary">{tr('Remote workspace access')}</Text>
+              <SegmentedChoice
+                selection={remoteWorkspaceAccess}
+                options={REMOTE_WORKSPACE_ACCESS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                onChange={setRemoteWorkspaceAccess}
+              />
+              {remoteWorkspaceAccess === 'readWrite' ? (
+                <Text size="caption" tone="attention" className="group-workspace-warning">
+                  {tr(REMOTE_WORKSPACE_WRITE_WARNING)}
+                </Text>
+              ) : null}
+            </VStack>
+          ) : null}
         </div>
         <Text as="div" size="caption" tone="tertiary">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
       </CreateLayout>
@@ -165,6 +195,7 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
           start={workspace ?? store.hello?.home ?? null}
           onPick={(path) => {
             setWorkspace(path)
+            setRemoteWorkspaceAccess(nextAccessForPickedWorkspace)
             setPickingFolder(false)
           }}
         />

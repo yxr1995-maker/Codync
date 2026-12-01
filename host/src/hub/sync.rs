@@ -40,6 +40,7 @@ impl Hub {
             v["gitInstalled"] = crate::git::installed().into();
         }
         let rt = if cfg.is_group() {
+            v["remoteWorkspaceAccess"] = json!(cfg.effective_remote_workspace_access());
             // A group has no agent: Fast mode belongs to its members.
             crate::hub::Runtime {
                 fast_mode: codync_agent::config::FastModeSupport::default(),

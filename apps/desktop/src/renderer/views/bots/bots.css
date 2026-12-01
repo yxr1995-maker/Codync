@@ -389,3 +389,25 @@ button.member-row:hover {
 .shared-folders-body {
   padding: 4px 20px 20px;
 }
+
+.group-workspace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  width: 100%;
+}
+
+.group-workspace-access {
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+
+.group-workspace-warning {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+

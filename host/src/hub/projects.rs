@@ -13,8 +13,8 @@ use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
 use std::path::{Component, Path};
 
-/// Whether `cfg` is a bot or group that can hold projects: not a thread, or the box of threads without a bot
-/// (which works in the user's home folder on purpose).
+/// Whether `cfg` is a bot that has projects: not a thread or the box of threads without a bot (which works
+/// in the user's home folder on purpose). Groups may bind at most one host workspace directory.
 fn has_projects(cfg: &BotConfig) -> bool {
     !(cfg.is_thread() || cfg.plain)
 }
@@ -22,8 +22,8 @@ fn has_projects(cfg: &BotConfig) -> bool {
 /// A `cwd` that isn't the bot's own folder becomes its first project, and `cwd` empty, which `workspace::prepare`
 /// fills with the bot's own folder. Groups never adopt `cwd` into `projects`.
 pub(crate) fn adopt_cwd(cfg: &mut BotConfig) {
-    if cfg.is_group()
-        || !has_projects(cfg)
+    if !has_projects(cfg)
+        || cfg.is_group()
         || cfg.cwd.is_empty()
         || Path::new(&cfg.cwd) == crate::agent::workspace::path(&cfg.id)
     {
@@ -48,9 +48,15 @@ pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<
     }
     dedupe(&mut cfg.projects);
     if cfg.is_group() {
-        cfg.cwd.clear();
         cfg.shared_folders.clear();
-        ensure!(cfg.projects.len() <= 1, "a group chat can have at most one project workspace");
+        ensure!(cfg.projects.len() <= 1, "a group can bind at most one workspace folder");
+        for project in &cfg.projects {
+            if !before.is_some_and(|b| b.projects.contains(project)) {
+                check(project)?;
+                crate::network::workspace_proxy::validate_group_workspace_dir(Path::new(project))?;
+            }
+        }
+        return Ok(());
     }
     for project in &cfg.projects {
         if before.is_some_and(|b| b.projects.contains(project)) {
@@ -148,14 +154,13 @@ mod tests {
 
         let mut group = bot(&json!({"kind": "group", "cwd": b, "projects": [a, a]}));
         settle(&mut group, None).unwrap();
-        assert_eq!(
-            (group.cwd.as_str(), group.projects.as_slice()),
-            ("", [a.clone()].as_slice()),
-            "a group keeps one project and clears cwd"
-        );
+        assert_eq!(group.projects, vec![a.clone()], "a group keeps its validated workspace folder");
 
-        let mut too_many = bot(&json!({"kind": "group", "cwd": "", "projects": [a, b]}));
-        assert!(settle(&mut too_many, None).unwrap_err().to_string().contains("at most one project workspace"));
+        let mut group_multi = bot(&json!({"kind": "group", "cwd": "", "projects": [a, b]}));
+        assert!(settle(&mut group_multi, None).is_err(), "a group accepts at most one workspace folder");
+
+        let mut group_sys = bot(&json!({"kind": "group", "cwd": "", "projects": ["/etc"]}));
+        assert!(settle(&mut group_sys, None).is_err(), "a group rejects system directories");
 
         let mut plain = bot(&json!({"plain": true, "hidden": true, "cwd": a}));
         settle(&mut plain, None).unwrap();

@@ -2623,5 +2623,17 @@
   "Back to Bots": "返回機器人",
   "Open Plugin Settings": "開啟外掛設定",
   "Reload": "重新載入",
-  "Deployment Node": "部署節點"
+  "Deployment Node": "部署節點",
+  "Workspace folder (optional)": "工作區資料夾（選填）",
+  "No workspace folder selected": "尚未選擇工作區資料夾",
+  "Choose folder": "選擇資料夾",
+  "Change": "變更",
+  "Clear workspace": "清除工作區",
+  "Remote workspace access": "遠端工作區存取權限",
+  "Bind one folder on this computer so remote agents in this group can access it through controlled RPC.": "綁定這台電腦上的一個資料夾，讓群組內的遠端智能體可透過受控 RPC 存取。",
+  "Read & write": "讀寫",
+  "Remote agents cannot access this workspace folder.": "遠端智能體無法存取此工作區資料夾。",
+  "Remote agents can list, read, and search files in this folder.": "遠端智能體可在此資料夾中列出目錄、讀取與搜尋檔案。",
+  "Remote agents can also create, edit, and delete files in this folder.": "遠端智能體也可以在此資料夾中建立、編輯與刪除檔案。",
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "讀寫權限允許此群組中的遠端智能體修改與刪除所選資料夾中的檔案。"
 }

@@ -562,6 +562,8 @@ pub fn as_thread(cfg: &BotConfig, base: BotConfig, id: String, created_at: i64) 
         // A thread runs no threads of its own.
         thread_agent: None,
         thread_fallbacks: Vec::new(),
+        remote_workspace_access: None,
+        remote_group_workspace: None,
         ..base
     }
 }

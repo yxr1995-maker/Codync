@@ -241,6 +241,13 @@ impl Inner {
             }
         }
     }
+
+    pub(super) fn offers_agent(&self, peer: &EndpointId, agent: &str) -> bool {
+        if *peer == self.me() {
+            return self.offered().iter().any(|a| a.id == agent);
+        }
+        locked(&self.seen).get(peer).is_some_and(|s| s.agents.iter().any(|a| a.id == agent))
+    }
 }
 
 #[cfg(test)]

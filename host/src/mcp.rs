@@ -41,6 +41,7 @@ pub enum Server {
     Manage,
     Memory,
     Composio,
+    GroupWorkspace,
     /// For coding agents' sessions on this computer that aren't Codync bots (`bot` is empty).
     Network,
 }
@@ -107,6 +108,9 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
         Server::Composio => {
             ("codync-composio", crate::market::composio::INSTRUCTIONS.to_owned(), crate::market::composio::tools())
         }
+        Server::GroupWorkspace => {
+            ("codync-group-workspace", crate::network::workspace_proxy::MCP_INSTRUCTIONS.to_owned(), Value::Null)
+        }
         // The one server agents that aren't bots add as `codync` (the cloud connector's name too); more tools join it.
         Server::Network => {
             ("codync", crate::chat::team::assistant::INSTRUCTIONS.to_owned(), crate::chat::team::assistant::tools())
@@ -152,6 +156,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                 "tools/list" => Ok((
                     match server {
                         Server::Computer => computer_tools(port, &token).await,
+                        Server::GroupWorkspace => group_workspace_tools(port, &token, &bot).await,
                         _ => json!({"tools": available_tools}),
                     },
                     None,
@@ -224,6 +229,21 @@ async fn computer_tools(port: u16, token: &str) -> Value {
         .bearer_auth(token)
         .json(&json!({}))
         .timeout(Duration::from_secs(30))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
+/// The `group-workspace` tools the host offers for `bot`; empty unless `bot` is a bound room thread.
+async fn group_workspace_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/groupWorkspaceTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
         .send()
         .await;
     match res {
@@ -327,6 +347,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Manage => ("manageCall", crate::chat::manage::APPROVAL_TIMEOUT + Duration::from_secs(30)),
         Server::Memory => ("memoryCall", Duration::from_mins(2)),
         Server::Composio => ("composioCall", Duration::from_mins(2)),
+        Server::GroupWorkspace => ("groupWorkspaceCall", Duration::from_secs(20)),
         // A session may wait for its mail, or on a thread.
         Server::Network if params["name"] == "check_inbox" || params["name"] == "thread_wait" => {
             ("agentCall", WAIT_REPLY)
@@ -352,7 +373,8 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                         | Server::Routines
                         | Server::Workflows
                         | Server::Network
-                        | Server::Connectors => {
+                        | Server::Connectors
+                        | Server::GroupWorkspace => {
                             json!({"content": [{"type": "text", "text": v.to_string()}]})
                         }
                         Server::Composio => json!({"content": [{"type": "text", "text": v["result"].to_string()}]}),

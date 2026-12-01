@@ -284,6 +284,8 @@ mod tests {
             worktree_mode: crate::store::WorktreeMode::SideBySide,
             slow_near_limit: true,
             created_at: 0,
+            remote_workspace_access: None,
+            remote_group_workspace: None,
         };
         // Several at once: each with its own rev, in order.
         let other = BotConfig { id: "b0".into(), ..cfg.clone() };

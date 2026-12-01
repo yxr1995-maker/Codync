@@ -626,8 +626,21 @@ export class BotStore extends BotSync {
   }
 
   /** Creates a group chat (or opens the one these bots already share) and selects it. */
-  async createGroup(name: string, description: string, members: string[], projects: string[] = []) {
-    const draft: GroupDraft = { kind: 'group', name, description, members, ...(projects.length ? { projects } : {}) }
+  async createGroup(
+    name: string,
+    description: string,
+    members: string[],
+    projects?: string[],
+    remoteWorkspaceAccess?: import('@shared/models').RemoteWorkspaceAccess,
+  ) {
+    const draft: GroupDraft = {
+      kind: 'group',
+      name,
+      description,
+      members,
+      ...(projects !== undefined ? { projects } : {}),
+      ...(remoteWorkspaceAccess !== undefined ? { remoteWorkspaceAccess } : {}),
+    }
     const res = await (await this.ready()).call<{ bot: Bot }>('createBot', draft)
     const bot = this.putHostBot(normalizeBot(res.bot))
     this.selection = bot.id

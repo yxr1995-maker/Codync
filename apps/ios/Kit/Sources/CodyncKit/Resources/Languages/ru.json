@@ -2623,5 +2623,17 @@
   "Back to Bots": "Назад к ботам",
   "Open Plugin Settings": "Открыть настройки плагина",
   "Reload": "Перезагрузить",
-  "Deployment Node": "Узел развёртывания"
+  "Deployment Node": "Узел развёртывания",
+  "Workspace folder (optional)": "Папка рабочей области (необязательно)",
+  "No workspace folder selected": "Папка рабочей области не выбрана",
+  "Choose folder": "Выбрать папку",
+  "Change": "Изменить",
+  "Clear workspace": "Очистить рабочую область",
+  "Remote workspace access": "Удалённый доступ к рабочей области",
+  "Bind one folder on this computer so remote agents in this group can access it through controlled RPC.": "Привяжите одну папку на этом компьютере, чтобы удалённые агенты группы могли обращаться к ней через контролируемый RPC.",
+  "Read & write": "Чтение и запись",
+  "Remote agents cannot access this workspace folder.": "Удалённые агенты не имеют доступа к этой папке.",
+  "Remote agents can list, read, and search files in this folder.": "Удалённые агенты могут просматривать список, читать и искать файлы в этой папке.",
+  "Remote agents can also create, edit, and delete files in this folder.": "Удалённые агенты также могут создавать, изменять и удалять файлы в этой папке.",
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Режим «Чтение и запись» позволяет удалённым агентам группы изменять и удалять файлы в выбранной папке."
 }

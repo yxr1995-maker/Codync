@@ -12,7 +12,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// The methods a bot's MCP servers call the host's tools through.
-const BOT_TOOL_CALLS: [&str; 5] = ["routineCall", "memoryCall", "chatCall", "teamCall", "manageCall"];
+const BOT_TOOL_CALLS: [&str; 6] =
+    ["routineCall", "memoryCall", "chatCall", "teamCall", "manageCall", "groupWorkspaceCall"];
 
 /// Where a message's files go and are read back from: `bot`'s chat, or with `task` the thread of that task of the
 /// bot's, which the thread's agent reads them from.
@@ -189,6 +190,49 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let (bot, name) = (str_arg(&b, "botId")?, str_arg(&b, "name")?);
             crate::chat::manage::call(hub, bot, name, &b["arguments"]).await?
         }
+        "groupWorkspaceTools" => {
+            let bot_id = str_arg(&b, "botId")?;
+            let tools = match hub.store.bot(bot_id)?.filter(|r| !r.deleted) {
+                Some(row) if row.config.is_room() => {
+                    let ws = hub.remote_workspace_for(bot_id).or(row.config.remote_group_workspace);
+                    match ws {
+                        Some(ws) if ws.access.is_enabled() => crate::network::workspace_proxy::mcp_tools(ws.access),
+                        _ => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            json!({"tools": tools})
+        }
+        "groupWorkspaceCall" => {
+            let (bot_id, tool_name) = (str_arg(&b, "botId")?, str_arg(&b, "name")?);
+            let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).context("unknown bot")?;
+            anyhow::ensure!(
+                row.config.is_room(),
+                "remote group workspace tools are only available to group reply threads"
+            );
+            let ws = hub
+                .remote_workspace_for(bot_id)
+                .or_else(|| row.config.remote_group_workspace.clone())
+                .context("no remote group workspace is bound to this room thread")?;
+            anyhow::ensure!(ws.access.is_enabled(), "remote workspace access is disabled");
+            let req = crate::network::workspace_proxy::parse_tool_request(tool_name, &b["arguments"])?;
+            if req.is_write() && !ws.access.allows_write() {
+                bail!("remote workspace access is read-only for this group");
+            }
+            let owner_id = row.config.owner();
+            let caller_agent = hub
+                .network
+                .handle_of(owner_id)
+                .with_context(|| format!("member bot {owner_id} has no network handle"))?;
+            match hub.network.workspace_op(&ws.host_computer, &caller_agent, &ws.group_id, req).await? {
+                codync_network::WorkspaceResponse::Ok(payload) => serde_json::to_value(payload)?,
+                codync_network::WorkspaceResponse::Err { code, message } => {
+                    bail!("[{}] {message}", code.as_str())
+                }
+            }
+        }
+        "workspaceAudit" => json!({"entries": hub.workspace_audit_entries()}),
         // A thread the user starts themselves: its first message, as a task of the bot's box, or with no `botId`
         // of the computer's box of threads without a bot, on the agent its setup names.
         "startThread" => {

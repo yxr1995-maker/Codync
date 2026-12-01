@@ -160,6 +160,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         agent_error: None,
         restart_before_turn: false,
         restart_after_turn: false,
+        launched_remote_workspace: None,
         fast_support,
         idle_checked: Instant::now(),
         relay: fallback::Relay::default(),
@@ -405,6 +406,8 @@ struct Actor {
     restart_before_turn: bool,
     /// A change that restarts the agent (`restart_agent`) came during a turn: it restarts once the turn ends.
     restart_after_turn: bool,
+    /// The remote group workspace configuration that was active when the current agent process started.
+    launched_remote_workspace: Option<crate::store::RemoteGroupWorkspace>,
     /// What the agent says about Fast mode; clients see it in the bot's runtime.
     fast_support: FastModeSupport,
     /// When idle sessions and agents were last looked for.

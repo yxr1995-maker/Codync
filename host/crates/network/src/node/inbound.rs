@@ -7,6 +7,10 @@ use crate::roster::Change;
 use crate::rules::{self, Access};
 use crate::types::Message;
 use crate::wire::{self, Envelope, Request, Response};
+use crate::workspace::{
+    MAX_CONCURRENT_OPS_PER_PEER, WORKSPACE_OP_TIMEOUT, WorkspaceErrorCode, WorkspaceRequest, WorkspaceRequestContext,
+    WorkspaceResponse,
+};
 use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -14,7 +18,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 /// Letters remembered as taken, for spotting a sender's retry.
 const TAKEN_MAX: usize = 1000;
@@ -93,6 +98,9 @@ impl Inner {
             Request::Deliver { envelope } => self.take(peer, envelope).await,
             Request::Manage { caller, from_agent, payload } => {
                 self.handle_manage(peer, &roster, caller, from_agent, payload).await
+            Request::WorkspaceOp { caller_agent, group_id, op } => {
+                let peer_name = roster.name(&peer);
+                self.handle_workspace_op(peer, peer_name, caller_agent, group_id, op).await
             }
             Request::Join { .. } => unreachable!("handled above"),
         }
@@ -137,6 +145,48 @@ impl Inner {
         match handler(req).await {
             Ok(payload) => Response::Manage { payload },
             Err(reason) => refuse(reason),
+
+    async fn handle_workspace_op(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        peer_name: String,
+        caller_agent: String,
+        group_id: String,
+        op: WorkspaceRequest,
+    ) -> Response {
+        if let Err(e) = wire::check_workspace_op(&caller_agent, &group_id, &op) {
+            return Response::Workspace(WorkspaceResponse::err(WorkspaceErrorCode::InvalidRequest, e.to_string()));
+        }
+        // Guard 1: verified peer must currently advertise `caller_agent`.
+        if !self.offers_agent(&peer, &caller_agent) {
+            return Response::Workspace(WorkspaceResponse::err(
+                WorkspaceErrorCode::UnknownCallerAgent,
+                format!("agent {caller_agent} is not offered by {peer_name}"),
+            ));
+        }
+        let sem = {
+            let mut map = locked(&self.workspace_semaphores);
+            map.entry(peer).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_OPS_PER_PEER))).clone()
+        };
+        let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), sem.acquire()).await else {
+            return Response::Workspace(WorkspaceResponse::err(
+                WorkspaceErrorCode::Busy,
+                "too many concurrent workspace requests from peer",
+            ));
+        };
+        let Some(handler) = locked(&self.workspace_handler).clone() else {
+            return Response::Workspace(WorkspaceResponse::err(
+                WorkspaceErrorCode::WorkspaceNotBound,
+                "workspace handler is not registered on this node",
+            ));
+        };
+        let ctx = WorkspaceRequestContext { peer_id: peer, peer_name, caller_agent, group_id, op };
+        match tokio::time::timeout(WORKSPACE_OP_TIMEOUT, handler.handle(ctx)).await {
+            Ok(resp) => Response::Workspace(resp),
+            Err(_) => Response::Workspace(WorkspaceResponse::err(
+                WorkspaceErrorCode::Timeout,
+                "workspace operation timed out",
+            )),
         }
     }
 

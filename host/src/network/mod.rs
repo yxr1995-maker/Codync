@@ -12,6 +12,7 @@ mod api;
 mod handles;
 pub(crate) mod saved;
 pub mod sessions;
+pub mod workspace_proxy;
 
 use crate::LockExt;
 use crate::hub::Hub;
@@ -376,6 +377,38 @@ impl Network {
     pub fn bot_for(&self, handle: &str) -> Option<String> {
         self.handles.locked().bot(handle)
     }
+
+    /// Executes a remote group workspace file operation over QUIC RPC against `host_computer`
+    /// (`"peer"` or `"peer.network"`).
+    pub async fn workspace_op(
+        &self,
+        host_computer: &str,
+        caller_agent: &str,
+        group_id: &str,
+        op: codync_network::WorkspaceRequest,
+    ) -> Result<codync_network::WorkspaceResponse> {
+        let (computer, network) = split_computer(host_computer);
+        let slots = match network {
+            Some(n) => vec![self.slot(Some(n))?],
+            None => self.slots(),
+        };
+        let mut matched: Vec<(Slot, String)> = Vec::new();
+        for slot in slots {
+            if let Some(peer) =
+                slot.node.directory().into_iter().find(|p| !p.me && p.name.eq_ignore_ascii_case(computer))
+            {
+                matched.push((slot, peer.name));
+            }
+        }
+        match &matched[..] {
+            [] => bail!("remote computer {host_computer} is not reachable in any network"),
+            [(slot, peer_name)] => slot.node.workspace_op(peer_name, caller_agent, group_id, op).await,
+            many => {
+                let names: Vec<String> = many.iter().map(|(s, p)| qualified(p, &s.name)).collect();
+                bail!("more than one network has {host_computer}: {}; use computer.network", list(&names))
+            }
+        }
+    }
 }
 
 /// What follows the `@` of a cloud assistant's address. Never a computer's: one called `cloud` is `x@cloud.<network>`.
@@ -501,6 +534,8 @@ fn take_in(
     register_manage_handler(hub, &node);
     let (id, name, connector) = (saved.id.clone(), saved.name.clone(), saved.connector.clone());
     let slot = Slot { id, name, connector, node: Arc::new(node) };
+    slot.node
+        .set_workspace_handler(Arc::new(workspace_proxy::HostWorkspaceHandler::new(hub.clone(), slot.name.clone())));
     hub.network.slots.locked().push(slot.clone());
     tokio::spawn(watch(hub.clone(), slot.node.changes()));
     publish(hub);

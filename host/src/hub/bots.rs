@@ -16,6 +16,12 @@ impl Hub {
         crate::agent::fallback::tidy(cfg);
         cfg.section = sections::normalize_section(cfg.section.as_deref())?;
         projects::settle(cfg, before)?;
+        if cfg.is_group() {
+            cfg.remote_group_workspace = None;
+            if cfg.projects.is_empty() {
+                cfg.remote_workspace_access = None;
+            }
+        }
         // ponytail: validated under the lock, so a workspace folder on a hung network share (its `is_dir`)
         // stalls every bot's events until it answers. Upgrade: build and validate outside the lock from a
         // snapshot, then save under it only if the stored config is unchanged (compare the serialized configs,
@@ -114,13 +120,31 @@ impl Hub {
         }
         // A bot taken out of a group loses its reply thread there.
         for gone in before.members.iter().filter(|m| !cfg.members.contains(m)) {
+            self.set_remote_workspace(&crate::chat::group::thread::id(&id, gone), None);
             crate::chat::group::thread::forget(self, &id, gone);
         }
-        if cfg.is_group() {
-            if cfg.projects != before.projects {
-                crate::chat::group::thread::group_changed(self, &cfg);
+        if cfg.is_group()
+            && (cfg.projects != before.projects || cfg.remote_workspace_access != before.remote_workspace_access)
+        {
+            let access = cfg.effective_remote_workspace_access();
+            for member in &cfg.members {
+                let thread_id = crate::chat::group::thread::id(&id, member);
+                if let Some(mut ws) = self.remote_workspace_for(&thread_id) {
+                    if cfg.projects.is_empty() || !access.is_enabled() {
+                        self.set_remote_workspace(&thread_id, None);
+                    } else {
+                        ws.access = access;
+                        self.set_remote_workspace(&thread_id, Some(ws));
+                    }
+                    if let Ok(Some(row)) = self.store.bot(&thread_id)
+                        && !row.deleted
+                    {
+                        let _ = self.send_cmd(&thread_id, Cmd::Reconfigure(Box::new(row.config)));
+                    }
+                }
             }
-        } else {
+        }
+        if !cfg.is_group() {
             if crate::chat::memory::shared(&cfg) != crate::chat::memory::shared(&before) {
                 crate::chat::memory::changed(self, Some(&id));
             }

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 /// (a routine, background work, a follow-up, a message to another bot, the bot's instructions, skills, fallbacks or
 /// memory, a dev server, the team) could act later or elsewhere without the ceiling, so it is refused, and so is any
 /// tool added after this list: a new tool is held until it is listed here.
-const UNDER_CEILING: [&str; 19] = [
+const UNDER_CEILING: [&str; 21] = [
     "send_message",
     "send_file",
     "request_decision",
@@ -33,6 +33,9 @@ const UNDER_CEILING: [&str; 19] = [
     "search_memory",
     "search_history",
     "read_memory",
+    "remote_list_dir",
+    "remote_read_file",
+    "remote_search_files",
 ];
 
 /// Each bot's ceiling, keyed by the bot whose turn runs (a thread's own id for a thread); a bot under none has no entry.
@@ -88,7 +91,7 @@ mod tests {
     /// holding a name nothing answers to while the renamed tool is refused.
     #[test]
     fn the_tools_allowed_under_a_ceiling_exist() {
-        let offered: Vec<String> = [
+        let mut offered: Vec<String> = [
             crate::mcp::chat_tools(crate::mcp::ChatOf::Bot),
             crate::routines::tools(),
             crate::chat::team::tools(),
@@ -99,6 +102,11 @@ mod tests {
         .flat_map(|t| t.as_array().cloned().unwrap_or_default())
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
+        offered.extend(
+            crate::network::workspace_proxy::mcp_tools(crate::store::RemoteWorkspaceAccess::ReadWrite)
+                .into_iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned)),
+        );
         for tool in UNDER_CEILING {
             assert!(offered.iter().any(|t| t == tool), "{tool} isn't a host tool");
         }
@@ -118,6 +126,13 @@ mod tests {
         let refused = ceilings.check_tool("a", "save_routine").expect_err("it would run without the ceiling");
         assert!(refused.to_string().contains("save_routine isn't available"), "{refused}");
         assert!(ceilings.check_tool("a", "list_routines").is_ok(), "reading changes nothing");
+        assert!(ceilings.check_tool("a", "remote_read_file").is_ok(), "remote reads are allowed under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_list_dir").is_ok(), "remote listing is allowed under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_search_files").is_ok(), "remote search is allowed under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_write_file").is_err(), "remote writes are blocked under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_edit_file").is_err(), "remote edits are blocked under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_delete_file").is_err(), "remote deletes are blocked under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_mkdir").is_err(), "remote mkdir is blocked under a ceiling");
         assert!(ceilings.check_tool("b", "save_routine").is_ok(), "another bot's turn isn't held");
         ceilings.set("a", Access::Allow);
         assert!(!ceilings.holds("a"));
@@ -125,5 +140,6 @@ mod tests {
         assert!(ceilings.check_tool("a", "create_group").is_ok());
         assert!(ceilings.check_tool("a", "update_group").is_ok());
         assert!(ceilings.check_tool("a", "message_group").is_ok());
+        assert!(ceilings.check_tool("a", "remote_write_file").is_ok());
     }
 }
