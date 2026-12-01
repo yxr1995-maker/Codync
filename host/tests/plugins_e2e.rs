@@ -114,7 +114,12 @@ async fn snapshot_since_rev_304_sse_events_ui_confinement_and_corrupt_plugin_iso
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = common::host::Host::start_with(&[
+        ("ANTHROPIC_API_KEY", std::ffi::OsStr::new("sk-ant-simulated-secret")),
+        ("OPENAI_API_KEY", std::ffi::OsStr::new("sk-openai-simulated-secret")),
+        ("AWS_SECRET_ACCESS_KEY", std::ffi::OsStr::new("aws-simulated-secret")),
+    ])
+    .await;
     host.restart(|home| {
         install_fixture_plugin(home, "alpha", &json!([{"event": "before_turn"}]), Some("<h1>v1</h1>"), None);
         // Corrupt plugin must degrade safely without blocking host startup.
@@ -183,7 +188,8 @@ async fn snapshot_since_rev_304_sse_events_ui_confinement_and_corrupt_plugin_iso
     })
     .await;
     let init_ev = read_plugin_events(&host.home, "alpha").into_iter().find(|e| e["event"] == "initialize").unwrap();
-    assert_eq!(init_ev["strippedEnv"], true, "sensitive host env vars leaked into plugin");
+    assert_eq!(init_ev["strippedEnv"], true, "sensitive host env vars leaked into plugin: {init_ev}");
+    assert_eq!(init_ev["home"], init_ev["envDataDir"], "plugin HOME should isolate to plugin data dir: {init_ev}");
 
     // UI bundle serving: valid, stale hash 404, traversal 400, symlink escape 403.
     let ok_ui = client

@@ -184,6 +184,7 @@ pub(super) fn ui_error_status(err: &UiAssetError) -> (StatusCode, String) {
         UiAssetError::InvalidPath(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
         UiAssetError::ForbiddenPath(msg) => (StatusCode::FORBIDDEN, msg.clone()),
         UiAssetError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+        UiAssetError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
         UiAssetError::Internal(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")),
     }
 }

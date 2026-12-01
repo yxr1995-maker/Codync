@@ -73,7 +73,14 @@ def main() -> None:
         if method == "initialize":
             stripped = all(
                 k not in os.environ
-                for k in ("CODYNC_HOME", "CODYNC_TOKEN", "CODYNC_MCP_TOKEN")
+                for k in (
+                    "CODYNC_HOME",
+                    "CODYNC_TOKEN",
+                    "CODYNC_MCP_TOKEN",
+                    "ANTHROPIC_API_KEY",
+                    "OPENAI_API_KEY",
+                    "AWS_SECRET_ACCESS_KEY",
+                )
             )
             append_event(
                 {
@@ -81,6 +88,7 @@ def main() -> None:
                     "pluginId": params.get("pluginId"),
                     "dataDir": params.get("dataDir"),
                     "envDataDir": os.environ.get("CODYNC_PLUGIN_DATA_DIR"),
+                    "home": os.environ.get("HOME"),
                     "strippedEnv": stripped,
                     "pid": os.getpid(),
                 }

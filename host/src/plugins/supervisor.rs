@@ -4,6 +4,8 @@ use super::manifest::{API_VERSION, VerifiedManifest};
 use super::rpc::RpcClient;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -110,12 +112,8 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_remove("CODYNC_HOME")
-        .env_remove("CODYNC_TOKEN")
-        .env_remove("CODYNC_MCP_TOKEN")
-        .env("CODYNC_PLUGIN_ID", &verified.manifest.id)
-        .env("CODYNC_PLUGIN_DATA_DIR", &data_dir)
-        .env("CODYNC_PLUGIN_API_VERSION", API_VERSION)
+        .env_clear()
+        .envs(build_sanitized_env(std::env::vars_os(), &verified.manifest.id, &data_dir))
         .kill_on_drop(true);
 
     #[cfg(unix)]
@@ -229,6 +227,40 @@ pub(crate) fn process_group_alive(pgid: libc::pid_t) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+];
+
+fn build_sanitized_env<I>(host_env: I, plugin_id: &str, data_dir: &Path) -> BTreeMap<OsString, OsString>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut env = BTreeMap::new();
+    for (k, v) in host_env {
+        if let Some(k_str) = k.to_str()
+            && ENV_ALLOWLIST.iter().any(|allowed| k_str.eq_ignore_ascii_case(allowed))
+        {
+            env.insert(k, v);
+        }
+    }
+    env.insert(OsString::from("HOME"), data_dir.as_os_str().to_os_string());
+    env.insert(OsString::from("CODYNC_PLUGIN_ID"), OsString::from(plugin_id));
+    env.insert(OsString::from("CODYNC_PLUGIN_DATA_DIR"), data_dir.as_os_str().to_os_string());
+    env.insert(OsString::from("CODYNC_PLUGIN_API_VERSION"), OsString::from(API_VERSION));
+    env
+}
+
 #[allow(dead_code, reason = "helper for validating canonical plugin root path containment")]
 pub(crate) fn is_direct_child(root: &Path, child: &Path) -> bool {
     let Ok(canon_root) = std::fs::canonicalize(root) else {
@@ -238,4 +270,54 @@ pub(crate) fn is_direct_child(root: &Path, child: &Path) -> bool {
         return false;
     };
     canon_child.parent() == Some(canon_root.as_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_env_allows_safe_runtime_vars_and_blocks_host_secrets() {
+        let host_vars = [
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("TZ", "UTC"),
+            ("TMPDIR", "/tmp"),
+            ("HOME", "/Users/host-owner"),
+            ("CODYNC_HOME", "/Users/host-owner/.codync"),
+            ("CODYNC_TOKEN", "host-bearer-secret"),
+            ("CODYNC_MCP_TOKEN", "host-mcp-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("OPENAI_API_KEY", "sk-openai-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("HTTP_PROXY", "http://user:pass@proxy.local:8080"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+
+        let data_dir = Path::new("/tmp/plugins/echo/data");
+        let sanitized = build_sanitized_env(host_vars, "echo", data_dir);
+
+        assert_eq!(sanitized.get(&OsString::from("PATH")).unwrap(), "/usr/bin:/bin");
+        assert_eq!(sanitized.get(&OsString::from("LANG")).unwrap(), "en_US.UTF-8");
+        assert_eq!(sanitized.get(&OsString::from("TZ")).unwrap(), "UTC");
+        assert_eq!(sanitized.get(&OsString::from("TMPDIR")).unwrap(), "/tmp");
+        assert_eq!(sanitized.get(&OsString::from("HOME")).unwrap(), data_dir.as_os_str());
+        assert_eq!(sanitized.get(&OsString::from("CODYNC_PLUGIN_ID")).unwrap(), "echo");
+        assert_eq!(sanitized.get(&OsString::from("CODYNC_PLUGIN_DATA_DIR")).unwrap(), data_dir.as_os_str());
+        assert_eq!(sanitized.get(&OsString::from("CODYNC_PLUGIN_API_VERSION")).unwrap(), API_VERSION);
+
+        for secret_key in [
+            "CODYNC_HOME",
+            "CODYNC_TOKEN",
+            "CODYNC_MCP_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "HTTP_PROXY",
+        ] {
+            assert!(!sanitized.contains_key(&OsString::from(secret_key)), "{secret_key} should not pass through");
+        }
+    }
 }
