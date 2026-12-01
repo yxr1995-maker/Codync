@@ -125,6 +125,17 @@ fn yes() -> bool {
     true
 }
 
+/// Who on the sending computer initiated a [`Request::Manage`] RPC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ManageCaller {
+    /// One of that computer's agents (`offered` or `senders`).
+    #[default]
+    Agent,
+    /// The desktop/client app on that computer (`set_client_sender`).
+    Client,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Request {
@@ -134,16 +145,24 @@ pub enum Request {
         secret: String,
         name: String,
     },
-    /// Swap copies of the roster and the agents on offer.
+    /// Swap copies of the roster and the agents/senders on offer.
     Hello {
         roster: Roster,
         agents: Vec<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        senders: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managers: Option<Vec<String>>,
     },
     Deliver {
         envelope: Envelope,
     },
     /// Synchronous team-management RPC (`create_bot`, `update_bot`, `delete_bot`, `list_team`).
     Manage {
+        #[serde(default)]
+        caller: ManageCaller,
         from_agent: String,
         payload: Value,
     },
@@ -158,6 +177,12 @@ pub enum Response {
     Hello {
         roster: Roster,
         agents: Vec<Agent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        senders: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managers: Option<Vec<String>>,
     },
     Stored,
     Manage {

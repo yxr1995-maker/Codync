@@ -27,6 +27,9 @@ pub use handles::{MAX_LEN, handle, numbered};
 
 /// Every address name ever given to one of this computer's bots (name → bot id).
 const KV_HANDLES: &str = "network_handles";
+/// Reserved network sender handle for desktop/client-initiated remote actions (`remote_create_from_client`).
+/// Never assigned to a bot, session, or cloud assistant, and never accepted from agent callers.
+pub(crate) const CLIENT_HANDLE: &str = "codync-desktop";
 /// How long what the other computers offer is good for before a listing asks them again.
 const FRESH_FOR: Duration = Duration::from_mins(1);
 /// How long a listing waits for computers it has never heard from.
@@ -274,8 +277,11 @@ impl Network {
         format!("{}@{}", target.address.agent, qualified(&target.address.computer, &network))
     }
 
-    /// Lets this computer send letters as `name` without offering it, unless a bot goes by it.
+    /// Lets this computer send letters as `name` without offering it, unless a bot or reserved client handle goes by it.
     pub fn send_as(&self, name: &str) -> Result<()> {
+        if name.trim().eq_ignore_ascii_case(CLIENT_HANDLE) {
+            bail!("{name} is reserved for client actions and cannot be claimed by an agent or session");
+        }
         if let Some(bot) = self.bot_for(name) {
             bail!("a bot here ({bot}) already goes by {name} on the network: give the agent another name");
         }
@@ -312,6 +318,9 @@ impl Network {
     /// never numbered, and never taken from a bot or session that already has it (a bare `name` then names that one,
     /// and `name@cloud` still the assistant). True when `owner` holds it.
     pub fn claim(&self, store: &crate::store::Store, name: &str, owner: &str) -> Result<bool> {
+        if name.trim().eq_ignore_ascii_case(CLIENT_HANDLE) {
+            return Ok(false);
+        }
         let _handles = self.handles.locked();
         let mut given = given_handles(store);
         if let Some(holder) = given.get(name) {
@@ -488,6 +497,7 @@ fn take_in(
         tracing::warn!(error = format!("{error:#}"), "couldn't apply the network's rules; none apply");
     }
     node.set_network_name(Some(saved.name.clone()));
+    node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
     let (id, name, connector) = (saved.id.clone(), saved.name.clone(), saved.connector.clone());
     let slot = Slot { id, name, connector, node: Arc::new(node) };
@@ -514,6 +524,7 @@ pub(crate) fn register_manage_handler(hub: &Arc<Hub>, node: &Node) {
 
 #[cfg(test)]
 pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node) -> Slot {
+    node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
     let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
     hub.network.slots.locked().push(slot.clone());
@@ -566,6 +577,7 @@ pub fn publish(hub: &Hub) {
             Some((Agent { id, name: b.name.clone(), about, kind: AgentKind::Codync }, Reach::App))
         })
         .collect();
+    let managers: Vec<String> = bots.iter().filter(|b| b.manage_team).filter_map(|b| handles.handle(&b.id)).collect();
     *hub.network.unoffered.locked() = kept_off.iter().filter_map(|b| handles.handle(&b.id)).collect();
     drop(handles);
     hub.network.share_senders();
@@ -578,6 +590,7 @@ pub fn publish(hub: &Hub) {
             let agent = Agent { id: s.address.clone(), name, about: String::new(), kind: s.kind };
             (agent, Reach::Mailbox { session: s.key.clone() })
         });
+        slot.node.set_managers(managers.clone());
         slot.node.set_agents(agents.iter().cloned().chain(opened).collect::<Vec<_>>());
     }
 }
@@ -587,7 +600,9 @@ fn given_handles(store: &crate::store::Store) -> HashMap<String, String> {
     let mut given: HashMap<String, String> =
         store.kv_get(KV_HANDLES).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     // The cloud assistant's address name never goes to a bot (`chat::team::assistant::HANDLE`).
-    given.entry(crate::chat::team::assistant::HANDLE.into()).or_insert_with(|| "assistant".into());
+    given.insert(crate::chat::team::assistant::HANDLE.into(), "reserved:assistant".into());
+    // The desktop/client identity handle never goes to a bot or session (`CLIENT_HANDLE`).
+    given.insert(CLIENT_HANDLE.into(), "reserved:client".into());
     given
 }
 

@@ -15,7 +15,7 @@ use crate::hub::Hub;
 use crate::network::{ManageTarget, Slot};
 use crate::store::{AVATAR_COLORS, AVATAR_SHAPES, BotConfig, Permission};
 use anyhow::{Context, Result, anyhow, bail};
-use codync_network::ManageRequest;
+use codync_network::{ManageCaller, ManageRequest};
 use serde_json::{Map, Value, json};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -132,8 +132,14 @@ async fn approve_remote(
     Err(Refused::error("denied", why.to_owned()))
 }
 
-fn sender_handle(hub: &Hub, bot_id: &str) -> String {
-    hub.network.handle_of(bot_id).unwrap_or_else(|| bot_id.to_owned())
+fn sender_handle(hub: &Hub, bot_id: &str) -> Result<String> {
+    let handle = hub.network.handle_of(bot_id).context("hidden bots cannot manage remote hosts")?;
+    if handle.eq_ignore_ascii_case(crate::network::CLIENT_HANDLE)
+        || handle.eq_ignore_ascii_case(crate::chat::team::assistant::HANDLE)
+    {
+        bail!("reserved handle '{handle}' cannot manage remote hosts");
+    }
+    Ok(handle)
 }
 
 fn copy_opt(src: &Value, dst: &mut Map<String, Value>, key: &str) {
@@ -215,7 +221,10 @@ pub(super) async fn call_remote(
     name: &str,
     args: &Value,
 ) -> Result<Value> {
-    let from = sender_handle(hub, &manager.bot.id);
+    if !(manager.caller.manage_team && manager.bot.manage_team) {
+        bail!("this bot may not manage the team: the user turns that on in its settings");
+    }
+    let from = sender_handle(hub, &manager.bot.id)?;
     match name {
         "list_team" => {
             let mut res = slot.node.manage_call(computer, &from, json!({"op": "list_team"}), READ_CALL_TIMEOUT).await?;
@@ -258,9 +267,6 @@ pub(super) async fn call_remote(
             approve(hub, &manager.caller, format!("Create bot {bot_name} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "create_bot",
-                "origin": "bot",
-                "callerBotId": manager.bot.id,
-                "callerName": manager.bot.name,
                 "args": sanitize_create_args(args),
             });
             let mut res = slot.node.manage_call(computer, &from, payload, REMOTE_CALL_TIMEOUT).await?;
@@ -286,9 +292,6 @@ pub(super) async fn call_remote(
             approve(hub, &manager.caller, format!("Change bot {bot_id} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "update_bot",
-                "origin": "bot",
-                "callerBotId": manager.bot.id,
-                "callerName": manager.bot.name,
                 "args": sanitize_update_args(args),
             });
             let mut res = slot.node.manage_call(computer, &from, payload, REMOTE_CALL_TIMEOUT).await?;
@@ -308,9 +311,7 @@ pub(super) async fn call_remote(
             approve(hub, &manager.caller, format!("Delete bot {bot_id} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "delete_bot",
-                "origin": "bot",
                 "callerBotId": manager.bot.id,
-                "callerName": manager.bot.name,
                 "botId": bot_id,
                 "reason": reason,
             });
@@ -360,25 +361,37 @@ pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: 
     args.insert("skills".into(), json!([]));
     args.insert("computer".into(), json!(false));
 
-    let from = hub
-        .store
-        .bots()?
-        .into_iter()
-        .find(|r| is_member(r) && r.config.lead)
-        .map_or_else(|| "codync-desktop".into(), |r| sender_handle(hub, &r.config.id));
     let payload = json!({
         "op": "create_bot",
-        "origin": "client",
-        "callerName": "Codync Desktop",
         "args": Value::Object(args),
     });
-    let res = slot.node.manage_call(&computer, &from, payload, REMOTE_CALL_TIMEOUT).await?;
+    let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
     Ok(Some(json!({"bot": res["bot"], "targetHost": computer})))
 }
 
 /// Handles an incoming `Request::Manage` RPC on the target host.
 pub async fn handle_remote(hub: &Arc<Hub>, req: ManageRequest) -> Result<Value> {
     let op = req.payload["op"].as_str().context("missing manage op")?;
+    match req.caller {
+        ManageCaller::Client => {
+            if req.from_agent != crate::network::CLIENT_HANDLE {
+                bail!("invalid client manage sender '{}'", req.from_agent);
+            }
+            if op != "create_bot" {
+                bail!("desktop client callers may only create bots");
+            }
+        }
+        ManageCaller::Agent => {
+            if req.from_agent.eq_ignore_ascii_case(crate::network::CLIENT_HANDLE)
+                || req.from_agent.eq_ignore_ascii_case(crate::chat::team::assistant::HANDLE)
+            {
+                bail!("reserved sender '{}' cannot manage remote bots", req.from_agent);
+            }
+            if !req.can_manage {
+                bail!("{}@{} is not authorized to manage bots", req.from_agent, req.computer);
+            }
+        }
+    }
     match op {
         "list_team" => handle_remote_list(hub),
         "create_bot" => handle_remote_create(hub, &req).await,
@@ -405,8 +418,10 @@ fn handle_remote_list(hub: &Arc<Hub>) -> Result<Value> {
 }
 
 fn origin_label(req: &ManageRequest) -> String {
-    let caller = req.payload["callerName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&req.from_agent);
-    format!("{caller}@{}", req.computer)
+    match req.caller {
+        ManageCaller::Client => format!("Codync Desktop@{}", req.computer),
+        ManageCaller::Agent => format!("{}@{}", req.from_agent, req.computer),
+    }
 }
 
 async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Value> {

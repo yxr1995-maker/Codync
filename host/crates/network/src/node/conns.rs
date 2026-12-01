@@ -57,7 +57,10 @@ impl Inner {
     pub(super) fn accepted(&self, conn: &Connection) {
         let member = locked(&self.roster).as_ref().is_some_and(|r| r.is_member(&conn.remote_id()));
         if member {
-            locked(&self.conns).insert(conn.remote_id(), conn.clone());
+            let prev = locked(&self.conns).insert(conn.remote_id(), conn.clone());
+            if prev.is_none_or(|c| c.stable_id() != conn.stable_id()) {
+                locked(&self.sent_hello_gen).remove(&conn.remote_id());
+            }
         }
     }
 
@@ -70,6 +73,7 @@ impl Inner {
             }
             member
         });
+        locked(&self.sent_hello_gen).retain(|id, _| roster.is_member(id));
         // A dial under way keeps its own lock.
         locked(&self.dialing).retain(|id, _| roster.is_member(id));
     }
@@ -98,6 +102,7 @@ impl Inner {
             conns.remove(&id);
         }
         drop(conns);
+        locked(&self.sent_hello_gen).remove(&id);
         conn.close(0u32.into(), b"stale");
     }
 
@@ -114,6 +119,7 @@ impl Inner {
             .unwrap_or_else(|| EndpointAddr::new(id));
         let conn = dial(&self.endpoint, addr).await?;
         locked(&self.conns).insert(id, conn.clone());
+        locked(&self.sent_hello_gen).remove(&id);
         // The other computer asks over it too.
         tokio::spawn(inbound::take_requests(Arc::downgrade(self), conn.clone()));
         Ok(conn)

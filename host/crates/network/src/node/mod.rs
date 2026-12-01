@@ -37,7 +37,9 @@ const HEARD_MAX: usize = 1000;
 pub struct ManageRequest {
     pub peer: EndpointId,
     pub computer: String,
+    pub caller: wire::ManageCaller,
     pub from_agent: String,
+    pub can_manage: bool,
     pub access: rules::Access,
     pub payload: Value,
 }
@@ -45,6 +47,32 @@ pub struct ManageRequest {
 type ManageHandler = Arc<
     dyn Fn(ManageRequest) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>> + Send + Sync,
 >;
+
+struct LocalIdentity {
+    agents: Vec<(Agent, Reach)>,
+    /// Names the app also sends as without offering them (`set_senders`).
+    senders: Vec<String>,
+    /// Reserved handle for trusted local client-initiated RPCs (`set_client_sender`).
+    client_sender: Option<String>,
+    /// Explicit list of handles authorized for team-management RPCs (`set_managers`), when configured.
+    managers: Option<Vec<String>>,
+    /// Monotonic generation bumped whenever offered agents, senders, client, or managers change.
+    epoch: u64,
+}
+
+impl Default for LocalIdentity {
+    fn default() -> Self {
+        Self { agents: Vec::new(), senders: Vec::new(), client_sender: None, managers: None, epoch: 1 }
+    }
+}
+
+struct LocalHello {
+    epoch: u64,
+    agents: Vec<Agent>,
+    senders: Vec<String>,
+    client: Option<String>,
+    managers: Option<Vec<String>>,
+}
 
 pub struct Node {
     inner: Arc<Inner>,
@@ -55,9 +83,9 @@ struct Inner {
     endpoint: Endpoint,
     dir: PathBuf,
     roster: Mutex<Option<Roster>>,
-    agents: Mutex<Vec<(Agent, Reach)>>,
-    /// Names the app also sends as without offering them (`set_senders`).
-    senders: Mutex<Vec<String>>,
+    identity: Mutex<LocalIdentity>,
+    /// Latest local identity generation confirmed accepted via `Request::Hello` by each peer.
+    sent_hello_gen: Mutex<HashMap<EndpointId, u64>>,
     /// The app offered its agents since the node started: until then, letters wait at the sender.
     ready: AtomicBool,
     /// The handoff count of letters taken here, by id, so a reply carries the chain on.
@@ -110,8 +138,8 @@ impl Node {
             endpoint: endpoint.clone(),
             dir: dir.to_path_buf(),
             roster: Mutex::new(Roster::load(dir)?),
-            agents: Mutex::default(),
-            senders: Mutex::default(),
+            identity: Mutex::default(),
+            sent_hello_gen: Mutex::default(),
             ready: AtomicBool::new(false),
             heard: Mutex::default(),
             seen: Mutex::default(),
@@ -261,19 +289,31 @@ impl Node {
     /// (the hello that catches up with them, which a computer that was off may need for a removal it
     /// missed), so what waited for it while it started comes now.
     pub fn set_agents(&self, agents: impl IntoIterator<Item = (Agent, Reach)>) {
-        let before = self.inner.offered();
         // A session the network knocks on is the kind its harness is, whatever the app said.
-        let agents = agents.into_iter().map(|(mut agent, reach)| {
-            if let Some(kind) = reach.kind() {
-                agent.kind = kind;
+        let agents: Vec<(Agent, Reach)> = agents
+            .into_iter()
+            .map(|(mut agent, reach)| {
+                if let Some(kind) = reach.kind() {
+                    agent.kind = kind;
+                }
+                (agent, reach)
+            })
+            .collect();
+        let after_offered: Vec<Agent> = agents.iter().map(|(a, _)| a.clone()).collect();
+        let changed = {
+            let mut id = locked(&self.inner.identity);
+            let before_offered: Vec<Agent> = id.agents.iter().map(|(a, _)| a.clone()).collect();
+            id.agents = agents;
+            let changed = before_offered != after_offered;
+            if changed {
+                id.epoch = id.epoch.saturating_add(1);
             }
-            (agent, reach)
-        });
-        *locked(&self.inner.agents) = agents.collect();
-        if self.inner.offered() != before {
+            changed
+        };
+        if changed {
             self.inner.changed.send_replace(());
         }
-        if !self.inner.ready.swap(true, Ordering::AcqRel) {
+        if !self.inner.ready.swap(true, Ordering::AcqRel) || (changed && locked(&self.inner.roster).is_some()) {
             self.inner.clone().hello_all();
         }
     }
@@ -281,7 +321,59 @@ impl Node {
     /// Names the app sends letters as without offering them to the network: a hosted assistant that
     /// asks agents elsewhere but can't be asked itself. Answers to its letters still come back.
     pub fn set_senders(&self, senders: impl IntoIterator<Item = String>) {
-        *locked(&self.inner.senders) = senders.into_iter().collect();
+        let next: Vec<String> = senders.into_iter().collect();
+        let changed = {
+            let mut id = locked(&self.inner.identity);
+            if id.senders == next {
+                false
+            } else {
+                id.senders = next;
+                id.epoch = id.epoch.saturating_add(1);
+                true
+            }
+        };
+        if changed && self.inner.ready.load(Ordering::Acquire) && locked(&self.inner.roster).is_some() {
+            self.inner.clone().hello_all();
+        }
+    }
+
+    /// Registers a reserved handle for trusted local client-initiated RPCs (`manage_call_client`),
+    /// distinct from all bots and `senders`.
+    pub fn set_client_sender(&self, sender: Option<&str>) {
+        let next = sender.and_then(directory::valid_handle);
+        let changed = {
+            let mut id = locked(&self.inner.identity);
+            if id.client_sender == next {
+                false
+            } else {
+                id.client_sender = next;
+                id.epoch = id.epoch.saturating_add(1);
+                true
+            }
+        };
+        if changed && self.inner.ready.load(Ordering::Acquire) && locked(&self.inner.roster).is_some() {
+            self.inner.clone().hello_all();
+        }
+    }
+
+    /// Configures the exact set of local agent handles authorized for cross-computer team management.
+    /// Once set, only handles in this list may invoke `manage_call` or be accepted as `ManageCaller::Agent`.
+    pub fn set_managers(&self, managers: impl IntoIterator<Item = String>) {
+        let next: Vec<String> = managers.into_iter().filter_map(|m| directory::valid_handle(&m)).collect();
+        let changed = {
+            let mut id = locked(&self.inner.identity);
+            let next = Some(next);
+            if id.managers == next {
+                false
+            } else {
+                id.managers = next;
+                id.epoch = id.epoch.saturating_add(1);
+                true
+            }
+        };
+        if changed && self.inner.ready.load(Ordering::Acquire) && locked(&self.inner.roster).is_some() {
+            self.inner.clone().hello_all();
+        }
     }
 
     /// Who on the other computers may write to this computer's agents, the first match deciding.
@@ -347,10 +439,7 @@ impl Node {
     /// Sends a letter from one of the agents this computer offers. An answer (`reply_to`) may also
     /// come from one it no longer offers: renamed or gone while it worked, it still says how it ended.
     pub async fn send(&self, letter: Letter) -> Result<Sent> {
-        let sender = |from: &str| {
-            self.inner.offered().iter().any(|a| a.id == from) || locked(&self.inner.senders).iter().any(|s| s == from)
-        };
-        if letter.reply_to.is_none() && !sender(&letter.from) {
+        if letter.reply_to.is_none() && !self.inner.owns_agent_sender(&letter.from) {
             bail!("{} isn't one of this computer's agents", letter.from);
         }
         // A reply carries on the chain of the letter it answers (one more handoff).
@@ -408,9 +497,50 @@ impl Node {
         *locked(&self.inner.manage_handler) = Some(Arc::new(move |req| Box::pin(handler(req))));
     }
 
-    /// Sends a synchronous team-management RPC to `computer`, failing immediately without queueing if
-    /// `computer` is unknown, removed, or offline.
-    pub async fn manage_call(&self, computer: &str, from_agent: &str, payload: Value, timeout: Duration) -> Result<Value> {
+    /// Sends a synchronous team-management RPC from an owned agent on this computer to `computer`,
+    /// failing immediately without queueing if `computer` is unknown, removed, or offline, or if
+    /// `from_agent` is not owned/authorized here.
+    pub async fn manage_call(
+        &self,
+        computer: &str,
+        from_agent: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let from_agent = from_agent.trim();
+        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS || from_agent.contains(char::is_whitespace) {
+            bail!("invalid sender agent name");
+        }
+        if self.inner.is_client_sender(from_agent) {
+            bail!("{from_agent} is reserved for client requests");
+        }
+        if !self.inner.owns_agent_sender(from_agent) {
+            bail!("{from_agent} isn't one of this computer's agents");
+        }
+        if !self.inner.is_manager_allowed(from_agent) {
+            bail!("{from_agent} is not authorized to manage remote computers");
+        }
+        self.manage_call_inner(computer, wire::ManageCaller::Agent, from_agent, payload, timeout).await
+    }
+
+    /// Sends a synchronous team-management RPC on behalf of the trusted local client handle
+    /// configured via [`Node::set_client_sender`].
+    pub async fn manage_call_client(&self, computer: &str, payload: Value, timeout: Duration) -> Result<Value> {
+        let client = locked(&self.inner.identity).client_sender.as_deref().map(str::to_owned);
+        let Some(client) = client else {
+            bail!("this computer doesn't have a client sender configured");
+        };
+        self.manage_call_inner(computer, wire::ManageCaller::Client, &client, payload, timeout).await
+    }
+
+    async fn manage_call_inner(
+        &self,
+        computer: &str,
+        caller: wire::ManageCaller,
+        from_agent: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let roster = self.inner.roster()?;
         let id = roster.find(computer).ok_or_else(|| anyhow!("unknown target host '{computer}'"))?;
         let peer_name = roster.name(&id);
@@ -420,11 +550,19 @@ impl Node {
         if self.inner.is_known_offline(id) {
             bail!("target host '{peer_name}' is offline");
         }
-        let from_agent = from_agent.trim();
-        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS {
-            bail!("invalid sender agent name");
+        if self.inner.needs_hello(id) {
+            match tokio::time::timeout(timeout, self.inner.hello(id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    bail!("target host '{peer_name}' is offline or unreachable: {e:#}");
+                }
+                Err(_) => {
+                    self.inner.saw(id, None);
+                    bail!("target host '{peer_name}' is offline or unreachable: timed out");
+                }
+            }
         }
-        let request = Request::Manage { from_agent: from_agent.to_owned(), payload };
+        let request = Request::Manage { caller, from_agent: from_agent.to_owned(), payload };
         match self.inner.call_within(id, &request, timeout).await {
             Ok(Response::Manage { payload }) => Ok(payload),
             Ok(Response::Refused { reason } | Response::Later { reason }) => bail!("{reason}"),
@@ -467,7 +605,49 @@ impl Inner {
     }
 
     fn offered(&self) -> Vec<Agent> {
-        locked(&self.agents).iter().map(|(agent, _)| agent.clone()).collect()
+        locked(&self.identity).agents.iter().map(|(agent, _)| agent.clone()).collect()
+    }
+
+    fn local_hello(&self) -> LocalHello {
+        let id = locked(&self.identity);
+        let agents = id.agents.iter().map(|(agent, _)| agent.clone()).collect();
+        LocalHello {
+            epoch: id.epoch,
+            agents,
+            senders: id.senders.clone(),
+            client: id.client_sender.clone(),
+            managers: id.managers.clone(),
+        }
+    }
+
+    fn owns_agent_sender(&self, from: &str) -> bool {
+        let id = locked(&self.identity);
+        if id.client_sender.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(from)) {
+            return false;
+        }
+        id.agents.iter().any(|(a, _)| a.id == from) || id.senders.iter().any(|s| s == from)
+    }
+
+    fn is_client_sender(&self, from: &str) -> bool {
+        locked(&self.identity).client_sender.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(from))
+    }
+
+    fn is_manager_allowed(&self, from: &str) -> bool {
+        locked(&self.identity).managers.as_ref().is_none_or(|list| list.iter().any(|m| m == from))
+    }
+
+    fn needs_hello(&self, peer: EndpointId) -> bool {
+        let current = locked(&self.identity).epoch;
+        let sent = locked(&self.sent_hello_gen).get(&peer).copied().unwrap_or(0);
+        sent < current
+    }
+
+    pub(super) fn mark_hello_sent(&self, peer: EndpointId, epoch: u64) {
+        let mut map = locked(&self.sent_hello_gen);
+        let entry = map.entry(peer).or_insert(0);
+        if epoch > *entry {
+            *entry = epoch;
+        }
     }
 
     fn member(&self, computer: &str) -> Result<EndpointId> {

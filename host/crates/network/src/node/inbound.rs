@@ -76,15 +76,24 @@ impl Inner {
         // It answers, so letters that waited for it can go.
         self.clone().flush(peer);
         match request {
-            Request::Hello { roster: theirs, agents } => {
+            Request::Hello { roster: theirs, agents, senders, client, managers } => {
                 if let Err(e) = self.merge(&theirs) {
                     tracing::warn!(error = format!("{e:#}"), "couldn't save the roster");
                 }
-                self.saw(peer, Some(agents));
-                Response::Hello { roster: self.roster().unwrap_or(roster), agents: self.offered() }
+                self.saw(peer, Some(super::directory::SeenOffer { agents, senders, client, managers }));
+                let local = self.local_hello();
+                Response::Hello {
+                    roster: self.roster().unwrap_or(roster),
+                    agents: local.agents,
+                    senders: local.senders,
+                    client: local.client,
+                    managers: local.managers,
+                }
             }
             Request::Deliver { envelope } => self.take(peer, envelope).await,
-            Request::Manage { from_agent, payload } => self.handle_manage(peer, &roster, from_agent, payload).await,
+            Request::Manage { caller, from_agent, payload } => {
+                self.handle_manage(peer, &roster, caller, from_agent, payload).await
+            }
             Request::Join { .. } => unreachable!("handled above"),
         }
     }
@@ -93,6 +102,7 @@ impl Inner {
         self: &Arc<Self>,
         peer: EndpointId,
         roster: &crate::roster::Roster,
+        caller: wire::ManageCaller,
         from_agent: String,
         payload: serde_json::Value,
     ) -> Response {
@@ -100,10 +110,17 @@ impl Inner {
             return refuse("this computer is still starting");
         }
         let from_agent = from_agent.trim().to_owned();
-        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS {
+        if from_agent.is_empty() || from_agent.len() > wire::MAX_ADDRESS || from_agent.contains(char::is_whitespace) {
             return refuse("invalid sender agent");
         }
         let peer_name = roster.name(&peer);
+        let can_manage = match self.verify_manage_sender(peer, &peer_name, caller, &from_agent) {
+            Ok((true, _, can_manage)) => can_manage,
+            Ok((false, _, _)) => {
+                return refuse(format!("unverified sender {from_agent}@{peer_name}"));
+            }
+            Err(reason) => return refuse(reason),
+        };
         let access = if peer == self.me() {
             Access::Allow
         } else {
@@ -116,7 +133,7 @@ impl Inner {
         let Some(handler) = locked(&self.manage_handler).clone() else {
             return refuse("this computer does not support cross-computer team management");
         };
-        let req = super::ManageRequest { peer, computer: peer_name, from_agent, access, payload };
+        let req = super::ManageRequest { peer, computer: peer_name, caller, from_agent, can_manage, access, payload };
         match handler(req).await {
             Ok(payload) => Response::Manage { payload },
             Err(reason) => refuse(reason),
@@ -142,7 +159,7 @@ impl Inner {
         let name = |id: &EndpointId| roster.as_ref().map_or_else(|| "local".into(), |r| r.name(id));
         // This computer's rules, for letters from the others that don't answer one of its own.
         let answers = self.answers(peer, &envelope);
-        let known = locked(&self.agents).iter().find(|(a, _)| a.id == envelope.to).map(|(_, r)| r.clone());
+        let known = locked(&self.identity).agents.iter().find(|(a, _)| a.id == envelope.to).map(|(_, r)| r.clone());
         let access = if peer == self.me() {
             Access::Allow
         } else if matches!(known, Some(Reach::Mailbox { .. })) && !answers {
@@ -248,7 +265,7 @@ impl Inner {
         let welcome = Response::Welcome { roster: roster.clone() };
         self.save(roster)?;
         drop(guard);
-        self.saw(peer, Some(Vec::new()));
+        self.saw(peer, Some(super::directory::SeenOffer::default()));
         tracing::info!(peer = %peer.fmt_short(), "a computer joined the network");
         self.clone().hello_all();
         Ok(welcome)
@@ -420,6 +437,172 @@ mod tests {
         assert!(offline.to_string().contains("offline"), "{offline}");
 
         desk.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn assert_raw_manage_refused(
+        desk: &Node,
+        target: EndpointId,
+        caller: wire::ManageCaller,
+        from_agent: &str,
+        expected: &str,
+    ) {
+        let resp = desk
+            .inner
+            .call(
+                target,
+                &Request::Manage {
+                    caller,
+                    from_agent: from_agent.into(),
+                    payload: serde_json::json!({"op": "list_team"}),
+                },
+            )
+            .await
+            .expect("wire call returns refused");
+        match resp {
+            Response::Refused { reason } => assert!(reason.contains(expected), "expected {expected:?} in {reason}"),
+            _ => panic!("expected Refused containing {expected:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_rpc_rejects_unowned_and_spoofed_senders_over_quic() {
+        use crate::rules::Rule;
+        use crate::wire::ManageCaller;
+        use serde_json::json;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("codync-network-manage-spoof-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        desk.set_agents([agent("lead"), agent("worker")]);
+        desk.set_senders(["unoffered-bot".to_owned()]);
+        desk.set_client_sender(Some("codync-desktop"));
+        desk.set_managers(["lead".to_owned()]);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_default_access(Access::Auto);
+        laptop.set_agents([agent("lead")]);
+        laptop.set_manage_handler(|req| async move { Ok(json!({"from": req.from_agent})) });
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        let peers_on_laptop = laptop.peers().await.expect("hear desk");
+        desk.peers().await.expect("hear laptop");
+
+        let desk_peer = peers_on_laptop.iter().find(|p| p.name == "desk").expect("desk peer");
+        let offered_ids: Vec<&str> = desk_peer.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(offered_ids, vec!["lead", "worker"]);
+
+        for (from, needle) in [
+            ("forged", "isn't one of this computer's agents"),
+            ("codync-desktop", "reserved for client requests"),
+            ("worker", "not authorized to manage"),
+        ] {
+            let err = desk
+                .manage_call("laptop", from, json!({"op": "list_team"}), Duration::from_secs(5))
+                .await
+                .expect_err("sender-side reject");
+            assert!(err.to_string().contains(needle), "{from}: {err}");
+        }
+
+        laptop.set_rules(vec![Rule::new(Access::Allow, "*@desk", "*").expect("allow all desk")]).expect("rules");
+        assert_raw_manage_refused(&desk, laptop.id(), ManageCaller::Agent, "forged", "unverified sender forged@desk")
+            .await;
+        assert_raw_manage_refused(
+            &desk,
+            laptop.id(),
+            ManageCaller::Agent,
+            "codync-desktop",
+            "reserved for client requests",
+        )
+        .await;
+        assert_raw_manage_refused(&desk, laptop.id(), ManageCaller::Client, "lead", "unverified sender lead@desk")
+            .await;
+        assert_raw_manage_refused(&desk, laptop.id(), ManageCaller::Agent, "worker", "not an authorized team manager")
+            .await;
+
+        for node in [&desk, &laptop] {
+            node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn manage_rpc_enforces_client_isolation_and_manager_sync_over_quic() {
+        use crate::rules::Rule;
+        use serde_json::json;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("codync-network-manage-iso-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        desk.set_agents([agent("lead"), agent("worker")]);
+        desk.set_senders(["unoffered-bot".to_owned()]);
+        desk.set_client_sender(Some("codync-desktop"));
+        desk.set_managers(["lead".to_owned()]);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_default_access(Access::Auto);
+        laptop.set_agents([agent("lead")]);
+        laptop.set_manage_handler(|req| async move {
+            Ok(json!({
+                "caller": req.caller,
+                "from": req.from_agent,
+                "can_manage": req.can_manage,
+                "computer": req.computer,
+            }))
+        });
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        laptop.peers().await.expect("hear desk");
+        desk.peers().await.expect("hear laptop");
+
+        laptop
+            .set_rules(vec![
+                Rule::new(Access::Allow, "lead@desk", "*").expect("allow lead"),
+                Rule::new(Access::Deny, "*@desk", "*").expect("deny rest"),
+            ])
+            .expect("rules");
+        let client_denied = desk
+            .manage_call_client("laptop", json!({"op": "create_bot"}), Duration::from_secs(5))
+            .await
+            .expect_err("client must not inherit lead@desk allow rule");
+        assert!(client_denied.to_string().contains("doesn't accept manage requests"), "{client_denied}");
+
+        laptop
+            .set_rules(vec![
+                Rule::new(Access::Allow, "codync-desktop@desk", "*").expect("allow client"),
+                Rule::new(Access::Allow, "lead@desk", "*").expect("allow lead"),
+                Rule::new(Access::Deny, "*@desk", "*").expect("deny rest"),
+            ])
+            .expect("rules");
+        let client_ok = desk
+            .manage_call_client("laptop", json!({"op": "create_bot"}), Duration::from_secs(5))
+            .await
+            .expect("client allowed when explicitly permitted");
+        assert_eq!(
+            (&client_ok["caller"], &client_ok["from"], &client_ok["can_manage"]),
+            (&json!("client"), &json!("codync-desktop"), &json!(false))
+        );
+
+        let lead_ok = desk
+            .manage_call("laptop", "lead", json!({"op": "list_team"}), Duration::from_secs(5))
+            .await
+            .expect("lead allowed");
+        assert_eq!(
+            (&lead_ok["caller"], &lead_ok["from"], &lead_ok["can_manage"]),
+            (&json!("agent"), &json!("lead"), &json!(true))
+        );
+
+        laptop.set_rules(vec![Rule::new(Access::Allow, "*@desk", "*").expect("allow all desk")]).expect("rules");
+        desk.set_managers(["lead".to_owned(), "unoffered-bot".to_owned()]);
+        let unoffered_ok = desk
+            .manage_call("laptop", "unoffered-bot", json!({"op": "list_team"}), Duration::from_secs(5))
+            .await
+            .expect("unoffered manager syncs via hello");
+        assert_eq!((&unoffered_ok["from"], &unoffered_ok["can_manage"]), (&json!("unoffered-bot"), &json!(true)));
+
+        for node in [&desk, &laptop] {
+            node.shutdown().await;
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

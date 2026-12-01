@@ -9,15 +9,22 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 impl Inner {
-    /// Swaps rosters and agent lists with one member.
+    /// Swaps rosters and agent/sender lists with one member.
     pub(super) async fn hello(self: &Arc<Self>, id: EndpointId) -> Result<Vec<Agent>> {
-        let request = Request::Hello { roster: self.roster()?, agents: self.offered() };
+        let local = self.local_hello();
+        let request = Request::Hello {
+            roster: self.roster()?,
+            agents: local.agents,
+            senders: local.senders,
+            client: local.client,
+            managers: local.managers,
+        };
         let answer = self.call(id, &request).await;
-        let agents = match answer {
-            Ok(Response::Hello { roster, agents }) => {
+        let offer = match answer {
+            Ok(Response::Hello { roster, agents, senders, client, managers }) => {
                 self.merge(&roster)?;
                 self.clone().flush(id);
-                agents
+                super::directory::SeenOffer { agents, senders, client, managers }
             }
             Ok(Response::Refused { reason }) => {
                 self.saw(id, None);
@@ -29,7 +36,9 @@ impl Inner {
                 return Err(e);
             }
         };
-        self.saw(id, Some(agents.clone()));
+        let agents = offer.agents.clone();
+        self.saw(id, Some(offer));
+        self.mark_hello_sent(id, local.epoch);
         Ok(agents)
     }
 

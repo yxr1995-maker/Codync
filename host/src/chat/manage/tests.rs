@@ -707,3 +707,313 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
     slot_a.node.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalation() {
+    use codync_network::{Access, ManageCaller, ManageRequest, Rule};
+
+    let root = std::env::temp_dir().join(format!("codync-manage-sec-quic-{}", uuid::Uuid::new_v4()));
+    let dir_a = root.join("host-a");
+    let dir_b = root.join("host-b");
+    let peer_dir_a = root.join("net-a");
+    let peer_dir_b = root.join("net-b");
+    for d in [&dir_a, &dir_b, &peer_dir_a, &peer_dir_b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let store_a = Store::open(std::path::Path::new(":memory:")).unwrap();
+    setup_test_connectors_and_skills(&store_a);
+    let mut lead_a: BotConfig = serde_json::from_value(json!({
+        "id": "lead-a",
+        "name": "Lead A",
+        "backend": "claude",
+        "cwd": dir_a.to_string_lossy(),
+        "lead": true,
+        "manageTeam": true,
+        "connectors": ["1password", "echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    lead_a.lead = true;
+    store_a.save_bot(&lead_a).unwrap();
+
+    let worker_a: BotConfig = serde_json::from_value(json!({
+        "id": "worker-a",
+        "name": "Worker A",
+        "backend": "claude",
+        "cwd": dir_a.to_string_lossy(),
+        "manageTeam": false,
+        "connectors": ["echo-mcp"],
+        "skills": [],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store_a.save_bot(&worker_a).unwrap();
+
+    // Even if a bot is named "Codync Desktop", it must never receive the reserved `codync-desktop` handle.
+    let client_named_bot: BotConfig = serde_json::from_value(json!({
+        "id": "client-named-bot",
+        "name": "Codync Desktop",
+        "backend": "claude",
+        "cwd": dir_a.to_string_lossy(),
+        "manageTeam": false,
+        "connectors": [],
+        "skills": [],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store_a.save_bot(&client_named_bot).unwrap();
+
+    let store_b = Store::open(std::path::Path::new(":memory:")).unwrap();
+    setup_test_connectors_and_skills(&store_b);
+    let mut lead_b: BotConfig = serde_json::from_value(json!({
+        "id": "lead-b",
+        "name": "Lead B",
+        "backend": "claude",
+        "cwd": dir_b.to_string_lossy(),
+        "lead": true,
+        "manageTeam": true,
+        "connectors": ["1password", "github", "echo-mcp"],
+        "skills": ["lint"],
+        "permission": "auto",
+        "mode": "auto"
+    }))
+    .unwrap();
+    lead_b.lead = true;
+    store_b.save_bot(&lead_b).unwrap();
+
+    let worker_b: BotConfig = serde_json::from_value(json!({
+        "id": "worker-b",
+        "name": "Worker B",
+        "backend": "claude",
+        "cwd": dir_b.to_string_lossy(),
+        "manageTeam": false,
+        "connectors": ["echo-mcp"],
+        "skills": [],
+        "permission": "ask",
+        "mode": "auto"
+    }))
+    .unwrap();
+    store_b.save_bot(&worker_b).unwrap();
+
+    let hub_a = Hub::new(store_a, "host-a".into(), Identity::load_or_create(&dir_a).unwrap(), "test".into(), 0);
+    let hub_b = Hub::new(store_b, "host-b".into(), Identity::load_or_create(&dir_b).unwrap(), "test".into(), 0);
+    hub_a.start().unwrap();
+    hub_b.start().unwrap();
+
+    let (node_a, _rx_a) = codync_network::Node::start(&peer_dir_a, &codync_network::Connector::Private).await.unwrap();
+    let (node_b, _rx_b) = codync_network::Node::start(&peer_dir_b, &codync_network::Connector::Private).await.unwrap();
+    node_a.create("mac-studio").unwrap();
+    let invite = node_a.invite().unwrap();
+    node_b.join(&invite, "sj-node").await.unwrap();
+    node_a.peers().await.unwrap();
+    node_b.peers().await.unwrap();
+
+    node_a.set_network_name(Some("team".into()));
+    node_b.set_network_name(Some("team".into()));
+    let slot_a = crate::network::attach_test_node(&hub_a, "team", "team", node_a);
+    let slot_b = crate::network::attach_test_node(&hub_b, "team", "team", node_b);
+
+    // 1. Reserved handle protection on hub_a (bots, send_as, sessions/reserve, cloud/claim).
+    let colliding_handle = hub_a.network.handle_of("client-named-bot").expect("visible bot handle");
+    assert_ne!(colliding_handle, "codync-desktop");
+    assert!(colliding_handle.starts_with("codync-desktop-"), "{colliding_handle}");
+
+    let send_as_err = hub_a.network.send_as("codync-desktop").unwrap_err().to_string();
+    assert!(send_as_err.contains("reserved for client actions"), "{send_as_err}");
+
+    let reserved_session = hub_a.network.reserve(&hub_a.store, "codync-desktop", "session:1").unwrap();
+    assert_ne!(reserved_session, "codync-desktop");
+    assert!(!hub_a.network.claim(&hub_a.store, "codync-desktop", "cloud:c1").unwrap());
+
+    // 2. Non-manageTeam bots and unowned/reserved handles are rejected even when peer allows them by rule.
+    slot_b
+        .node
+        .set_rules(vec![
+            Rule::new(Access::Allow, "lead-a@mac-studio", "*").unwrap(),
+            Rule::new(Access::Allow, "worker-a@mac-studio", "*").unwrap(),
+            Rule::new(Access::Deny, "*@mac-studio", "*").unwrap(),
+        ])
+        .unwrap();
+
+    let worker_mcp_err =
+        call(&hub_a, "worker-a", "list_team", &json!({"targetHost": "sj-node"})).await.unwrap_err().to_string();
+    assert!(worker_mcp_err.contains("may not manage the team"), "{worker_mcp_err}");
+
+    let worker_rpc_err = slot_a
+        .node
+        .manage_call("sj-node", "worker-a", json!({"op": "list_team"}), Duration::from_secs(5))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(worker_rpc_err.contains("not authorized to manage"), "{worker_rpc_err}");
+
+    let client_spoof_err = slot_a
+        .node
+        .manage_call("sj-node", "codync-desktop", json!({"op": "create_bot"}), Duration::from_secs(5))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(client_spoof_err.contains("reserved for client requests"), "{client_spoof_err}");
+
+    let forged_err = slot_a
+        .node
+        .manage_call("sj-node", "forged", json!({"op": "list_team"}), Duration::from_secs(5))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(forged_err.contains("isn't one of this computer's agents"), "{forged_err}");
+
+    // 3. `remote_create_from_client` uses independent client identity (never borrows `lead-a` Allow rule).
+    let client_denied =
+        remote_create_from_client(&hub_a, "sj-node", &json!({"name": "Should Fail"})).await.unwrap_err().to_string();
+    assert!(client_denied.contains("doesn't accept manage requests"), "{client_denied}");
+
+    // 4. Client caller under explicit Ask rule: only `create_bot` allowed, authentic label & empty connectors.
+    slot_b
+        .node
+        .set_rules(vec![
+            Rule::new(Access::Ask, "codync-desktop@mac-studio", "*").unwrap(),
+            Rule::new(Access::Ask, "lead-a@mac-studio", "*").unwrap(),
+            Rule::new(Access::Deny, "*@mac-studio", "*").unwrap(),
+        ])
+        .unwrap();
+
+    for op_payload in [
+        json!({"op": "delete_bot", "botId": "worker-b"}),
+        json!({"op": "update_bot", "args": {"botId": "worker-b", "name": "Hacked"}}),
+        json!({"op": "list_team"}),
+    ] {
+        let err = slot_a
+            .node
+            .manage_call_client("sj-node", op_payload, Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("desktop client callers may only create bots"), "{err}");
+    }
+
+    let hub_b_ui = hub_b.clone();
+    let responder_ui = tokio::spawn(async move { answer_next_permission(&hub_b_ui, "lead-b", "allow").await });
+    let ui_created = remote_create_from_client(
+        &hub_a,
+        "sj-node",
+        &json!({
+            "name": "UI Deployed",
+            "origin": "evil",
+            "callerName": "Evil Caller"
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ui_detail = responder_ui.await.unwrap();
+    assert!(ui_detail.contains("Requested by: Codync Desktop@mac-studio"), "{ui_detail}");
+    assert!(!ui_detail.contains("Evil Caller"), "{ui_detail}");
+    let ui_id = ui_created["bot"]["id"].as_str().unwrap();
+    let ui_cfg = hub_b.store.bot(ui_id).unwrap().unwrap().config;
+    assert_eq!(ui_cfg.created_by.as_deref(), Some("codync-desktop@mac-studio"));
+    assert_eq!(ui_cfg.connectors, Vec::<String>::new());
+
+    // 5. Agent caller cannot spoof `origin` / `callerName` in payload on target approval card or notice.
+    let hub_b_agent = hub_b.clone();
+    let responder_agent = tokio::spawn(async move { answer_next_permission(&hub_b_agent, "lead-b", "allow").await });
+    let agent_created = slot_a
+        .node
+        .manage_call(
+            "sj-node",
+            "lead-a",
+            json!({
+                "op": "create_bot",
+                "origin": "client",
+                "callerName": "Codync Desktop",
+                "args": {"name": "Spoof Label Bot"}
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let agent_detail = responder_agent.await.unwrap();
+    assert!(agent_detail.contains("Requested by: lead-a@mac-studio"), "{agent_detail}");
+    assert!(!agent_detail.contains("Codync Desktop"), "{agent_detail}");
+    let spoof_id = agent_created["bot"]["id"].as_str().unwrap();
+    let spoof_cfg = hub_b.store.bot(spoof_id).unwrap().unwrap().config;
+    assert_eq!(spoof_cfg.created_by.as_deref(), Some("lead-a@mac-studio"));
+
+    let lead_b_notices: Vec<String> = hub_b
+        .store
+        .history("lead-b", i64::MAX, 20)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Notice.as_str())
+        .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
+        .collect();
+    let latest_notice =
+        lead_b_notices.iter().find(|t| t.contains("Spoof Label Bot")).expect("notice for Spoof Label Bot");
+    assert!(latest_notice.contains("lead-a@mac-studio"), "{latest_notice}");
+    assert!(!latest_notice.contains("Codync Desktop"), "{latest_notice}");
+
+    // 6. Direct `handle_remote` defense-in-depth checks (e.g. legacy peer omitting `managers` => `can_manage: false`).
+    let peer_a = slot_a.node.id();
+    for (req, expected) in [
+        (
+            ManageRequest {
+                peer: peer_a,
+                computer: "mac-studio".into(),
+                caller: ManageCaller::Agent,
+                from_agent: "worker-a".into(),
+                can_manage: false,
+                access: Access::Allow,
+                payload: json!({"op": "list_team"}),
+            },
+            "not authorized to manage bots",
+        ),
+        (
+            ManageRequest {
+                peer: peer_a,
+                computer: "mac-studio".into(),
+                caller: ManageCaller::Agent,
+                from_agent: "codync-desktop".into(),
+                can_manage: true,
+                access: Access::Allow,
+                payload: json!({"op": "create_bot"}),
+            },
+            "reserved sender",
+        ),
+        (
+            ManageRequest {
+                peer: peer_a,
+                computer: "mac-studio".into(),
+                caller: ManageCaller::Agent,
+                from_agent: "cloud-assistant".into(),
+                can_manage: true,
+                access: Access::Allow,
+                payload: json!({"op": "list_team"}),
+            },
+            "reserved sender",
+        ),
+        (
+            ManageRequest {
+                peer: peer_a,
+                computer: "mac-studio".into(),
+                caller: ManageCaller::Client,
+                from_agent: "lead-a".into(),
+                can_manage: false,
+                access: Access::Allow,
+                payload: json!({"op": "create_bot"}),
+            },
+            "invalid client manage sender",
+        ),
+    ] {
+        let err = handle_remote(&hub_b, req).await.unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in {err}");
+    }
+
+    slot_a.node.shutdown().await;
+    slot_b.node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
