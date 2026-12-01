@@ -594,36 +594,47 @@ pub(super) fn group_view(buf: &mut Buffer, area: Rect, app: &App, g: &GroupForm)
     let bots = app.group_candidates(&g.members);
     // A new group gets its About afterwards, in the editor.
     let about = g.group_id.is_some();
-    let top = if about { 4 } else { 2 };
-    let r = centered(area, 74, u(bots.len() + 8).saturating_add(top).max(16));
+    let ws_y_off = if about { 4 } else { 2 };
+    let top = if about { 6 } else { 4 };
+    let r = centered(area, 74, u(bots.len() + 8).saturating_add(top).max(18));
     let title = tr(if about { "Group chat" } else { "New group chat" });
     let inner = frame_box(buf, r, t.text, t.panel, Some((title.as_ref(), t.text)));
     let label = |on: bool| if on { t.bold } else { t.secondary }.patch(t.panel);
+    let label_w: u16 = 11;
+    let vx = inner.x + label_w;
+    let vw = inner.width.saturating_sub(label_w);
     let on_bots = g.field == GroupField::Bots;
-    put(buf, inner.x, inner.y, 8, tr("Name").as_ref(), label(g.field == GroupField::Name));
+    put(buf, inner.x, inner.y, label_w, tr("Name").as_ref(), label(g.field == GroupField::Name));
     let default = app.group_default_name(&g.members);
     let fallback = tr("Name your group");
     let placeholder = if default.is_empty() { fallback.as_ref() } else { default.as_str() };
-    input_line(
-        buf,
-        Rect::new(inner.x + 8, inner.y, inner.width.saturating_sub(8), 1),
-        inner.y,
-        &g.name,
-        placeholder,
-        g.field == GroupField::Name,
-        false,
-    );
+    input_line(buf, Rect::new(vx, inner.y, vw, 1), inner.y, &g.name, placeholder, g.field == GroupField::Name, false);
     if about {
-        put(buf, inner.x, inner.y + 2, 8, "About", label(g.field == GroupField::About));
+        put(buf, inner.x, inner.y + 2, label_w, "About", label(g.field == GroupField::About));
         input_line(
             buf,
-            Rect::new(inner.x + 8, inner.y + 2, inner.width.saturating_sub(8), 1),
+            Rect::new(vx, inner.y + 2, vw, 1),
             inner.y + 2,
             &g.about,
             "What this group works on (optional)",
             g.field == GroupField::About,
             false,
         );
+    }
+    let ws_y = inner.y + ws_y_off;
+    let on_ws = g.field == GroupField::Workspace;
+    put(buf, inner.x, ws_y, label_w, tr("Workspace").as_ref(), label(on_ws));
+    let ws_base = if on_ws {
+        restyle(buf, Rect::new(vx.saturating_sub(1), ws_y, vw + 1, 1), t.sel);
+        t.sel
+    } else {
+        t.panel
+    };
+    if let Some(ws) = &g.workspace {
+        put(buf, vx, ws_y, vw, &tilde(ws, &app.home), t.text.patch(ws_base));
+    } else {
+        let hint = format!("{} ({})", tr("Choose workspace"), tr("Optional"));
+        put(buf, vx, ws_y, vw, &hint, t.dim.patch(ws_base));
     }
     put(buf, inner.x, inner.y + top, inner.width, &format!("Bots · {}", g.members.len()), label(on_bots));
     let list_h = usize::from(inner.height.saturating_sub(top + 5));
@@ -673,11 +684,10 @@ pub(super) fn group_view(buf: &mut Buffer, area: Rect, app: &App, g: &GroupForm)
     };
     let x = put(buf, inner.x, by, 14, save, t.btn_primary) + 1;
     put(buf, x, by, 12, " esc Cancel ", t.text.patch(t.btn).add_modifier(Modifier::BOLD));
-    rput(
-        buf,
-        inner.right(),
-        by,
-        if on_bots { "↑↓ move · space pick · tab name" } else { "tab next field" },
-        t.dim.patch(t.panel),
-    );
+    let hint = match g.field {
+        GroupField::Bots => "↑↓ move · space pick · tab next",
+        GroupField::Workspace => "↵ choose · x remove · tab next",
+        GroupField::Name | GroupField::About => "tab next · ^s save",
+    };
+    rput(buf, inner.right(), by, hint, t.dim.patch(t.panel));
 }

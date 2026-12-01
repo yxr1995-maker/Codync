@@ -17,3 +17,28 @@ import Testing
     #expect(!bot.managedWorkspace)
     #expect(BotDraft(bot).cwd == "/projects/app")
 }
+
+@Test func groupDraftEncodesBoundAndClearedProjects() throws {
+    let group = try JSONDecoder().decode(
+        Bot.self,
+        from: Data(#"{"id":"g1","kind":"group","name":"Crew","members":["a","b"],"projects":["/repo/app"],"projectGitRepos":[true]}"#.utf8)
+    )
+    #expect(group.isGroup)
+    #expect(group.projects == ["/repo/app"])
+    #expect(group.isGitProject("/repo/app"))
+    #expect(!group.isGitProject("/repo/other"))
+
+    let omitted = try JSONEncoder().encode(GroupDraft(name: "Crew", members: ["a"]))
+    let omittedObj = try #require(JSONSerialization.jsonObject(with: omitted) as? [String: Any])
+    #expect(omittedObj["projects"] == nil)
+
+    let bound = try JSONEncoder().encode(GroupDraft(name: "Crew", members: ["a"], projects: ["/repo/app"]))
+    let boundObj = try #require(JSONSerialization.jsonObject(with: bound) as? [String: Any])
+    #expect(boundObj["projects"] as? [String] == ["/repo/app"])
+
+    var clearedDraft = GroupDraft(group)
+    clearedDraft.projects = []
+    let cleared = try JSONEncoder().encode(clearedDraft)
+    let clearedObj = try #require(JSONSerialization.jsonObject(with: cleared) as? [String: Any])
+    #expect(clearedObj["projects"] as? [String] == [])
+}

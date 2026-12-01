@@ -371,12 +371,19 @@ impl App {
         if path.is_empty() {
             return;
         }
-        if let Some(Overlay::Form(f)) = self.overlays.last_mut() {
-            if f.projects.is_some() {
-                f.add_project(path);
-            } else {
-                f.cwd = path;
+        match self.overlays.last_mut() {
+            Some(Overlay::Form(f)) => {
+                if f.projects.is_some() {
+                    f.add_project(path);
+                } else {
+                    f.cwd = path;
+                }
             }
+            Some(Overlay::Group(g)) => {
+                g.workspace = Some(path);
+                g.error = None;
+            }
+            _ => {}
         }
     }
 }

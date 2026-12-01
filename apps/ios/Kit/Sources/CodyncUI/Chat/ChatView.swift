@@ -415,6 +415,18 @@ struct GroupIntroCard: View {
         VStack(spacing: 12) {
             GroupAvatar(members: model.members(of: group), size: 72)
             Text(group.name).font(.title2.weight(.semibold)).foregroundStyle(Palette.text)
+            if let workspace = group.projects?.first, !workspace.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: group.isGitProject(workspace) ? "arrow.triangle.branch" : "folder")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.secondary)
+                    Text(verbatim: workspace)
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
             let names = model.members(of: group).map(\.name)
             if group.name != names.joined(separator: ", ") {
                 Text(names.joined(separator: " · "))

@@ -532,6 +532,14 @@ internal fun timerText(millis: Long): String {
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         BotAvatar(bot, state.bots, 72.dp)
         Text(bot.name, style = Type.title2.semibold, color = Palette.text)
+        if (bot.kind == "group") {
+            bot.projects.firstOrNull()?.takeIf(String::isNotEmpty)?.let { workspace ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Symbol(if (bot.isGitProject(workspace)) "arrow.triangle.branch" else "folder", size = 14.dp, tint = Palette.secondary)
+                    Text(workspace, style = Type.subheadline, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
         val lines = if (bot.kind == "group") listOfNotNull(
             members.joinToString(" · ") { it.name }.takeIf { bot.name != members.joinToString(", ") { it.name } },
             bot.description.ifEmpty { null }) else listOfNotNull(

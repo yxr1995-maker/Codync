@@ -5,7 +5,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::super::app::{App, Click, Editor, Entry, Mark, SlashAction, Status, match_ranges};
+use super::super::app::{App, Click, Editor, Entry, Mark, SlashAction, Status, match_ranges, tilde};
 use super::super::l10n::tr;
 use super::super::md::{truncate, width as w};
 use super::buffer::{fill, hline, put, put_line, restyle, rput, u};
@@ -47,7 +47,11 @@ pub(super) fn chat(buf: &mut Buffer, r: Rect, app: &mut App, narrow: bool) {
     let room = sx.saturating_sub(x + 2);
     if b.group {
         let names: Vec<String> = b.members.iter().map(|m| app.author_name(Some(m))).collect();
-        put(buf, x, r.y, room, &truncate(&format!("group · {}", names.join(", ")), usize::from(room)), t.secondary);
+        let meta = match b.projects.first() {
+            Some(ws) => format!("group · {} · {}", tilde(ws, &app.home), names.join(", ")),
+            None => format!("group · {}", names.join(", ")),
+        };
+        put(buf, x, r.y, room, &truncate(&meta, usize::from(room)), t.secondary);
     } else if !narrow {
         let mode = match b.mode.as_deref() {
             _ if b.auto => "approve all",

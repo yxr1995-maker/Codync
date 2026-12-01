@@ -53,7 +53,9 @@ pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<
         ensure!(cfg.projects.len() <= 1, "a group chat can have at most one project workspace");
     }
     for project in &cfg.projects {
-        if !before.is_some_and(|b| b.projects.contains(project)) {
+        if before.is_some_and(|b| b.projects.contains(project)) {
+            crate::agent::workspace::check_project_safety(project)?;
+        } else {
             check(project)?;
         }
     }
@@ -211,7 +213,20 @@ mod tests {
 
     #[test]
     fn dangerous_system_folders_are_rejected_as_workspaces() {
-        for sys in ["/", "/etc", "/usr", "/bin", "/var", "/private/etc", "/System", "/sbin", "/private/var"] {
+        for sys in [
+            "/",
+            "/etc",
+            "/usr",
+            "/bin",
+            "/var",
+            "/var/tmp",
+            "/var/lib",
+            "/private/etc",
+            "/System",
+            "/sbin",
+            "/private/var",
+            "/private/var/tmp",
+        ] {
             if Path::new(sys).is_dir() {
                 let mut group = bot(&json!({"kind": "group", "projects": [sys]}));
                 assert!(settle(&mut group, None).is_err(), "group should reject {sys}");
@@ -228,5 +243,32 @@ mod tests {
         }
         assert!(crate::agent::workspace::is_dangerous_system_folder(Path::new("/etc/ssh")));
         assert!(!crate::agent::workspace::is_dangerous_system_folder(Path::new(&folder())));
+    }
+
+    #[test]
+    fn saved_dangerous_or_relative_projects_are_rechecked_and_rejected_on_save() {
+        for bad in ["/var/tmp", "/var/lib", "/etc", "relative/path"] {
+            let stored = bot(&json!({"projects": [bad]}));
+            let mut edit = stored.clone();
+            edit.description = "unrelated edit".into();
+            assert!(
+                settle(&mut edit, Some(&stored)).is_err(),
+                "saved unsafe/invalid project {bad} must still be rejected on unrelated save"
+            );
+
+            let stored_group = bot(&json!({"kind": "group", "projects": [bad]}));
+            let mut edit_group = stored_group.clone();
+            edit_group.name = "Renamed Group".into();
+            assert!(
+                settle(&mut edit_group, Some(&stored_group)).is_err(),
+                "saved unsafe/invalid group project {bad} must still be rejected on unrelated save"
+            );
+        }
+
+        // Clearing or replacing a legacy unsafe path with a safe folder succeeds.
+        let legacy = bot(&json!({"kind": "group", "projects": ["/var/tmp"]}));
+        let mut cleared = legacy.clone();
+        cleared.projects.clear();
+        assert!(settle(&mut cleared, Some(&legacy)).is_ok());
     }
 }

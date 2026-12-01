@@ -442,12 +442,16 @@ public struct GroupDraft: Codable, Hashable, Sendable {
     /// What the group is for; its bots are told.
     public var description = ""
     public var members: [String]
+    /// Optional single shared project workspace bound to the group chat.
+    /// Omitted when nil on create, `[path]` when bound, or `[]` when cleared on update.
+    public var projects: [String]?
     public var pinned: Bool?
 
-    public init(name: String, description: String = "", members: [String]) {
+    public init(name: String, description: String = "", members: [String], projects: [String]? = nil) {
         self.name = name
         self.description = description
         self.members = members
+        self.projects = projects
     }
 
     public init(_ group: Bot) {
@@ -455,6 +459,7 @@ public struct GroupDraft: Codable, Hashable, Sendable {
         name = group.name
         description = group.description
         members = group.members
+        projects = group.projects
         pinned = group.pinned
     }
 }

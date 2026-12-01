@@ -63,8 +63,14 @@ pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super
                 put_line(buf, inner.x + 2, y, 2, &avatar(app, b));
                 put(buf, inner.x + 5, y, 10, &b.name, t.bold.patch(base));
                 put(buf, inner.x + 16, y, 10, if b.group { "group" } else { &b.backend }, t.secondary.patch(base));
-                let cwd =
-                    if b.group { format!("{} bots", b.members.len()) } else { truncate(&b.folder(&app.home), 18) };
+                let cwd = if b.group {
+                    b.projects.first().map_or_else(
+                        || format!("{} bots", b.members.len()),
+                        |ws| truncate(&super::super::app::tilde(ws, &app.home), 18),
+                    )
+                } else {
+                    truncate(&b.folder(&app.home), 18)
+                };
                 put(buf, inner.x + 27, y, 19, &cwd, t.secondary.patch(base));
                 let (pv, ps) = preview(b);
                 let room = inner.width.saturating_sub(47);
@@ -109,7 +115,12 @@ pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super
     {
         let meta = if b.group {
             let names: Vec<String> = b.members.iter().map(|m| app.author_name(Some(m))).collect();
-            format!("{} · group · {}", b.name, names.join(", "))
+            match b.projects.first() {
+                Some(ws) => {
+                    format!("{} · group · {} · {}", b.name, super::super::app::tilde(ws, &app.home), names.join(", "))
+                }
+                None => format!("{} · group · {}", b.name, names.join(", ")),
+            }
         } else {
             format!("{} · {} · {}", b.name, b.backend, b.folder(&app.home))
         };

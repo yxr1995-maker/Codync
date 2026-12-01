@@ -34,15 +34,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import com.codync.android.core.Bot
 import com.codync.android.core.GroupDraft
+import com.codync.android.core.LinkState
+import com.codync.android.core.folderName
 import com.codync.android.design.*
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * Change a group chat's name, what it's for and who's in it (iOS `GroupEditorView`); new groups start in [NewGroupView].
+ * Change a group chat's name, what it's for, its shared workspace and who's in it (iOS `GroupEditorView`); new groups start in [NewGroupView].
  * Bots are picked like recipients: members on top, a search, and the bots not in it yet.
  */
 @Composable internal fun GroupEditor(state: AppState, initial: GroupDraft, store: AppStore) {
     val dismiss = LocalDismissModal.current
     var draft by remember(initial.id) { mutableStateOf(initial) }
+    var pickingFolder by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var adding by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -50,6 +55,8 @@ import com.codync.android.design.*
     val picked = draft.members.mapNotNull { id -> state.bots.firstOrNull { it.id == id } }
     val candidates = roster(state.bots).filter { it.kind != "group" && it.id !in draft.members && it.name.contains(query.trim(), ignoreCase = true) }
     val defaultName = picked.joinToString(", ") { it.name }.ifEmpty { "Name" }
+    val group = state.bots.firstOrNull { it.id == draft.id }
+    val workspace = draft.projects?.firstOrNull()
     fun toggle(id: String) {
         draft = draft.copy(members = if (id in draft.members) draft.members - id else draft.members + id)
         query = ""
@@ -69,6 +76,30 @@ import com.codync.android.design.*
                     style = Type.title2.semibold.copy(textAlign = TextAlign.Center))
                 PlainTextField(draft.description, { draft = draft.copy(description = it) }, Modifier.fillMaxWidth(), "What this group works on",
                     style = Type.subheadline.copy(textAlign = TextAlign.Center, color = Palette.secondary), maxLines = 4)
+            }
+            Column(Modifier.fillMaxWidth().animateContentSize(Motion.layoutSize)) {
+                Text(tr("Workspace"), Modifier.padding(bottom = 4.dp), style = Type.subheadline.semibold, color = Palette.secondary)
+                if (workspace != null) {
+                    val isGit = group?.isGitProject(workspace) == true
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(Modifier.weight(1f).plainButton { pickingFolder = true }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Box(Modifier.width(32.dp), contentAlignment = Alignment.Center) {
+                                Symbol(if (isGit) "arrow.triangle.branch" else "folder", size = 18.dp, tint = Palette.secondary)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(folderName(workspace), style = Type.body, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(workspace, style = Type.caption, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        IconButton("Remove workspace", "xmark") { draft = draft.copy(projects = emptyList()) }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).plainButton { pickingFolder = true },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Box(Modifier.width(32.dp), contentAlignment = Alignment.Center) { Symbol("folder", size = 18.dp, tint = Palette.secondary) }
+                        Text(tr("Choose workspace"), style = Type.body, color = Palette.secondary)
+                    }
+                }
             }
             Column(Modifier.fillMaxWidth().animateContentSize(Motion.layoutSize)) {
                 Text("Members", Modifier.padding(bottom = 4.dp), style = Type.subheadline.semibold, color = Palette.secondary)
@@ -94,7 +125,13 @@ import com.codync.android.design.*
             LinkButton("Delete group chat", color = Palette.danger) { confirmDelete = true }
         }
     }
-    val group = state.bots.firstOrNull { it.id == draft.id }
+    CodyncSheet(pickingFolder, { pickingFolder = false }) {
+        FolderPicker(workspace ?: state.hello?.get("home")?.jsonPrimitive?.contentOrNull, state.actualConnection is LinkState.Ready,
+            state.computerName, store::listDirs, store::selectWorkspace) { path ->
+            draft = draft.copy(projects = listOf(path))
+            pickingFolder = false
+        }
+    }
     CodyncDialog("Delete ${group?.name ?: "group chat"}?", confirmDelete, { confirmDelete = false }, "Its bots and their own chats stay.") {
         listOf(DialogAction("Delete group chat", destructive = true) { group?.let { store.deleteBot(it) { dismiss() } } })
     }

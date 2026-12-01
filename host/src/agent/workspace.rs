@@ -42,11 +42,36 @@ pub fn is_existing_folder(folder: &str) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
+fn normalize_lexical(trimmed: &str) -> String {
+    if !trimmed.starts_with('/') {
+        return trimmed.to_owned();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() { "/".to_owned() } else { format!("/{}", parts.join("/")) }
+}
+
+fn is_var_subtree_dangerous(trimmed: &str, prefix: &str, whitelist_prefix: &str) -> bool {
+    let in_var = trimmed == prefix || trimmed.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+    if !in_var {
+        return false;
+    }
+    trimmed.strip_prefix(whitelist_prefix).is_none_or(str::is_empty)
+}
+
 /// Whether `path` points to a filesystem root or a critical OS/system folder that must never be bound as a workspace.
-/// Note: `/var` and `/private/var` are blocked as exact paths rather than subtrees so per-user temp directories
-/// (`/var/folders/...` on macOS) remain valid in tests, while system subtrees under `/var` are blocked.
+/// Note: `/var` and `/private/var` are blocked as entire subtrees, keeping an explicit whitelist only for macOS
+/// per-user temp directories (`/var/folders/<...>` and `/private/var/folders/<...>`).
 pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
-    const BLOCKED_SUBTREES: [&str; 20] = [
+    const BLOCKED_SUBTREES: [&str; 12] = [
         "/etc",
         "/private/etc",
         "/System",
@@ -59,16 +84,8 @@ pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
         "/boot",
         "/lib",
         "/lib64",
-        "/var/db",
-        "/var/root",
-        "/var/log",
-        "/var/run",
-        "/private/var/db",
-        "/private/var/root",
-        "/private/var/log",
-        "/private/var/run",
     ];
-    const BLOCKED_EXACT: [&str; 5] = ["/var", "/private/var", "/private", "/Users", "/home"];
+    const BLOCKED_EXACT: [&str; 3] = ["/private", "/Users", "/home"];
 
     let check_one = |p: &std::path::Path| -> bool {
         if p.parent().is_none() {
@@ -80,9 +97,19 @@ pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
         if trimmed.is_empty() {
             return true;
         }
+        let cleaned = normalize_lexical(trimmed);
+        let trimmed = cleaned.as_str();
+        if trimmed == "/" {
+            return true;
+        }
         if BLOCKED_SUBTREES
             .iter()
             .any(|prefix| trimmed == *prefix || trimmed.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')))
+        {
+            return true;
+        }
+        if is_var_subtree_dangerous(trimmed, "/var", "/var/folders/")
+            || is_var_subtree_dangerous(trimmed, "/private/var", "/private/var/folders/")
         {
             return true;
         }
@@ -92,8 +119,9 @@ pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
         let lower = trimmed.to_ascii_lowercase();
         let bytes = lower.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            let rest = &lower[2..];
-            if rest.is_empty() {
+            let rest = normalize_lexical(&lower[2..]);
+            let rest = rest.as_str();
+            if rest.is_empty() || rest == "/" {
                 return true;
             }
             for win_prefix in ["/windows", "/program files", "/program files (x86)"] {
@@ -113,15 +141,20 @@ pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
     std::fs::canonicalize(path).is_ok_and(|canon| check_one(&canon))
 }
 
+/// Validates that `folder` is a full (absolute) path and not a dangerous system directory, even when it was already
+/// saved in an older or migrated config and may no longer exist on disk.
+pub fn check_project_safety(folder: &str) -> Result<()> {
+    let path = std::path::Path::new(folder);
+    anyhow::ensure!(path.is_absolute(), "project folder does not exist or isn't a full path: {folder}");
+    anyhow::ensure!(!is_dangerous_system_folder(path), "system folder cannot be used as a project workspace: {folder}");
+    Ok(())
+}
+
 /// Validates a user-selected project workspace folder: must be an existing absolute directory and not a dangerous
 /// system directory.
 pub fn check_project_folder(folder: &str) -> Result<()> {
     anyhow::ensure!(is_existing_folder(folder), "project folder does not exist or isn't a full path: {folder}");
-    anyhow::ensure!(
-        !is_dangerous_system_folder(std::path::Path::new(folder)),
-        "system folder cannot be used as a project workspace: {folder}"
-    );
-    Ok(())
+    check_project_safety(folder)
 }
 
 /// Where `cfg`'s code work happens: a thread's own folder, else the bot's default project, else its own folder.
@@ -141,4 +174,64 @@ pub fn prepare(cfg: &mut BotConfig) -> Result<()> {
     std::fs::create_dir_all(&dir).context("creating bot workspace")?;
     cfg.cwd = dir.to_string_lossy().into_owned();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn var_subtrees_are_blocked_except_macos_per_user_temp_folders() {
+        for blocked in [
+            "/var",
+            "/var/",
+            "/var/tmp",
+            "/var/tmp/sub",
+            "/var/lib",
+            "/var/lib/docker",
+            "/var/spool",
+            "/var/db",
+            "/var/log",
+            "/var/run",
+            "/var/folders",
+            "/var/folders/",
+            "/var/folders/../tmp",
+            "/var/folders/xx/../../tmp",
+            "/private/var",
+            "/private/var/tmp",
+            "/private/var/lib",
+            "/private/var/folders",
+            "/private/var/folders/../tmp",
+        ] {
+            assert!(is_dangerous_system_folder(Path::new(blocked)), "expected dangerous: {blocked}");
+        }
+
+        for allowed in ["/var/folders/ab/cdef/T/codync-proj", "/private/var/folders/ab/cdef/T/codync-proj"] {
+            assert!(!is_dangerous_system_folder(Path::new(allowed)), "expected allowed: {allowed}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("codync-ws-safe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_dangerous_system_folder(&dir));
+        assert!(check_project_folder(&dir.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_resolving_into_var_tmp_or_var_lib_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("codync-ws-sym-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, target) in [("link-var-tmp", "/var/tmp"), ("link-var-lib", "/var/lib"), ("link-etc", "/etc")] {
+            if !Path::new(target).is_dir() {
+                continue;
+            }
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(is_dangerous_system_folder(&link), "symlink to {target} should be flagged dangerous");
+            assert!(check_project_folder(&link.to_string_lossy()).is_err(), "symlink to {target} should be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

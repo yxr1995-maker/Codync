@@ -8,12 +8,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
@@ -38,7 +41,10 @@ import com.codync.android.core.Bot
 import com.codync.android.core.BotDraft
 import com.codync.android.core.GroupDraft
 import com.codync.android.core.LinkState
+import com.codync.android.core.folderName
 import com.codync.android.design.*
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /** A new bot from its face and name (iOS `NewBotView`); the rest starts on the defaults and changes later in its Settings. */
 /** [computers] (ID, label) can take the bot; with more than one it can move to another before it's created ([choose]). */
@@ -57,21 +63,51 @@ import com.codync.android.design.*
     }
 }
 
-/** A new group chat from the bots it brings together (iOS `NewGroupView`); what it works on is set later in its editor. */
+/** A new group chat from the bots it brings together and an optional shared workspace (iOS `NewGroupView`). */
 @Composable fun NewGroupView(state: AppState, store: AppStore) {
     var name by remember { mutableStateOf("") }
     var members by remember { mutableStateOf(emptyList<String>()) }
+    var workspace by remember { mutableStateOf<String?>(null) }
+    var pickingFolder by remember { mutableStateOf(false) }
     val dismiss = LocalDismissModal.current
     val bots = roster(state.bots).filter { it.kind != "group" }
     val picked = members.mapNotNull { id -> bots.firstOrNull { it.id == id } }
     CreateLayout(state, "New group chat", name, { name = it }, picked.joinToString(", ") { it.name }.ifEmpty { "Name your group" }, picked.isNotEmpty(),
-        { store.saveGroup(GroupDraft(name = name, members = picked.map(Bot::id))) { dismiss() } },
+        { store.saveGroup(GroupDraft(name = name, members = picked.map(Bot::id), projects = workspace?.let(::listOf))) { dismiss() } },
         { GroupAvatar(picked.map { AvatarFace(it.avatarShape, it.avatarColor, it.status) }, 96.dp) }) {
         if (bots.isEmpty()) Text("No bots yet. Create a bot first.", style = Type.subheadline, color = Palette.secondary)
         else ChoiceGrid(8.dp) {
             for (bot in bots) MemberTile(bot, state.bots, bot.id in members) { members = if (bot.id in members) members - bot.id else members + bot.id }
         }
+        val chosen = workspace
+        if (chosen != null) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.weight(1f).plainButton { pickingFolder = true }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Symbol("folder", size = 16.dp, tint = Palette.secondary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(folderName(chosen), style = Type.subheadline, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(chosen, style = Type.caption, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                IconButton("Remove workspace", "xmark") { workspace = null }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).plainButton { pickingFolder = true }.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Symbol("folder", size = 15.dp, tint = Palette.secondary)
+                Text(tr("Choose workspace"), Modifier.weight(1f), style = Type.subheadline, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(tr("Optional"), style = Type.caption, color = Palette.tertiary)
+            }
+        }
         Text("Everyone answers in turn unless you @mention someone.", style = Type.caption, color = Palette.tertiary)
+    }
+    CodyncSheet(pickingFolder, { pickingFolder = false }) {
+        FolderPicker(workspace ?: state.hello?.get("home")?.jsonPrimitive?.contentOrNull, state.actualConnection is LinkState.Ready,
+            state.computerName, store::listDirs, store::selectWorkspace) { path ->
+            workspace = path
+            pickingFolder = false
+        }
     }
 }
 

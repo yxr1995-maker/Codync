@@ -766,6 +766,12 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     room.hub.update_bot(&json!({"id": "a", "description": "updated member"})).unwrap();
     assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
 
+    // An older client omitting `projects` on group `update_bot` preserves the bound workspace and thread cwd.
+    room.hub.update_bot(&json!({"id": bound_id, "name": "Crew Renamed", "description": "Keep ws1"})).unwrap();
+    let kept = room.hub.store.bot(&bound_id).unwrap().unwrap().config;
+    assert_eq!(kept.projects, vec![ws1.to_string_lossy().into_owned()]);
+    assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
+
     // Updating the bound group's workspace to `ws2` rejects dangerous folders first, then reconfigures `t_bound_a`.
     if std::path::Path::new("/etc").is_dir() {
         assert!(room.hub.update_bot(&json!({"id": bound_id, "projects": ["/etc"]})).is_err());

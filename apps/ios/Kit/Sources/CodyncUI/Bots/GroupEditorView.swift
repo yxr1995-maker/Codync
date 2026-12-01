@@ -1,7 +1,7 @@
 import CodyncKit
 import SwiftUI
 
-/// Change a group chat's name, what it's for and who's in it. Bots are picked like
+/// Change a group chat's name, what it's for, its shared workspace and who's in it. Bots are picked like
 /// recipients: chips on top, a search, and the bots not in it yet.
 public struct GroupEditorView: View {
     @Environment(BotStore.self) private var model
@@ -10,6 +10,8 @@ public struct GroupEditorView: View {
     @State private var name: String
     @State private var about: String
     @State private var members: [String]
+    @State private var workspace: String?
+    @State private var pickingFolder = false
     @State private var query = ""
     @State private var adding = false
     @State private var saving = false
@@ -21,6 +23,7 @@ public struct GroupEditorView: View {
         _name = State(initialValue: group.name)
         _about = State(initialValue: group.description)
         _members = State(initialValue: group.members)
+        _workspace = State(initialValue: group.projects?.first)
     }
 
     private var picked: [Bot] { members.compactMap { model.bots[$0] } }
@@ -60,6 +63,59 @@ public struct GroupEditorView: View {
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(L10n.tr("Workspace"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Palette.secondary)
+                            .padding(.bottom, 4)
+                        if let workspace {
+                            let isGit = model.bots[groupId]?.isGitProject(workspace) == true
+                            HStack(spacing: 14) {
+                                Button { pickingFolder = true } label: {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: isGit ? "arrow.triangle.branch" : "folder")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(Palette.secondary)
+                                            .frame(width: 32)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(verbatim: workspace.folderName)
+                                                .foregroundStyle(Palette.text)
+                                                .lineLimit(1)
+                                            Text(verbatim: workspace)
+                                                .font(.caption)
+                                                .foregroundStyle(Palette.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(minHeight: 48)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(PressScale())
+                                IconButton("Remove workspace", systemImage: "xmark") {
+                                    withAnimation(Motion.layout) { self.workspace = nil }
+                                }
+                            }
+                            .transition(.opacity)
+                        } else {
+                            Button { pickingFolder = true } label: {
+                                HStack(spacing: 14) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(Palette.secondary)
+                                        .frame(width: 32)
+                                    Text(L10n.tr("Choose workspace"))
+                                        .foregroundStyle(Palette.secondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(minHeight: 48)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .animation(Motion.layout, value: workspace)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(L10n.tr("Members"))
                             .font(.subheadline.weight(.semibold))
@@ -119,6 +175,12 @@ public struct GroupEditorView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(Palette.background)
+        .codyncSheet(isPresented: $pickingFolder) {
+            FolderPicker(start: workspace ?? model.hello?.home) { path in
+                workspace = path
+                pickingFolder = false
+            }
+        }
         .deleteBotConfirmation($confirmDelete) { dismiss() }
     }
 
@@ -155,7 +217,7 @@ public struct GroupEditorView: View {
         let about = about.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
-                var draft = GroupDraft(name: finalName, description: about, members: members)
+                var draft = GroupDraft(name: finalName, description: about, members: members, projects: workspace.map { [$0] } ?? [])
                 draft.id = groupId
                 draft.pinned = model.bots[groupId]?.pinned
                 try await model.updateGroup(draft)

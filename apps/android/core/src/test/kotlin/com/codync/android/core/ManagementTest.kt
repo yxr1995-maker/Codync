@@ -23,4 +23,20 @@ class ManagementTest {
                 Bot("nested", "Team", kind = "group"), Bot("deleted", "Gone", deleted = true))) }
         }
     }
+
+    @Test fun `group draft omits unbound projects and serializes bound or cleared workspace`() {
+        val roster = listOf(Bot("a", "Ada"), Bot("b", "Grace"))
+
+        val omitted = GroupDraft(members = listOf("a")).body(roster)
+        assertFalse("projects" in omitted)
+
+        val bound = GroupDraft(members = listOf("a", "b"), projects = listOf("/repo/app")).body(roster)
+        assertEquals(listOf(JsonPrimitive("/repo/app")), bound.getValue("projects").jsonArray.toList())
+
+        val existing = Bot("group", "Team", kind = "group", members = listOf("a"), projects = listOf("/repo/app"))
+        val edited = GroupDraft.from(existing)
+        assertEquals(listOf("/repo/app"), edited.projects)
+        val cleared = edited.copy(projects = emptyList()).body(roster)
+        assertEquals(emptyList<JsonElement>(), cleared.getValue("projects").jsonArray.toList())
+    }
 }

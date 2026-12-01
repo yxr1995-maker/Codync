@@ -84,7 +84,7 @@ pub struct BotConfig {
     #[serde(default)]
     pub cwd: String,
     /// The user's folders the bot sends work to (`hub::projects`): absolute paths, no two alike, the first its
-    /// default. Never a thread's or a group's.
+    /// default. Never a thread's; a group holds at most one shared project workspace.
     #[serde(default)]
     pub projects: Vec<String>,
     /// Per project (a path in `projects`): the ignored folders of its main checkout, relative to it, that each new

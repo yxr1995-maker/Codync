@@ -361,6 +361,7 @@ impl Form {
 pub enum GroupField {
     Name,
     About,
+    Workspace,
     Bots,
 }
 
@@ -369,7 +370,8 @@ impl GroupField {
     pub(super) fn next(self, about: bool) -> Self {
         match self {
             Self::Name if about => Self::About,
-            Self::Name | Self::About => Self::Bots,
+            Self::Name | Self::About => Self::Workspace,
+            Self::Workspace => Self::Bots,
             Self::Bots => Self::Name,
         }
     }
@@ -377,13 +379,14 @@ impl GroupField {
     pub(super) fn prev(self, about: bool) -> Self {
         match self {
             Self::Name => Self::Bots,
-            Self::Bots if about => Self::About,
-            Self::About | Self::Bots => Self::Name,
+            Self::Bots => Self::Workspace,
+            Self::Workspace if about => Self::About,
+            Self::About | Self::Workspace => Self::Name,
         }
     }
 }
 
-/// Create a group chat, or rename one and change who's in it.
+/// Create a group chat, or rename one, set its workspace and change who's in it.
 pub struct GroupForm {
     /// The group being edited; `None` creates one.
     pub group_id: Option<String>,
@@ -391,6 +394,8 @@ pub struct GroupForm {
     /// What the group is for; sent as `description`, shown to its members. Edited only:
     /// a new group starts without one.
     pub about: Editor,
+    /// Optional single shared project workspace bound to this group chat.
+    pub workspace: Option<String>,
     /// Picked bot ids, in the order they were picked.
     pub members: Vec<String>,
     pub field: GroupField,

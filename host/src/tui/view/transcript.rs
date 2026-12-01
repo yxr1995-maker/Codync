@@ -122,11 +122,18 @@ fn intro(out: &mut Built, app: &App, b: &Bot, width: usize) {
     out.lines.push(Line::from(vec![Span::raw("  "), Span::styled(b.name.clone(), t.bold)]));
     let (meta, hello) = if b.group {
         let names: Vec<String> = b.members.iter().map(|m| app.author_name(Some(m))).collect();
-        (
-            format!("group · {}", names.join(", ")),
-            "Everyone answers in turn unless you @mention someone. Each bot works in its own folder with its own tools."
-                .to_owned(),
-        )
+        match b.projects.first() {
+            Some(ws) => (
+                format!("group · {} · {}", super::super::app::tilde(ws, &app.home), names.join(", ")),
+                "Everyone answers in turn unless you @mention someone. This group shares the workspace above."
+                    .to_owned(),
+            ),
+            None => (
+                format!("group · {}", names.join(", ")),
+                "Everyone answers in turn unless you @mention someone. Each bot works in its own folder with its own tools."
+                    .to_owned(),
+            ),
+        }
     } else {
         (
             format!("{} · {}", b.backend, b.folder(&app.home)),
