@@ -73,7 +73,9 @@ impl Hub {
         } else {
             crate::network::publish(self);
         }
-        if !cfg.is_group() {
+        if cfg.is_group() {
+            crate::chat::group::sync_remote_workspaces(self, &cfg, &[], false);
+        } else {
             self.spawn_bot(cfg.clone());
             crate::market::agent_sign_in::ask_before_first_message(self, &cfg);
         }
@@ -123,25 +125,34 @@ impl Hub {
             self.set_remote_workspace(&crate::chat::group::thread::id(&id, gone), None);
             crate::chat::group::thread::forget(self, &id, gone);
         }
-        if cfg.is_group()
-            && (cfg.projects != before.projects || cfg.remote_workspace_access != before.remote_workspace_access)
-        {
-            let access = cfg.effective_remote_workspace_access();
-            for member in &cfg.members {
-                let thread_id = crate::chat::group::thread::id(&id, member);
-                if let Some(mut ws) = self.remote_workspace_for(&thread_id) {
-                    if cfg.projects.is_empty() || !access.is_enabled() {
-                        self.set_remote_workspace(&thread_id, None);
-                    } else {
-                        ws.access = access;
-                        self.set_remote_workspace(&thread_id, Some(ws));
-                    }
-                    if let Ok(Some(row)) = self.store.bot(&thread_id)
-                        && !row.deleted
-                    {
-                        let _ = self.send_cmd(&thread_id, Cmd::Reconfigure(Box::new(row.config)));
+        if cfg.is_group() {
+            let removed: Vec<String> = before.members.iter().filter(|m| !cfg.members.contains(m)).cloned().collect();
+            if cfg.projects != before.projects || cfg.remote_workspace_access != before.remote_workspace_access {
+                let access = cfg.effective_remote_workspace_access();
+                for member in &cfg.members {
+                    let thread_id = crate::chat::group::thread::id(&id, member);
+                    if let Some(mut ws) = self.remote_workspace_for(&thread_id) {
+                        if cfg.projects.is_empty() || !access.is_enabled() {
+                            self.set_remote_workspace(&thread_id, None);
+                        } else {
+                            ws.access = access;
+                            self.set_remote_workspace(&thread_id, Some(ws));
+                        }
+                        if let Ok(Some(row)) = self.store.bot(&thread_id)
+                            && !row.deleted
+                        {
+                            let _ = self.send_cmd(&thread_id, Cmd::Reconfigure(Box::new(row.config)));
+                        }
                     }
                 }
+            }
+            if !removed.is_empty()
+                || cfg.projects != before.projects
+                || cfg.remote_workspace_access != before.remote_workspace_access
+                || cfg.name != before.name
+                || cfg.members != before.members
+            {
+                crate::chat::group::sync_remote_workspaces(self, &cfg, &removed, false);
             }
         }
         if !cfg.is_group() {
@@ -177,6 +188,7 @@ impl Hub {
             for member in &group.config.members {
                 crate::chat::group::thread::forget(self, id, member);
             }
+            crate::chat::group::sync_remote_workspaces(self, &group.config, &group.config.members, true);
         }
         self.routines.disable_bot(&self.store, id)?;
         crate::workflows::clear_bot(self, id);

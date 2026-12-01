@@ -615,6 +615,7 @@ impl Node {
                 caller_agent: caller_agent.to_owned(),
                 group_id: group_id.to_owned(),
                 op,
+                cancelled: Arc::new(AtomicBool::new(false)),
             };
             return Ok(handler.handle(ctx).await);
         }

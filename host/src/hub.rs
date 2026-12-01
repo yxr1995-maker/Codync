@@ -270,6 +270,11 @@ impl Hub {
             if row.deleted {
                 self.routines.disable_bot(&self.store, &row.config.id)?;
             } else if !row.config.is_group() {
+                if row.config.is_room()
+                    && let Some(ws) = row.config.remote_group_workspace.clone()
+                {
+                    self.set_remote_workspace(&row.config.id, Some(ws));
+                }
                 self.spawn_bot(row.config);
             }
         }
@@ -367,14 +372,29 @@ impl Hub {
     // MARK: bots
 
     pub fn bot_name(&self, id: &str) -> String {
-        if let Some(b) = self.store.bot(id).ok().flatten() {
+        if let Ok(Some(b)) = self.store.bot(id) {
             return b.config.name;
         }
-        if let Some(info) = self.network.remote_member_info(id) {
-            return format!("{} on {}", info.name, info.computer);
-        }
-        if crate::network::is_remote_address(id) {
-            return id.to_owned();
+        if id.contains('@') {
+            if let Ok(crate::network::Recipient::There(target)) = self.network.recipient(id) {
+                if let Ok(slot) = self.network.slot(Some(&target.network))
+                    && let Some(name) = slot
+                        .node
+                        .directory()
+                        .into_iter()
+                        .find(|p| p.name == target.address.computer)
+                        .and_then(|p| p.agents.into_iter().find(|a| a.id == target.address.agent))
+                        .map(|a| a.name)
+                {
+                    return name;
+                }
+                return target.address.agent;
+            }
+            if let Some((agent, _)) = id.split_once('@')
+                && !agent.is_empty()
+            {
+                return agent.to_owned();
+            }
         }
         "A deleted bot".into()
     }

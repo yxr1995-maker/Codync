@@ -16,7 +16,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -154,6 +154,29 @@ impl Inner {
         group_id: String,
         op: WorkspaceRequest,
     ) -> Response {
+        self.handle_workspace_op_with_timeouts(
+            peer,
+            peer_name,
+            caller_agent,
+            group_id,
+            op,
+            Duration::from_secs(5),
+            WORKSPACE_OP_TIMEOUT,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "timeout knobs keep unit tests deterministic")]
+    async fn handle_workspace_op_with_timeouts(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        peer_name: String,
+        caller_agent: String,
+        group_id: String,
+        op: WorkspaceRequest,
+        acquire_timeout: Duration,
+        op_timeout: Duration,
+    ) -> Response {
         if let Err(e) = wire::check_workspace_op(&caller_agent, &group_id, &op) {
             return Response::Workspace(WorkspaceResponse::err(WorkspaceErrorCode::InvalidRequest, e.to_string()));
         }
@@ -168,7 +191,7 @@ impl Inner {
             let mut map = locked(&self.workspace_semaphores);
             map.entry(peer).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_OPS_PER_PEER))).clone()
         };
-        let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), sem.acquire()).await else {
+        let Ok(Ok(permit)) = tokio::time::timeout(acquire_timeout, sem.acquire_owned()).await else {
             return Response::Workspace(WorkspaceResponse::err(
                 WorkspaceErrorCode::Busy,
                 "too many concurrent workspace requests from peer",
@@ -180,13 +203,34 @@ impl Inner {
                 "workspace handler is not registered on this node",
             ));
         };
-        let ctx = WorkspaceRequestContext { peer_id: peer, peer_name, caller_agent, group_id, op };
-        match tokio::time::timeout(WORKSPACE_OP_TIMEOUT, handler.handle(ctx)).await {
-            Ok(resp) => Response::Workspace(resp),
-            Err(_) => Response::Workspace(WorkspaceResponse::err(
-                WorkspaceErrorCode::Timeout,
-                "workspace operation timed out",
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let ctx = WorkspaceRequestContext {
+            peer_id: peer,
+            peer_name,
+            caller_agent,
+            group_id,
+            op,
+            cancelled: cancelled.clone(),
+        };
+        // Own the semaphore permit inside the spawned worker so a timeout never releases the slot before a slow
+        // blocking task has actually observed `cancelled` and returned.
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            handler.handle(ctx).await
+        });
+        match tokio::time::timeout(op_timeout, worker).await {
+            Ok(Ok(resp)) => Response::Workspace(resp),
+            Ok(Err(err)) => Response::Workspace(WorkspaceResponse::err(
+                WorkspaceErrorCode::Internal,
+                format!("workspace worker failed: {err}"),
             )),
+            Err(_) => {
+                cancelled.store(true, Ordering::Relaxed);
+                Response::Workspace(WorkspaceResponse::err(
+                    WorkspaceErrorCode::Timeout,
+                    "workspace operation timed out",
+                ))
+            }
         }
     }
 
@@ -649,6 +693,130 @@ mod tests {
             .await
             .expect("unoffered manager syncs via hello");
         assert_eq!((&unoffered_ok["from"], &unoffered_ok["can_manage"]), (&json!("unoffered-bot"), &json!(true)));
+
+        for node in [&desk, &laptop] {
+            node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct BlockingWorkspaceHandler {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        saw_cancelled: Arc<AtomicBool>,
+    }
+
+    impl crate::workspace::WorkspaceHandler for BlockingWorkspaceHandler {
+        fn handle<'a>(
+            &'a self,
+            ctx: WorkspaceRequestContext,
+        ) -> std::pin::Pin<Box<dyn Future<Output = WorkspaceResponse> + Send + 'a>> {
+            Box::pin(async move {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let saw_cancelled = self.saw_cancelled.clone();
+                tokio::task::spawn_blocking(move || {
+                    started.notify_one();
+                    while !ctx.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    saw_cancelled.store(true, Ordering::Relaxed);
+                    let handle = tokio::runtime::Handle::current();
+                    handle.block_on(release.notified());
+                    WorkspaceResponse::Ok(crate::workspace::WorkspacePayload::Mkdir { created: false })
+                })
+                .await
+                .unwrap()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_op_timeout_signals_cancellation_and_holds_permit_until_worker_exits() {
+        use tokio::sync::Notify;
+
+        let root = std::env::temp_dir().join(format!("codync-network-ws-timeout-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(BlockingWorkspaceHandler {
+            started: started.clone(),
+            release: release.clone(),
+            saw_cancelled: saw_cancelled.clone(),
+        });
+        desk.set_workspace_handler(handler);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_agents([agent("coder")]);
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        desk.peers().await.expect("desk hears laptop");
+
+        let peer_id = laptop.id();
+        let op = WorkspaceRequest::Mkdir { rel_path: "sub".into(), create_parents: Some(false) };
+
+        let sem = {
+            let mut map = locked(&desk.inner.workspace_semaphores);
+            map.entry(peer_id).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_OPS_PER_PEER))).clone()
+        };
+        let held = sem.clone().acquire_many_owned(u32::try_from(MAX_CONCURRENT_OPS_PER_PEER - 1).unwrap()).await.unwrap();
+
+        let resp = desk
+            .inner
+            .handle_workspace_op_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                "coder".into(),
+                "grp-1".into(),
+                op.clone(),
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(
+            matches!(resp, Response::Workspace(WorkspaceResponse::Err { code: WorkspaceErrorCode::Timeout, .. })),
+            "expected Timeout response"
+        );
+        started.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !saw_cancelled.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker observed cancellation");
+
+        // While the timed-out worker is still running, the last permit MUST still be held (next request gets Busy).
+        assert_eq!(sem.available_permits(), 0);
+        let busy = desk
+            .inner
+            .handle_workspace_op_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                "coder".into(),
+                "grp-1".into(),
+                op,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(
+            matches!(busy, Response::Workspace(WorkspaceResponse::Err { code: WorkspaceErrorCode::Busy, .. })),
+            "expected Busy response"
+        );
+
+        // Once the worker exits, the permit is released cleanly.
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("permit released after worker exited");
+        drop(held);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_OPS_PER_PEER);
 
         for node in [&desk, &laptop] {
             node.shutdown().await;

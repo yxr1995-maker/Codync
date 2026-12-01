@@ -9,13 +9,13 @@ use super::{
     RequestStatus, STOPPED, check_request, finish_entry, request_prompt, visible_bot,
 };
 use crate::LockExt;
-use crate::agent::bot::Cmd;
+use crate::agent::bot::{Cmd, NoticeStyle};
 use crate::analytics::NetworkStage;
 use crate::hub::Hub;
 use crate::network::Target;
 use crate::network::sessions::{Mail, Session};
 use crate::store::{BotConfig, EntryKind, Lane};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use codync_agent::acp::truncate;
 use codync_network::AgentKind;
 use codync_network::{Address, Letter, Message, Node, Sent};
@@ -81,6 +81,13 @@ pub(crate) struct GroupDispatch {
 enum ReplyTo {
     /// One of this computer's bots, with its exchange notice.
     Bot { id: String, entry: String },
+    /// A remote member's turn in a group chat on this computer.
+    Group {
+        member_id: String,
+        member_name: String,
+        lane: Lane,
+        tx: tokio::sync::oneshot::Sender<Result<Option<String>>>,
+    },
     /// The asker's replies, by the letter's id: the cloud assistant's, or an agent's on this
     /// computer that isn't a bot (`assistant::Asker`).
     Replies,
@@ -242,6 +249,7 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
         return to_session(hub, &session, m, &back);
     }
     let target = hub.network.bot_for(&m.to).ok_or_else(|| anyhow!("no bot called {} here", m.to));
+    let group_meta = m.meta.as_ref().and_then(|meta| meta.get(crate::chat::group::GROUP_META_KEY));
     let target = target.and_then(|bot| visible_bot(hub, &bot)).and_then(|bot| {
         // A cloud assistant asking through another computer: this one's rows for it decide too, and the stricter of
         // those and the sending computer's row holds the bot's work.
@@ -252,6 +260,21 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
         Ok((bot, m.access))
     });
     match target {
+        Ok((target, access)) if group_meta.is_some() => {
+            let Some(raw_meta) = group_meta else {
+                unreachable!("checked is_some above");
+            };
+            let err_back =
+                Return { network: network.to_owned(), to: m.from.clone(), request: m.id.clone(), from: m.to.clone() };
+            match take_group(hub, network, &target, access, m, raw_meta, back) {
+                Ok(()) => Ok(()),
+                Err(error) if m.wake && m.reply_to.is_none() => {
+                    send_back(hub, &err_back, format!("Couldn't take it: {error:#}"), RequestStatus::Failed, m.hops);
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
+        }
         // A note, or a reply this computer no longer waits for (it restarted): the chat shows it.
         Ok((target, _)) if !m.wake || m.reply_to.is_some() => {
             note(hub, network, &target, m);
@@ -272,6 +295,13 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
 /// answers it (`replyTo`) with a letter of its own, which reaches the sender's waiting request.
 fn to_session(hub: &Arc<Hub>, session: &Session, m: &Message, back: &Return) -> Result<()> {
     let request = m.wake && m.reply_to.is_none();
+    if m.meta.as_ref().and_then(|meta| meta.get(crate::chat::group::GROUP_META_KEY)).is_some() {
+        let error = anyhow!("coding agent sessions cannot host remote group turns");
+        if request {
+            send_back(hub, back, format!("Couldn't take it: {error:#}"), RequestStatus::Failed, m.hops);
+        }
+        return Err(error);
+    }
     // A cloud assistant writing through another computer: this one's rows for it decide too.
     // Any `replyTo` here matched none of this computer's requests (`take` ends those first), so
     // it gets no pass.
@@ -583,6 +613,243 @@ fn cloud_client(m: &Message) -> Option<&str> {
     m.meta.as_ref().and_then(|meta| meta["cloud"]["client"].as_str())
 }
 
+fn group_sender(hub: &Hub, group_id: &str) -> Result<String> {
+    let from = format!("group-{group_id}");
+    hub.network.send_as(&from)?;
+    Ok(from)
+}
+
+fn local_host_computer(hub: &Hub, network: &str) -> String {
+    let Ok(slot) = hub.network.slot(Some(network)) else {
+        return "this".to_owned();
+    };
+    let name = slot.node.name().unwrap_or_else(|| "this".to_owned());
+    if hub.network.slots().len() > 1 || name.eq_ignore_ascii_case(crate::network::CLOUD) {
+        format!("{name}.{}", slot.name)
+    } else {
+        name
+    }
+}
+
+fn group_meta(
+    hub: &Hub,
+    group: &BotConfig,
+    network: &str,
+    kind: crate::chat::group::RemoteGroupKind,
+    revoked: bool,
+) -> crate::chat::group::RemoteGroupMeta {
+    crate::chat::group::RemoteGroupMeta {
+        kind,
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        host_computer: local_host_computer(hub, network),
+        remote_workspace_access: if revoked {
+            crate::store::RemoteWorkspaceAccess::Off
+        } else {
+            group.effective_remote_workspace_access()
+        },
+        workspace_bound: !revoked && !group.projects.is_empty(),
+        revoked,
+    }
+}
+
+/// Pushes current group remote workspace policy (or revocation) to a remote member without waking its DM.
+pub(crate) fn send_group_workspace_sync(hub: &Hub, group: &BotConfig, member_id: &str, revoked: bool) {
+    let Ok(crate::network::Recipient::There(target)) = hub.network.recipient(member_id) else {
+        return;
+    };
+    let Ok(slot) = hub.network.slot(Some(&target.network)) else {
+        return;
+    };
+    let Ok(from) = group_sender(hub, &group.id) else {
+        return;
+    };
+    let meta = group_meta(hub, group, &target.network, crate::chat::group::RemoteGroupKind::WorkspaceSync, revoked);
+    let letter = Letter::new(from, target.address, "[codyncGroup sync]")
+        .notice()
+        .meta(json!({ crate::chat::group::GROUP_META_KEY: meta }));
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        if let Err(error) = slot.node.send(letter).await {
+            tracing::warn!(error = format!("{error:#}"), "couldn't send group workspace sync");
+        }
+    });
+}
+
+/// Sends a remote group turn to `to` and returns the oneshot receiver awaited by `chat::group::run`.
+pub(crate) fn ask_group_member(
+    hub: &Arc<Hub>,
+    group: &BotConfig,
+    member_id: &str,
+    member_name: &str,
+    to: &Target,
+    lane: &Lane,
+    prompt: &str,
+) -> Result<tokio::sync::oneshot::Receiver<Result<Option<String>>>> {
+    let slot = hub.network.slot(Some(&to.network))?;
+    let from = group_sender(hub, &group.id)?;
+    let body = truncate(prompt, codync_network::MAX_BODY);
+    let meta = group_meta(hub, group, &to.network, crate::chat::group::RemoteGroupKind::Turn, false);
+    let letter = Letter::new(from, to.address.clone(), &body).meta(json!({ crate::chat::group::GROUP_META_KEY: meta }));
+    let id = letter.id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let peer = peer_name(hub, &to.network, &to.address);
+    expire(hub);
+    hub.waiting.insert(
+        id.clone(),
+        Waiter {
+            to: ReplyTo::Group {
+                member_id: member_id.to_owned(),
+                member_name: member_name.to_owned(),
+                lane: lane.clone(),
+                tx,
+            },
+            quote: truncate(&body, REQUEST_QUOTE_BYTES),
+            peer,
+            session: None,
+            hops: 0,
+            until: None,
+        },
+    );
+    let (hub, node) = (hub.clone(), slot.node);
+    tokio::spawn(async move {
+        if let Err(error) = node.send(letter).await {
+            crate::analytics::network_failed(&hub, NetworkStage::Send);
+            if let Some(waiter) = hub.waiting.take_for(&id, None) {
+                let hops = waiter.hops;
+                replied(
+                    &hub,
+                    &id,
+                    waiter,
+                    &format!("{error:#}"),
+                    Some(RequestStatus::Failed),
+                    hops,
+                    codync_network::Access::Allow,
+                );
+            }
+        }
+    });
+    Ok(rx)
+}
+
+fn parse_and_verify_group_meta(
+    raw_meta: &Value,
+    from_computer: &str,
+    slot_name: &str,
+    several_slots: bool,
+) -> Result<(crate::chat::group::RemoteGroupMeta, Option<crate::store::RemoteGroupWorkspace>)> {
+    let meta: crate::chat::group::RemoteGroupMeta =
+        serde_json::from_value(raw_meta.clone()).context("invalid codyncGroup metadata")?;
+    anyhow::ensure!(
+        crate::chat::group::valid_group_id(&meta.group_id),
+        "invalid codyncGroup groupId: {}",
+        meta.group_id
+    );
+    let (meta_comp, meta_net) = crate::network::split_computer(&meta.host_computer);
+    anyhow::ensure!(
+        meta_comp.eq_ignore_ascii_case(from_computer) && meta_net.is_none_or(|n| n.eq_ignore_ascii_case(slot_name)),
+        "forged codyncGroup hostComputer '{}' from peer '{}'",
+        meta.host_computer,
+        from_computer
+    );
+    let auth_host_computer = if several_slots || from_computer.eq_ignore_ascii_case(crate::network::CLOUD) {
+        format!("{from_computer}.{slot_name}")
+    } else {
+        from_computer.to_owned()
+    };
+    let desired_ws = (!meta.revoked && meta.workspace_bound && meta.remote_workspace_access.is_enabled()).then(|| {
+        crate::store::RemoteGroupWorkspace {
+            host_computer: auth_host_computer,
+            group_id: meta.group_id.clone(),
+            access: meta.remote_workspace_access,
+        }
+    });
+    Ok((meta, desired_ws))
+}
+
+fn apply_group_workspace_sync(
+    hub: &Arc<Hub>,
+    target: &BotConfig,
+    meta: &crate::chat::group::RemoteGroupMeta,
+    desired_ws: Option<crate::store::RemoteGroupWorkspace>,
+    wake: bool,
+    reply_to: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(!wake && reply_to.is_none(), "codyncGroup workspaceSync must not wake or carry reply_to");
+    let thread_id = crate::chat::group::thread::id(&meta.group_id, &target.id);
+    if meta.revoked {
+        crate::chat::group::thread::forget(hub, &meta.group_id, &target.id);
+    } else if desired_ws.is_some() || hub.store.bot(&thread_id)?.is_some_and(|row| !row.deleted) {
+        crate::chat::group::thread::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
+    } else {
+        hub.set_remote_workspace(&thread_id, None);
+    }
+    Ok(())
+}
+
+fn take_group(
+    hub: &Arc<Hub>,
+    network: &str,
+    target: &BotConfig,
+    access: codync_network::Access,
+    m: &Message,
+    raw_meta: &Value,
+    back: Return,
+) -> Result<()> {
+    let slot = hub.network.slot(Some(network))?;
+    let (meta, desired_ws) =
+        parse_and_verify_group_meta(raw_meta, &m.from.computer, &slot.name, hub.network.slots().len() > 1)?;
+    match meta.kind {
+        crate::chat::group::RemoteGroupKind::WorkspaceSync => {
+            apply_group_workspace_sync(hub, target, &meta, desired_ws, m.wake, m.reply_to.as_deref())
+        }
+        crate::chat::group::RemoteGroupKind::Turn => {
+            anyhow::ensure!(m.wake && m.reply_to.is_none(), "codyncGroup turn must wake and carry no reply_to");
+            let (thread_id, _, _) =
+                crate::chat::group::thread::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
+            requested_group(hub, target, &thread_id, &meta.group_name, m, access, back)
+        }
+    }
+}
+
+fn requested_group(
+    hub: &Arc<Hub>,
+    target: &BotConfig,
+    thread_id: &str,
+    group_name: &str,
+    m: &Message,
+    access: codync_network::Access,
+    back: Return,
+) -> Result<()> {
+    let peer = peer_name(hub, &back.network, &m.from);
+    let from = m.from.to_string();
+    let mut lifetime = MessageLifetime::new(hub, &m.id, &m.body, Back::Remote(back), &target.name, m.hops);
+    let exchange = Exchange {
+        request: &m.id,
+        source: &from,
+        target: thread_id,
+        text: &m.body,
+        peer_name: Some(&peer),
+        hops: None,
+    };
+    let heading = format!("Group turn in {group_name}");
+    lifetime.entries.push(exchange.notice(hub, thread_id, &heading, true)?);
+    let caution = super::caution(access);
+    let prompt = if caution.is_empty() {
+        m.body.clone()
+    } else {
+        format!(
+            "[Codync security note:{caution}]
+
+{}",
+            m.body
+        )
+    };
+    lifetime.deliver(thread_id, access, prompt)
+}
+
 /// A bot on another computer (or any agent there) asks one of this computer's bots, at `access`.
 fn requested(
     hub: &Arc<Hub>,
@@ -722,15 +989,34 @@ fn replied(
             }
             return;
         }
-        ReplyTo::Group(tx) => {
-            let outcome = match status {
+        ReplyTo::Group { member_id, member_name, lane, tx } => {
+            match status {
                 Some(RequestStatus::Cancelled) => {
-                    GroupOutcome::Cancelled(format!("{peer} was stopped before finishing."))
+                    let detail = format!("{member_name} was stopped before finishing.");
+                    let data = json!({"text": detail, "style": NoticeStyle::Info});
+                    hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&lane.chat), &data);
+                    let _ = tx.send(Err(anyhow!("{detail}")));
                 }
-                Some(RequestStatus::Failed) => GroupOutcome::Failed(body.to_owned()),
-                _ => GroupOutcome::Completed(truncate(body, MAX_MESSAGE_BYTES)),
-            };
-            let _ = tx.send(outcome);
+                Some(RequestStatus::Failed) => {
+                    let text = format!("{member_name} couldn't answer here: {body}");
+                    let data = json!({"text": text, "style": NoticeStyle::Error});
+                    hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&lane.chat), &data);
+                    let _ = tx.send(Err(anyhow!("{body}")));
+                }
+                _ if crate::chat::group::is_pass(body) => {
+                    let _ = tx.send(Ok(None));
+                }
+                _ => {
+                    let text = truncate(body, MAX_MESSAGE_BYTES);
+                    hub.add_entry(
+                        &lane,
+                        EntryKind::Agent,
+                        hub.store.max_turn(&lane.chat),
+                        &json!({"text": text, "author": member_id, "final": true}),
+                    );
+                    let _ = tx.send(Ok(Some(text)));
+                }
+            }
             return;
         }
     };
@@ -814,5 +1100,143 @@ mod waiting_tests {
         waiting.insert("gone".into(), to_bot);
         assert!(matches!(waiting.answer("gone", "codex:t", "b", "b", |_| false), Answer::Ended(false)));
         assert_eq!(ended("codex:t", "gone"), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use crate::chat::group::{RemoteGroupKind, RemoteGroupMeta};
+    use crate::store::{RemoteWorkspaceAccess, Store};
+
+    #[test]
+    fn group_meta_rejects_forged_host_computer_and_invalid_group_id() {
+        let valid = json!({
+            "kind": "workspaceSync",
+            "groupId": "grp-123",
+            "groupName": "Crew",
+            "hostComputer": "desk",
+            "remoteWorkspaceAccess": "readWrite",
+            "workspaceBound": true,
+            "revoked": false
+        });
+        let (meta, ws) = parse_and_verify_group_meta(&valid, "desk", "home", false).unwrap();
+        assert_eq!(meta.group_id, "grp-123");
+        assert_eq!(ws.as_ref().map(|w| w.host_computer.as_str()), Some("desk"));
+        assert_eq!(ws.as_ref().map(|w| w.access), Some(RemoteWorkspaceAccess::ReadWrite));
+
+        let qualified_ok = json!({
+            "kind": "workspaceSync",
+            "groupId": "grp-123",
+            "groupName": "Crew",
+            "hostComputer": "desk.home",
+            "remoteWorkspaceAccess": "readOnly",
+            "workspaceBound": true
+        });
+        let (_, ws_multi) = parse_and_verify_group_meta(&qualified_ok, "desk", "home", true).unwrap();
+        assert_eq!(ws_multi.as_ref().map(|w| w.host_computer.as_str()), Some("desk.home"));
+
+        // Forged hostComputer -> rejected.
+        let forged_comp = json!({
+            "kind": "workspaceSync",
+            "groupId": "grp-123",
+            "groupName": "Crew",
+            "hostComputer": "other",
+            "remoteWorkspaceAccess": "readWrite",
+            "workspaceBound": true
+        });
+        assert!(parse_and_verify_group_meta(&forged_comp, "desk", "home", false).is_err());
+
+        // Forged network qualifier -> rejected.
+        let forged_net = json!({
+            "kind": "workspaceSync",
+            "groupId": "grp-123",
+            "groupName": "Crew",
+            "hostComputer": "desk.evilnet",
+            "remoteWorkspaceAccess": "readWrite",
+            "workspaceBound": true
+        });
+        assert!(parse_and_verify_group_meta(&forged_net, "desk", "home", true).is_err());
+
+        // Invalid groupId (path traversal / @) -> rejected.
+        for bad_gid in ["", "../etc", "a/b", "grp@host", "a.b"] {
+            let mut bad = valid.clone();
+            bad["groupId"] = json!(bad_gid);
+            assert!(parse_and_verify_group_meta(&bad, "desk", "home", false).is_err(), "{bad_gid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_sync_updates_room_thread_silently_with_zero_dm_entries() {
+        let dir = std::env::temp_dir().join(format!("codync-group-sync-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("codync.db")).unwrap();
+        let bot = crate::chat::calls::context::tests::bot("coder", "Coder", "/tmp");
+        store.save_bot(&bot).unwrap();
+        let hub = Hub::new(
+            store,
+            "laptop".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+            "tok".into(),
+            0,
+        );
+        let thread_id = crate::chat::group::thread::id("grp-sync", &bot.id);
+
+        // Waking WorkspaceSync must be refused.
+        let meta = RemoteGroupMeta {
+            kind: RemoteGroupKind::WorkspaceSync,
+            group_id: "grp-sync".into(),
+            group_name: "Crew".into(),
+            host_computer: "desk".into(),
+            remote_workspace_access: RemoteWorkspaceAccess::ReadWrite,
+            workspace_bound: true,
+            revoked: false,
+        };
+        let ws = Some(crate::store::RemoteGroupWorkspace {
+            host_computer: "desk".into(),
+            group_id: "grp-sync".into(),
+            access: RemoteWorkspaceAccess::ReadWrite,
+        });
+        assert!(apply_group_workspace_sync(&hub, &bot, &meta, ws.clone(), true, None).is_err());
+        assert!(apply_group_workspace_sync(&hub, &bot, &meta, ws.clone(), false, Some("req-1")).is_err());
+
+        // Silent bind.
+        apply_group_workspace_sync(&hub, &bot, &meta, ws, false, None).unwrap();
+        assert_eq!(hub.remote_workspace_for(&thread_id).map(|w| w.access), Some(RemoteWorkspaceAccess::ReadWrite));
+        assert!(hub.store.messages_after(&Lane::main(&bot.id), 0, 10).unwrap().is_empty());
+
+        // Silent downgrade to readOnly.
+        let ws_ro = Some(crate::store::RemoteGroupWorkspace {
+            host_computer: "desk".into(),
+            group_id: "grp-sync".into(),
+            access: RemoteWorkspaceAccess::ReadOnly,
+        });
+        apply_group_workspace_sync(
+            &hub,
+            &bot,
+            &RemoteGroupMeta { remote_workspace_access: RemoteWorkspaceAccess::ReadOnly, ..meta.clone() },
+            ws_ro,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hub.remote_workspace_for(&thread_id).map(|w| w.access), Some(RemoteWorkspaceAccess::ReadOnly));
+        assert!(hub.store.messages_after(&Lane::main(&bot.id), 0, 10).unwrap().is_empty());
+
+        // Silent revoke.
+        apply_group_workspace_sync(
+            &hub,
+            &bot,
+            &RemoteGroupMeta { revoked: true, remote_workspace_access: RemoteWorkspaceAccess::Off, ..meta },
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(hub.remote_workspace_for(&thread_id).is_none());
+        assert!(hub.store.bot(&thread_id).unwrap().is_none_or(|r| r.deleted));
+        assert!(hub.store.messages_after(&Lane::main(&bot.id), 0, 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

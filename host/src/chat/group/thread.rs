@@ -78,6 +78,20 @@ pub fn ready(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String,
 /// or a workspace change).
 pub fn sync(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String, bool, bool)> {
     let id = id(group, &member.id);
+    let existing_ws = hub.remote_workspace_for(&id).or_else(|| {
+        hub.store.bot(&id).ok().flatten().filter(|row| !row.deleted).and_then(|row| row.config.remote_group_workspace)
+    });
+    sync_with_workspace(hub, group, member, existing_ws)
+}
+
+/// Like [`sync`], also setting or clearing the thread's persisted remote group workspace binding.
+pub fn sync_with_workspace(
+    hub: &Arc<Hub>,
+    group: &str,
+    member: &BotConfig,
+    remote_workspace: Option<crate::store::RemoteGroupWorkspace>,
+) -> Result<(String, bool, bool)> {
+    let id = id(group, &member.id);
     let row = hub.store.bot(&id)?;
     // One the member left behind on leaving the group (`forget`) makes way for the new one.
     if row.as_ref().is_some_and(|row| row.deleted) {
@@ -86,10 +100,10 @@ pub fn sync(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String, 
     let row = row.filter(|row| !row.deleted);
     let lost = row.as_ref().is_some_and(|row| row.session_id.is_none());
     let saved = row.map(|row| row.config);
-    let group_cfg = hub.store.bot(group)?.filter(|r| !r.deleted && r.config.is_group()).map(|r| r.config);
-    // The bot as the user set it up, using the group's shared project workspace if bound, without what stays with its chat.
-    let cfg = build_cfg(group_cfg.as_ref(), member, id.clone(), saved.as_ref().map_or_else(now_ms, |s| s.created_at));
-    let cwd_changed = saved.as_ref().is_some_and(|s| s.cwd != cfg.cwd);
+    // The bot as the user set it up, its folder too, without what stays with its chat, as any thread's.
+    let mut cfg = as_thread(member, member.clone(), id.clone(), saved.as_ref().map_or_else(now_ms, |s| s.created_at));
+    cfg.remote_group_workspace.clone_from(&remote_workspace);
+    hub.set_remote_workspace(&id, remote_workspace);
     let changed = saved.as_ref().is_none_or(|s| serde_json::to_value(s).ok() != serde_json::to_value(&cfg).ok());
     if changed {
         {
@@ -118,9 +132,8 @@ pub fn follow(hub: &Hub, member: &BotConfig) {
     let running =
         all(&hub.store).into_iter().filter(|t| t.thread_of.as_deref() == Some(&member.id) && hub.has_actor(&t.id));
     for thread in running {
-        let group = group_of(&hub.store, &thread);
-        let cfg = build_cfg(group.as_ref(), member, thread.id.clone(), thread.created_at);
-        let cwd_changed = thread.cwd != cfg.cwd;
+        let mut cfg = as_thread(member, member.clone(), thread.id.clone(), thread.created_at);
+        cfg.remote_group_workspace = hub.remote_workspace_for(&thread.id).or(thread.remote_group_workspace);
         let saved = {
             let _g = hub.emit_lock.locked();
             let res = hub.store.save_bot(&cfg);
@@ -189,6 +202,7 @@ pub fn all(store: &Store) -> Vec<BotConfig> {
 /// `member` left `group` (or one of them was deleted): its reply thread there goes, session and all.
 pub fn forget(hub: &Hub, group: &str, member: &str) {
     let id = id(group, member);
+    hub.set_remote_workspace(&id, None);
     let removed = match hub.store.bot(&id) {
         Ok(Some(row)) if !row.deleted => hub.delete_bot(&id),
         Ok(_) => Ok(()),

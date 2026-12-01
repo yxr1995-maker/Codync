@@ -3,6 +3,8 @@
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Maximum serialized/text payload size for a single workspace RPC (512 KiB).
@@ -236,6 +238,15 @@ pub struct WorkspaceRequestContext {
     pub caller_agent: String,
     pub group_id: String,
     pub op: WorkspaceRequest,
+    /// Set to `true` by the network node when the RPC times out so blocking workers can exit promptly.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl WorkspaceRequestContext {
+    /// Returns `true` once the caller-facing RPC deadline has expired.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 /// Host handler invoked for authenticated `Request::WorkspaceOp` calls.

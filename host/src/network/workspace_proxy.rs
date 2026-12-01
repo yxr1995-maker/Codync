@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_LIST_ENTRIES: usize = 500;
@@ -93,7 +94,7 @@ fn handle_sync(hub: &Hub, slot_name: &str, ctx: &WorkspaceRequestContext) -> Wor
         }
     };
     let access_mode = scope.access.as_str();
-    let response = execute_op(&scope.canon_root, &ctx.op);
+    let response = execute_op_with_cancel(&scope.canon_root, &ctx.op, &ctx.cancelled);
     match &response {
         WorkspaceResponse::Ok(payload) => {
             if is_write {
@@ -321,10 +322,6 @@ fn is_disallowed_workspace_path(path: &Path) -> bool {
 }
 
 /// Guard 3: lexical & canonical path containment + sensitive-file filtering.
-struct ResolvedPath {
-    joined: PathBuf,
-}
-
 fn parse_safe_relative_path(
     rel_path: &str,
     allow_empty: bool,
@@ -401,6 +398,12 @@ fn is_sensitive_filename(lower: &str) -> bool {
     lower == "id_rsa" || lower.starts_with("id_rsa.") || lower == "id_ed25519" || lower.starts_with("id_ed25519.")
 }
 
+#[cfg(not(unix))]
+struct ResolvedPath {
+    joined: PathBuf,
+}
+
+#[cfg(not(unix))]
 fn resolve_existing_path(
     canon_root: &Path,
     rel_path: &str,
@@ -412,7 +415,6 @@ fn resolve_existing_path(
     for part in &rel_parts {
         joined.push(part);
     }
-    // Check symlink metadata on every component so dangling or leaf symlinks are spotted explicitly.
     let mut probe = canon_root.to_path_buf();
     for part in &rel_parts {
         probe.push(part);
@@ -454,6 +456,7 @@ fn resolve_existing_path(
     Ok((ResolvedPath { joined }, canon_target))
 }
 
+#[cfg(not(unix))]
 fn ensure_safe_ancestors(
     canon_root: &Path,
     rel_parts: &[String],
@@ -496,26 +499,11 @@ fn ensure_safe_ancestors(
     Ok(cur)
 }
 
-fn open_nofollow_read(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+fn check_cancelled(cancelled: &AtomicBool) -> std::result::Result<(), (WorkspaceErrorCode, String)> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err((WorkspaceErrorCode::Timeout, "workspace operation cancelled due to timeout".into()));
     }
-    opts.open(path)
-}
-
-fn open_nofollow_write(path: &Path, create: bool, truncate: bool) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(create).truncate(truncate);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
+    Ok(())
 }
 
 fn map_io_err(action: &str, err: &std::io::Error) -> (WorkspaceErrorCode, String) {
@@ -526,99 +514,66 @@ fn map_io_err(action: &str, err: &std::io::Error) -> (WorkspaceErrorCode, String
     } else {
         #[cfg(unix)]
         if err.raw_os_error() == Some(libc::ELOOP) {
-            return (WorkspaceErrorCode::NotRegularFile, format!("{action}: symlinks are not followed"));
+            return (WorkspaceErrorCode::PathEscape, format!("{action}: symlinks are not followed"));
         }
         (WorkspaceErrorCode::Internal, format!("{action}: {err}"))
     }
 }
 
+#[cfg(test)]
 fn execute_op(canon_root: &Path, op: &WorkspaceRequest) -> WorkspaceResponse {
-    let res = match op {
-        WorkspaceRequest::ListDir { rel_path, cursor, limit } => {
-            op_list_dir(canon_root, rel_path, cursor.as_deref(), *limit)
-        }
-        WorkspaceRequest::ReadFile { rel_path, offset_bytes, max_bytes, start_line, line_count } => {
-            op_read_file(canon_root, rel_path, *offset_bytes, *max_bytes, *start_line, *line_count)
-        }
-        WorkspaceRequest::SearchFiles { rel_path, query, max_results, include_ignored } => {
-            op_search_files(canon_root, rel_path.as_deref().unwrap_or(""), query, *max_results, *include_ignored)
-        }
-        WorkspaceRequest::WriteFile { rel_path, content, expected_sha256, create_parents } => {
-            op_write_file(canon_root, rel_path, content, expected_sha256.as_deref(), create_parents.unwrap_or(false))
-        }
-        WorkspaceRequest::EditFile { rel_path, old_text, new_text, expected_sha256, replace_all } => op_edit_file(
-            canon_root,
-            rel_path,
-            old_text,
-            new_text,
-            expected_sha256.as_deref(),
-            replace_all.unwrap_or(false),
-        ),
-        WorkspaceRequest::DeleteFile { rel_path } => op_delete_file(canon_root, rel_path),
-        WorkspaceRequest::Mkdir { rel_path, create_parents } => {
-            op_mkdir(canon_root, rel_path, create_parents.unwrap_or(false))
-        }
-    };
+    execute_op_with_cancel(canon_root, op, &AtomicBool::new(false))
+}
+
+fn execute_op_with_cancel(canon_root: &Path, op: &WorkspaceRequest, cancelled: &AtomicBool) -> WorkspaceResponse {
+    if check_cancelled(cancelled).is_err() {
+        return WorkspaceResponse::err(WorkspaceErrorCode::Timeout, "workspace operation cancelled due to timeout");
+    }
+    #[cfg(unix)]
+    let res = unix_ops::execute_op(canon_root, op, cancelled);
+    #[cfg(not(unix))]
+    let res = fallback_ops::execute_op(canon_root, op, cancelled);
     match res {
         Ok(payload) => WorkspaceResponse::Ok(payload),
-        Err((code, msg)) => WorkspaceResponse::err(code, msg),
+        Err((code, msg)) => WorkspaceResponse::Err { code, message: msg },
     }
 }
 
-fn op_list_dir(
-    canon_root: &Path,
-    rel_path: &str,
-    cursor: Option<&str>,
-    limit: Option<usize>,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    let (_, canon_dir) = resolve_existing_path(canon_root, rel_path, true, false)?;
-    let meta = fs::metadata(&canon_dir).map_err(|e| map_io_err("stat dir", &e))?;
-    if !meta.is_dir() {
-        return Err((WorkspaceErrorCode::InvalidPath, "target is not a directory".into()));
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
     }
-    let limit = limit.unwrap_or(DEFAULT_LIST_ENTRIES).clamp(1, MAX_LIST_ENTRIES);
-    let mut entries = Vec::new();
-    let rd = fs::read_dir(&canon_dir).map_err(|e| map_io_err("read_dir", &e))?;
-    for item in rd {
-        let item = item.map_err(|e| map_io_err("read_dir entry", &e))?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        let ft = item.file_type().map_err(|e| map_io_err("entry type", &e))?;
-        let kind = if ft.is_symlink() {
-            WorkspaceEntryKind::Symlink
-        } else if ft.is_dir() {
-            WorkspaceEntryKind::Dir
-        } else {
-            WorkspaceEntryKind::File
-        };
-        let size_bytes = if ft.is_file() { fs::symlink_metadata(item.path()).map_or(0, |m| m.len()) } else { 0 };
-        entries.push(WorkspaceDirEntry { name, kind, size_bytes });
-    }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let filtered: Vec<WorkspaceDirEntry> =
-        entries.into_iter().filter(|e| cursor.is_none_or(|c| e.name.as_str() > c)).collect();
-    let truncated = filtered.len() > limit;
-    let page: Vec<WorkspaceDirEntry> = filtered.into_iter().take(limit).collect();
-    let next_cursor = truncated.then(|| page.last().map(|e| e.name.clone())).flatten();
-    Ok(WorkspacePayload::ListDir { entries: page, next_cursor, truncated })
+    out
 }
 
-fn read_validated_utf8_file(path: &Path) -> std::result::Result<(String, String), (WorkspaceErrorCode, String)> {
-    let meta = fs::symlink_metadata(path).map_err(|e| map_io_err("stat file", &e))?;
-    if meta.file_type().is_symlink() {
-        return Err((WorkspaceErrorCode::NotRegularFile, "symlinks cannot be read directly".into()));
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
     }
-    if meta.is_dir() {
-        return Err((WorkspaceErrorCode::IsDirectory, "path is a directory".into()));
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
     }
-    if !meta.is_file() {
-        return Err((WorkspaceErrorCode::NotRegularFile, "path is not a regular file".into()));
-    }
-    let mut file = open_nofollow_read(path).map_err(|e| map_io_err("open file", &e))?;
+    i
+}
+
+fn read_validated_utf8_from_file(
+    mut file: File,
+    cancelled: &AtomicBool,
+) -> std::result::Result<(String, String), (WorkspaceErrorCode, String)> {
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024].into_boxed_slice();
     let mut hasher = Sha256::new();
     let mut checked_head = false;
     loop {
+        check_cancelled(cancelled)?;
         let n = file.read(&mut chunk).map_err(|e| map_io_err("read file", &e))?;
         if n == 0 {
             break;
@@ -648,28 +603,30 @@ fn read_validated_utf8_file(path: &Path) -> std::result::Result<(String, String)
     Ok((text, sha256))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+fn paginate_list_entries(
+    mut entries: Vec<WorkspaceDirEntry>,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> WorkspacePayload {
+    let limit = limit.unwrap_or(DEFAULT_LIST_ENTRIES).clamp(1, MAX_LIST_ENTRIES);
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let filtered: Vec<WorkspaceDirEntry> =
+        entries.into_iter().filter(|e| cursor.is_none_or(|c| e.name.as_str() > c)).collect();
+    let truncated = filtered.len() > limit;
+    let page: Vec<WorkspaceDirEntry> = filtered.into_iter().take(limit).collect();
+    let next_cursor = truncated.then(|| page.last().map(|e| e.name.clone())).flatten();
+    WorkspacePayload::ListDir { entries: page, next_cursor, truncated }
 }
 
-fn op_read_file(
-    canon_root: &Path,
-    rel_path: &str,
+fn slice_read_file_text(
+    text: &str,
+    sha256: String,
     offset_bytes: Option<u64>,
     max_bytes: Option<usize>,
     start_line: Option<usize>,
     line_count: Option<usize>,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    let (resolved, canon_target) = resolve_existing_path(canon_root, rel_path, false, false)?;
-    let _ = resolved;
-    let (text, sha256) = read_validated_utf8_file(&canon_target)?;
+) -> WorkspacePayload {
     let total_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
-
     if start_line.is_some() || line_count.is_some() {
         let start_idx = start_line.unwrap_or(1).saturating_sub(1);
         let max_lines = line_count.unwrap_or(usize::MAX);
@@ -709,7 +666,7 @@ fn op_read_file(
                 break;
             }
         }
-        return Ok(WorkspacePayload::ReadFile {
+        return WorkspacePayload::ReadFile {
             content: selected,
             sha256,
             total_bytes,
@@ -717,17 +674,17 @@ fn op_read_file(
             end_byte: u64::try_from(end_offset.min(text.len())).unwrap_or(total_bytes),
             truncated,
             line_count: lines_emitted,
-        });
+        };
     }
 
     let raw_start = usize::try_from(offset_bytes.unwrap_or(0)).unwrap_or(text.len()).min(text.len());
-    let start = ceil_char_boundary(&text, raw_start);
+    let start = ceil_char_boundary(text, raw_start);
     let max_len = max_bytes.unwrap_or(MAX_WORKSPACE_PAYLOAD).min(MAX_WORKSPACE_PAYLOAD);
     let raw_end = start.saturating_add(max_len).min(text.len());
-    let end = floor_char_boundary(&text, raw_end);
+    let end = floor_char_boundary(text, raw_end);
     let slice = &text[start..end];
     let line_cnt = slice.lines().count();
-    Ok(WorkspacePayload::ReadFile {
+    WorkspacePayload::ReadFile {
         content: slice.to_owned(),
         sha256,
         total_bytes,
@@ -735,193 +692,10 @@ fn op_read_file(
         end_byte: u64::try_from(end).unwrap_or(u64::MAX),
         truncated: end < text.len(),
         line_count: line_cnt,
-    })
+    }
 }
 
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
-fn op_search_files(
-    canon_root: &Path,
-    rel_path: &str,
-    query: &str,
-    max_results: Option<usize>,
-    include_ignored: Option<bool>,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    if query.is_empty() {
-        return Err((WorkspaceErrorCode::InvalidRequest, "search query must not be empty".into()));
-    }
-    let (_, start_dir) = resolve_existing_path(canon_root, rel_path, true, false)?;
-    let meta = fs::metadata(&start_dir).map_err(|e| map_io_err("stat search root", &e))?;
-    if !meta.is_dir() {
-        return Err((WorkspaceErrorCode::InvalidPath, "search root must be a directory".into()));
-    }
-    let max_results = max_results.unwrap_or(DEFAULT_SEARCH_RESULTS).clamp(1, MAX_SEARCH_RESULTS);
-    let include_ignored = include_ignored.unwrap_or(false);
-    let deadline = Instant::now() + SEARCH_TIMEOUT;
-    let mut stack = vec![start_dir];
-    let mut matches = Vec::new();
-    let mut scanned_files = 0usize;
-    let mut truncated = false;
-    let mut timed_out = false;
-    let mut payload_bytes = 0usize;
-
-    'walk: while let Some(dir) = stack.pop() {
-        if Instant::now() >= deadline {
-            timed_out = true;
-            truncated = true;
-            break;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut children: Vec<_> = rd.filter_map(Result::ok).collect();
-        children.sort_by_key(fs::DirEntry::file_name);
-        for child in children {
-            if Instant::now() >= deadline {
-                timed_out = true;
-                truncated = true;
-                break 'walk;
-            }
-            let Ok(ft) = child.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = child.path();
-            let Ok(rel) = path.strip_prefix(canon_root) else { continue };
-            let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-            let name_lower = child.file_name().to_string_lossy().to_ascii_lowercase();
-            if ft.is_dir() {
-                if matches!(name_lower.as_str(), ".git" | ".ssh" | ".codync") {
-                    continue;
-                }
-                if !include_ignored
-                    && matches!(name_lower.as_str(), "node_modules" | "target" | "dist" | "build" | ".next")
-                {
-                    continue;
-                }
-                stack.push(path);
-                continue;
-            }
-            if !ft.is_file() || check_sensitive_parts(&parts, false).is_err() {
-                continue;
-            }
-            if scanned_files >= MAX_SEARCH_FILES {
-                truncated = true;
-                break 'walk;
-            }
-            scanned_files += 1;
-            let Ok(m) = fs::symlink_metadata(&path) else { continue };
-            if m.len() > MAX_SEARCH_FILE_BYTES {
-                continue;
-            }
-            let Ok(mut file) = open_nofollow_read(&path) else { continue };
-            let mut bytes = Vec::new();
-            if file.read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            if bytes.contains(&0) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-            let rel_str = parts.join("/");
-            for (idx, line) in text.lines().enumerate() {
-                if !line.contains(query) {
-                    continue;
-                }
-                let cut = floor_char_boundary(line, MAX_SEARCH_LINE_BYTES);
-                let line_text = line[..cut].to_owned();
-                let approx = rel_str.len() + line_text.len() + 48;
-                if matches.len() >= max_results || payload_bytes.saturating_add(approx) > MAX_WORKSPACE_PAYLOAD {
-                    truncated = true;
-                    break 'walk;
-                }
-                payload_bytes = payload_bytes.saturating_add(approx);
-                matches.push(WorkspaceSearchMatch { rel_path: rel_str.clone(), line_number: idx + 1, line_text });
-            }
-        }
-    }
-
-    Ok(WorkspacePayload::SearchFiles { matches, scanned_files, truncated, timed_out })
-}
-
-fn op_write_file(
-    canon_root: &Path,
-    rel_path: &str,
-    content: &str,
-    expected_sha256: Option<&str>,
-    create_parents: bool,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    if content.len() > MAX_WORKSPACE_PAYLOAD {
-        return Err((WorkspaceErrorCode::PayloadTooLarge, format!("content exceeds {MAX_WORKSPACE_PAYLOAD} bytes")));
-    }
-    if content.as_bytes().contains(&0) {
-        return Err((WorkspaceErrorCode::BinaryFile, "binary NUL bytes are not allowed in write_file".into()));
-    }
-    let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
-    let parent = ensure_safe_ancestors(canon_root, &rel_parts, create_parents, true)?;
-    let canon_parent = fs::canonicalize(&parent).map_err(|e| map_io_err("canonicalize parent", &e))?;
-    if !canon_parent.starts_with(canon_root) {
-        return Err((WorkspaceErrorCode::PathEscape, "parent path escapes workspace".into()));
-    }
-    let file_name = rel_parts.last().ok_or_else(|| (WorkspaceErrorCode::InvalidPath, "missing file name".into()))?;
-    let target = canon_parent.join(file_name);
-
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err((WorkspaceErrorCode::NotRegularFile, "cannot write through symlink".into()));
-            }
-            if meta.is_dir() {
-                return Err((WorkspaceErrorCode::IsDirectory, "cannot overwrite directory with file".into()));
-            }
-            if !meta.is_file() {
-                return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
-            }
-            if let Some(expected) = expected_sha256 {
-                let (_, actual) = read_validated_utf8_file(&target)?;
-                if actual != expected {
-                    return Err((
-                        WorkspaceErrorCode::Conflict,
-                        format!("sha256 mismatch: expected {expected}, found {actual}"),
-                    ));
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if expected_sha256.is_some() {
-                return Err((WorkspaceErrorCode::Conflict, "expected existing file for expected_sha256".into()));
-            }
-        }
-        Err(e) => return Err(map_io_err("stat target", &e)),
-    }
-
-    let mut file = open_nofollow_write(&target, true, true).map_err(|e| map_io_err("open for write", &e))?;
-    file.write_all(content.as_bytes()).map_err(|e| map_io_err("write file", &e))?;
-    file.sync_all().map_err(|e| map_io_err("sync file", &e))?;
-    let sha256 = hex_digest(&Sha256::digest(content.as_bytes()));
-    Ok(WorkspacePayload::WriteFile { bytes_written: content.len(), sha256 })
-}
-
-fn op_edit_file(
-    canon_root: &Path,
-    rel_path: &str,
-    old_text: &str,
-    new_text: &str,
-    expected_sha256: Option<&str>,
-    replace_all: bool,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+fn validate_edit_inputs(old_text: &str, new_text: &str) -> std::result::Result<(), (WorkspaceErrorCode, String)> {
     if old_text.is_empty() {
         return Err((WorkspaceErrorCode::InvalidRequest, "old_text must not be empty".into()));
     }
@@ -931,8 +705,17 @@ fn op_edit_file(
     if old_text.as_bytes().contains(&0) || new_text.as_bytes().contains(&0) {
         return Err((WorkspaceErrorCode::BinaryFile, "binary NUL bytes are not allowed in edit_file".into()));
     }
-    let (_, canon_target) = resolve_existing_path(canon_root, rel_path, false, true)?;
-    let (current, actual_sha) = read_validated_utf8_file(&canon_target)?;
+    Ok(())
+}
+
+fn apply_edit(
+    current: &str,
+    actual_sha: &str,
+    old_text: &str,
+    new_text: &str,
+    expected_sha256: Option<&str>,
+    replace_all: bool,
+) -> std::result::Result<(String, usize), (WorkspaceErrorCode, String)> {
     if let Some(expected) = expected_sha256
         && actual_sha != expected
     {
@@ -962,61 +745,1059 @@ fn op_edit_file(
             format!("edited file exceeds {MAX_WORKSPACE_PAYLOAD} bytes"),
         ));
     }
-    let mut file = open_nofollow_write(&canon_target, false, true).map_err(|e| map_io_err("open for edit", &e))?;
-    file.write_all(updated.as_bytes()).map_err(|e| map_io_err("write edited file", &e))?;
-    file.sync_all().map_err(|e| map_io_err("sync edited file", &e))?;
-    let sha256 = hex_digest(&Sha256::digest(updated.as_bytes()));
-    Ok(WorkspacePayload::EditFile { replacements, bytes_written: updated.len(), sha256 })
+    Ok((updated, replacements))
 }
 
-fn op_delete_file(
-    canon_root: &Path,
-    rel_path: &str,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    let (resolved, _) = resolve_existing_path(canon_root, rel_path, false, true)?;
-    let meta = fs::symlink_metadata(&resolved.joined).map_err(|e| map_io_err("stat file", &e))?;
-    if meta.file_type().is_symlink() {
-        return Err((WorkspaceErrorCode::NotRegularFile, "cannot delete symlink".into()));
-    }
-    if meta.is_dir() {
-        return Err((WorkspaceErrorCode::IsDirectory, "cannot delete directory".into()));
-    }
-    if !meta.is_file() {
-        return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
-    }
-    fs::remove_file(&resolved.joined).map_err(|e| map_io_err("delete file", &e))?;
-    Ok(WorkspacePayload::DeleteFile { deleted: true })
-}
+#[cfg(unix)]
+mod unix_ops {
+    use super::{
+        AtomicBool, Component, DEFAULT_SEARCH_RESULTS, Digest, File, Instant, MAX_SEARCH_FILE_BYTES, MAX_SEARCH_FILES,
+        MAX_SEARCH_LINE_BYTES, MAX_SEARCH_RESULTS, MAX_WORKSPACE_PAYLOAD, Path, Read, SEARCH_TIMEOUT, Sha256,
+        WorkspaceDirEntry, WorkspaceEntryKind, WorkspaceErrorCode, WorkspacePayload, WorkspaceRequest,
+        WorkspaceSearchMatch, Write, apply_edit, check_cancelled, check_sensitive_parts, floor_char_boundary,
+        hex_digest, map_io_err, paginate_list_entries, parse_safe_relative_path, read_validated_utf8_from_file,
+        slice_read_file_text, validate_edit_inputs,
+    };
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
 
-fn op_mkdir(
-    canon_root: &Path,
-    rel_path: &str,
-    create_parents: bool,
-) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
-    let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
-    let parent = ensure_safe_ancestors(canon_root, &rel_parts, create_parents, true)?;
-    let canon_parent = fs::canonicalize(&parent).map_err(|e| map_io_err("canonicalize parent", &e))?;
-    if !canon_parent.starts_with(canon_root) {
-        return Err((WorkspaceErrorCode::PathEscape, "parent path escapes workspace".into()));
-    }
-    let dir_name =
-        rel_parts.last().ok_or_else(|| (WorkspaceErrorCode::InvalidPath, "missing directory name".into()))?;
-    let target = canon_parent.join(dir_name);
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err((WorkspaceErrorCode::NotRegularFile, "symlink already exists at target".into()));
+    struct DirGuard(*mut libc::DIR);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened via `fdopendir` and has not been closed yet.
+            unsafe {
+                libc::closedir(self.0);
             }
-            if meta.is_dir() {
-                return Ok(WorkspacePayload::Mkdir { created: false });
-            }
-            return Err((WorkspaceErrorCode::InvalidPath, "non-directory already exists at target".into()));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(map_io_err("stat mkdir target", &e)),
     }
-    fs::create_dir(&target).map_err(|e| map_io_err("mkdir", &e))?;
-    Ok(WorkspacePayload::Mkdir { created: true })
+
+    struct FlockGuard<'a>(BorrowedFd<'a>);
+
+    impl Drop for FlockGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open directory descriptor locked with `LOCK_EX`.
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    pub(super) fn execute_op(
+        canon_root: &Path,
+        op: &WorkspaceRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        match op {
+            WorkspaceRequest::ListDir { rel_path, cursor, limit } => {
+                op_list_dir(canon_root, rel_path, cursor.as_deref(), *limit, cancelled)
+            }
+            WorkspaceRequest::ReadFile { rel_path, offset_bytes, max_bytes, start_line, line_count } => {
+                op_read_file(canon_root, rel_path, *offset_bytes, *max_bytes, *start_line, *line_count, cancelled)
+            }
+            WorkspaceRequest::SearchFiles { rel_path, query, max_results, include_ignored } => op_search_files(
+                canon_root,
+                rel_path.as_deref().unwrap_or(""),
+                query,
+                *max_results,
+                *include_ignored,
+                cancelled,
+            ),
+            WorkspaceRequest::WriteFile { rel_path, content, expected_sha256, create_parents } => op_write_file(
+                canon_root,
+                rel_path,
+                content,
+                expected_sha256.as_deref(),
+                create_parents.unwrap_or(false),
+                cancelled,
+            ),
+            WorkspaceRequest::EditFile { rel_path, old_text, new_text, expected_sha256, replace_all } => op_edit_file(
+                canon_root,
+                rel_path,
+                old_text,
+                new_text,
+                expected_sha256.as_deref(),
+                replace_all.unwrap_or(false),
+                cancelled,
+            ),
+            WorkspaceRequest::DeleteFile { rel_path } => op_delete_file(canon_root, rel_path, cancelled),
+            WorkspaceRequest::Mkdir { rel_path, create_parents } => {
+                op_mkdir(canon_root, rel_path, create_parents.unwrap_or(false), cancelled)
+            }
+        }
+    }
+
+    fn to_cstr(name: &str) -> Result<CString, (WorkspaceErrorCode, String)> {
+        CString::new(name).map_err(|_| (WorkspaceErrorCode::InvalidPath, "path contains NUL byte".into()))
+    }
+
+    fn open_root_fd(canon_root: &Path) -> Result<OwnedFd, (WorkspaceErrorCode, String)> {
+        let c_root = CString::new(canon_root.as_os_str().as_bytes())
+            .map_err(|_| (WorkspaceErrorCode::InvalidPath, "workspace root contains NUL byte".into()))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `c_root` is a valid NUL-terminated path string; returns a new FD or -1.
+        let raw = unsafe { libc::open(c_root.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(map_io_err("open workspace root", &std::io::Error::last_os_error()));
+        }
+        // SAFETY: `raw` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn openat_dir(parent: BorrowedFd<'_>, name: &CStr) -> std::io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `parent` is a valid open directory FD and `name` is NUL-terminated.
+        let raw = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn openat_file_read(parent: BorrowedFd<'_>, name: &CStr) -> std::io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `parent` is a valid open directory FD and `name` is NUL-terminated.
+        let raw = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn openat_temp_write(parent: BorrowedFd<'_>, name: &CStr, mode: libc::mode_t) -> std::io::Result<OwnedFd> {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `parent` is a valid open directory FD and `name` is NUL-terminated.
+        let raw = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn fstatat_nofollow(parent: BorrowedFd<'_>, name: &CStr) -> std::io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `parent` is a valid open directory FD, `name` is NUL-terminated, and `st` is valid out memory.
+        let rc =
+            unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn fstat_fd(fd: BorrowedFd<'_>) -> std::io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is an open file descriptor and `st` is valid out memory.
+        let rc = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn dup_cloexec(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+        // SAFETY: `fd` is a valid open descriptor; `F_DUPFD_CLOEXEC` creates a duplicate with FD_CLOEXEC.
+        let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn lock_dir(fd: BorrowedFd<'_>) -> std::io::Result<FlockGuard<'_>> {
+        loop {
+            // SAFETY: `fd` is a valid open directory descriptor.
+            let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(FlockGuard(fd));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn classify_symlink_err(parent: BorrowedFd<'_>, name: &CStr) -> (WorkspaceErrorCode, String) {
+        let mut buf = [0u8; 4096];
+        // SAFETY: `parent` is a valid open directory FD, `name` is NUL-terminated, and `buf` is writable.
+        let n = unsafe {
+            libc::readlinkat(parent.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>(), buf.len())
+        };
+        if n > 0 {
+            let len = usize::try_from(n).unwrap_or(0).min(buf.len());
+            let target = OsStr::from_bytes(&buf[..len]).to_string_lossy();
+            let parts: Vec<String> = Path::new(target.as_ref())
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if let Err(err) = check_sensitive_parts(&parts, false) {
+                return err;
+            }
+        }
+        (WorkspaceErrorCode::PathEscape, "symlinks are forbidden in remote workspace".into())
+    }
+
+    fn traverse_dirs(
+        canon_root: &Path,
+        dir_parts: &[String],
+        create_missing: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<OwnedFd, (WorkspaceErrorCode, String)> {
+        let mut cur = open_root_fd(canon_root)?;
+        for seg in dir_parts {
+            check_cancelled(cancelled)?;
+            let c_seg = to_cstr(seg)?;
+            match openat_dir(cur.as_fd(), &c_seg) {
+                Ok(child) => cur = child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && create_missing => {
+                    // SAFETY: `cur` is a valid open directory FD and `c_seg` is NUL-terminated.
+                    let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                    if rc != 0 {
+                        let mk_err = std::io::Error::last_os_error();
+                        if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(map_io_err("create parent directory", &mk_err));
+                        }
+                    }
+                    cur = openat_dir(cur.as_fd(), &c_seg).map_err(|e| {
+                        if e.raw_os_error() == Some(libc::ENOTDIR)
+                            && fstatat_nofollow(cur.as_fd(), &c_seg)
+                                .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+                        {
+                            (WorkspaceErrorCode::PathEscape, format!("symlink directory {seg} is forbidden"))
+                        } else {
+                            map_dir_open_err(seg, &e)
+                        }
+                    })?;
+                }
+                Err(err) => {
+                    if err.raw_os_error() == Some(libc::ENOTDIR)
+                        && fstatat_nofollow(cur.as_fd(), &c_seg)
+                            .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+                    {
+                        return Err((WorkspaceErrorCode::PathEscape, format!("symlink directory {seg} is forbidden")));
+                    }
+                    return Err(map_dir_open_err(seg, &err));
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    fn map_dir_open_err(seg: &str, err: &std::io::Error) -> (WorkspaceErrorCode, String) {
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            (WorkspaceErrorCode::PathEscape, format!("symlink directory {seg} is forbidden"))
+        } else if err.raw_os_error() == Some(libc::ENOTDIR) {
+            (WorkspaceErrorCode::InvalidPath, format!("path component {seg} is not a directory"))
+        } else if err.kind() == std::io::ErrorKind::NotFound {
+            (WorkspaceErrorCode::NotFound, format!("directory not found: {seg}"))
+        } else {
+            map_io_err("open directory", err)
+        }
+    }
+
+    fn read_dir_entries(
+        dir_fd: BorrowedFd<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<CString>, (WorkspaceErrorCode, String)> {
+        let dup = dup_cloexec(dir_fd).map_err(|e| map_io_err("dup directory", &e))?;
+        // SAFETY: `dup` is a valid owned directory FD; `fdopendir` takes ownership on success.
+        let dir_ptr = unsafe { libc::fdopendir(dup.as_raw_fd()) };
+        if dir_ptr.is_null() {
+            return Err(map_io_err("fdopendir", &std::io::Error::last_os_error()));
+        }
+        std::mem::forget(dup);
+        let _guard = DirGuard(dir_ptr);
+        let mut names = Vec::new();
+        loop {
+            check_cancelled(cancelled)?;
+            // SAFETY: `dir_ptr` is a live `DIR*` stream.
+            let ent = unsafe { libc::readdir(dir_ptr) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `ent` is non-null and `d_name` is a NUL-terminated entry name.
+            let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(c_name.to_owned());
+        }
+        Ok(names)
+    }
+
+    fn op_list_dir(
+        canon_root: &Path,
+        rel_path: &str,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let parts = parse_safe_relative_path(rel_path, true, false)?;
+        let dir_fd = traverse_dirs(canon_root, &parts, false, cancelled)?;
+        let names = read_dir_entries(dir_fd.as_fd(), cancelled)?;
+        let mut entries = Vec::with_capacity(names.len());
+        for c_name in names {
+            check_cancelled(cancelled)?;
+            let Ok(st) = fstatat_nofollow(dir_fd.as_fd(), &c_name) else { continue };
+            let fmt = st.st_mode & libc::S_IFMT;
+            let (kind, size_bytes) = if fmt == libc::S_IFLNK {
+                (WorkspaceEntryKind::Symlink, 0)
+            } else if fmt == libc::S_IFDIR {
+                (WorkspaceEntryKind::Dir, 0)
+            } else {
+                let size = if fmt == libc::S_IFREG { u64::try_from(st.st_size).unwrap_or(0) } else { 0 };
+                (WorkspaceEntryKind::File, size)
+            };
+            let name = OsStr::from_bytes(c_name.to_bytes()).to_string_lossy().into_owned();
+            entries.push(WorkspaceDirEntry { name, kind, size_bytes });
+        }
+        Ok(paginate_list_entries(entries, cursor, limit))
+    }
+
+    fn open_verified_regular_file(
+        parent_fd: BorrowedFd<'_>,
+        c_leaf: &CStr,
+    ) -> Result<File, (WorkspaceErrorCode, String)> {
+        let st = fstatat_nofollow(parent_fd, c_leaf).map_err(|e| map_io_err("stat file", &e))?;
+        let fmt = st.st_mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            return Err(classify_symlink_err(parent_fd, c_leaf));
+        }
+        if fmt == libc::S_IFDIR {
+            return Err((WorkspaceErrorCode::IsDirectory, "path is a directory".into()));
+        }
+        if fmt != libc::S_IFREG {
+            return Err((WorkspaceErrorCode::NotRegularFile, "path is not a regular file".into()));
+        }
+        let fd = match openat_file_read(parent_fd, c_leaf) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(classify_symlink_err(parent_fd, c_leaf));
+            }
+            Err(e) => return Err(map_io_err("open file", &e)),
+        };
+        let opened_st = fstat_fd(fd.as_fd()).map_err(|e| map_io_err("fstat file", &e))?;
+        if (opened_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err((WorkspaceErrorCode::NotRegularFile, "path is not a regular file".into()));
+        }
+        Ok(File::from(fd))
+    }
+
+    fn op_read_file(
+        canon_root: &Path,
+        rel_path: &str,
+        offset_bytes: Option<u64>,
+        max_bytes: Option<usize>,
+        start_line: Option<usize>,
+        line_count: Option<usize>,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let parts = parse_safe_relative_path(rel_path, false, false)?;
+        let (parents, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+        let parent_fd = traverse_dirs(canon_root, parents, false, cancelled)?;
+        let c_leaf = to_cstr(leaf)?;
+        let file = open_verified_regular_file(parent_fd.as_fd(), &c_leaf)?;
+        let (text, sha256) = read_validated_utf8_from_file(file, cancelled)?;
+        Ok(slice_read_file_text(&text, sha256, offset_bytes, max_bytes, start_line, line_count))
+    }
+
+    fn op_search_files(
+        canon_root: &Path,
+        rel_path: &str,
+        query: &str,
+        max_results: Option<usize>,
+        include_ignored: Option<bool>,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        if query.is_empty() {
+            return Err((WorkspaceErrorCode::InvalidRequest, "search query must not be empty".into()));
+        }
+        let start_parts = parse_safe_relative_path(rel_path, true, false)?;
+        let start_fd = traverse_dirs(canon_root, &start_parts, false, cancelled)?;
+        let max_results = max_results.unwrap_or(DEFAULT_SEARCH_RESULTS).clamp(1, MAX_SEARCH_RESULTS);
+        let include_ignored = include_ignored.unwrap_or(false);
+        let deadline = Instant::now() + SEARCH_TIMEOUT;
+        let mut stack = vec![(start_fd, start_parts)];
+        let mut matches = Vec::new();
+        let mut scanned_files = 0usize;
+        let mut truncated = false;
+        let mut timed_out = false;
+        let mut payload_bytes = 0usize;
+
+        'walk: while let Some((dir_fd, dir_parts)) = stack.pop() {
+            check_cancelled(cancelled)?;
+            if Instant::now() >= deadline {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+            let Ok(mut children) = read_dir_entries(dir_fd.as_fd(), cancelled) else {
+                check_cancelled(cancelled)?;
+                continue;
+            };
+            children.sort_by(|a, b| a.to_bytes().cmp(b.to_bytes()));
+            for c_name in children {
+                check_cancelled(cancelled)?;
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    truncated = true;
+                    break 'walk;
+                }
+                let Ok(st) = fstatat_nofollow(dir_fd.as_fd(), &c_name) else { continue };
+                let fmt = st.st_mode & libc::S_IFMT;
+                if fmt == libc::S_IFLNK {
+                    continue;
+                }
+                let Ok(name_str) = c_name.to_str() else { continue };
+                let name_lower = name_str.to_ascii_lowercase();
+                let mut child_parts = dir_parts.clone();
+                child_parts.push(name_str.to_owned());
+                if fmt == libc::S_IFDIR {
+                    if matches!(name_lower.as_str(), ".git" | ".ssh" | ".codync") {
+                        continue;
+                    }
+                    if !include_ignored
+                        && matches!(name_lower.as_str(), "node_modules" | "target" | "dist" | "build" | ".next")
+                    {
+                        continue;
+                    }
+                    if let Ok(child_fd) = openat_dir(dir_fd.as_fd(), &c_name) {
+                        stack.push((child_fd, child_parts));
+                    }
+                    continue;
+                }
+                if fmt != libc::S_IFREG || check_sensitive_parts(&child_parts, false).is_err() {
+                    continue;
+                }
+                if scanned_files >= MAX_SEARCH_FILES {
+                    truncated = true;
+                    break 'walk;
+                }
+                scanned_files += 1;
+                if u64::try_from(st.st_size).unwrap_or(u64::MAX) > MAX_SEARCH_FILE_BYTES {
+                    continue;
+                }
+                let Ok(fd) = openat_file_read(dir_fd.as_fd(), &c_name) else { continue };
+                let Ok(opened_st) = fstat_fd(fd.as_fd()) else { continue };
+                if (opened_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    continue;
+                }
+                let mut file = File::from(fd);
+                let mut bytes = Vec::new();
+                if file.read_to_end(&mut bytes).is_err() || bytes.contains(&0) {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+                let rel_str = child_parts.join("/");
+                for (idx, line) in text.lines().enumerate() {
+                    if !line.contains(query) {
+                        continue;
+                    }
+                    let cut = floor_char_boundary(line, MAX_SEARCH_LINE_BYTES);
+                    let line_text = line[..cut].to_owned();
+                    let approx = rel_str.len() + line_text.len() + 48;
+                    if matches.len() >= max_results || payload_bytes.saturating_add(approx) > MAX_WORKSPACE_PAYLOAD {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    payload_bytes = payload_bytes.saturating_add(approx);
+                    matches.push(WorkspaceSearchMatch { rel_path: rel_str.clone(), line_number: idx + 1, line_text });
+                }
+            }
+        }
+
+        Ok(WorkspacePayload::SearchFiles { matches, scanned_files, truncated, timed_out })
+    }
+
+    fn write_temp_and_rename(
+        parent_fd: BorrowedFd<'_>,
+        c_leaf: &CStr,
+        bytes: &[u8],
+        mode: libc::mode_t,
+        cancelled: &AtomicBool,
+    ) -> Result<(), (WorkspaceErrorCode, String)> {
+        let tmp_name = format!(".codync-tmp-{}", uuid::Uuid::new_v4());
+        let c_tmp = to_cstr(&tmp_name)?;
+        let tmp_fd = openat_temp_write(parent_fd, &c_tmp, mode).map_err(|e| map_io_err("create temp file", &e))?;
+        let mut tmp_file = File::from(tmp_fd);
+        let cleanup_tmp = || {
+            // SAFETY: `parent_fd` is a valid open directory FD and `c_tmp` is our temporary entry name.
+            unsafe {
+                libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+        };
+        if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            cleanup_tmp();
+            return Err(map_io_err("write temp file", &e));
+        }
+        drop(tmp_file);
+
+        if let Err(err) = check_cancelled(cancelled) {
+            cleanup_tmp();
+            return Err(err);
+        }
+        match fstatat_nofollow(parent_fd, c_leaf) {
+            Ok(st) => {
+                let fmt = st.st_mode & libc::S_IFMT;
+                if fmt == libc::S_IFLNK || fmt == libc::S_IFDIR || fmt != libc::S_IFREG {
+                    cleanup_tmp();
+                    return Err((WorkspaceErrorCode::NotRegularFile, "target changed to non-regular file".into()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                cleanup_tmp();
+                return Err(map_io_err("re-stat target", &e));
+            }
+        }
+        // SAFETY: `parent_fd` is locked and both `c_tmp` and `c_leaf` are NUL-terminated filenames in `parent_fd`.
+        let rc =
+            unsafe { libc::renameat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            cleanup_tmp();
+            return Err(map_io_err("rename temp file", &err));
+        }
+        // SAFETY: best-effort directory fsync on a valid open directory FD.
+        unsafe {
+            libc::fsync(parent_fd.as_raw_fd());
+        }
+        Ok(())
+    }
+
+    fn op_write_file(
+        canon_root: &Path,
+        rel_path: &str,
+        content: &str,
+        expected_sha256: Option<&str>,
+        create_parents: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        if content.len() > MAX_WORKSPACE_PAYLOAD {
+            return Err((
+                WorkspaceErrorCode::PayloadTooLarge,
+                format!("content exceeds {MAX_WORKSPACE_PAYLOAD} bytes"),
+            ));
+        }
+        if content.as_bytes().contains(&0) {
+            return Err((WorkspaceErrorCode::BinaryFile, "binary NUL bytes are not allowed in write_file".into()));
+        }
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let (parents, leaf) = (&rel_parts[..rel_parts.len() - 1], &rel_parts[rel_parts.len() - 1]);
+        let parent_fd = traverse_dirs(canon_root, parents, create_parents, cancelled)?;
+        let _lock = lock_dir(parent_fd.as_fd()).map_err(|e| map_io_err("lock parent dir", &e))?;
+        let c_leaf = to_cstr(leaf)?;
+        let mut mode: libc::mode_t = 0o644;
+        match fstatat_nofollow(parent_fd.as_fd(), &c_leaf) {
+            Ok(st) => {
+                let fmt = st.st_mode & libc::S_IFMT;
+                if fmt == libc::S_IFLNK {
+                    return Err((WorkspaceErrorCode::NotRegularFile, "cannot write through symlink".into()));
+                }
+                if fmt == libc::S_IFDIR {
+                    return Err((WorkspaceErrorCode::IsDirectory, "cannot overwrite directory with file".into()));
+                }
+                if fmt != libc::S_IFREG {
+                    return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
+                }
+                mode = st.st_mode & 0o777;
+                if let Some(expected) = expected_sha256 {
+                    let file = open_verified_regular_file(parent_fd.as_fd(), &c_leaf)?;
+                    let (_, actual) = read_validated_utf8_from_file(file, cancelled)?;
+                    if actual != expected {
+                        return Err((
+                            WorkspaceErrorCode::Conflict,
+                            format!("sha256 mismatch: expected {expected}, found {actual}"),
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if expected_sha256.is_some() {
+                    return Err((WorkspaceErrorCode::Conflict, "expected existing file for expected_sha256".into()));
+                }
+            }
+            Err(e) => return Err(map_io_err("stat target", &e)),
+        }
+
+        write_temp_and_rename(parent_fd.as_fd(), &c_leaf, content.as_bytes(), mode, cancelled)?;
+        let sha256 = hex_digest(&Sha256::digest(content.as_bytes()));
+        Ok(WorkspacePayload::WriteFile { bytes_written: content.len(), sha256 })
+    }
+
+    fn op_edit_file(
+        canon_root: &Path,
+        rel_path: &str,
+        old_text: &str,
+        new_text: &str,
+        expected_sha256: Option<&str>,
+        replace_all: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        validate_edit_inputs(old_text, new_text)?;
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let (parents, leaf) = (&rel_parts[..rel_parts.len() - 1], &rel_parts[rel_parts.len() - 1]);
+        let parent_fd = traverse_dirs(canon_root, parents, false, cancelled)?;
+        let _lock = lock_dir(parent_fd.as_fd()).map_err(|e| map_io_err("lock parent dir", &e))?;
+        let c_leaf = to_cstr(leaf)?;
+        let st = fstatat_nofollow(parent_fd.as_fd(), &c_leaf).map_err(|e| map_io_err("stat target", &e))?;
+        let fmt = st.st_mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            return Err((WorkspaceErrorCode::NotRegularFile, "cannot edit symlink".into()));
+        }
+        if fmt == libc::S_IFDIR {
+            return Err((WorkspaceErrorCode::IsDirectory, "cannot edit directory".into()));
+        }
+        if fmt != libc::S_IFREG {
+            return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
+        }
+        let mode = st.st_mode & 0o777;
+        let file = open_verified_regular_file(parent_fd.as_fd(), &c_leaf)?;
+        let (current, actual_sha) = read_validated_utf8_from_file(file, cancelled)?;
+        let (updated, replacements) =
+            apply_edit(&current, &actual_sha, old_text, new_text, expected_sha256, replace_all)?;
+        write_temp_and_rename(parent_fd.as_fd(), &c_leaf, updated.as_bytes(), mode, cancelled)?;
+        let sha256 = hex_digest(&Sha256::digest(updated.as_bytes()));
+        Ok(WorkspacePayload::EditFile { replacements, bytes_written: updated.len(), sha256 })
+    }
+
+    fn op_delete_file(
+        canon_root: &Path,
+        rel_path: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let (parents, leaf) = (&rel_parts[..rel_parts.len() - 1], &rel_parts[rel_parts.len() - 1]);
+        let parent_fd = traverse_dirs(canon_root, parents, false, cancelled)?;
+        let _lock = lock_dir(parent_fd.as_fd()).map_err(|e| map_io_err("lock parent dir", &e))?;
+        let c_leaf = to_cstr(leaf)?;
+        let st = fstatat_nofollow(parent_fd.as_fd(), &c_leaf).map_err(|e| map_io_err("stat file", &e))?;
+        let fmt = st.st_mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            return Err((WorkspaceErrorCode::NotRegularFile, "cannot delete symlink".into()));
+        }
+        if fmt == libc::S_IFDIR {
+            return Err((WorkspaceErrorCode::IsDirectory, "cannot delete directory".into()));
+        }
+        if fmt != libc::S_IFREG {
+            return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
+        }
+        check_cancelled(cancelled)?;
+        // SAFETY: `parent_fd` is a valid open directory FD and `c_leaf` is a NUL-terminated entry name.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(map_io_err("delete file", &std::io::Error::last_os_error()));
+        }
+        Ok(WorkspacePayload::DeleteFile { deleted: true })
+    }
+
+    fn op_mkdir(
+        canon_root: &Path,
+        rel_path: &str,
+        create_parents: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let (parents, leaf) = (&rel_parts[..rel_parts.len() - 1], &rel_parts[rel_parts.len() - 1]);
+        let parent_fd = traverse_dirs(canon_root, parents, create_parents, cancelled)?;
+        let _lock = lock_dir(parent_fd.as_fd()).map_err(|e| map_io_err("lock parent dir", &e))?;
+        let c_leaf = to_cstr(leaf)?;
+        check_cancelled(cancelled)?;
+        // SAFETY: `parent_fd` is a valid open directory FD and `c_leaf` is NUL-terminated.
+        let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0o755) };
+        if rc == 0 {
+            let _created_dir = openat_dir(parent_fd.as_fd(), &c_leaf).map_err(|e| map_dir_open_err(leaf, &e))?;
+            return Ok(WorkspacePayload::Mkdir { created: true });
+        }
+        let mk_err = std::io::Error::last_os_error();
+        if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(map_io_err("mkdir", &mk_err));
+        }
+        let st = fstatat_nofollow(parent_fd.as_fd(), &c_leaf).map_err(|e| map_io_err("stat mkdir target", &e))?;
+        let fmt = st.st_mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
+            return Err((WorkspaceErrorCode::NotRegularFile, "symlink already exists at target".into()));
+        }
+        if fmt == libc::S_IFDIR {
+            return Ok(WorkspacePayload::Mkdir { created: false });
+        }
+        Err((WorkspaceErrorCode::InvalidPath, "non-directory already exists at target".into()))
+    }
+}
+
+#[cfg(not(unix))]
+mod fallback_ops {
+    use super::*;
+
+    pub(super) fn execute_op(
+        canon_root: &Path,
+        op: &WorkspaceRequest,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        match op {
+            WorkspaceRequest::ListDir { rel_path, cursor, limit } => {
+                op_list_dir(canon_root, rel_path, cursor.as_deref(), *limit, cancelled)
+            }
+            WorkspaceRequest::ReadFile { rel_path, offset_bytes, max_bytes, start_line, line_count } => {
+                op_read_file(canon_root, rel_path, *offset_bytes, *max_bytes, *start_line, *line_count, cancelled)
+            }
+            WorkspaceRequest::SearchFiles { rel_path, query, max_results, include_ignored } => op_search_files(
+                canon_root,
+                rel_path.as_deref().unwrap_or(""),
+                query,
+                *max_results,
+                *include_ignored,
+                cancelled,
+            ),
+            WorkspaceRequest::WriteFile { rel_path, content, expected_sha256, create_parents } => op_write_file(
+                canon_root,
+                rel_path,
+                content,
+                expected_sha256.as_deref(),
+                create_parents.unwrap_or(false),
+                cancelled,
+            ),
+            WorkspaceRequest::EditFile { rel_path, old_text, new_text, expected_sha256, replace_all } => op_edit_file(
+                canon_root,
+                rel_path,
+                old_text,
+                new_text,
+                expected_sha256.as_deref(),
+                replace_all.unwrap_or(false),
+                cancelled,
+            ),
+            WorkspaceRequest::DeleteFile { rel_path } => op_delete_file(canon_root, rel_path, cancelled),
+            WorkspaceRequest::Mkdir { rel_path, create_parents } => {
+                op_mkdir(canon_root, rel_path, create_parents.unwrap_or(false), cancelled)
+            }
+        }
+    }
+
+    fn read_validated_utf8_file(
+        path: &Path,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<(String, String), (WorkspaceErrorCode, String)> {
+        let meta = fs::symlink_metadata(path).map_err(|e| map_io_err("stat file", &e))?;
+        if meta.file_type().is_symlink() {
+            return Err((WorkspaceErrorCode::NotRegularFile, "symlinks cannot be read directly".into()));
+        }
+        if meta.is_dir() {
+            return Err((WorkspaceErrorCode::IsDirectory, "path is a directory".into()));
+        }
+        if !meta.is_file() {
+            return Err((WorkspaceErrorCode::NotRegularFile, "path is not a regular file".into()));
+        }
+        let file = OpenOptions::new().read(true).open(path).map_err(|e| map_io_err("open file", &e))?;
+        read_validated_utf8_from_file(file, cancelled)
+    }
+
+    fn op_list_dir(
+        canon_root: &Path,
+        rel_path: &str,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let (_, canon_dir) = resolve_existing_path(canon_root, rel_path, true, false)?;
+        let meta = fs::metadata(&canon_dir).map_err(|e| map_io_err("stat dir", &e))?;
+        if !meta.is_dir() {
+            return Err((WorkspaceErrorCode::InvalidPath, "target is not a directory".into()));
+        }
+        let mut entries = Vec::new();
+        let rd = fs::read_dir(&canon_dir).map_err(|e| map_io_err("read_dir", &e))?;
+        for item in rd {
+            check_cancelled(cancelled)?;
+            let item = item.map_err(|e| map_io_err("read_dir entry", &e))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            let ft = item.file_type().map_err(|e| map_io_err("entry type", &e))?;
+            let kind = if ft.is_symlink() {
+                WorkspaceEntryKind::Symlink
+            } else if ft.is_dir() {
+                WorkspaceEntryKind::Dir
+            } else {
+                WorkspaceEntryKind::File
+            };
+            let size_bytes = if ft.is_file() { fs::symlink_metadata(item.path()).map_or(0, |m| m.len()) } else { 0 };
+            entries.push(WorkspaceDirEntry { name, kind, size_bytes });
+        }
+        Ok(paginate_list_entries(entries, cursor, limit))
+    }
+
+    fn op_read_file(
+        canon_root: &Path,
+        rel_path: &str,
+        offset_bytes: Option<u64>,
+        max_bytes: Option<usize>,
+        start_line: Option<usize>,
+        line_count: Option<usize>,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let (_, canon_target) = resolve_existing_path(canon_root, rel_path, false, false)?;
+        let (text, sha256) = read_validated_utf8_file(&canon_target, cancelled)?;
+        Ok(slice_read_file_text(&text, sha256, offset_bytes, max_bytes, start_line, line_count))
+    }
+
+    fn op_search_files(
+        canon_root: &Path,
+        rel_path: &str,
+        query: &str,
+        max_results: Option<usize>,
+        include_ignored: Option<bool>,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        if query.is_empty() {
+            return Err((WorkspaceErrorCode::InvalidRequest, "search query must not be empty".into()));
+        }
+        let (_, start_dir) = resolve_existing_path(canon_root, rel_path, true, false)?;
+        let meta = fs::metadata(&start_dir).map_err(|e| map_io_err("stat search root", &e))?;
+        if !meta.is_dir() {
+            return Err((WorkspaceErrorCode::InvalidPath, "search root must be a directory".into()));
+        }
+        let max_results = max_results.unwrap_or(DEFAULT_SEARCH_RESULTS).clamp(1, MAX_SEARCH_RESULTS);
+        let include_ignored = include_ignored.unwrap_or(false);
+        let deadline = Instant::now() + SEARCH_TIMEOUT;
+        let mut stack = vec![start_dir];
+        let mut matches = Vec::new();
+        let mut scanned_files = 0usize;
+        let mut truncated = false;
+        let mut timed_out = false;
+        let mut payload_bytes = 0usize;
+
+        'walk: while let Some(dir) = stack.pop() {
+            check_cancelled(cancelled)?;
+            if Instant::now() >= deadline {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            let mut children: Vec<_> = rd.filter_map(Result::ok).collect();
+            children.sort_by_key(fs::DirEntry::file_name);
+            for child in children {
+                check_cancelled(cancelled)?;
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    truncated = true;
+                    break 'walk;
+                }
+                let Ok(ft) = child.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = child.path();
+                let Ok(rel) = path.strip_prefix(canon_root) else { continue };
+                let parts: Vec<String> =
+                    rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                let name_lower = child.file_name().to_string_lossy().to_ascii_lowercase();
+                if ft.is_dir() {
+                    if matches!(name_lower.as_str(), ".git" | ".ssh" | ".codync") {
+                        continue;
+                    }
+                    if !include_ignored
+                        && matches!(name_lower.as_str(), "node_modules" | "target" | "dist" | "build" | ".next")
+                    {
+                        continue;
+                    }
+                    stack.push(path);
+                    continue;
+                }
+                if !ft.is_file() || check_sensitive_parts(&parts, false).is_err() {
+                    continue;
+                }
+                if scanned_files >= MAX_SEARCH_FILES {
+                    truncated = true;
+                    break 'walk;
+                }
+                scanned_files += 1;
+                let Ok(m) = fs::symlink_metadata(&path) else { continue };
+                if m.len() > MAX_SEARCH_FILE_BYTES {
+                    continue;
+                }
+                let Ok(mut file) = OpenOptions::new().read(true).open(&path) else { continue };
+                let mut bytes = Vec::new();
+                if file.read_to_end(&mut bytes).is_err() || bytes.contains(&0) {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+                let rel_str = parts.join("/");
+                for (idx, line) in text.lines().enumerate() {
+                    if !line.contains(query) {
+                        continue;
+                    }
+                    let cut = floor_char_boundary(line, MAX_SEARCH_LINE_BYTES);
+                    let line_text = line[..cut].to_owned();
+                    let approx = rel_str.len() + line_text.len() + 48;
+                    if matches.len() >= max_results || payload_bytes.saturating_add(approx) > MAX_WORKSPACE_PAYLOAD {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    payload_bytes = payload_bytes.saturating_add(approx);
+                    matches.push(WorkspaceSearchMatch { rel_path: rel_str.clone(), line_number: idx + 1, line_text });
+                }
+            }
+        }
+        Ok(WorkspacePayload::SearchFiles { matches, scanned_files, truncated, timed_out })
+    }
+
+    fn op_write_file(
+        canon_root: &Path,
+        rel_path: &str,
+        content: &str,
+        expected_sha256: Option<&str>,
+        create_parents: bool,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        if content.len() > MAX_WORKSPACE_PAYLOAD {
+            return Err((
+                WorkspaceErrorCode::PayloadTooLarge,
+                format!("content exceeds {MAX_WORKSPACE_PAYLOAD} bytes"),
+            ));
+        }
+        if content.as_bytes().contains(&0) {
+            return Err((WorkspaceErrorCode::BinaryFile, "binary NUL bytes are not allowed in write_file".into()));
+        }
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let parent = ensure_safe_ancestors(canon_root, &rel_parts, create_parents, true)?;
+        let canon_parent = fs::canonicalize(&parent).map_err(|e| map_io_err("canonicalize parent", &e))?;
+        if !canon_parent.starts_with(canon_root) {
+            return Err((WorkspaceErrorCode::PathEscape, "parent path escapes workspace".into()));
+        }
+        let file_name =
+            rel_parts.last().ok_or_else(|| (WorkspaceErrorCode::InvalidPath, "missing file name".into()))?;
+        let target = canon_parent.join(file_name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((WorkspaceErrorCode::NotRegularFile, "cannot write through symlink".into()));
+                }
+                if meta.is_dir() {
+                    return Err((WorkspaceErrorCode::IsDirectory, "cannot overwrite directory with file".into()));
+                }
+                if !meta.is_file() {
+                    return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
+                }
+                if let Some(expected) = expected_sha256 {
+                    let (_, actual) = read_validated_utf8_file(&target, cancelled)?;
+                    if actual != expected {
+                        return Err((
+                            WorkspaceErrorCode::Conflict,
+                            format!("sha256 mismatch: expected {expected}, found {actual}"),
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if expected_sha256.is_some() {
+                    return Err((WorkspaceErrorCode::Conflict, "expected existing file for expected_sha256".into()));
+                }
+            }
+            Err(e) => return Err(map_io_err("stat target", &e)),
+        }
+        check_cancelled(cancelled)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .map_err(|e| map_io_err("open for write", &e))?;
+        file.write_all(content.as_bytes()).map_err(|e| map_io_err("write file", &e))?;
+        file.sync_all().map_err(|e| map_io_err("sync file", &e))?;
+        let sha256 = hex_digest(&Sha256::digest(content.as_bytes()));
+        Ok(WorkspacePayload::WriteFile { bytes_written: content.len(), sha256 })
+    }
+
+    fn op_edit_file(
+        canon_root: &Path,
+        rel_path: &str,
+        old_text: &str,
+        new_text: &str,
+        expected_sha256: Option<&str>,
+        replace_all: bool,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        validate_edit_inputs(old_text, new_text)?;
+        let (_, canon_target) = resolve_existing_path(canon_root, rel_path, false, true)?;
+        let (current, actual_sha) = read_validated_utf8_file(&canon_target, cancelled)?;
+        let (updated, replacements) =
+            apply_edit(&current, &actual_sha, old_text, new_text, expected_sha256, replace_all)?;
+        check_cancelled(cancelled)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&canon_target)
+            .map_err(|e| map_io_err("open for edit", &e))?;
+        file.write_all(updated.as_bytes()).map_err(|e| map_io_err("write edited file", &e))?;
+        file.sync_all().map_err(|e| map_io_err("sync edited file", &e))?;
+        let sha256 = hex_digest(&Sha256::digest(updated.as_bytes()));
+        Ok(WorkspacePayload::EditFile { replacements, bytes_written: updated.len(), sha256 })
+    }
+
+    fn op_delete_file(
+        canon_root: &Path,
+        rel_path: &str,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let (resolved, _) = resolve_existing_path(canon_root, rel_path, false, true)?;
+        let meta = fs::symlink_metadata(&resolved.joined).map_err(|e| map_io_err("stat file", &e))?;
+        if meta.file_type().is_symlink() {
+            return Err((WorkspaceErrorCode::NotRegularFile, "cannot delete symlink".into()));
+        }
+        if meta.is_dir() {
+            return Err((WorkspaceErrorCode::IsDirectory, "cannot delete directory".into()));
+        }
+        if !meta.is_file() {
+            return Err((WorkspaceErrorCode::NotRegularFile, "target is not a regular file".into()));
+        }
+        check_cancelled(cancelled)?;
+        fs::remove_file(&resolved.joined).map_err(|e| map_io_err("delete file", &e))?;
+        Ok(WorkspacePayload::DeleteFile { deleted: true })
+    }
+
+    fn op_mkdir(
+        canon_root: &Path,
+        rel_path: &str,
+        create_parents: bool,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<WorkspacePayload, (WorkspaceErrorCode, String)> {
+        let rel_parts = parse_safe_relative_path(rel_path, false, true)?;
+        let parent = ensure_safe_ancestors(canon_root, &rel_parts, create_parents, true)?;
+        let canon_parent = fs::canonicalize(&parent).map_err(|e| map_io_err("canonicalize parent", &e))?;
+        if !canon_parent.starts_with(canon_root) {
+            return Err((WorkspaceErrorCode::PathEscape, "parent path escapes workspace".into()));
+        }
+        let dir_name =
+            rel_parts.last().ok_or_else(|| (WorkspaceErrorCode::InvalidPath, "missing directory name".into()))?;
+        let target = canon_parent.join(dir_name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((WorkspaceErrorCode::NotRegularFile, "symlink already exists at target".into()));
+                }
+                if meta.is_dir() {
+                    return Ok(WorkspacePayload::Mkdir { created: false });
+                }
+                return Err((WorkspaceErrorCode::InvalidPath, "non-directory already exists at target".into()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io_err("stat mkdir target", &e)),
+        }
+        check_cancelled(cancelled)?;
+        fs::create_dir(&target).map_err(|e| map_io_err("mkdir", &e))?;
+        Ok(WorkspacePayload::Mkdir { created: true })
+    }
 }
 
 pub fn mcp_tools(access: RemoteWorkspaceAccess) -> Vec<Value> {
@@ -1217,6 +1998,7 @@ mod tests {
             caller_agent: caller_agent.into(),
             group_id: group_id.into(),
             op,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1466,6 +2248,7 @@ mod tests {
                 start_line: None,
                 line_count: None,
             },
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         assert!(matches!(handle_sync(&hub, "work", &ctx_ok_read), WorkspaceResponse::Ok(_)));
 
@@ -1480,6 +2263,7 @@ mod tests {
                 expected_sha256: None,
                 create_parents: None,
             },
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         let ro_denied = handle_sync(&hub, "work", &ctx_ro_write);
         assert!(matches!(ro_denied, WorkspaceResponse::Err { code: WorkspaceErrorCode::AccessDenied, .. }));
@@ -1515,5 +2299,156 @@ mod tests {
         )
         .expect_err("must reject override");
         assert!(err.to_string().contains("host_computer"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_dir_fd_blocks_intermediate_and_leaf_symlink_escapes_across_all_ops() {
+        let ws = test_workspace();
+        let outside = test_workspace();
+        fs::write(outside.join("secret.txt"), "OUTSIDE_ORIG\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, ws.join("symdir")).expect("symlink dir");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("symfile.txt")).expect("symlink file");
+        let canon = validate_group_workspace_dir(&ws).expect("valid ws");
+
+        // WriteFile through intermediate symlink dir & leaf symlink must fail without touching outside.
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::WriteFile {
+                    rel_path: "symdir/pwn.txt".into(),
+                    content: "PWNED".into(),
+                    expected_sha256: None,
+                    create_parents: Some(false),
+                }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::PathEscape, .. }
+        ));
+        assert!(!outside.join("pwn.txt").exists());
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::WriteFile {
+                    rel_path: "symfile.txt".into(),
+                    content: "PWNED".into(),
+                    expected_sha256: None,
+                    create_parents: Some(false),
+                }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::NotRegularFile, .. }
+        ));
+
+        // EditFile through intermediate symlink dir & leaf symlink must fail without modifying outside.
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::EditFile {
+                    rel_path: "symdir/secret.txt".into(),
+                    old_text: "OUTSIDE_ORIG".into(),
+                    new_text: "PWNED".into(),
+                    expected_sha256: None,
+                    replace_all: None,
+                }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::PathEscape, .. }
+        ));
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::EditFile {
+                    rel_path: "symfile.txt".into(),
+                    old_text: "OUTSIDE_ORIG".into(),
+                    new_text: "PWNED".into(),
+                    expected_sha256: None,
+                    replace_all: None,
+                }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::NotRegularFile, .. }
+        ));
+        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "OUTSIDE_ORIG\n");
+
+        // DeleteFile through intermediate symlink dir & leaf symlink must fail without deleting outside.
+        assert!(matches!(
+            execute_op(&canon, &WorkspaceRequest::DeleteFile { rel_path: "symdir/secret.txt".into() }),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::PathEscape, .. }
+        ));
+        assert!(matches!(
+            execute_op(&canon, &WorkspaceRequest::DeleteFile { rel_path: "symfile.txt".into() }),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::NotRegularFile, .. }
+        ));
+        assert!(outside.join("secret.txt").exists());
+
+        // SearchFiles targeting symdir fails with PathEscape, and root search skips symdir & symfile completely.
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::SearchFiles {
+                    rel_path: Some("symdir".into()),
+                    query: "OUTSIDE_ORIG".into(),
+                    max_results: None,
+                    include_ignored: None,
+                }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::PathEscape, .. }
+        ));
+        let root_search = execute_op(
+            &canon,
+            &WorkspaceRequest::SearchFiles {
+                rel_path: None,
+                query: "OUTSIDE_ORIG".into(),
+                max_results: None,
+                include_ignored: None,
+            },
+        );
+        assert!(
+            matches!(root_search, WorkspaceResponse::Ok(WorkspacePayload::SearchFiles { ref matches, .. }) if matches.is_empty()),
+            "root search must never follow symlinks: {root_search:?}"
+        );
+
+        // Mkdir through intermediate symlink dir & onto leaf symlink must fail without creating outside/newdir.
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::Mkdir { rel_path: "symdir/newdir".into(), create_parents: Some(true) }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::PathEscape, .. }
+        ));
+        assert!(!outside.join("newdir").exists());
+        assert!(matches!(
+            execute_op(
+                &canon,
+                &WorkspaceRequest::Mkdir { rel_path: "symfile.txt".into(), create_parents: Some(false) }
+            ),
+            WorkspaceResponse::Err { code: WorkspaceErrorCode::NotRegularFile, .. }
+        ));
+
+        let _ = fs::remove_dir_all(ws);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn cancellation_token_aborts_ops_promptly_without_partial_writes() {
+        let ws = test_workspace();
+        fs::write(
+            ws.join("a.txt"),
+            "hello
+",
+        )
+        .expect("write a");
+        let canon = validate_group_workspace_dir(&ws).expect("valid ws");
+        let cancelled = AtomicBool::new(true);
+        let resp = execute_op_with_cancel(
+            &canon,
+            &WorkspaceRequest::WriteFile {
+                rel_path: "b.txt".into(),
+                content: "should-not-exist".into(),
+                expected_sha256: None,
+                create_parents: None,
+            },
+            &cancelled,
+        );
+        assert!(matches!(resp, WorkspaceResponse::Err { code: WorkspaceErrorCode::Timeout, .. }));
+        assert!(!ws.join("b.txt").exists());
+        let _ = fs::remove_dir_all(ws);
     }
 }

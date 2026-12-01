@@ -18,10 +18,11 @@ pub mod thread;
 use crate::agent::bot::{Cmd, NoticeStyle};
 use crate::hub::Hub;
 use crate::remote::push::{self, AlertKind};
-use crate::store::{BotConfig, BotKind, Entry, EntryKind, Lane, Store};
+use crate::store::{BotConfig, BotKind, Entry, EntryKind, Lane, RemoteWorkspaceAccess, Store};
 use anyhow::{Result, anyhow, bail};
 pub use rooms::Rooms;
 use rooms::Turn;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +38,64 @@ const HISTORY_LINES: i64 = 24;
 /// A bot's line in another member's prompt is clipped (the user's never is).
 const LINE_CHARS: usize = 2000;
 const PASS: &str = "(pass)";
+
+/// `Letter::meta` key carrying remote group turn and workspace sync metadata.
+pub const GROUP_META_KEY: &str = "codyncGroup";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteGroupKind {
+    Turn,
+    WorkspaceSync,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGroupMeta {
+    pub kind: RemoteGroupKind,
+    pub group_id: String,
+    pub group_name: String,
+    pub host_computer: String,
+    pub remote_workspace_access: RemoteWorkspaceAccess,
+    pub workspace_bound: bool,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Validates a group id received over `codyncGroup` so it cannot contain path separators or `@`.
+pub(crate) fn valid_group_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && !id.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '.' | '@' | '\0'))
+}
+
+#[derive(Clone)]
+enum MemberKind {
+    Local(Box<BotConfig>),
+    Remote { address: codync_network::Address, target: Option<crate::network::Target> },
+}
+
+#[derive(Clone)]
+struct GroupMember {
+    id: String,
+    name: String,
+    description: String,
+    skills: Vec<String>,
+    kind: MemberKind,
+}
+
+impl GroupMember {
+    #[cfg(test)]
+    fn local(cfg: BotConfig) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            description: cfg.description.clone(),
+            skills: cfg.skills.clone(),
+            kind: MemberKind::Local(Box::new(cfg)),
+        }
+    }
+}
 
 /// One member's turn in a room, queued on its reply thread's actor ([`thread`]).
 pub struct GroupTurn {
@@ -109,6 +168,25 @@ pub fn with_members(store: &Store, members: &[String], projects: &[String]) -> R
     }))
 }
 
+/// Pushes current remote workspace policy (or revocation) to remote (`agent@computer`) group members.
+pub fn sync_remote_workspaces(hub: &Hub, group: &BotConfig, removed: &[String], delete_all: bool) {
+    if !group.is_group() {
+        return;
+    }
+    if delete_all {
+        for member in removed.iter().filter(|m| m.contains('@')) {
+            super::team::remote::send_group_workspace_sync(hub, group, member, true);
+        }
+        return;
+    }
+    for member in removed.iter().filter(|m| m.contains('@')) {
+        super::team::remote::send_group_workspace_sync(hub, group, member, true);
+    }
+    for member in group.members.iter().filter(|m| m.contains('@')) {
+        super::team::remote::send_group_workspace_sync(hub, group, member, false);
+    }
+}
+
 /// The user wrote in a group lane: start a room turn there (ending one still running).
 pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
     // Every member's dreaming reads the user's words here, also a member that passes or isn't asked.
@@ -162,128 +240,10 @@ fn spawn(hub: &Arc<Hub>, group_id: String, lane: Lane, turn: Turn) {
     });
 }
 
-enum RemoteStep {
-    Replied(Option<String>),
-    Error(String),
-    Aborted,
-}
-
-struct RemoteTurnCtx<'a> {
-    group: &'a BotConfig,
-    members: &'a [BotConfig],
-    member: &'a BotConfig,
-    lane: &'a Lane,
-    turn: &'a Turn,
-    round: usize,
-}
-
-async fn run_remote_member(
-    hub: &Arc<Hub>,
-    ctx: RemoteTurnCtx<'_>,
-    asked: &mut HashMap<String, i64>,
-) -> Result<RemoteStep> {
-    let RemoteTurnCtx { group, members, member, lane, turn, round } = ctx;
-    let fresh = hub.store.last_spoke(lane, &member.id) == 0;
-    let (prompt, shown) = ask(hub, group, members, member, lane, fresh)?;
-    asked.insert(member.id.clone(), shown);
-    let mut stop_rx = hub.groups.subscribe_stop(&group.id);
-    let mut epoch_rx = hub.groups.subscribe_epoch(&group.id);
-    let user_epoch_rx = hub.groups.subscribe_user_epoch(&group.id);
-    let stop_before = *stop_rx.borrow();
-    let user_epoch_before = *user_epoch_rx.borrow();
-    let computer = remote_computer(hub, &member.id).unwrap_or_else(|| "network".to_owned());
-    hub.groups.set_remote(&group.id, turn.epoch, &member.id, &format!("Sending to {computer}…"));
-    notify_group_runtime(hub, group);
-    let hops = u8::try_from(round).unwrap_or(u8::MAX);
-    let dispatch = tokio::select! {
-        res = crate::chat::team::remote::ask_group(hub, group, &member.id, &prompt, hops) => match res {
-            Ok(d) => d,
-            Err(error) => {
-                hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-                notify_group_runtime(hub, group);
-                return Ok(RemoteStep::Error(format!("{error:#}")));
-            }
-        },
-        _ = stop_rx.changed() => {
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            return Ok(RemoteStep::Aborted);
-        }
-        _ = epoch_rx.changed(), if *epoch_rx.borrow() != turn.epoch => {
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            return Ok(RemoteStep::Aborted);
-        }
-    };
-    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
-        crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
-        hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-        notify_group_runtime(hub, group);
-        return Ok(RemoteStep::Aborted);
-    }
-    let activity = if dispatch.queued {
-        format!("Waiting for {}…", dispatch.computer)
-    } else {
-        format!("Running on {}…", dispatch.computer)
-    };
-    hub.groups.set_remote(&group.id, turn.epoch, &member.id, &activity);
-    notify_group_runtime(hub, group);
-    let wait_for = if dispatch.queued { hub.groups.queued_wait() } else { hub.groups.member_timeout() };
-    let mut reply = dispatch.reply;
-    let sleep = tokio::time::sleep(wait_for);
-    tokio::pin!(sleep);
-    let outcome = tokio::select! {
-        res = &mut reply => {
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            match res {
-                Ok(outcome) => outcome,
-                Err(_) => return Ok(RemoteStep::Replied(None)),
-            }
-        }
-        () = &mut sleep => {
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            tokio::spawn(answered_late_remote(
-                hub.clone(),
-                lane.clone(),
-                member.clone(),
-                dispatch.request_id,
-                reply,
-                (stop_rx, stop_before),
-                (user_epoch_rx, user_epoch_before),
-            ));
-            return Ok(RemoteStep::Replied(None));
-        }
-        _ = stop_rx.changed() => {
-            crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            return Ok(RemoteStep::Aborted);
-        }
-        _ = epoch_rx.changed(), if *epoch_rx.borrow() != turn.epoch => {
-            crate::chat::team::remote::cancel_group_waiter(hub, &dispatch.request_id);
-            hub.groups.clear_remote(&group.id, turn.epoch, &member.id);
-            notify_group_runtime(hub, group);
-            return Ok(RemoteStep::Aborted);
-        }
-    };
-    if *stop_rx.borrow() != stop_before || !hub.groups.current(lane, turn.epoch) {
-        return Ok(RemoteStep::Aborted);
-    }
-    match outcome {
-        crate::chat::team::remote::GroupOutcome::Completed(text) => {
-            if is_pass(&text) {
-                return Ok(RemoteStep::Replied(None));
-            }
-            let turn_num = hub.store.max_turn(&group.id) + 1;
-            let data = serde_json::json!({"text": text, "final": true, "author": member.id});
-            hub.add_entry(lane, EntryKind::Agent, turn_num, &data);
-            Ok(RemoteStep::Replied(Some(text)))
-        }
-        crate::chat::team::remote::GroupOutcome::Failed(err)
-        | crate::chat::team::remote::GroupOutcome::Cancelled(err) => Ok(RemoteStep::Error(err)),
-    }
+fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMember, error: &anyhow::Error) {
+    let text = format!("{} couldn't answer here: {error:#}", member.name);
+    let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
+    hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
 }
 
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
@@ -298,7 +258,11 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         };
         let since_late = turn.late.map(|seq| hub.store.messages_after(lane, seq - 1, HISTORY_LINES)).transpose()?;
         let mut spoke = 0;
-        for member in speakers(&members, &since_user, since_late.as_deref(), round, asked) {
+        for member in speakers(&members, &since_user, since_late.as_deref(), round, asked)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             if !hub.groups.current(lane, turn.epoch) {
                 return Ok(());
             }
@@ -306,83 +270,107 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             if replies >= MAX_REPLIES {
                 break 'rounds;
             }
-            if crate::network::is_remote_address(&member.id) {
-                let ctx = RemoteTurnCtx { group: &group, members: &members, member, lane, turn, round };
-                match run_remote_member(hub, ctx, asked).await? {
-                    RemoteStep::Replied(Some(text)) => {
-                        spoke += 1;
-                        replies += 1;
-                        last_reply = Some((member.id.clone(), member.name.clone(), text));
+            let answer = match &member.kind {
+                MemberKind::Local(cfg) => {
+                    // Its reply thread answers, so the member's own chat never holds the room up, nor the room the chat.
+                    let (thread, fresh) = match thread::ready(hub, group_id, cfg) {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            crate::analytics::errors::host_error!(
+                                hub,
+                                "couldn't ready a group reply thread",
+                                group = group_id,
+                                member = member.id,
+                                error = format!("{error:#}")
+                            );
+                            post_member_error(hub, group_id, lane, &member, &error);
+                            continue;
+                        }
+                    };
+                    let group_hook_ctx = crate::plugins::HookContext {
+                        bot_id: Some(member.id.clone()),
+                        chat_id: Some(lane.chat.clone()),
+                        thread_id: Some(thread.clone()),
+                        group_id: Some(group_id.to_owned()),
+                        turn: Some(hub.store.max_turn(group_id)),
+                        source: Some("Group".into()),
+                        backend: Some(cfg.backend.clone()),
+                        message_len: None,
+                        reply_len: None,
+                        meta: serde_json::json!({
+                            "round": round,
+                            "fresh": fresh,
+                            "memberCount": members.len(),
+                            "replies": replies,
+                        }),
+                    };
+                    match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await {
+                        crate::plugins::HookVerdict::Fuse { reason } => {
+                            tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
+                            continue;
+                        }
+                        other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other),
                     }
-                    RemoteStep::Replied(None) => {}
-                    RemoteStep::Error(err) => {
-                        let text = format!("{} couldn't answer here: {err}", hub.bot_name(&member.id));
-                        let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
-                        hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+                    let (prompt, shown) = ask(hub, &group, &members, &member, lane, fresh)?;
+                    asked.insert(member.id.clone(), shown);
+                    let (reply, answer) = oneshot::channel();
+                    let remote_workspace = hub.remote_workspace_for(&thread);
+                    let group_turn = GroupTurn {
+                        lane: lane.clone(),
+                        prompt,
+                        shown,
+                        epoch: turn.epoch,
+                        fresh,
+                        reply,
+                        answers: answers(&since_user),
+                        since: turn.since,
+                        remote_workspace,
+                    };
+                    if hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
+                        continue;
                     }
-                    RemoteStep::Aborted => return Ok(()),
+                    answer
                 }
-                continue;
-            }
-            // Its reply thread answers, so the member's own chat never holds the room up, nor the room the chat.
-            let (thread, fresh) = match thread::ready(hub, group_id, member) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    crate::analytics::errors::host_error!(
+                MemberKind::Remote { target, .. } => {
+                    let (prompt, shown) = ask(hub, &group, &members, &member, lane, false)?;
+                    asked.insert(member.id.clone(), shown);
+                    let target = match target.clone() {
+                        Some(target) => target,
+                        None => match hub.network.recipient(&member.id) {
+                            Ok(crate::network::Recipient::There(target)) => target,
+                            Ok(crate::network::Recipient::Here(_)) => {
+                                post_member_error(
+                                    hub,
+                                    group_id,
+                                    lane,
+                                    &member,
+                                    &anyhow!("resolved as local unexpectedly"),
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                post_member_error(hub, group_id, lane, &member, &error);
+                                continue;
+                            }
+                        },
+                    };
+                    match super::team::remote::ask_group_member(
                         hub,
-                        "couldn't ready a group reply thread",
-                        group = group_id,
-                        member = member.id,
-                        error = format!("{error:#}")
-                    );
-                    let text = format!("{} couldn't answer here: {error:#}", member.name);
-                    let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
-                    hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
-                    continue;
+                        &group,
+                        &member.id,
+                        &member.name,
+                        &target,
+                        lane,
+                        &prompt,
+                    ) {
+                        Ok(answer) => answer,
+                        Err(error) => {
+                            post_member_error(hub, group_id, lane, &member, &error);
+                            continue;
+                        }
+                    }
                 }
             };
-            let group_hook_ctx = crate::plugins::HookContext {
-                bot_id: Some(member.id.clone()),
-                chat_id: Some(lane.chat.clone()),
-                thread_id: Some(thread.clone()),
-                group_id: Some(group_id.to_owned()),
-                turn: Some(hub.store.max_turn(group_id)),
-                source: Some("Group".into()),
-                backend: Some(member.backend.clone()),
-                message_len: None,
-                reply_len: None,
-                meta: serde_json::json!({
-                    "round": round,
-                    "fresh": fresh,
-                    "memberCount": members.len(),
-                    "replies": replies,
-                }),
-            };
-            match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await {
-                crate::plugins::HookVerdict::Fuse { reason } => {
-                    tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
-                    continue;
-                }
-                other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other),
-            }
-            let (prompt, shown) = ask(hub, &group, &members, member, lane, fresh)?;
-            asked.insert(member.id.clone(), shown);
-            let (reply, answer) = oneshot::channel();
-            let remote_workspace = hub.remote_workspace_for(&thread);
-            let group_turn = GroupTurn {
-                lane: lane.clone(),
-                prompt,
-                shown,
-                epoch: turn.epoch,
-                fresh,
-                reply,
-                answers: answers(&since_user),
-                since: turn.since,
-                remote_workspace,
-            };
-            if hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
-                continue;
-            }
             // A failed or cancelled member turn counts as a pass; its error shows in the room.
             let mut answer = answer;
             match tokio::time::timeout(hub.groups.member_timeout(), &mut answer).await {
@@ -417,7 +405,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 Ok(_) => {}
                 // Overdue: the room stops waiting, but the member's answer still lands in the lane.
                 Err(_) => {
-                    tokio::spawn(answered_late(hub.clone(), lane.clone(), member.clone(), answer));
+                    tokio::spawn(answered_late(hub.clone(), lane.clone(), member.id.clone(), answer));
                 }
             }
         }
@@ -494,15 +482,15 @@ async fn answered_late_remote(
 async fn answered_late(
     hub: Arc<Hub>,
     lane: Lane,
-    member: BotConfig,
+    member_id: String,
     answer: oneshot::Receiver<Result<Option<String>>>,
 ) {
     let Ok(Ok(Some(text))) = answer.await else { return };
     let Ok(group) = group(&hub, &lane.chat) else { return };
-    let named = named_by(&members(&hub, &group), &member.id, &text).next().is_some();
+    let named = named_by(&members(&hub, &group), &member_id, &text).next().is_some();
     // ponytail: the answer is placed by its `seq`, taken when it began streaming; a teammate that spoke while it
     // streamed counts as having seen it. Rare (an overdue answer's last few seconds); place by `rev` if it bites.
-    if named && let Some(turn) = hub.groups.late(&lane, hub.store.last_spoke(&lane, &member.id)) {
+    if named && let Some(turn) = hub.groups.late(&lane, hub.store.last_spoke(&lane, &member_id)) {
         spawn(&hub, group.id, lane, turn);
     }
 }
@@ -539,8 +527,8 @@ fn group(hub: &Hub, id: &str) -> Result<BotConfig> {
 fn ask(
     hub: &Hub,
     group: &BotConfig,
-    members: &[BotConfig],
-    me: &BotConfig,
+    members: &[GroupMember],
+    me: &GroupMember,
     lane: &Lane,
     fresh: bool,
 ) -> Result<(String, i64)> {
@@ -548,43 +536,60 @@ fn ask(
     Ok((member_prompt(hub, group, members, me, lane, fresh)?, shown))
 }
 
-fn remote_computer(hub: &Hub, id: &str) -> Option<String> {
-    if !crate::network::is_remote_address(id) {
-        return None;
+fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
+    match hub.network.recipient(raw_id) {
+        Ok(crate::network::Recipient::Here(local_id)) => {
+            hub.store.bot(&local_id).ok().flatten().filter(|r| !r.deleted).map(|r| GroupMember {
+                id: r.config.id.clone(),
+                name: r.config.name.clone(),
+                description: r.config.description.clone(),
+                skills: r.config.skills.clone(),
+                kind: MemberKind::Local(Box::new(r.config)),
+            })
+        }
+        Ok(crate::network::Recipient::There(target)) => {
+            let info = hub.network.slot(Some(&target.network)).ok().and_then(|slot| {
+                slot.node
+                    .directory()
+                    .into_iter()
+                    .find(|p| p.name == target.address.computer)
+                    .and_then(|p| p.agents.into_iter().find(|a| a.id == target.address.agent))
+            });
+            let (name, description) =
+                info.map_or_else(|| (target.address.agent.clone(), String::new()), |a| (a.name, a.about));
+            Some(GroupMember {
+                id: raw_id.to_owned(),
+                name,
+                description,
+                skills: Vec::new(),
+                kind: MemberKind::Remote { address: target.address.clone(), target: Some(target) },
+            })
+        }
+        Err(_) => raw_id.parse::<codync_network::Address>().ok().map(|address| GroupMember {
+            id: raw_id.to_owned(),
+            name: address.agent.clone(),
+            description: String::new(),
+            skills: Vec::new(),
+            kind: MemberKind::Remote { address, target: None },
+        }),
     }
-    if let Some(info) = hub.network.remote_member_info(id) {
-        return Some(info.computer);
-    }
-    let (_, Some((computer, network))) = crate::network::split_address(id) else {
-        return None;
-    };
-    Some(network.map_or_else(|| computer.to_owned(), |net| format!("{computer}.{net}")))
 }
 
-fn remote_member_config(hub: &Hub, id: &str) -> Option<BotConfig> {
-    if !crate::network::is_remote_address(id) {
-        return None;
-    }
-    let (agent, _) = crate::network::split_address(id);
-    let (name, description) = hub
-        .network
-        .remote_member_info(id)
-        .map_or_else(|| (agent.to_owned(), String::new()), |info| (info.name, info.about));
-    serde_json::from_value(serde_json::json!({
-        "id": id,
-        "name": name,
-        "description": description,
-    }))
-    .ok()
-}
-
-pub(crate) fn members(hub: &Hub, group: &BotConfig) -> Vec<BotConfig> {
+fn members(hub: &Hub, group: &BotConfig) -> Vec<GroupMember> {
     group
         .members
         .iter()
-        .filter_map(|id| match hub.store.bot(id).ok().flatten().filter(|r| !r.deleted) {
-            Some(r) => Some(r.config),
-            None => remote_member_config(hub, id),
+        .filter_map(|id| {
+            if id.contains('@') {
+                return remote_member(hub, id);
+            }
+            hub.store.bot(id).ok().flatten().filter(|r| !r.deleted).map(|r| GroupMember {
+                id: r.config.id.clone(),
+                name: r.config.name.clone(),
+                description: r.config.description.clone(),
+                skills: r.config.skills.clone(),
+                kind: MemberKind::Local(Box::new(r.config)),
+            })
         })
         .collect()
 }
@@ -605,12 +610,12 @@ fn answers(since: &[Entry]) -> Vec<String> {
 /// user's room turn asks who their message names (or everyone) first; a late one asks who the late answers name,
 /// looking only at messages from the oldest of them on (`since_late`).
 fn speakers<'a>(
-    members: &'a [BotConfig],
+    members: &'a [GroupMember],
     since_user: &[Entry],
     since_late: Option<&[Entry]>,
     round: usize,
     asked: &HashMap<String, i64>,
-) -> Vec<&'a BotConfig> {
+) -> Vec<&'a GroupMember> {
     let mut out = match since_late {
         Some(since) => cited(members, since, asked),
         None if round == 0 => responders(members, since_user),
@@ -623,47 +628,20 @@ fn speakers<'a>(
     out
 }
 
-/// Who answers the user (or a `message_group` sender): the eligible members @-mentioned, listed in `mentions`,
-/// or replied to since the trigger message, or all eligible members when nobody (or `@all` / `@everyone`) is.
-fn responders<'a>(members: &'a [BotConfig], messages: &[Entry]) -> Vec<&'a BotConfig> {
-    let sender =
-        messages.first().filter(|e| e.kind == EntryKind::Agent.as_str()).and_then(|e| e.data["author"].as_str());
-    let eligible: Vec<&BotConfig> = members.iter().filter(|m| sender.is_none_or(|s| m.id != s)).collect();
+/// Who answers the user: the members @-mentioned or replied to since the user's last message, or
+/// everyone when nobody (or `@all` / `@everyone`) is.
+fn responders<'a>(members: &'a [GroupMember], messages: &[Entry]) -> Vec<&'a GroupMember> {
     let texts: Vec<&str> = messages.iter().filter_map(|e| e.data["text"].as_str()).collect();
-    let everyone = texts.iter().any(|t| names_everyone(t)) || messages.iter().any(mentions_everyone_in_data);
-    let replied = |m: &BotConfig| messages.iter().any(|e| e.data["replyTo"]["author"] == m.id.as_str());
-    let named: Vec<&BotConfig> = eligible
-        .iter()
-        .copied()
-        .filter(|m| replied(m) || texts.iter().any(|t| names(t, m)) || messages.iter().any(|e| mentioned_in_data(e, m)))
-        .collect();
-    if everyone || named.is_empty() { eligible } else { named }
-}
-
-fn mentions_everyone_in_data(entry: &Entry) -> bool {
-    entry.data.get("mentions").and_then(serde_json::Value::as_array).is_some_and(|arr| {
-        arr.iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|target| target.eq_ignore_ascii_case("all") || target.eq_ignore_ascii_case("everyone"))
-    })
-}
-
-fn mentioned_in_data(entry: &Entry, member: &BotConfig) -> bool {
-    let Some(arr) = entry.data.get("mentions").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    let remote = crate::network::is_remote_address(&member.id);
-    arr.iter().filter_map(serde_json::Value::as_str).any(|target| {
-        target.eq_ignore_ascii_case("all")
-            || target.eq_ignore_ascii_case("everyone")
-            || if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }
-    })
+    let everyone = texts.iter().any(|t| names_everyone(t));
+    let replied = |m: &GroupMember| messages.iter().any(|e| e.data["replyTo"]["author"] == m.id.as_str());
+    let named: Vec<&GroupMember> = members.iter().filter(|m| replied(m) || texts.iter().any(|t| names(t, m))).collect();
+    if everyone || named.is_empty() { members.iter().collect() } else { named }
 }
 
 /// Who answers in a later round: the members another member @-mentioned since the user's last
 /// message (`@all` / `@everyone`: all the others) and who haven't spoken or been `asked` since.
 /// Nobody, and the room turn ends: a member pulls a teammate in by naming it.
-fn cited<'a>(members: &'a [BotConfig], messages: &[Entry], asked: &HashMap<String, i64>) -> Vec<&'a BotConfig> {
+fn cited<'a>(members: &'a [GroupMember], messages: &[Entry], asked: &HashMap<String, i64>) -> Vec<&'a GroupMember> {
     let mut cited_at: HashMap<&str, i64> = HashMap::new();
     // The newest message each member answered or passed on.
     let mut seen: HashMap<&str, i64> = asked.iter().map(|(id, seq)| (id.as_str(), *seq)).collect();
@@ -675,14 +653,14 @@ fn cited<'a>(members: &'a [BotConfig], messages: &[Entry], asked: &HashMap<Strin
             cited_at.insert(&member.id, e.seq);
         }
     }
-    let pending = |m: &&BotConfig| {
+    let pending = |m: &&GroupMember| {
         cited_at.get(m.id.as_str()).is_some_and(|cited| seen.get(m.id.as_str()).is_none_or(|seen| seen < cited))
     };
     members.iter().filter(pending).collect()
 }
 
 /// The members other than `author` that `text` @-mentions (all of them on `@all` / `@everyone`).
-fn named_by<'a>(members: &'a [BotConfig], author: &str, text: &str) -> impl Iterator<Item = &'a BotConfig> {
+fn named_by<'a>(members: &'a [GroupMember], author: &str, text: &str) -> impl Iterator<Item = &'a GroupMember> {
     let everyone = names_everyone(text);
     members.iter().filter(move |m| m.id != author && (everyone || names(text, m)))
 }
@@ -693,32 +671,14 @@ fn names_everyone(text: &str) -> bool {
 }
 
 /// `member` @-mentioned in `text`.
-pub(crate) fn names(text: &str, member: &BotConfig) -> bool {
-    let bare = handles(&member.name);
-    if !crate::network::is_remote_address(&member.id) {
-        return bare.iter().any(|h| mentions(text, h));
+fn names(text: &str, member: &GroupMember) -> bool {
+    let bare_match = |h: &str| mentions_bare(text, h);
+    if let MemberKind::Remote { address, .. } = &member.kind {
+        return mentions(text, &member.id.to_lowercase())
+            || bare_match(&address.agent.to_lowercase())
+            || handles(&member.name).iter().any(|h| bare_match(h));
     }
-    let (agent, at) = crate::network::split_address(&member.id);
-    let mut bare_all = bare;
-    let agent_lower = agent.to_lowercase();
-    if !bare_all.iter().any(|h| h == &agent_lower) {
-        bare_all.push(agent_lower);
-    }
-    let mut qualified = vec![member.id.to_lowercase()];
-    if let Some((computer, _)) = at {
-        let comp_lower = computer.to_lowercase();
-        let plain_addr = format!("{agent}@{computer}").to_lowercase();
-        if !qualified.contains(&plain_addr) {
-            qualified.push(plain_addr);
-        }
-        for h in &bare_all {
-            let q = format!("{h}@{comp_lower}");
-            if !qualified.contains(&q) {
-                qualified.push(q);
-            }
-        }
-    }
-    qualified.iter().any(|h| mentions(text, h)) || bare_all.iter().any(|h| mentions(text, h))
+    handles(&member.name).iter().any(|h| mentions(text, h))
 }
 
 /// Ways to @-mention a bot: its full name, without spaces, or its first word (lowercased).
@@ -792,19 +752,24 @@ fn workspace_meta(hub: &Hub, group: &BotConfig) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+/// Bare `@handle` match for remote members that refuses qualified `@handle@other_computer`.
+fn mentions_bare(text: &str, handle: &str) -> bool {
+    let lower = text.to_lowercase();
+    let needle = format!("@{handle}");
+    lower.match_indices(&needle).any(|(i, _)| {
+        lower[i + needle.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
+    })
+}
+
 fn member_prompt(
     hub: &Hub,
     group: &BotConfig,
-    members: &[BotConfig],
-    me: &BotConfig,
+    members: &[GroupMember],
+    me: &GroupMember,
     lane: &Lane,
     fresh: bool,
 ) -> Result<String> {
-    let remote = crate::network::is_remote_address(&me.id);
-    let display = |p: &BotConfig| -> String {
-        remote_computer(hub, &p.id).map_or_else(|| p.name.clone(), |c| format!("{} on {c}", p.name))
-    };
-    let peers: Vec<&BotConfig> = members.iter().filter(|m| m.id != me.id).collect();
+    let peers: Vec<&GroupMember> = members.iter().filter(|m| m.id != me.id).collect();
     let peer_names = if peers.is_empty() {
         "just the user".to_owned()
     } else {
@@ -855,7 +820,9 @@ fn member_prompt(
     out.push(String::new());
 
     let spoke = hub.store.last_spoke(lane, &me.id);
-    if !remote && let Some(snapshot) = thread::snapshot(hub, me, spoke) {
+    if let MemberKind::Local(cfg) = &me.kind
+        && let Some(snapshot) = thread::snapshot(hub, cfg, spoke)
+    {
         out.push(snapshot);
         out.push(String::new());
     }
@@ -864,7 +831,7 @@ fn member_prompt(
     let mut lines: Vec<String> = vec![];
     let header = format!("[Group chat: \"{}\" - with {peer_names}]", group.name);
     for e in hub.store.messages_after(lane, seen, HISTORY_LINES)? {
-        lines.push(line(hub, group, &e, me));
+        lines.push(line(hub, group, members, &e, me));
     }
     out.push(header);
     if lines.is_empty() {
@@ -881,7 +848,7 @@ fn member_prompt(
     Ok(out.join("\n"))
 }
 
-fn line(hub: &Hub, group: &BotConfig, e: &Entry, me: &BotConfig) -> String {
+fn line(hub: &Hub, group: &BotConfig, members: &[GroupMember], e: &Entry, me: &GroupMember) -> String {
     let text = e.data["text"].as_str().unwrap_or_default();
     let reacted = crate::chat::reactions::describe(hub, e);
     if e.kind == EntryKind::User.as_str() {
@@ -899,6 +866,8 @@ fn line(hub: &Hub, group: &BotConfig, e: &Entry, me: &BotConfig) -> String {
     let text = codync_agent::acp::truncate(text, LINE_CHARS);
     if author == me.id {
         format!("{} (you): {text}{reacted}", me.name)
+    } else if let Some(member) = members.iter().find(|m| m.id == author) {
+        format!("{}: {text}{reacted}", member.name)
     } else {
         format!("{}: {text}{reacted}", hub.bot_name(author))
     }

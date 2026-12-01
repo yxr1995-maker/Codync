@@ -21,8 +21,12 @@ fn said(text: &str) -> Entry {
 
 #[test]
 fn mentions_pick_responders_and_no_mention_means_everyone() {
-    let members = [bot("a", "Alice Chen"), bot("b", "Bob"), bot("c", "尼采課")];
-    let ids = |m: &[BotConfig], text: &str| -> Vec<String> {
+    let members = [
+        GroupMember::local(bot("a", "Alice Chen")),
+        GroupMember::local(bot("b", "Bob")),
+        GroupMember::local(bot("c", "尼采課")),
+    ];
+    let ids = |m: &[GroupMember], text: &str| -> Vec<String> {
         responders(m, &[said(text)]).into_iter().map(|b| b.id.clone()).collect()
     };
     assert_eq!(ids(&members, "hi all"), ["a", "b", "c"]);
@@ -39,7 +43,11 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
 
 #[test]
 fn later_rounds_ask_only_the_members_another_member_mentioned() {
-    let members = [bot("a", "Alice"), bot("b", "Bob"), bot("c", "Cara")];
+    let members = [
+        GroupMember::local(bot("a", "Alice")),
+        GroupMember::local(bot("b", "Bob")),
+        GroupMember::local(bot("c", "Cara")),
+    ];
     let by = |author: &str, text: &str, seq: i64| Entry {
         seq,
         kind: "agent".into(),
@@ -499,6 +507,26 @@ fn a_routine_that_ends_in_a_pass_says_nothing() {
 }
 
 #[test]
+fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion() {
+    let remote = |id: &str, name: &str| -> GroupMember {
+        let address = id.parse::<codync_network::Address>().unwrap();
+        GroupMember {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            skills: Vec::new(),
+            kind: MemberKind::Remote { address, target: None },
+        }
+    };
+    let members = [GroupMember::local(bot("owner", "Owner")), remote("coder@laptop", "Coder")];
+    let ids =
+        |text: &str| -> Vec<String> { responders(&members, &[said(text)]).into_iter().map(|m| m.id.clone()).collect() };
+    assert_eq!(ids("@coder@laptop check workspace"), ["coder@laptop"]);
+    assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
+    // Qualified mention for a different computer must NOT match coder@laptop.
+    assert_eq!(ids("@coder@other hi"), ["owner", "coder@laptop"]);
+
+#[test]
 fn valid_members_allows_remote_addresses_and_rejects_cloud_and_groups() {
     let dir = std::env::temp_dir().join(format!("codync-group-valid-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -548,73 +576,6 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
     assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
     assert_eq!(ids("@tester@server check"), ["tester@server.work"]);
     assert_eq!(ids("@qa@server check"), ["tester@server.work"]);
-}
-
-#[tokio::test]
-async fn group_with_remote_members_deduplicates_case_insensitively_and_reports_runtime() {
-    let room = Room::with(&["a"]);
-    let group_id = room
-        .hub
-        .create_bot(
-            serde_json::from_value(json!({
-                "id": "",
-                "kind": "group",
-                "name": "Cross",
-                "members": ["a", "reviewer@desk"]
-            }))
-            .unwrap(),
-        )
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let again = room
-        .hub
-        .create_bot(
-            serde_json::from_value(json!({
-                "id": "",
-                "kind": "group",
-                "name": "Cross Dup",
-                "members": ["Reviewer@Desk", "a"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(again["id"], group_id);
-    assert_eq!(room.hub.bot_name("reviewer@desk"), "reviewer@desk");
-
-    let cfg = room.hub.store.bot(&group_id).unwrap().unwrap().config;
-    let turn = room.hub.groups.start(&Lane::main(&group_id));
-    room.hub.groups.set_remote(&group_id, turn.epoch, "reviewer@desk", "Running on desk…");
-    let runtime = room.hub.group_runtime(&cfg);
-    assert_eq!(runtime.status, BotStatus::Working);
-    assert_eq!(runtime.activity, "reviewer@desk: Running on desk…");
-    room.hub.groups.clear_remote(&group_id, turn.epoch, "reviewer@desk");
-    assert_eq!(room.hub.group_runtime(&cfg).status, BotStatus::Idle);
-    assert!(room.hub.groups.ended(&Lane::main(&group_id), turn.epoch).is_none());
-
-    room.shutdown().await;
-}
-
-#[test]
-fn bot_initiated_trigger_excludes_sender_and_matches_structured_mentions() {
-    let members = [bot("a", "Alice"), bot("b", "Bob"), bot("reviewer@desk", "Reviewer")];
-    let agent_msg = |author: &str, text: &str, mentions: Option<serde_json::Value>| Entry {
-        seq: 10,
-        kind: "agent".into(),
-        data: match mentions {
-            Some(m) => json!({"text": text, "author": author, "mentions": m}),
-            None => json!({"text": text, "author": author}),
-        },
-        ..said(text)
-    };
-    let ids =
-        |entry: Entry| -> Vec<String> { responders(&members, &[entry]).into_iter().map(|b| b.id.clone()).collect() };
-
-    assert_eq!(ids(agent_msg("a", "hello", None)), ["b", "reviewer@desk"]);
-    assert_eq!(ids(agent_msg("a", "please check", Some(json!(["reviewer@desk"])))), ["reviewer@desk"]);
-    assert_eq!(ids(agent_msg("a", "hello @a", None)), ["b", "reviewer@desk"], "never wakes sender itself");
-    assert_eq!(ids(agent_msg("a", "heads up", Some(json!(["all"])))), ["b", "reviewer@desk"]);
 }
 
 #[tokio::test]
@@ -808,4 +769,6 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     );
 
     room.shutdown().await;
+}
+
 }

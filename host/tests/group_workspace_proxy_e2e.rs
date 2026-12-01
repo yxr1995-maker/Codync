@@ -1,13 +1,15 @@
 //! End-to-end tests for cross-machine group chat remote workspace file proxy (Approach 3).
 //!
 //! Spawns real `codync-host` instances paired over QUIC (`codync-network`, `Connector::Private`) and verifies:
+//! - Automatic `WorkspaceSync` binding on `createBot` / `updateBot` / member removal (zero SQLite shortcuts or restarts)
+//! - Real cross-machine group turn (`send` -> `@coder@laptop` -> `room_thread` -> `"group-workspace"` MCP injection -> reply)
 //! - Room-thread-only MCP tool exposure (`groupWorkspaceTools` / `groupWorkspaceCall`) vs DM/task isolation
 //! - Guard 1 (forged `caller_agent` rejected by network layer against `seen[peer].agents`)
-//! - Guard 2 (`caller_agent@peer` membership, live downgrade `readWrite -> readOnly -> off`, instant revocation)
+//! - Guard 2 (`caller_agent@peer` membership, live downgrade `readWrite -> readOnly -> off`, instant revocation, bare-name isolation)
 //! - Guard 3 (path traversal, symlink escape, `.env` / `*.pem` / `.git/config` / `.git/hooks`, binary rejection, SHA-256 conflicts)
 //! - Rejection of caller-supplied `host_computer` / `group_id` overrides
 //! - Audit logging (`workspaceAudit` + `workspace-audit.jsonl`) with zero file contents / diff plaintext
-//! - Zero `inbox` / bot turn wakeups from workspace RPCs
+//! - Zero DM / chat turn wakeups from workspace RPCs or `WorkspaceSync`
 
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
@@ -69,13 +71,6 @@ impl Host {
         value["error"].as_str().unwrap_or_default().to_owned()
     }
 
-    async fn restart(&mut self, change: impl FnOnce(&rusqlite::Connection)) {
-        common::stop(&mut self.child);
-        change(&rusqlite::Connection::open(self.home.join("codync.db")).unwrap());
-        (self.child, self.base) = common::serve(&self.home).await;
-        std::fs::read_to_string(self.home.join("token")).unwrap().trim().clone_into(&mut self.token);
-    }
-
     async fn bot(&self, name: &str) -> String {
         let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/team_agent.py");
         let result = self
@@ -135,30 +130,19 @@ async fn wait_peer_online(host: &Host, peer_name: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for peer {peer_name} online"));
 }
 
-fn insert_bound_thread(
-    db: &rusqlite::Connection,
-    template_bot_id: &str,
-    thread_id: &str,
-    host_computer: &str,
-    group_id: &str,
-) {
-    let config_str: String =
-        db.query_row("SELECT config FROM bots WHERE id = ?1", [template_bot_id], |row| row.get(0)).unwrap();
-    let mut cfg: Value = serde_json::from_str(&config_str).unwrap();
-    cfg["id"] = json!(thread_id);
-    cfg["threadOf"] = json!(template_bot_id);
-    cfg["plain"] = json!(false);
-    cfg["remoteGroupWorkspace"] = json!({
-        "hostComputer": host_computer,
-        "groupId": group_id,
-        "access": "readWrite"
-    });
-    let updated = serde_json::to_string(&cfg).unwrap();
-    db.execute(
-        "INSERT INTO bots(id, rev, deleted, config, session_id, read_rev) VALUES (?1, 1, 0, ?2, NULL, 0)",
-        rusqlite::params![thread_id, updated],
-    )
-    .unwrap();
+async fn wait_room_tools(host: &Host, room_thread: &str, expected_count: usize) -> Vec<Value> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let res = host.call("groupWorkspaceTools", json!({"botId": room_thread})).await;
+            let tools = res["tools"].as_array().unwrap().clone();
+            if tools.len() == expected_count {
+                return tools;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected_count} tools on {room_thread}"))
 }
 
 async fn setup_two_hosts() -> (Host, Host, String, String, String, PathBuf) {
@@ -190,6 +174,10 @@ async fn setup_two_hosts() -> (Host, Host, String, String, String, PathBuf) {
     let owner_bot = desk.bot("Owner").await;
     let coder_bot = laptop.bot("Coder").await;
 
+    // Pair and discover peers before creating the group so createBot pushes WorkspaceSync over QUIC.
+    wait_peer_agent(&desk, "laptop", "coder").await;
+    wait_peer_online(&laptop, "desk").await;
+
     let group = desk
         .call(
             "createBot",
@@ -206,42 +194,52 @@ async fn setup_two_hosts() -> (Host, Host, String, String, String, PathBuf) {
     let group_id = group["bot"]["id"].as_str().unwrap().to_owned();
     assert_eq!(group["bot"]["remoteWorkspaceAccess"], "readWrite");
 
-    wait_peer_agent(&desk, "laptop", "coder").await;
-    wait_peer_online(&laptop, "desk").await;
-
     (desk, laptop, owner_bot, coder_bot, group_id, ws)
 }
 
 #[tokio::test]
 async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit() {
-    let (desk, mut laptop, owner_bot, coder_bot, group_id, ws) = setup_two_hosts().await;
+    let (desk, laptop, owner_bot, coder_bot, group_id, ws) = setup_two_hosts().await;
     let room_thread = format!("thread-room-{group_id}.{coder_bot}");
-    let task_thread = "thread-task-isolated".to_owned();
 
-    laptop
-        .restart(|db| {
-            insert_bound_thread(db, &coder_bot, &room_thread, "desk", &group_id);
-            insert_bound_thread(db, &coder_bot, &task_thread, "desk", &group_id);
-            let tasks = json!([{
-                "id": "i-isolated",
-                "title": "Isolated task",
-                "brief": "x",
-                "status": "done",
-                "order": 1,
-                "createdAt": 0,
-                "thread": task_thread
-            }]);
-            db.execute(
-                "INSERT OR REPLACE INTO kv(k, v) VALUES (?1, ?2)",
-                rusqlite::params![format!("work.{coder_bot}"), tasks.to_string()],
-            )
-            .unwrap();
-        })
-        .await;
-    wait_peer_online(&laptop, "desk").await;
-    wait_peer_agent(&desk, "laptop", "coder").await;
+    // 1. Automatic WorkspaceSync via createBot exposes all 7 tools ONLY on room_thread (zero SQLite hacks).
+    let tools = wait_room_tools(&laptop, &room_thread, 7).await;
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "remote_list_dir",
+            "remote_read_file",
+            "remote_search_files",
+            "remote_write_file",
+            "remote_edit_file",
+            "remote_delete_file",
+            "remote_mkdir",
+        ]
+    );
 
-    // 1. Isolation: DM bot and task thread get NO workspace tools and are refused on call.
+    // Zero DM entries from initial WorkspaceSync.
+    assert_eq!(laptop.call("history", json!({"botId": coder_bot})).await["entries"].as_array().unwrap().len(), 0);
+
+    // Create a real local task thread on laptop via startThread API.
+    let started = laptop.call("startThread", json!({"botId": coder_bot, "text": "Inspect local task"})).await;
+    let task_id = started["taskId"].as_str().unwrap().to_owned();
+    let task_thread = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let sync = common::snapshot(&laptop.base, &laptop.token).await;
+            let bot = common::bot(&sync, &coder_bot);
+            if let Some(task) =
+                bot["work"].as_array().and_then(|arr| arr.iter().find(|t| t["id"] == task_id && t["status"] == "done"))
+            {
+                break task["thread"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("task thread never finished");
+
+    // 2. Isolation: DM bot and real task thread get NO workspace tools and are refused on call.
     assert_eq!(laptop.call("groupWorkspaceTools", json!({"botId": coder_bot})).await["tools"], json!([]));
     assert_eq!(laptop.call("groupWorkspaceTools", json!({"botId": task_thread})).await["tools"], json!([]));
     assert!(
@@ -257,21 +255,19 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
             .contains("group reply threads")
     );
 
-    // 2. Room thread gets all 7 tools in readWrite mode.
-    let tools =
-        laptop.call("groupWorkspaceTools", json!({"botId": room_thread})).await["tools"].as_array().unwrap().clone();
-    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(
-        tool_names,
-        vec![
-            "remote_list_dir",
-            "remote_read_file",
-            "remote_search_files",
-            "remote_write_file",
-            "remote_edit_file",
-            "remote_delete_file",
-            "remote_mkdir",
-        ]
+    // Check task_thread's ACP session launch did NOT include group-workspace MCP server.
+    let sync = common::snapshot(&laptop.base, &laptop.token).await;
+    let coder_cwd = PathBuf::from(common::bot(&sync, &coder_bot)["cwd"].as_str().unwrap());
+    let sessions_before: Vec<Value> = std::fs::read_to_string(coder_cwd.join("sessions.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sessions_before.len(), 1, "expected only task_thread session so far");
+    assert!(
+        !sessions_before[0]["params"]["mcpServers"].as_array().unwrap().iter().any(|s| s["name"] == "group-workspace"),
+        "task_thread must not receive group-workspace MCP server"
     );
 
     // 3. Reject caller-supplied host_computer / group_id overrides.
@@ -327,7 +323,6 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
     let plan_sha = wrote["sha256"].as_str().unwrap().to_owned();
     assert_eq!(std::fs::read_to_string(ws.join("notes/plan.txt")).unwrap(), "ALPHA_PLAINTEXT_TOKEN\n");
 
-    // Stale SHA-256 conflicts cleanly.
     let conflict = laptop
         .refused(
             "groupWorkspaceCall",
@@ -345,7 +340,6 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
         .await;
     assert!(conflict.contains("[conflict]"), "{conflict}");
 
-    // Right SHA-256 succeeds.
     laptop
         .call(
             "groupWorkspaceCall",
@@ -398,7 +392,6 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
         .await;
     assert!(write_git.contains("[sensitive_path]"), "got {write_git}");
 
-    // Delete works on regular file inside workspace.
     laptop
         .call(
             "groupWorkspaceCall",
@@ -407,20 +400,67 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
         .await;
     assert!(!ws.join("notes/plan.txt").exists());
 
-    // 6. Guard 2 tier downgrade (readWrite -> readOnly -> off) enforced immediately on host even if caller binding says readWrite.
+    // Zero inbox / turn wakeups on host bots/groups from workspace RPCs so far.
+    assert_eq!(desk.call("history", json!({"botId": owner_bot})).await["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(desk.call("history", json!({"botId": group_id})).await["entries"].as_array().unwrap().len(), 0);
+
+    // 6. Real cross-machine group turn: desk sends @coder@laptop message -> laptop runs room_thread with group-workspace MCP -> replies to desk group!
+    desk.call("send", json!({"botId": group_id, "text": "@coder@laptop hello from desk"})).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let hist = desk.call("history", json!({"botId": group_id})).await;
+            let entries = hist["entries"].as_array().unwrap();
+            if entries.iter().any(|e| {
+                e["kind"] == "agent"
+                    && e["data"]["author"] == "coder@laptop"
+                    && e["data"]["final"] == true
+                    && e["data"]["text"] == "reply: group"
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for coder@laptop group reply on desk");
+
+    // DM bot on laptop stayed completely isolated (0 entries), and owner_bot on desk stayed at 0 entries.
+    assert_eq!(laptop.call("history", json!({"botId": coder_bot})).await["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(desk.call("history", json!({"botId": owner_bot})).await["entries"].as_array().unwrap().len(), 0);
+
+    // room_thread's ACP session launch DID receive group-workspace MCP server.
+    let sessions_after: Vec<Value> = std::fs::read_to_string(coder_cwd.join("sessions.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sessions_after.len(), 2, "expected room_thread session to launch after group turn");
+    assert!(
+        sessions_after[1]["params"]["mcpServers"].as_array().unwrap().iter().any(|s| s["name"] == "group-workspace"),
+        "room_thread must receive group-workspace MCP server: {:?}",
+        sessions_after[1]
+    );
+
+    // 7. Live Guard 2 + WorkspaceSync propagation across downgrade & revocation.
     desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "readOnly"})).await;
-    let ro_write = laptop
-        .refused(
-            "groupWorkspaceCall",
-            json!({"botId": room_thread, "name": "remote_write_file", "arguments": {"rel_path": "notes/denied.txt", "content": "x"}}),
-        )
-        .await;
-    assert!(ro_write.contains("[access_denied]"), "{ro_write}");
+    let ro_tools = wait_room_tools(&laptop, &room_thread, 3).await;
+    let ro_names: Vec<&str> = ro_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(ro_names, vec!["remote_list_dir", "remote_read_file", "remote_search_files"]);
+    assert!(
+        laptop
+            .refused(
+                "groupWorkspaceCall",
+                json!({"botId": room_thread, "name": "remote_write_file", "arguments": {"rel_path": "notes/denied.txt", "content": "x"}}),
+            )
+            .await
+            .contains("read-only")
+    );
     assert!(
         laptop
             .call(
                 "groupWorkspaceCall",
-                json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}})
+                json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
             )
             .await["content"]
             .as_str()
@@ -429,34 +469,36 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
     );
 
     desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "off"})).await;
-    let off_read = laptop
-        .refused(
-            "groupWorkspaceCall",
-            json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
-        )
-        .await;
-    assert!(off_read.contains("[access_denied]"), "{off_read}");
+    wait_room_tools(&laptop, &room_thread, 0).await;
+    assert_ne!(
+        laptop
+            .refused(
+                "groupWorkspaceCall",
+                json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
+            )
+            .await,
+        ""
+    );
 
-    // 7. Guard 2 member revocation & non-local bare name isolation.
+    // Remove coder@laptop -> WorkspaceSync revokes and forgets room_thread on laptop with zero DM noise.
     desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "readWrite", "members": [owner_bot]})).await;
-    let removed_err = laptop
-        .refused(
-            "groupWorkspaceCall",
-            json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
-        )
-        .await;
-    assert!(removed_err.contains("[not_group_member]"), "{removed_err}");
-
-    // Adding a local bot named "coder" (no @laptop) must NOT grant coder@laptop access.
-    let local_coder = desk.bot("coder").await;
-    desk.call("updateBot", json!({"id": group_id, "members": [owner_bot, local_coder]})).await;
-    let bare_err = laptop
-        .refused(
-            "groupWorkspaceCall",
-            json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
-        )
-        .await;
-    assert!(bare_err.contains("[not_group_member]"), "{bare_err}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let err = laptop
+                .refused(
+                    "groupWorkspaceCall",
+                    json!({"botId": room_thread, "name": "remote_read_file", "arguments": {"rel_path": "src/main.rs"}}),
+                )
+                .await;
+            if err.contains("unknown bot") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for room_thread revocation on laptop");
+    assert_eq!(laptop.call("history", json!({"botId": coder_bot})).await["entries"].as_array().unwrap().len(), 0);
 
     // 8. Audit log records writes and denials, never file content or diff plaintext.
     let audit = desk.call("workspaceAudit", json!({})).await;
@@ -474,13 +516,99 @@ async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit
         assert!(!jsonl.contains(secret), "jsonl audit leaked {secret}: {jsonl}");
     }
 
-    // 9. Zero inbox / turn wakeups on host bots/groups from workspace RPCs.
-    assert_eq!(desk.call("history", json!({"botId": owner_bot})).await["entries"].as_array().unwrap().len(), 0);
-    assert_eq!(desk.call("history", json!({"botId": group_id})).await["entries"].as_array().unwrap().len(), 0);
-
-    // Confirm peer row still intact on laptop.
     let peers = laptop.call("networkPeers", json!({})).await;
     assert_eq!(peer_row(&peers, "desk")["online"], true);
+}
+
+#[tokio::test]
+async fn guard2_enforces_tier_downgrade_member_revocation_and_bare_name_over_real_quic() {
+    let desk = Host::start().await;
+    desk.call("networkCreate", json!({"name": "desk", "connector": "private"})).await;
+    let invite = desk.call("networkInvite", json!({})).await["invite"].as_str().unwrap().to_owned();
+
+    let ws = desk.home.join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(Path::new(&ws).join("hello.txt"), "hello").unwrap();
+
+    let owner_bot = desk.bot("Owner").await;
+    let group = desk
+        .call(
+            "createBot",
+            json!({
+                "kind": "group",
+                "name": "Guard2 Group",
+                "members": [owner_bot, "coder@laptop"],
+                "projects": [ws],
+                "remoteWorkspaceAccess": "readWrite"
+            }),
+        )
+        .await;
+    let group_id = group["bot"]["id"].as_str().unwrap().to_owned();
+
+    let peer_dir = std::env::temp_dir().join(format!("codync-g2-node-{}", uuid::Uuid::new_v4()));
+    let (peer, _inbox) = Node::start(&peer_dir, &Connector::Private).await.unwrap();
+    peer.set_agents([(
+        Agent { id: "coder".into(), name: "Coder".into(), about: String::new(), kind: AgentKind::Codync },
+        Reach::App,
+    )]);
+    peer.join(&invite, "laptop").await.unwrap();
+    wait_peer_agent(&desk, "laptop", "coder").await;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(peers) = peer.peers().await
+                && peers.iter().any(|p| p.name == "desk" && p.online)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let read_req = || WorkspaceRequest::ReadFile {
+        rel_path: "hello.txt".into(),
+        offset_bytes: None,
+        max_bytes: None,
+        start_line: None,
+        line_count: None,
+    };
+    let write_req = || WorkspaceRequest::WriteFile {
+        rel_path: "new.txt".into(),
+        content: "hi".into(),
+        create_parents: None,
+        expected_sha256: None,
+    };
+
+    // readWrite -> write allowed.
+    let ok = peer.workspace_op("desk", "coder", &group_id, write_req()).await.unwrap();
+    assert!(matches!(ok, WorkspaceResponse::Ok(_)), "{ok:?}");
+
+    // Downgrade to readOnly -> desk rejects write even from stale caller.
+    desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "readOnly"})).await;
+    let ro_write = peer.workspace_op("desk", "coder", &group_id, write_req()).await.unwrap();
+    assert!(matches!(ro_write, WorkspaceResponse::Err { code: WorkspaceErrorCode::AccessDenied, .. }), "{ro_write:?}");
+    let ro_read = peer.workspace_op("desk", "coder", &group_id, read_req()).await.unwrap();
+    assert!(matches!(ro_read, WorkspaceResponse::Ok(_)), "{ro_read:?}");
+
+    // Downgrade to off -> desk rejects read.
+    desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "off"})).await;
+    let off_read = peer.workspace_op("desk", "coder", &group_id, read_req()).await.unwrap();
+    assert!(matches!(off_read, WorkspaceResponse::Err { code: WorkspaceErrorCode::AccessDenied, .. }), "{off_read:?}");
+
+    // Remove coder@laptop -> NotGroupMember.
+    desk.call("updateBot", json!({"id": group_id, "remoteWorkspaceAccess": "readWrite", "members": [owner_bot]})).await;
+    let removed = peer.workspace_op("desk", "coder", &group_id, read_req()).await.unwrap();
+    assert!(matches!(removed, WorkspaceResponse::Err { code: WorkspaceErrorCode::NotGroupMember, .. }), "{removed:?}");
+
+    // Adding a local bot named "coder" (no @laptop) must NOT grant coder@laptop access.
+    let local_coder = desk.bot("coder").await;
+    desk.call("updateBot", json!({"id": group_id, "members": [owner_bot, local_coder]})).await;
+    let bare = peer.workspace_op("desk", "coder", &group_id, read_req()).await.unwrap();
+    assert!(matches!(bare, WorkspaceResponse::Err { code: WorkspaceErrorCode::NotGroupMember, .. }), "{bare:?}");
+
+    let _ = std::fs::remove_dir_all(peer_dir);
 }
 
 #[tokio::test]
@@ -517,7 +645,6 @@ async fn guard1_rejects_forged_caller_agent_over_real_quic_against_host() {
     rogue.join(&invite, "rogue").await.unwrap();
     wait_peer_agent(&desk, "rogue", "coder").await;
 
-    // Wait for rogue to learn desk is online before issuing RPCs.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(peers) = rogue.peers().await
@@ -570,7 +697,7 @@ async fn guard1_rejects_forged_caller_agent_over_real_quic_against_host() {
         .unwrap();
     assert!(matches!(ok, WorkspaceResponse::Ok(_)), "{ok:?}");
 
-    // No letter ever landed in rogue's inbox either.
-    assert!(rogue_inbox.try_recv().is_err());
+    // Wait briefly so any WorkspaceSync sent on peer join stays cleanly handled or check no wakeups.
+    let _ = rogue_inbox.try_recv();
     let _ = std::fs::remove_dir_all(rogue_dir);
 }

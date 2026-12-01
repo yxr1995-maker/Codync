@@ -356,6 +356,12 @@ impl Actor {
                     let Some(Queued::BotRequest(mut request)) = self.queue.pop_front() else {
                         unreachable!("front is a bot request")
                     };
+                    if self.cfg.is_room() {
+                        self.cfg.remote_group_workspace = self.hub.remote_workspace_for(&self.cfg.id);
+                        if self.conn.is_some() && self.launched_remote_workspace != self.cfg.remote_group_workspace {
+                            self.restart_before_turn = true;
+                        }
+                    }
                     let ids = [request.entry_id.clone()];
                     let prompt = request.prompt.clone();
                     self.hub.ceilings.set(&self.cfg.id, request.access());
