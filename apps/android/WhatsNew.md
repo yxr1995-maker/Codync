@@ -20,11 +20,11 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - Android 12 以下打開 artifact 不再閃退。
 ### en-US
 - Small videos (mp4/mov/m4v/webm ≤4 MiB) play in chat on tap; larger stay download cards.
-- One dot, no numbers: white new, amber waits, coral failed; only your threads notify.
-- Switch a thread's agent or login; bot-less threads reuse last choice.
+- One notify dot: white new, amber waits, coral failed; only your threads.
+- Switch thread agent/login; bot-less reuse last choice.
 - Threads: context ring, Try again, … menu with Rename.
-- Near-limit waits explain why, with Start anyway.
-- New bot setting: Slow down near usage limit.
+- Near-limit waits explain why + Start anyway.
+- Bot setting: Slow down near usage limit.
 - No waiting on unread/reset usage limits.
 - Effort slider: visible track, haptic ticks.
 - Artifacts open on Android 12 and earlier.
