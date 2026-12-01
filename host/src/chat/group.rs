@@ -90,7 +90,10 @@ pub fn with_members(store: &Store, members: &[String], projects: &[String]) -> R
     };
     let wanted = normalize(members);
     Ok(store.bots()?.into_iter().find_map(|row| {
-        (!row.deleted && row.config.is_group() && normalize(&row.config.members) == wanted && row.config.projects == projects)
+        (!row.deleted
+            && row.config.is_group()
+            && normalize(&row.config.members) == wanted
+            && row.config.projects == projects)
             .then_some(row.config.id)
     }))
 }
