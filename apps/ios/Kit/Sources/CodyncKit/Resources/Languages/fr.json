@@ -2616,5 +2616,9 @@
   "Plugin bundle updated on host.": "Le bundle du plugin a été mis à jour sur l'hôte.",
   "Plugin unavailable": "Plugin indisponible",
   "Scopes:": "Portées :",
-  "{count} crashes": "{count} plantages"
+  "{count} crashes": "{count} plantages",
+  "New plugin UI available": "Nouvelle interface de plugin disponible",
+  "Back to Bots": "Retour aux bots",
+  "Open Plugin Settings": "Ouvrir les réglages du plugin",
+  "Reload": "Recharger"
 }

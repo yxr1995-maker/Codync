@@ -2616,5 +2616,9 @@
   "Plugin bundle updated on host.": "Pacchetto del plugin aggiornato sull'host.",
   "Plugin unavailable": "Plugin non disponibile",
   "Scopes:": "Ambiti:",
-  "{count} crashes": "{count} arresti anomali"
+  "{count} crashes": "{count} arresti anomali",
+  "New plugin UI available": "Nuova interfaccia plugin disponibile",
+  "Back to Bots": "Torna ai bot",
+  "Open Plugin Settings": "Apri impostazioni plugin",
+  "Reload": "Ricarica"
 }

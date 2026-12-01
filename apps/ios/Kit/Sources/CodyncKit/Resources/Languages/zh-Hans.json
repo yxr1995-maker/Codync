@@ -2616,5 +2616,9 @@
   "Plugin bundle updated on host.": "主机上的插件包已更新。",
   "Plugin unavailable": "插件不可用",
   "Scopes:": "权限范围：",
-  "{count} crashes": "{count} 次崩溃"
+  "{count} crashes": "{count} 次崩溃",
+  "New plugin UI available": "有新的插件界面可用",
+  "Back to Bots": "返回机器人",
+  "Open Plugin Settings": "打开插件设置",
+  "Reload": "重新加载"
 }

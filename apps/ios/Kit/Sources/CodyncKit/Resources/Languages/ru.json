@@ -2616,5 +2616,9 @@
   "Plugin bundle updated on host.": "Пакет плагина обновлен на хосте.",
   "Plugin unavailable": "Плагин недоступен",
   "Scopes:": "Области доступа:",
-  "{count} crashes": "{count} сбоев"
+  "{count} crashes": "{count} сбоев",
+  "New plugin UI available": "Доступен новый интерфейс плагина",
+  "Back to Bots": "Назад к ботам",
+  "Open Plugin Settings": "Открыть настройки плагина",
+  "Reload": "Перезагрузить"
 }
