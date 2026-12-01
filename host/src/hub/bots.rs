@@ -42,16 +42,23 @@ impl Hub {
         }
         if cfg.is_group() {
             cfg.members = crate::chat::group::valid_members(&self.store, &cfg.id, &cfg.members)?;
-            // The same bots again: open the group they already share (Grok Bot's rule).
-            if let Some(existing) = crate::chat::group::with_members(&self.store, &cfg.members)? {
-                return Ok(self.bot_value(&existing).unwrap_or(Value::Null));
-            }
         }
-        {
+        let existing = {
             let _g = self.emit_lock.locked();
             self.settle_config(&mut cfg, None)?;
-            check()?;
-            self.store.save_bot(&cfg)?;
+            // The same bots and project workspace again: open the group they already share (Grok Bot's rule).
+            if cfg.is_group()
+                && let Some(existing) = crate::chat::group::with_members(&self.store, &cfg.members, &cfg.projects)?
+            {
+                Some(existing)
+            } else {
+                check()?;
+                self.store.save_bot(&cfg)?;
+                None
+            }
+        };
+        if let Some(existing) = existing {
+            return Ok(self.bot_value(&existing).unwrap_or(Value::Null));
         }
         projects::changed(self, &[], &cfg.projects);
         if !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread() {
@@ -109,7 +116,11 @@ impl Hub {
         for gone in before.members.iter().filter(|m| !cfg.members.contains(m)) {
             crate::chat::group::thread::forget(self, &id, gone);
         }
-        if !cfg.is_group() {
+        if cfg.is_group() {
+            if cfg.projects != before.projects {
+                crate::chat::group::thread::group_changed(self, &cfg);
+            }
+        } else {
             if crate::chat::memory::shared(&cfg) != crate::chat::memory::shared(&before) {
                 crate::chat::memory::changed(self, Some(&id));
             }

@@ -3,11 +3,12 @@ import { isGroup, type Bot } from '@shared/models'
 import { BotAvatar, GroupAvatar } from '../../components/Avatar'
 import { IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
-import { Dialog, ModalHeader, SheetPage, useDismiss } from '../../components/Overlay'
+import { Dialog, ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
 import { VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
-import { errorText } from './drafts'
+import { errorText, lastPathComponent } from './drafts'
+import { FolderPicker } from './FolderPicker'
 import { AutoTextArea } from './parts'
 import './bots.css'
 import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
@@ -16,7 +17,7 @@ import { fill } from '@shared/fill'
 
 
 /**
- * Change a group chat's name, what it's for and who's in it. Local and cross-machine bots are added from a
+ * Change a group chat's name, what it's for, its shared workspace and who's in it. Local and cross-machine bots are added from a
  * search of the ones not in it yet. New groups start in `NewGroupView`.
  */
 export function GroupEditorView({ group }: { group: Bot }) {
@@ -26,6 +27,8 @@ export function GroupEditorView({ group }: { group: Bot }) {
   const [name, setName] = useState(group.name)
   const [about, setAbout] = useState(group.description)
   const [members, setMembers] = useState<string[]>(group.members)
+  const [workspace, setWorkspace] = useState<string | null>(group.projects[0] ?? null)
+  const [pickingFolder, setPickingFolder] = useState(false)
   const [query, setQuery] = useState('')
   const [adding, setAdding] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -73,7 +76,15 @@ export function GroupEditorView({ group }: { group: Bot }) {
     setSaving(true)
     setError(null)
     store
-      .updateGroup({ id: group.id, kind: 'group', name: name.trim() || defaultName, description: about.trim(), members, pinned: current?.pinned })
+      .updateGroup({
+        id: group.id,
+        kind: 'group',
+        name: name.trim() || defaultName,
+        description: about.trim(),
+        members,
+        projects: workspace ? [workspace] : [],
+        pinned: current?.pinned,
+      })
       .then(dismiss)
       .catch((e: unknown) => setError(errorText(e)))
       .finally(() => setSaving(false))
@@ -89,6 +100,30 @@ export function GroupEditorView({ group }: { group: Bot }) {
             <input className="group-name" value={name} placeholder={defaultName} aria-label={tr('Name')} onChange={(e) => setName(e.target.value)} />
             <AutoTextArea className="group-about" value={about} placeholder="What this group works on" minRows={1} maxRows={4} onChange={setAbout} />
           </div>
+          <VStack>
+            <div className="group-section-title">{tr('Workspace')}</div>
+            {workspace ? (
+              <div className="member-row fade-in">
+                <button type="button" className="member-open press" title={workspace} onClick={() => setPickingFolder(true)}>
+                  <span className="member-add-icon">
+                    <Icon name={group.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={16} color="var(--secondary)" />
+                  </span>
+                  <VStack gap={2} align="flex-start" grow shrink>
+                    <Text truncate>{lastPathComponent(workspace)}</Text>
+                    <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
+                  </VStack>
+                </button>
+                <IconButton title="Remove" icon="xmark" onClick={() => setWorkspace(null)} />
+              </div>
+            ) : (
+              <button type="button" className="member-row press" onClick={() => setPickingFolder(true)}>
+                <span className="member-add-icon">
+                  <Icon name="folder" size={16} color="var(--secondary)" />
+                </span>
+                <Text tone="secondary" className="member-name">{tr('Choose workspace')}</Text>
+              </button>
+            )}
+          </VStack>
           <VStack>
             <div className="group-section-title">{tr('Members')}</div>
             {pickedRows.map(({ id, bot, computer, online }) => (
@@ -151,6 +186,15 @@ export function GroupEditorView({ group }: { group: Bot }) {
           ) : null}
         </div>
       </div>
+      <Sheet open={pickingFolder} onClose={() => setPickingFolder(false)} width={460} height={520}>
+        <FolderPicker
+          start={workspace ?? store.hello?.home ?? null}
+          onPick={(path) => {
+            setWorkspace(path)
+            setPickingFolder(false)
+          }}
+        />
+      </Sheet>
       <DeleteBotDialog bot={confirmDelete} onClose={() => setConfirmDelete(null)} onDeleted={dismiss} />
     </SheetPage>
   )

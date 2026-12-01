@@ -1053,5 +1053,6 @@ export interface GroupDraft {
   name: string
   description: string
   members: string[]
+  projects?: string[]
   pinned?: boolean
 }

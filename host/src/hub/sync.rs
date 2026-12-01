@@ -23,6 +23,12 @@ impl Hub {
         v["compaction"] = if compacts { v["compaction"].take() } else { Value::Null };
         let window = compacts.then(|| crate::agent::bot::context_window(&self.store, &cfg.id)).flatten();
         v["compactionTokens"] = json!(window.and_then(codync_mem::compaction::sizes));
+        // Which of its projects are in a git repository (`projectGitRepos`, in `projects`' order): where the
+        // worktree mode matters, and a client shows it. `gitRepo`, for older apps: its default project is one
+        // (the bot's own folder never gets worktrees).
+        let repos: Vec<bool> = cfg.projects.iter().map(|p| crate::chat::work::in_repo(p)).collect();
+        v["gitRepo"] = repos.first().copied().unwrap_or_default().into();
+        v["projectGitRepos"] = repos.into();
         if !cfg.is_group() {
             v["harnessMemoryShared"] = crate::agent::own_memory::shared(cfg).into();
             v["sharedMemory"] = crate::chat::memory::shared(cfg).into();
@@ -30,12 +36,6 @@ impl Hub {
             v["devServers"] = self.dev_servers.wire(&cfg.id);
             // What the bot works on away from the chat, and what waits for it.
             v["work"] = crate::chat::work::wire(self, cfg);
-            // Which of its projects are in a git repository (`projectGitRepos`, in `projects`' order): where the
-            // worktree mode matters, and a client shows it. `gitRepo`, for older apps: its default project is one
-            // (the bot's own folder never gets worktrees).
-            let repos: Vec<bool> = cfg.projects.iter().map(|p| crate::chat::work::in_repo(p)).collect();
-            v["gitRepo"] = repos.first().copied().unwrap_or_default().into();
-            v["projectGitRepos"] = repos.into();
             // Whether the host can run git at all: without it a repository gets no worktrees either.
             v["gitInstalled"] = crate::git::installed().into();
         }

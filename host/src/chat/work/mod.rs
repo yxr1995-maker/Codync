@@ -60,7 +60,7 @@ pub use thread::{Refused as ThreadRefused, heard, message, picked_up, thread as 
 pub use thread_model::{Agent as ThreadAgent, set_model as set_thread_model};
 pub use tools::{TOOLS, acting_as, call, refuse_chat_only, thread_may, tools};
 pub use watch::Stuck;
-pub use worktree::{Worktree, enter as enter_worktree, in_repo, is_worktree};
+pub use worktree::{Worktree, enter as enter_worktree, in_repo, is_worktree, top as worktree_top};
 
 use crate::LockExt;
 use crate::agent::bot::Cmd;

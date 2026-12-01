@@ -42,6 +42,88 @@ pub fn is_existing_folder(folder: &str) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
+/// Whether `path` points to a filesystem root or a critical OS/system folder that must never be bound as a workspace.
+/// Note: `/var` and `/private/var` are blocked as exact paths rather than subtrees so per-user temp directories
+/// (`/var/folders/...` on macOS) remain valid in tests, while system subtrees under `/var` are blocked.
+pub fn is_dangerous_system_folder(path: &std::path::Path) -> bool {
+    const BLOCKED_SUBTREES: [&str; 20] = [
+        "/etc",
+        "/private/etc",
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/lib",
+        "/lib64",
+        "/var/db",
+        "/var/root",
+        "/var/log",
+        "/var/run",
+        "/private/var/db",
+        "/private/var/root",
+        "/private/var/log",
+        "/private/var/run",
+    ];
+    const BLOCKED_EXACT: [&str; 5] = ["/var", "/private/var", "/private", "/Users", "/home"];
+
+    let check_one = |p: &std::path::Path| -> bool {
+        if p.parent().is_none() {
+            return true;
+        }
+        let normalized = p.to_string_lossy().replace('\\', "/");
+        let trimmed = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+        let trimmed = trimmed.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return true;
+        }
+        if BLOCKED_SUBTREES
+            .iter()
+            .any(|prefix| trimmed == *prefix || trimmed.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')))
+        {
+            return true;
+        }
+        if BLOCKED_EXACT.contains(&trimmed) {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let rest = &lower[2..];
+            if rest.is_empty() {
+                return true;
+            }
+            for win_prefix in ["/windows", "/program files", "/program files (x86)"] {
+                if rest == win_prefix || rest.strip_prefix(win_prefix).is_some_and(|r| r.starts_with('/')) {
+                    return true;
+                }
+            }
+            if rest == "/users" {
+                return true;
+            }
+        }
+        false
+    };
+    if check_one(path) {
+        return true;
+    }
+    std::fs::canonicalize(path).is_ok_and(|canon| check_one(&canon))
+}
+
+/// Validates a user-selected project workspace folder: must be an existing absolute directory and not a dangerous
+/// system directory.
+pub fn check_project_folder(folder: &str) -> Result<()> {
+    anyhow::ensure!(is_existing_folder(folder), "project folder does not exist or isn't a full path: {folder}");
+    anyhow::ensure!(
+        !is_dangerous_system_folder(std::path::Path::new(folder)),
+        "system folder cannot be used as a project workspace: {folder}"
+    );
+    Ok(())
+}
+
 /// Where `cfg`'s code work happens: a thread's own folder, else the bot's default project, else its own folder.
 pub fn work_folder(cfg: &BotConfig) -> &str {
     if cfg.is_thread() { &cfg.cwd } else { default_project(cfg).unwrap_or(&cfg.cwd) }

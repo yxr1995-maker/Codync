@@ -163,6 +163,30 @@ textarea.field-box {
 .create-member-name {
   max-width: 100%;
 }
+.create-workspace {
+  width: 100%;
+}
+.create-workspace-pick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  transition: background-color var(--hover), transform var(--press);
+}
+.create-workspace-pick:hover {
+  background: var(--bubble-agent);
+}
+.create-workspace-row {
+  width: 100%;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
 .create-footer {
   padding: 12px 20px 20px;
 }

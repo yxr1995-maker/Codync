@@ -1,15 +1,17 @@
 import { useState, type ReactNode } from 'react'
 import { isGroup, type Bot } from '@shared/models'
 import { BotAvatar, CharacterAvatar, GroupAvatar } from '../../components/Avatar'
-import { Button, ChoicePicker, Spinner } from '../../components/Controls'
-import { ModalHeader, useDismiss } from '../../components/Overlay'
+import { Button, ChoicePicker, IconButton, Spinner } from '../../components/Controls'
+import { Icon } from '../../components/Icon'
+import { ModalHeader, Sheet, useDismiss } from '../../components/Overlay'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
 import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
 import type { ComputerChoice } from '../computer-choice'
-import { errorText, fillDefaults, newDraft } from './drafts'
+import { errorText, fillDefaults, lastPathComponent, newDraft } from './drafts'
+import { FolderPicker } from './FolderPicker'
 import { AvatarPicker } from './parts'
 import './bots.css'
 
@@ -53,6 +55,8 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
   const store = useStore()
   const [name, setName] = useState('')
   const [members, setMembers] = useState<string[]>([])
+  const [workspace, setWorkspace] = useState<string | null>(null)
+  const [pickingFolder, setPickingFolder] = useState(false)
   const bots = store.roster.filter((b) => !isGroup(b))
   const remoteBots = remoteDirectory(store.network)
   const picked = members
@@ -63,62 +67,93 @@ export function NewGroupView({ computer }: { computer: ComputerChoice | null }) 
 
   const toggle = (id: string) => setMembers((list) => (list.includes(id) ? list.filter((m) => m !== id) : [...list, id]))
   const create = async () => {
-    await store.createGroup(name.trim() || defaultName, '', members)
+    await store.createGroup(name.trim() || defaultName, '', members, workspace ? [workspace] : [])
   }
 
   return (
-    <CreateLayout
-      title="New group chat"
-      preview={<GroupAvatar members={picked} size={96} />}
-      name={name}
-      placeholder={defaultName || 'Name your group'}
-      onName={setName}
-      canCreate={members.length > 0}
-      computer={computer}
-      create={create}
-    >
-      {bots.length || remoteBots.length ? (
-        <VStack align="center" gap={12} className="create-members">
-          {bots.length ? (
-            <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
-              {bots.map((bot) => {
-                const on = members.includes(bot.id)
-                return (
-                  <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
-                    <span className={`swatch ${on ? 'on' : ''}`}>
-                      <BotAvatar bot={bot} size={44} animated={false} />
-                    </span>
-                    <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
-                  </button>
-                )
-              })}
-            </HStack>
-          ) : null}
-          {remoteBots.length ? (
-            <VStack align="center" gap={6} className="create-members">
-              <Text size="caption" weight="semibold" tone="tertiary">{tr('Network')}</Text>
+    <>
+      <CreateLayout
+        title="New group chat"
+        preview={<GroupAvatar members={picked} size={96} />}
+        name={name}
+        placeholder={defaultName || 'Name your group'}
+        onName={setName}
+        canCreate={members.length > 0}
+        computer={computer}
+        create={create}
+      >
+        {bots.length || remoteBots.length ? (
+          <VStack align="center" gap={12} className="create-members">
+            {bots.length ? (
               <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
-                {remoteBots.map((remote) => {
-                  const on = members.includes(remote.id)
+                {bots.map((bot) => {
+                  const on = members.includes(bot.id)
                   return (
-                    <button key={remote.id} className="press create-member" aria-pressed={on} title={`${remote.name} @ ${remote.computer}`} onClick={() => toggle(remote.id)}>
+                    <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
                       <span className={`swatch ${on ? 'on' : ''}`}>
-                        <BotAvatar bot={remote.bot} size={44} animated={false} />
+                        <BotAvatar bot={bot} size={44} animated={false} />
                       </span>
-                      <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{remote.name}</Text>
-                      <Text size="caption2" tone="tertiary" truncate className="create-member-name">{remote.computer}</Text>
+                      <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
                     </button>
                   )
                 })}
               </HStack>
-            </VStack>
-          ) : null}
-        </VStack>
-      ) : (
-        <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
-      )}
-      <Text as="div" size="caption" tone="tertiary">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
-    </CreateLayout>
+            ) : null}
+            {remoteBots.length ? (
+              <VStack align="center" gap={6} className="create-members">
+                <Text size="caption" weight="semibold" tone="tertiary">{tr('Network')}</Text>
+                <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
+                  {remoteBots.map((remote) => {
+                    const on = members.includes(remote.id)
+                    return (
+                      <button key={remote.id} className="press create-member" aria-pressed={on} title={`${remote.name} @ ${remote.computer}`} onClick={() => toggle(remote.id)}>
+                        <span className={`swatch ${on ? 'on' : ''}`}>
+                          <BotAvatar bot={remote.bot} size={44} animated={false} />
+                        </span>
+                        <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{remote.name}</Text>
+                        <Text size="caption2" tone="tertiary" truncate className="create-member-name">{remote.computer}</Text>
+                      </button>
+                    )
+                  })}
+                </HStack>
+              </VStack>
+            ) : null}
+          </VStack>
+        ) : (
+          <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
+        )}
+        <div className="create-workspace">
+          {workspace ? (
+            <HStack gap={8} align="center" className="create-workspace-row">
+              <button type="button" className="member-open press" title={workspace} onClick={() => setPickingFolder(true)}>
+                <Icon name="folder" size={15} color="var(--secondary)" />
+                <VStack gap={1} align="flex-start" grow shrink>
+                  <Text size="callout" truncate>{lastPathComponent(workspace)}</Text>
+                  <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
+                </VStack>
+              </button>
+              <IconButton title="Remove" icon="xmark" size={24} onClick={() => setWorkspace(null)} />
+            </HStack>
+          ) : (
+            <button type="button" className="press create-workspace-pick" onClick={() => setPickingFolder(true)}>
+              <Icon name="folder" size={14} color="var(--secondary)" />
+              <Text size="callout" tone="secondary" truncate>{tr('Choose workspace')}</Text>
+              <Text size="caption" tone="tertiary">{tr('Optional')}</Text>
+            </button>
+          )}
+        </div>
+        <Text as="div" size="caption" tone="tertiary">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
+      </CreateLayout>
+      <Sheet open={pickingFolder} onClose={() => setPickingFolder(false)} width={460} height={520}>
+        <FolderPicker
+          start={workspace ?? store.hello?.home ?? null}
+          onPick={(path) => {
+            setWorkspace(path)
+            setPickingFolder(false)
+          }}
+        />
+      </Sheet>
+    </>
   )
 }
 

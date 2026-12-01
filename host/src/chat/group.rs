@@ -78,8 +78,8 @@ pub fn valid_members(store: &Store, group_id: &str, ids: &[String]) -> Result<Ve
     Ok(out)
 }
 
-/// A group whose members are exactly `members`.
-pub fn with_members(store: &Store, members: &[String]) -> Result<Option<String>> {
+/// A group whose members and bound project workspace match `members` and `projects`.
+pub fn with_members(store: &Store, members: &[String], projects: &[String]) -> Result<Option<String>> {
     let normalize = |ids: &[String]| -> Vec<String> {
         let mut v: Vec<String> = ids
             .iter()
@@ -90,7 +90,8 @@ pub fn with_members(store: &Store, members: &[String]) -> Result<Option<String>>
     };
     let wanted = normalize(members);
     Ok(store.bots()?.into_iter().find_map(|row| {
-        (!row.deleted && row.config.is_group() && normalize(&row.config.members) == wanted).then_some(row.config.id)
+        (!row.deleted && row.config.is_group() && normalize(&row.config.members) == wanted && row.config.projects == projects)
+            .then_some(row.config.id)
     }))
 }
 
@@ -731,6 +732,50 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
+fn git_branch(repo_root: &std::path::Path) -> Option<String> {
+    let dot_git = repo_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+        let p = std::path::Path::new(raw);
+        if p.is_absolute() { p.to_path_buf() } else { repo_root.join(p) }
+    } else {
+        return None;
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(sym) = head.strip_prefix("ref:") {
+        let sym = sym.trim();
+        Some(sym.strip_prefix("refs/heads/").unwrap_or(sym).to_owned())
+    } else if head.len() >= 7 {
+        Some(head[..7].to_owned())
+    } else if !head.is_empty() {
+        Some(head.to_owned())
+    } else {
+        None
+    }
+}
+
+fn workspace_meta(hub: &Hub, group: &BotConfig) -> Option<String> {
+    let ws = group.projects.first().map(String::as_str).filter(|p| !p.is_empty())?;
+    let host = crate::remote::managed::computer_name(&hub.store);
+    let mut lines = vec![format!("Shared group project workspace: {ws} (on computer \"{host}\")")];
+    if let Some(repo) = crate::chat::work::worktree_top(ws) {
+        let repo_str = repo.display();
+        match git_branch(repo) {
+            Some(branch) => lines.push(format!("Git repository: {repo_str} (branch: {branch})")),
+            None => lines.push(format!("Git repository: {repo_str}")),
+        }
+    }
+    lines.push(format!(
+        "If you are running on \"{host}\", your working directory is already set to this workspace and you can read/write its files directly. \
+         If you are on another computer (a remote peer), do not assume local filesystem access to this host path; inspect or coordinate via the group instead."
+    ));
+    Some(lines.join("\n"))
+}
+
 fn member_prompt(
     hub: &Hub,
     group: &BotConfig,
@@ -786,6 +831,10 @@ fn member_prompt(
              never to a question or a request, `to` naming whose newest message (\"user\" or a participant). With \
              nothing to add, a reaction and \"{PASS}\" agrees without a message."
         ));
+    }
+    if let Some(ws) = workspace_meta(hub, group) {
+        out.push(String::new());
+        out.push(ws);
     }
     out.push(String::new());
 

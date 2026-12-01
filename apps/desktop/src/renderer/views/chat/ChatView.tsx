@@ -386,10 +386,17 @@ function GroupIntroCard({ group }: { group: Bot }) {
     const remote = store.remoteMember(m.id)
     return remote ? `${m.name} @ ${remote.computer}` : m.name
   })
+  const workspace = group.projects[0]
   return (
     <div className="intro-card">
       <GroupAvatar members={members} size={72} />
       <Text as="div" size="title2" weight="semibold" tone="text">{group.name}</Text>
+      {workspace ? (
+        <HStack gap={6} justify="center" align="center" className="intro-card-path">
+          <Icon name={group.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={13} color="var(--secondary)" />
+          <Text as="span" size="callout" tone="secondary" className="intro-card-path">{workspace}</Text>
+        </HStack>
+      ) : null}
       {group.name !== names.join(', ') ? <Text as="div" size="subheadline" tone="secondary">{names.join(' · ')}</Text> : null}
       {group.description ? <Text as="div" size="subheadline" tone="secondary">{group.description}</Text> : null}
       <Text as="div" size="callout" tone="secondary" className="intro-card-hint balanced">{tr(`Everyone answers in turn. @mention a bot to ask just that one.`)}</Text>

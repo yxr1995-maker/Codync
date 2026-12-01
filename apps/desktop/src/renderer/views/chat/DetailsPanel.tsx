@@ -112,6 +112,19 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
             {docked ? null : <div className="details-actions"><IconButton title="Close details" icon="xmark" size={26} onClick={close} /></div>}
             <div className="details-scroll" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
+              {bot.projects[0] ? (
+                <div className="details-members">
+                  <button className="member-row press" title={bot.projects[0]} onClick={editGroup}>
+                    <span className="member-add-icon">
+                      <Icon name={bot.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={16} color="var(--secondary)" />
+                    </span>
+                    <VStack gap={2} align="flex-start" grow shrink>
+                      <Text size="caption" tone="secondary">{tr('Workspace')}</Text>
+                      <Text truncate title={bot.projects[0]} className="member-name">{bot.projects[0]}</Text>
+                    </VStack>
+                  </button>
+                </div>
+              ) : null}
               <GroupMembersList group={bot} editGroup={editGroup} />
             </div>
           </>

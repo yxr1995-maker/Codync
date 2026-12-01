@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { draftOf, normalizeBot } from '../../../shared/models.ts'
+import { draftOf, normalizeBot, type GroupDraft } from '../../../shared/models.ts'
 import { sharedFolderName, withDefaultProject, withProject, withSharedFolder, withoutProject, withoutSharedFolder } from './projects.ts'
 
 /** What a save sends, as the host reads it. */
@@ -39,4 +39,15 @@ test("a save sends every project's shared folders as one map; a project left wit
 test('a typed shared folder is a plain path inside the project, or nothing', () => {
   assert.deepEqual(['node_modules', ' ./.cache/pip/ ', 'a\\b'].map(sharedFolderName), ['node_modules', '.cache/pip', 'a/b'])
   assert.deepEqual(['', '  ', '.', '/abs', 'C:\\x', '\\x', '../up', 'a/../b'].map(sharedFolderName), Array(8).fill(null))
+})
+
+test('a group normalizes its optional bound project workspace and preserves it through GroupDraft', () => {
+  const bound = normalizeBot({ id: 'g1', kind: 'group', name: 'Team', members: ['a', 'b'], projects: ['/p/shared'], projectGitRepos: [true], gitRepo: true })
+  assert.deepEqual([bound.kind, bound.cwd, bound.projects, bound.projectGitRepos, bound.gitRepo], ['group', '', ['/p/shared'], [true], true])
+
+  const unbound = normalizeBot({ id: 'g2', kind: 'group', name: 'Chat', members: ['a', 'b'] })
+  assert.deepEqual([unbound.projects, unbound.projectGitRepos], [[], []])
+
+  const clearDraft: GroupDraft = { id: bound.id, kind: 'group', name: bound.name, description: bound.description, members: bound.members, projects: [] }
+  assert.deepEqual(JSON.parse(JSON.stringify(clearDraft)).projects, [], 'clearing sends an explicit empty list')
 })

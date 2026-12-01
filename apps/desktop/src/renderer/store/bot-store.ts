@@ -626,8 +626,8 @@ export class BotStore extends BotSync {
   }
 
   /** Creates a group chat (or opens the one these bots already share) and selects it. */
-  async createGroup(name: string, description: string, members: string[]) {
-    const draft: GroupDraft = { kind: 'group', name, description, members }
+  async createGroup(name: string, description: string, members: string[], projects: string[] = []) {
+    const draft: GroupDraft = { kind: 'group', name, description, members, ...(projects.length ? { projects } : {}) }
     const res = await (await this.ready()).call<{ bot: Bot }>('createBot', draft)
     const bot = this.putHostBot(normalizeBot(res.bot))
     this.selection = bot.id
@@ -649,7 +649,7 @@ export class BotStore extends BotSync {
     const name = group.name === autoName(group.members) ? autoName(members) : group.name
     this.bots.set(group.id, { ...group, name, members })
     this.changed()
-    const draft: GroupDraft = { id: group.id, kind: 'group', name, description: group.description, members, pinned: group.pinned }
+    const draft: GroupDraft = { id: group.id, kind: 'group', name, description: group.description, members, projects: group.projects, pinned: group.pinned }
     this.perform((c) => c.call('updateBot', draft), true)
   }
 

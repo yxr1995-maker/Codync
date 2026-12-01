@@ -28,6 +28,35 @@ pub(super) fn turns_key(thread: &str) -> String {
     format!("room.turns.{thread}")
 }
 
+/// The group id for a group reply thread id (`thread-room-<group>.<member>`), if valid.
+pub fn group_id<'a>(thread_id: &'a str, member_id: Option<&str>) -> Option<&'a str> {
+    let rest = thread_id.strip_prefix(ROOM_PREFIX)?;
+    member_id
+        .and_then(|m| rest.strip_suffix(&format!(".{m}")))
+        .or_else(|| rest.split('.').next())
+        .filter(|g| !g.is_empty())
+}
+
+/// The live group config that owns `thread`, if `thread` is a group reply thread whose group still exists.
+pub fn group_of(store: &Store, thread: &BotConfig) -> Option<BotConfig> {
+    let gid = group_id(&thread.id, thread.thread_of.as_deref())?;
+    store.bot(gid).ok().flatten().filter(|row| !row.deleted && row.config.is_group()).map(|row| row.config)
+}
+
+fn workspace_of(group: Option<&BotConfig>) -> Option<&str> {
+    group.and_then(|g| g.projects.first()).map(String::as_str).filter(|p| !p.is_empty())
+}
+
+fn build_cfg(group: Option<&BotConfig>, member: &BotConfig, id: String, created_at: i64) -> BotConfig {
+    let mut base = member.clone();
+    if let Some(ws) = workspace_of(group) {
+        ws.clone_into(&mut base.cwd);
+        base.projects.clear();
+        base.shared_folders.clear();
+    }
+    as_thread(member, base, id, created_at)
+}
+
 /// The reply thread of `member` in `group`, ready for a room turn: its row follows the member's setup (sent to its
 /// actor when it changed), its actor runs, and a session that took [`MAX_TURNS`] starts over. Its id, and whether its
 /// session is new (it then reads the room's recent lines, not only those since it last spoke).
@@ -44,8 +73,9 @@ pub fn ready(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String,
     Ok((id, turns == 0 || lost))
 }
 
-/// The reply thread of `member` in `group` as the member is set up now, its actor running: its id, whether it was
-/// there already, and whether its session was lost on the way (a new agent, a failed start).
+/// The reply thread of `member` in `group` as the member and group workspace are set up now, its actor running:
+/// its id, whether it was there already, and whether its session was lost on the way (a new agent, a failed start,
+/// or a workspace change).
 pub fn sync(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String, bool, bool)> {
     let id = id(group, &member.id);
     let row = hub.store.bot(&id)?;
@@ -56,13 +86,21 @@ pub fn sync(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String, 
     let row = row.filter(|row| !row.deleted);
     let lost = row.as_ref().is_some_and(|row| row.session_id.is_none());
     let saved = row.map(|row| row.config);
-    // The bot as the user set it up, its folder too, without what stays with its chat, as any thread's.
-    let cfg = as_thread(member, member.clone(), id.clone(), saved.as_ref().map_or_else(now_ms, |s| s.created_at));
+    let group_cfg = hub.store.bot(group)?.filter(|r| !r.deleted && r.config.is_group()).map(|r| r.config);
+    // The bot as the user set it up, using the group's shared project workspace if bound, without what stays with its chat.
+    let cfg = build_cfg(group_cfg.as_ref(), member, id.clone(), saved.as_ref().map_or_else(now_ms, |s| s.created_at));
+    let cwd_changed = saved.as_ref().is_some_and(|s| s.cwd != cfg.cwd);
     let changed = saved.as_ref().is_none_or(|s| serde_json::to_value(s).ok() != serde_json::to_value(&cfg).ok());
     if changed {
         {
             let _g = hub.emit_lock.locked();
             hub.store.save_bot(&cfg)?;
+            if cwd_changed {
+                let _ = hub.store.kv_delete(&turns_key(&id));
+                if !hub.has_actor(&id) {
+                    let _ = hub.store.set_session(&id, None);
+                }
+            }
         }
         if hub.has_actor(&id) {
             hub.send_cmd(&id, Cmd::Reconfigure(Box::new(cfg.clone())))?;
@@ -71,22 +109,70 @@ pub fn sync(hub: &Arc<Hub>, group: &str, member: &BotConfig) -> Result<(String, 
     if !hub.has_actor(&id) {
         hub.spawn_bot(cfg);
     }
-    Ok((id, saved.is_some(), lost))
+    Ok((id, saved.is_some(), lost || cwd_changed))
 }
 
 /// `member`'s setup changed: its reply threads that run take it now (an approval turned to Ask holds at once), not
-/// at their next room turn.
+/// at their next room turn, while preserving each group's bound project workspace when present.
 pub fn follow(hub: &Hub, member: &BotConfig) {
     let running =
         all(&hub.store).into_iter().filter(|t| t.thread_of.as_deref() == Some(&member.id) && hub.has_actor(&t.id));
     for thread in running {
-        let cfg = as_thread(member, member.clone(), thread.id.clone(), thread.created_at);
+        let group = group_of(&hub.store, &thread);
+        let cfg = build_cfg(group.as_ref(), member, thread.id.clone(), thread.created_at);
+        let cwd_changed = thread.cwd != cfg.cwd;
         let saved = {
             let _g = hub.emit_lock.locked();
-            hub.store.save_bot(&cfg)
+            let res = hub.store.save_bot(&cfg);
+            if res.is_ok() && cwd_changed {
+                let _ = hub.store.kv_delete(&turns_key(&cfg.id));
+            }
+            res
         };
         if let Err(error) = saved.and_then(|_| hub.send_cmd(&cfg.id, Cmd::Reconfigure(Box::new(cfg.clone())))) {
             tracing::warn!(thread = %cfg.id, error = format!("{error:#}"), "couldn't give a group reply thread its bot's setup");
+        }
+    }
+}
+
+/// `group`'s bound project workspace changed: existing reply threads for its members take the new `cwd` (or fall back
+/// to the member's `cwd`), reset their room turn counter and session, and reconfigure running actors immediately.
+pub fn group_changed(hub: &Hub, group: &BotConfig) {
+    for member_id in &group.members {
+        let tid = id(&group.id, member_id);
+        let Ok(Some(thread_row)) = hub.store.bot(&tid) else { continue };
+        if thread_row.deleted {
+            continue;
+        }
+        let Ok(Some(member_row)) = hub.store.bot(member_id) else { continue };
+        if member_row.deleted {
+            continue;
+        }
+        let cfg = build_cfg(Some(group), &member_row.config, tid.clone(), thread_row.config.created_at);
+        let cwd_changed = thread_row.config.cwd != cfg.cwd;
+        let changed = serde_json::to_value(&thread_row.config).ok() != serde_json::to_value(&cfg).ok();
+        if !changed {
+            continue;
+        }
+        let saved = {
+            let _g = hub.emit_lock.locked();
+            let res = hub.store.save_bot(&cfg);
+            if res.is_ok() && cwd_changed {
+                let _ = hub.store.kv_delete(&turns_key(&tid));
+                if !hub.has_actor(&tid) {
+                    let _ = hub.store.set_session(&tid, None);
+                }
+            }
+            res
+        };
+        if let Err(error) = saved {
+            tracing::warn!(thread = %tid, error = format!("{error:#}"), "couldn't update a group reply thread's workspace");
+            continue;
+        }
+        if hub.has_actor(&tid)
+            && let Err(error) = hub.send_cmd(&tid, Cmd::Reconfigure(Box::new(cfg)))
+        {
+            tracing::warn!(thread = %tid, error = format!("{error:#}"), "couldn't reconfigure a group reply thread's workspace");
         }
     }
 }

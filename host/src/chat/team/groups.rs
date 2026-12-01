@@ -114,7 +114,7 @@ pub(super) fn create(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     let title = optional_title(args)?.unwrap_or_default();
     let raw_members = parse_string_array(args, "members", false)?;
     let members = resolve_members(hub, "", &raw_members)?;
-    let existed = crate::chat::group::with_members(&hub.store, &members)?.is_some();
+    let existed = crate::chat::group::with_members(&hub.store, &members, &[])?.is_some();
 
     let cfg: BotConfig = serde_json::from_value(json!({
         "id": "",

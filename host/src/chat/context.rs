@@ -357,7 +357,7 @@ fn render_room(store: &Store, cfg: &BotConfig) -> String {
     lines.push(String::new());
     lines.push(environment(cfg, false));
     lines.push(String::new());
-    lines.push(workspace(cfg));
+    lines.push(room_workspace(store, cfg));
     lines.push(String::new());
     lines.push(crate::dev_servers::BRIEF.to_owned());
     closing(store, cfg, lines, true)
@@ -413,6 +413,20 @@ fn thread_origin(cfg: &BotConfig) -> &'static str {
     } else {
         "It is a folder the user chose."
     }
+}
+
+/// A group reply thread's Workspace paragraph: its group's shared project workspace when bound to one, else the
+/// member's own workspace paragraph.
+fn room_workspace(store: &Store, cfg: &BotConfig) -> String {
+    if let Some(group) = crate::chat::group::thread::group_of(store, cfg)
+        && let Some(ws) = group.projects.first().map(String::as_str).filter(|p| !p.is_empty())
+        && ws == cfg.cwd
+    {
+        return format!(
+            "Workspace: your working directory is {ws}, this group chat's shared project workspace (the user chose this project folder). Work directly in this workspace as needed. This directory is not a sandbox or a grant of access: follow the user's instructions and your permissions, and don't assume other bots' files are yours."
+        );
+    }
+    workspace(cfg)
 }
 
 /// The bot's Workspace paragraph: its own folder, and its projects.
@@ -729,5 +743,52 @@ mod tests {
         assert!(resolve(&store, &a, "s1").expect("resolve").unprompted, "survives a restart");
         mark_prompted(&store, &a.id, &first).expect("mark");
         assert!(!resolve(&store, &a, "s1").expect("resolve").unprompted);
+    }
+
+    #[test]
+    fn a_bound_group_reply_thread_is_told_about_the_groups_shared_workspace() {
+        let store = store();
+        let member = cfg("Fixer", "Fix bugs");
+        let group: BotConfig = serde_json::from_value(serde_json::json!({
+            "id": "group-1",
+            "name": "Crew",
+            "kind": "group",
+            "members": [member.id],
+            "projects": ["/code/shared-repo"],
+        }))
+        .expect("valid group");
+        store.save_bot(&group).expect("save group");
+
+        let bound_room = BotConfig {
+            id: crate::chat::group::thread::id(&group.id, &member.id),
+            thread_of: Some(member.id.clone()),
+            cwd: "/code/shared-repo".into(),
+            projects: Vec::new(),
+            ..member.clone()
+        };
+        let rendered = render_room(&store, &bound_room);
+        assert!(
+            rendered.contains(
+                "Workspace: your working directory is /code/shared-repo, this group chat's shared project workspace"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("add_task"), "{rendered}");
+
+        let unbound_group: BotConfig = serde_json::from_value(serde_json::json!({
+            "id": "group-2",
+            "name": "Chat",
+            "kind": "group",
+            "members": [member.id],
+        }))
+        .expect("valid unbound group");
+        store.save_bot(&unbound_group).expect("save unbound group");
+        let unbound_room = BotConfig {
+            id: crate::chat::group::thread::id(&unbound_group.id, &member.id),
+            thread_of: Some(member.id.clone()),
+            ..member
+        };
+        let unbound_rendered = render_room(&store, &unbound_room);
+        assert!(unbound_rendered.contains("Workspace: your own folder is /tmp"), "{unbound_rendered}");
     }
 }
