@@ -176,6 +176,8 @@ pub struct Hub {
     pub model_lists: crate::agent::auth::InFlight,
     /// The programs bots keep running, and what they left running through their own shells.
     pub dev_servers: crate::dev_servers::DevServers,
+    /// Host-managed plugins runtime, manifest verification, and L2 hook dispatch.
+    pub plugins: Arc<crate::plugins::PluginManager>,
 }
 
 /// What tells clients of a saved entry. A thread bot's transcript goes out under a type of its own: an app from before
@@ -200,6 +202,7 @@ impl Hub {
         let (events, _) = broadcast::channel(1024);
         let screen = Arc::new(Screen::new(Screen::load_enabled(&store), events.clone()));
         let terms = Arc::new(crate::agent::term::Terms::new(events.clone()));
+        let events_for_plugins = events.clone();
         Arc::new(Self {
             analytics: crate::analytics::Analytics::load(&store),
             routines: crate::routines::Routines::default(),
@@ -239,6 +242,7 @@ impl Hub {
             terms,
             model_lists: crate::agent::auth::InFlight::default(),
             dev_servers: crate::dev_servers::DevServers::default(),
+            plugins: crate::plugins::PluginManager::new(service::data_dir().join("plugins"), events_for_plugins),
         })
     }
 
@@ -253,6 +257,9 @@ impl Hub {
         projects::migrate(self);
         self.routines.restore(&self.store)?;
         crate::market::turn_on_installed_once(&self.store)?;
+        if let Err(error) = self.plugins.scan(&self.store) {
+            tracing::warn!(error = format!("{error:#}"), "plugin scan failed during startup");
+        }
         for row in self.store.bots()? {
             if row.deleted {
                 self.routines.disable_bot(&self.store, &row.config.id)?;
@@ -303,6 +310,7 @@ impl Hub {
         if tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(tasks)).await.is_err() {
             tracing::warn!("some bots didn't stop within 5 s");
         }
+        self.plugins.shutdown_all().await;
         self.dev_servers.shutdown().await;
         self.keep_awake.locked().set(false);
     }

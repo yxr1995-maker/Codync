@@ -1,0 +1,728 @@
+//! Codync plugin runtime: manifest verification, process supervision, UI bundle serving, and L2 hooks.
+
+pub mod hooks;
+pub mod manifest;
+pub mod rpc;
+pub mod supervisor;
+pub mod ui;
+
+pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
+pub use ui::{UiAsset, UiAssetError};
+
+use crate::LockExt as _;
+use crate::analytics::{self, PluginLifecycleAction};
+use crate::hub::Hub;
+use crate::store::{PluginKvRecord, Store};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+use self::manifest::{API_VERSION, VerifiedManifest, load_and_verify, validate_plugin_id};
+use self::rpc::RpcClient;
+use self::supervisor::{MAX_CONSECUTIVE_CRASHES, RunningHandle};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginState {
+    Installed,
+    Verified,
+    Running,
+    Draining,
+    Disabled,
+    Degraded,
+    Uninstalled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiSummary {
+    pub bundle_hash: String,
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub api_version: String,
+    pub state: PluginState,
+    pub enabled: bool,
+    pub crash_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<PluginUiSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginsSnapshot {
+    pub rev: u64,
+    pub plugins: Vec<PluginSummary>,
+}
+
+/// Typed 404 error when an unknown plugin is addressed via API.
+#[derive(Debug)]
+pub struct PluginNotFoundError(pub String);
+
+impl std::fmt::Display for PluginNotFoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown plugin `{}`", self.0)
+    }
+}
+
+impl std::error::Error for PluginNotFoundError {}
+
+pub(crate) struct HookSubscriber {
+    pub plugin_id: String,
+    pub timeout_ms: u64,
+    pub rpc: RpcClient,
+}
+
+struct RuntimeSlot {
+    state: PluginState,
+    verified: Option<VerifiedManifest>,
+    ui_bundle_hash: Option<String>,
+    last_error: Option<String>,
+    generation: u64,
+    running: Option<RunningHandle>,
+}
+
+struct PluginEntry {
+    id: String,
+    dir: PathBuf,
+    lifecycle_lock: tokio::sync::Mutex<()>,
+    next_generation: AtomicU64,
+    runtime: Mutex<RuntimeSlot>,
+}
+
+impl PluginEntry {
+    fn new(id: String, dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            dir,
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+            next_generation: AtomicU64::new(0),
+            runtime: Mutex::new(RuntimeSlot {
+                state: PluginState::Installed,
+                verified: None,
+                ui_bundle_hash: None,
+                last_error: None,
+                generation: 0,
+                running: None,
+            }),
+        })
+    }
+
+    fn summary(&self, record: &PluginKvRecord) -> PluginSummary {
+        let rt = self.runtime.locked();
+        if let Some(verified) = &rt.verified {
+            let ui = verified.ui.as_ref().and_then(|u| {
+                rt.ui_bundle_hash.as_ref().map(|hash| PluginUiSummary {
+                    bundle_hash: hash.clone(),
+                    entry: u.entry_rel.clone(),
+                    slots: u.slots.clone(),
+                })
+            });
+            PluginSummary {
+                id: verified.manifest.id.clone(),
+                name: verified.manifest.name.clone(),
+                version: verified.manifest.version.clone(),
+                api_version: verified.manifest.api_version.clone(),
+                state: rt.state,
+                enabled: record.enabled,
+                crash_count: record.crash_count,
+                scopes: verified.manifest.scopes.clone(),
+                hooks: verified.manifest.hooks.iter().map(|h| h.event.clone()).collect(),
+                ui,
+                last_error: rt.last_error.clone(),
+            }
+        } else {
+            PluginSummary {
+                id: self.id.clone(),
+                name: self.id.clone(),
+                version: "0.0.0".into(),
+                api_version: API_VERSION.into(),
+                state: rt.state,
+                enabled: record.enabled,
+                crash_count: record.crash_count,
+                scopes: Vec::new(),
+                hooks: Vec::new(),
+                ui: None,
+                last_error: rt.last_error.clone(),
+            }
+        }
+    }
+}
+
+pub struct PluginManager {
+    root: PathBuf,
+    events: broadcast::Sender<Value>,
+    entries: Mutex<BTreeMap<String, Arc<PluginEntry>>>,
+    hub_ref: Mutex<Option<Weak<Hub>>>,
+    shutting_down: AtomicBool,
+}
+
+impl PluginManager {
+    pub fn new(root: PathBuf, events: broadcast::Sender<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            root,
+            events,
+            entries: Mutex::new(BTreeMap::new()),
+            hub_ref: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Scans `self.root` synchronously during startup. Broken plugins stay `Degraded` and never block host boot.
+    pub fn scan(&self, store: &Store) -> Result<()> {
+        let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if self.root.exists() {
+            match std::fs::read_dir(&self.root) {
+                Ok(dir_iter) => {
+                    for item in dir_iter.flatten() {
+                        let path = item.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                        if !meta.is_dir() || meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                        if dir_name.starts_with('.') {
+                            continue;
+                        }
+                        discovered.insert(dir_name.to_owned(), path);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(root = %self.root.display(), %error, "failed to read plugins directory");
+                }
+            }
+        }
+
+        let kv = store.plugins_state()?;
+        let mut new_entries: BTreeMap<String, Arc<PluginEntry>> = BTreeMap::new();
+        for (id, dir) in &discovered {
+            let entry = PluginEntry::new(id.clone(), dir.clone());
+            let record = kv.plugins.get(id).cloned().unwrap_or_default();
+            refresh_entry_manifest(&entry, &record);
+            new_entries.insert(id.clone(), entry);
+        }
+
+        *self.entries.locked() = new_entries;
+
+        // Register newly seen plugins in KV, and clean stale KV records only when something changed.
+        let needs_kv_sync = discovered.keys().any(|id| !kv.plugins.contains_key(id))
+            || kv.plugins.keys().any(|id| !discovered.contains_key(id));
+        if needs_kv_sync {
+            store.update_plugins_state(|state| {
+                let mut changed = false;
+                for id in discovered.keys() {
+                    if !state.plugins.contains_key(id) {
+                        state.plugins.insert(id.clone(), PluginKvRecord::default());
+                        changed = true;
+                    }
+                }
+                let before_len = state.plugins.len();
+                state.plugins.retain(|id, _| discovered.contains_key(id));
+                changed || state.plugins.len() != before_len
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Starts all verified, enabled plugins (skipping already degraded ones). Never blocks host startup forever.
+    pub async fn start_all(self: &Arc<Self>, hub: &Arc<Hub>) {
+        *self.hub_ref.locked() = Some(Arc::downgrade(hub));
+        self.shutting_down.store(false, Ordering::SeqCst);
+
+        let entries: Vec<Arc<PluginEntry>> = self.entries.locked().values().cloned().collect();
+        let mut futures = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mgr = Arc::clone(self);
+            let hub = Arc::clone(hub);
+            futures.push(async move {
+                let _guard = entry.lifecycle_lock.lock().await;
+                mgr.start_entry_locked(&hub, &entry).await;
+            });
+        }
+        futures::future::join_all(futures).await;
+    }
+
+    /// Stops every running plugin safely using bounded `Draining` + process-group `killpg`.
+    pub async fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let entries: Vec<Arc<PluginEntry>> = self.entries.locked().values().cloned().collect();
+        let tasks = entries.into_iter().map(|entry| async move {
+            let _guard = entry.lifecycle_lock.lock().await;
+            let handle = {
+                let mut rt = entry.runtime.locked();
+                rt.state = PluginState::Draining;
+                rt.running.take()
+            };
+            if let Some(handle) = handle {
+                handle.stop().await;
+            }
+            let mut rt = entry.runtime.locked();
+            if rt.state == PluginState::Draining {
+                rt.state = PluginState::Disabled;
+            }
+        });
+        futures::future::join_all(tasks).await;
+    }
+
+    /// Returns a consistent snapshot backed by SQLite KV (`plugins_rev`) and runtime state.
+    pub fn snapshot(&self, store: &Store) -> Result<PluginsSnapshot> {
+        let kv = store.plugins_state()?;
+        let entries = self.entries.locked();
+        let plugins = entries
+            .values()
+            .map(|entry| {
+                let rec = kv.plugins.get(&entry.id).cloned().unwrap_or_default();
+                entry.summary(&rec)
+            })
+            .collect();
+        Ok(PluginsSnapshot { rev: kv.plugins_rev, plugins })
+    }
+
+    /// Cross-host capability summary for `Hello` (`"<id>@<apiVersion>"` of `Running` plugins).
+    pub fn capability_summary(&self) -> Vec<String> {
+        let entries = self.entries.locked();
+        entries
+            .values()
+            .filter_map(|entry| {
+                let rt = entry.runtime.locked();
+                (rt.state == PluginState::Running).then(|| {
+                    let api = rt.verified.as_ref().map_or(API_VERSION, |v| v.manifest.api_version.as_str());
+                    format!("{}@{api}", entry.id)
+                })
+            })
+            .collect()
+    }
+
+    /// Enables a plugin, resets consecutive `crash_count = 0`, re-verifies manifest/UI, and starts it.
+    pub async fn enable(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<PluginSummary> {
+        *self.hub_ref.locked() = Some(Arc::downgrade(hub));
+        let entry = self.entry_or_rescan(hub, id)?;
+        let _guard = entry.lifecycle_lock.lock().await;
+
+        let (kv, _) = hub.store.update_plugins_state(|state| {
+            state.plugins.insert(id.to_owned(), PluginKvRecord { enabled: true, crash_count: 0 });
+            true
+        })?;
+        let record = kv.plugins.get(id).cloned().unwrap_or_default();
+        refresh_entry_manifest(&entry, &record);
+
+        let running = { entry.runtime.locked().running.is_some() };
+        if !running {
+            self.start_entry_locked(hub, &entry).await;
+        }
+        let summary = Self::summary_for(&hub.store, &entry)?;
+        analytics::plugin_lifecycle(hub, PluginLifecycleAction::Enabled, summary.crash_count);
+        self.broadcast_changed(hub)?;
+        Ok(summary)
+    }
+
+    /// Disables a plugin: drains/stops its process group cleanly, persists `enabled = false`, and broadcasts.
+    pub async fn disable(&self, hub: &Arc<Hub>, id: &str) -> Result<PluginSummary> {
+        let entry = self.get_entry(id)?;
+        let _guard = entry.lifecycle_lock.lock().await;
+
+        let handle = {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Draining;
+            rt.running.take()
+        };
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
+        {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Disabled;
+            rt.last_error = None;
+        }
+        hub.store.update_plugins_state(|state| {
+            let rec = state.plugins.entry(id.to_owned()).or_default();
+            rec.enabled = false;
+            true
+        })?;
+
+        let summary = Self::summary_for(&hub.store, &entry)?;
+        analytics::plugin_lifecycle(hub, PluginLifecycleAction::Disabled, summary.crash_count);
+        self.broadcast_changed(hub)?;
+        Ok(summary)
+    }
+
+    /// Hot-reloads a plugin: drains/stops the old process group (3s budget), refreshes manifest & UI hash, resets crashes, and starts.
+    pub async fn reload(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<PluginSummary> {
+        *self.hub_ref.locked() = Some(Arc::downgrade(hub));
+        let entry = self.entry_or_rescan(hub, id)?;
+        let _guard = entry.lifecycle_lock.lock().await;
+
+        let handle = {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Draining;
+            rt.running.take()
+        };
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
+
+        let (kv, _) = hub.store.update_plugins_state(|state| {
+            state.plugins.insert(id.to_owned(), PluginKvRecord { enabled: true, crash_count: 0 });
+            true
+        })?;
+        let record = kv.plugins.get(id).cloned().unwrap_or_default();
+        refresh_entry_manifest(&entry, &record);
+        self.start_entry_locked(hub, &entry).await;
+
+        let summary = Self::summary_for(&hub.store, &entry)?;
+        analytics::plugin_lifecycle(hub, PluginLifecycleAction::Reloaded, summary.crash_count);
+        self.broadcast_changed(hub)?;
+        Ok(summary)
+    }
+
+    /// Stops and removes a plugin directory ONLY after canonical direct-child verification under `self.root`.
+    pub async fn uninstall(&self, hub: &Arc<Hub>, id: &str) -> Result<PluginsSnapshot> {
+        validate_plugin_id(id)?;
+        let entry = self.get_entry(id)?;
+        let _guard = entry.lifecycle_lock.lock().await;
+
+        // Drain & stop process group before touching files on disk.
+        let handle = {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Draining;
+            rt.running.take()
+        };
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
+
+        // Canonical containment verification: `<plugins_root>/<id>` must be a real direct child directory.
+        let canon_root = std::fs::canonicalize(&self.root)
+            .with_context(|| format!("canonicalizing plugins root {}", self.root.display()))?;
+        let candidate = self.root.join(id);
+        let meta = std::fs::symlink_metadata(&candidate)
+            .with_context(|| format!("inspecting plugin directory {}", candidate.display()))?;
+        ensure!(!meta.file_type().is_symlink(), "refusing to uninstall symlinked plugin directory");
+        let canon_target = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("canonicalizing plugin directory {}", candidate.display()))?;
+        ensure!(
+            canon_target.parent() == Some(canon_root.as_path()) && canon_target.file_name() == Some(OsStr::new(id)),
+            "refusing to uninstall path outside plugins root"
+        );
+        ensure!(canon_target.is_dir(), "plugin path is not a directory");
+
+        std::fs::remove_dir_all(&canon_target)
+            .with_context(|| format!("removing plugin directory {}", canon_target.display()))?;
+
+        {
+            let mut rt = entry.runtime.locked();
+            rt.state = PluginState::Uninstalled;
+            rt.verified = None;
+            rt.ui_bundle_hash = None;
+        }
+        self.entries.locked().remove(id);
+        hub.store.update_plugins_state(|state| {
+            state.plugins.remove(id);
+            true
+        })?;
+
+        analytics::plugin_lifecycle(hub, PluginLifecycleAction::Uninstalled, 0);
+        self.broadcast_changed(hub)
+    }
+
+    /// Reads one UI static asset for a plugin with hash verification and symlink confinement.
+    pub fn read_ui_asset(&self, id: &str, hash: &str, path: &str) -> std::result::Result<UiAsset, UiAssetError> {
+        let entry = {
+            let entries = self.entries.locked();
+            entries.get(id).cloned().ok_or_else(|| UiAssetError::NotFound(format!("unknown plugin `{id}`")))?
+        };
+        let rt = entry.runtime.locked();
+        let verified =
+            rt.verified.as_ref().ok_or_else(|| UiAssetError::NotFound("plugin has no verified manifest".into()))?;
+        let ui_spec = verified.ui.as_ref().ok_or_else(|| UiAssetError::NotFound("plugin has no UI bundle".into()))?;
+        let active_hash = rt
+            .ui_bundle_hash
+            .as_deref()
+            .ok_or_else(|| UiAssetError::NotFound("plugin UI bundle hash unavailable".into()))?;
+        ui::read_asset(&ui_spec.canon_dir, &verified.canon_plugin_dir, active_hash, &ui_spec.entry_rel, hash, path)
+    }
+
+    /// Dispatches an L2 hook across all `Running` plugins subscribed to `event`. Always Fail-open on failure/timeout.
+    pub async fn invoke_hook(&self, hub: Option<&Hub>, event: &str, context: &HookContext) -> HookVerdict {
+        hooks::dispatch(self, hub, event, context).await
+    }
+
+    pub(crate) fn subscribers_for(&self, event: &str) -> Vec<HookSubscriber> {
+        let entries = self.entries.locked();
+        let mut out = Vec::new();
+        for entry in entries.values() {
+            let rt = entry.runtime.locked();
+            if rt.state != PluginState::Running {
+                continue;
+            }
+            let Some(verified) = &rt.verified else { continue };
+            let Some(running) = &rt.running else { continue };
+            if let Some(hook) = verified.manifest.hooks.iter().find(|h| h.event == event) {
+                out.push(HookSubscriber {
+                    plugin_id: entry.id.clone(),
+                    timeout_ms: hook.clamped_timeout_ms(),
+                    rpc: running.rpc.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn get_entry(&self, id: &str) -> Result<Arc<PluginEntry>> {
+        self.entries.locked().get(id).cloned().ok_or_else(|| anyhow::Error::new(PluginNotFoundError(id.to_owned())))
+    }
+
+    /// Finds an entry or discovers a newly dropped directory `<plugins_root>/<id>` if valid.
+    fn entry_or_rescan(self: &Arc<Self>, hub: &Hub, id: &str) -> Result<Arc<PluginEntry>> {
+        if let Some(existing) = self.entries.locked().get(id).cloned() {
+            return Ok(existing);
+        }
+        validate_plugin_id(id)?;
+        let candidate = self.root.join(id);
+        let meta = std::fs::symlink_metadata(&candidate)
+            .map_err(|_| anyhow::Error::new(PluginNotFoundError(id.to_owned())))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(anyhow::Error::new(PluginNotFoundError(id.to_owned())));
+        }
+        let entry = PluginEntry::new(id.to_owned(), candidate);
+        self.entries.locked().insert(id.to_owned(), Arc::clone(&entry));
+        hub.store.update_plugins_state(|state| {
+            state.plugins.entry(id.to_owned()).or_default();
+            true
+        })?;
+        Ok(entry)
+    }
+
+    fn summary_for(store: &Store, entry: &PluginEntry) -> Result<PluginSummary> {
+        let kv = store.plugins_state()?;
+        let rec = kv.plugins.get(&entry.id).cloned().unwrap_or_default();
+        Ok(entry.summary(&rec))
+    }
+
+    fn broadcast_changed(&self, hub: &Hub) -> Result<PluginsSnapshot> {
+        let _g = hub.emit_lock.locked();
+        let snap = self.snapshot(&hub.store)?;
+        let _ = self.events.send(json!({
+            "type": "plugins.changed",
+            "rev": snap.rev,
+            "plugins": snap.plugins,
+        }));
+        Ok(snap)
+    }
+
+    async fn start_entry_locked(self: &Arc<Self>, hub: &Arc<Hub>, entry: &Arc<PluginEntry>) {
+        while !self.shutting_down.load(Ordering::SeqCst) {
+            let record = match hub.store.plugins_state() {
+                Ok(kv) => kv.plugins.get(&entry.id).cloned().unwrap_or_default(),
+                Err(error) => {
+                    tracing::error!(plugin = %entry.id, %error, "failed reading plugin kv state");
+                    return;
+                }
+            };
+            if !record.enabled {
+                let mut rt = entry.runtime.locked();
+                rt.state = PluginState::Disabled;
+                return;
+            }
+            if record.crash_count >= MAX_CONSECUTIVE_CRASHES {
+                let mut rt = entry.runtime.locked();
+                rt.state = PluginState::Degraded;
+                return;
+            }
+            let verified = {
+                let rt = entry.runtime.locked();
+                rt.verified.clone()
+            };
+            let Some(verified) = verified else {
+                let mut rt = entry.runtime.locked();
+                rt.state = PluginState::Degraded;
+                return;
+            };
+
+            let generation = entry.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let mgr_weak = Arc::downgrade(self);
+            let plugin_id = entry.id.clone();
+
+            match supervisor::spawn_and_initialize(&verified, generation, move |exit_gen, code| {
+                if let Some(mgr) = mgr_weak.upgrade() {
+                    tokio::spawn(async move {
+                        mgr.handle_unexpected_exit(plugin_id, exit_gen, code).await;
+                    });
+                }
+            })
+            .await
+            {
+                Ok(handle) => {
+                    {
+                        let mut rt = entry.runtime.locked();
+                        rt.generation = generation;
+                        rt.state = PluginState::Running;
+                        rt.last_error = None;
+                        rt.running = Some(handle);
+                    }
+                    let _ = hub.store.update_plugins_state(|_| true);
+                    analytics::plugin_lifecycle(hub, PluginLifecycleAction::Started, record.crash_count);
+                    let _ = self.broadcast_changed(hub);
+                    return;
+                }
+                Err(err) => {
+                    let err_msg = format!("{err:#}");
+                    tracing::warn!(plugin = %entry.id, error = %err_msg, "plugin failed to start");
+                    let new_count = match hub.store.update_plugins_state(|state| {
+                        let rec = state.plugins.entry(entry.id.clone()).or_default();
+                        rec.crash_count = rec.crash_count.saturating_add(1);
+                        true
+                    }) {
+                        Ok((kv, _)) => kv.plugins.get(&entry.id).map_or(1, |r| r.crash_count),
+                        Err(_) => record.crash_count.saturating_add(1),
+                    };
+                    if new_count >= MAX_CONSECUTIVE_CRASHES {
+                        {
+                            let mut rt = entry.runtime.locked();
+                            rt.state = PluginState::Degraded;
+                            rt.last_error = Some(err_msg);
+                        }
+                        analytics::plugin_lifecycle(hub, PluginLifecycleAction::Degraded, new_count);
+                        let _ = self.broadcast_changed(hub);
+                        return;
+                    }
+                    {
+                        let mut rt = entry.runtime.locked();
+                        rt.state = PluginState::Verified;
+                        rt.last_error = Some(err_msg);
+                    }
+                    analytics::plugin_lifecycle(hub, PluginLifecycleAction::Crashed, new_count);
+                    let _ = self.broadcast_changed(hub);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn handle_unexpected_exit(
+        self: Arc<Self>,
+        id: String,
+        generation: u64,
+        code: Option<i32>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(entry) = self.entries.locked().get(&id).cloned() else {
+                return;
+            };
+            let Some(hub) = self.hub_ref.locked().as_ref().and_then(Weak::upgrade) else {
+                return;
+            };
+
+            let _guard = entry.lifecycle_lock.lock().await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            {
+                let mut rt = entry.runtime.locked();
+                if rt.generation != generation || rt.state != PluginState::Running {
+                    return;
+                }
+                rt.running = None;
+            }
+
+            let err_msg = code
+                .map_or_else(|| "plugin terminated by signal".to_owned(), |c| format!("plugin exited with status {c}"));
+            let new_count = match hub.store.update_plugins_state(|state| {
+                let rec = state.plugins.entry(id.clone()).or_default();
+                rec.crash_count = rec.crash_count.saturating_add(1);
+                true
+            }) {
+                Ok((kv, _)) => kv.plugins.get(&id).map_or(1, |r| r.crash_count),
+                Err(_) => MAX_CONSECUTIVE_CRASHES,
+            };
+
+            if new_count >= MAX_CONSECUTIVE_CRASHES {
+                {
+                    let mut rt = entry.runtime.locked();
+                    rt.state = PluginState::Degraded;
+                    rt.last_error = Some(err_msg);
+                }
+                analytics::plugin_lifecycle(&hub, PluginLifecycleAction::Degraded, new_count);
+                let _ = self.broadcast_changed(&hub);
+                return;
+            }
+
+            {
+                let mut rt = entry.runtime.locked();
+                rt.state = PluginState::Verified;
+                rt.last_error = Some(err_msg);
+            }
+            analytics::plugin_lifecycle(&hub, PluginLifecycleAction::Crashed, new_count);
+            let _ = self.broadcast_changed(&hub);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.start_entry_locked(&hub, &entry).await;
+        })
+    }
+}
+
+fn refresh_entry_manifest(entry: &PluginEntry, record: &PluginKvRecord) {
+    let mut rt = entry.runtime.locked();
+    match load_and_verify(&entry.dir, Some(&entry.id)) {
+        Ok(verified) => {
+            let ui_hash = match &verified.ui {
+                Some(ui_spec) => match ui::compute_bundle_hash(&ui_spec.canon_dir, &verified.canon_plugin_dir) {
+                    Ok(h) => Some(h),
+                    Err(error) => {
+                        rt.verified = Some(verified);
+                        rt.ui_bundle_hash = None;
+                        rt.state = PluginState::Degraded;
+                        rt.last_error = Some(format!("{error:#}"));
+                        return;
+                    }
+                },
+                None => None,
+            };
+            rt.verified = Some(verified);
+            rt.ui_bundle_hash = ui_hash;
+            rt.last_error = None;
+            rt.state = if !record.enabled {
+                PluginState::Disabled
+            } else if record.crash_count >= MAX_CONSECUTIVE_CRASHES {
+                PluginState::Degraded
+            } else {
+                PluginState::Verified
+            };
+        }
+        Err(error) => {
+            rt.verified = None;
+            rt.ui_bundle_hash = None;
+            rt.state = PluginState::Degraded;
+            rt.last_error = Some(format!("{error:#}"));
+        }
+    }
+}
+
+/// Checks if a `Path` inside `plugins` exists in canonical form for unit testing convenience.
+#[allow(dead_code, reason = "helper used by tests")]
+pub(crate) fn _root_exists(root: &Path) -> bool {
+    root.exists()
+}

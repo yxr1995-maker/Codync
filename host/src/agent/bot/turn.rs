@@ -289,6 +289,28 @@ impl Actor {
             self.hub.routines.mark_started(&self.hub.store, id)?;
             self.set_inflight(true);
         }
+        let hook_ctx = crate::plugins::HookContext {
+            bot_id: Some(self.cfg.owner().to_owned()),
+            chat_id: Some(lane.chat.clone()),
+            thread_id: self.cfg.is_thread().then(|| self.cfg.id.clone()),
+            group_id: self.active_group.as_ref().map(|g| g.lane.chat.clone()),
+            turn: self.turn,
+            source: Some(format!("{:?}", self.source())),
+            backend: Some(self.cfg.backend.clone()),
+            message_len: Some(text.len()),
+            reply_len: None,
+            meta: json!({
+                "hidden": hidden,
+                "entryCount": entry_ids.len(),
+                "isThread": self.cfg.is_thread(),
+                "isRoom": self.cfg.is_room(),
+            }),
+        };
+        if let crate::plugins::HookVerdict::Fuse { reason } =
+            self.hub.plugins.invoke_hook(Some(&self.hub), crate::plugins::EVENT_BEFORE_TURN, &hook_ctx).await
+        {
+            return Err(anyhow!("turn blocked by plugin: {reason}"));
+        }
         // The bot's own folder is saved as it is, so what this turn changes there is a version of its own.
         self.versions.before(&self.hub, &self.cfg, text).await;
         // From here what changes in its memory folders is the bot's, however it changed them: a thread's too, as

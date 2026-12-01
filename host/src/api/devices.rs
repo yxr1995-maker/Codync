@@ -100,6 +100,11 @@ const LOCAL_ONLY: &[&str] = &[
     // read-only, and change only a bot's own Reachable by cloud assistants row (`updateBot`).
     "setNetworkRules",
     "setAccessRules",
+    // Plugins are enabled, disabled, reloaded, or uninstalled from this computer only; paired devices read snapshots and UI assets.
+    "pluginEnable",
+    "pluginDisable",
+    "pluginReload",
+    "pluginUninstall",
 ];
 const SCREEN: &[&str] =
     &["screenPrepare", "screenOffer", "screenClose", "screenTakeover", "screenCandidate", "screenCandidates"];
@@ -295,6 +300,11 @@ mod tests {
         for m in ["mcpClientCreate", "mcpClientUpdate", "setAccessRules", "agentCall"] {
             assert!(permit(&control, m).is_err(), "{m} is decided at the computer");
         }
+        for m in ["pluginEnable", "pluginDisable", "pluginReload", "pluginUninstall"] {
+            assert!(permit(&control, m).is_err(), "{m} is local-only");
+            assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
+        }
+        assert!(permit(&control, "pluginsSnapshot").is_ok() && permit(&control, "pluginUiAsset").is_ok());
         assert!(permit(&control, "mcpClients").is_ok() && permit(&control, "mcpClientRevoke").is_ok());
         assert!(permit(&both, "screenOffer").is_ok());
         assert!(permit(&both, "screenPrepare").is_ok());

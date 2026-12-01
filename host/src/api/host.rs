@@ -144,6 +144,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // The user may rename their threads (`renameWork`); a thread's work row carries how full its context is
             // (`context`) when its agent says. (Past `json!`'s recursion limit.)
             hello["renameThreads"] = true.into();
+            hello["pluginsRev"] = hub.plugins.snapshot(&hub.store)?.rev.into();
+            hello["pluginCapabilities"] = json!(hub.plugins.capability_summary());
             hello
         }
         "refreshBackends" => {

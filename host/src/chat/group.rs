@@ -155,6 +155,29 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                     continue;
                 }
             };
+            let group_hook_ctx = crate::plugins::HookContext {
+                bot_id: Some(member.id.clone()),
+                chat_id: Some(lane.chat.clone()),
+                thread_id: Some(thread.clone()),
+                group_id: Some(group_id.to_owned()),
+                turn: Some(hub.store.max_turn(group_id)),
+                source: Some("Group".into()),
+                backend: Some(member.backend.clone()),
+                message_len: None,
+                reply_len: None,
+                meta: serde_json::json!({
+                    "round": round,
+                    "fresh": fresh,
+                    "memberCount": members.len(),
+                    "replies": replies,
+                }),
+            };
+            if let crate::plugins::HookVerdict::Fuse { reason } =
+                hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await
+            {
+                tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
+                continue;
+            }
             let (prompt, shown) = ask(hub, &group, &members, member, lane, fresh)?;
             asked.insert(member.id.clone(), shown);
             let (reply, answer) = oneshot::channel();
@@ -176,6 +199,28 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 Ok(Ok(Ok(Some(text)))) => {
                     spoke += 1;
                     replies += 1;
+                    let after_hub = Arc::clone(hub);
+                    let after_ctx = crate::plugins::HookContext {
+                        bot_id: Some(member.id.clone()),
+                        chat_id: Some(lane.chat.clone()),
+                        thread_id: Some(thread),
+                        group_id: Some(group_id.to_owned()),
+                        turn: Some(hub.store.max_turn(group_id)),
+                        source: Some("Group".into()),
+                        backend: Some(member.backend.clone()),
+                        message_len: None,
+                        reply_len: Some(text.len()),
+                        meta: serde_json::json!({
+                            "round": round,
+                            "replies": replies,
+                        }),
+                    };
+                    tokio::spawn(async move {
+                        let _ = after_hub
+                            .plugins
+                            .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
+                            .await;
+                    });
                     last_reply = Some((member.id.clone(), member.name.clone(), text));
                 }
                 Ok(_) => {}

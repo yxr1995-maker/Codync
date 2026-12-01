@@ -28,6 +28,13 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/hooks/routines/{id}", post(routine_hook))
         .route("/hooks/workflows/{id}", post(workflow_hook))
         .route("/events", get(events))
+        .route("/api/plugins", get(super::plugins::list))
+        .route("/api/plugins/{id}/enable", post(super::plugins::enable))
+        .route("/api/plugins/{id}/disable", post(super::plugins::disable))
+        .route("/api/plugins/{id}/reload", post(super::plugins::reload))
+        .route("/api/plugins/{id}/uninstall", post(super::plugins::uninstall))
+        .route("/api/plugins/{id}/ui/{hash}", get(super::plugins::ui_index))
+        .route("/api/plugins/{id}/ui/{hash}/{*path}", get(super::plugins::ui_asset))
         .route("/api/{method}", post(command))
         .route("/api/setIcon", post(icon_command).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/term/{id}", get(term_stream))
@@ -58,7 +65,7 @@ fn is_loopback(ip: IpAddr) -> bool {
 }
 
 /// The bearer token only works from this computer; phones use the E2E channel.
-fn authorized(hub: &Hub, headers: &HeaderMap, peer: SocketAddr) -> bool {
+pub(super) fn authorized(hub: &Hub, headers: &HeaderMap, peer: SocketAddr) -> bool {
     let given = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -67,11 +74,11 @@ fn authorized(hub: &Hub, headers: &HeaderMap, peer: SocketAddr) -> bool {
     is_loopback(peer.ip()) && crypto::ct_eq(given.as_bytes(), hub.token.as_bytes())
 }
 
-fn unauthorized() -> ApiError {
+pub(super) fn unauthorized() -> ApiError {
     ApiError(StatusCode::UNAUTHORIZED, "invalid token".into())
 }
 
-struct ApiError(StatusCode, String);
+pub(super) struct ApiError(pub(super) StatusCode, pub(super) String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
