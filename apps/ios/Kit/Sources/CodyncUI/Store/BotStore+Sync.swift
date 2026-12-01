@@ -31,9 +31,12 @@ extension BotStore {
                     apply(event)
                     // An event that restarted the stream leaves the refetch to the new one.
                     guard !Task.isCancelled else { return }
-                    if case let .hello(_, _, _, _, _, _, catchUp) = event {
+                    if case let .hello(_, _, _, _, _, _, catchUp, pluginsRev) = event {
                         // A host before 2.32.0 doesn't say how long its catch-up is: the held entries go first.
                         catchUpLeft = catchUp ?? 0
+                        if let pluginsRev, pluginsRev > hostPluginsRev || !hostPluginsLoaded {
+                            Task { [weak self] in await self?.syncHostPlugins() }
+                        }
                     } else if catchUpLeft > 0 {
                         catchUpLeft -= 1
                     } else {
@@ -97,6 +100,9 @@ extension BotStore {
         } else {
             workflows = []
         }
+        if !hostPluginsLoaded || (h.pluginsRev ?? 0) > hostPluginsRev {
+            Task { [weak self] in await self?.syncHostPlugins() }
+        }
     }
 
     /// A copy synced under another mirror format or host schema may lack fields or hold rows a migration changed:
@@ -123,7 +129,7 @@ extension BotStore {
         switch event {
         case let .icons(icons, revision):
             applyIcons(icons, revision: revision)
-        case let .hello(id, hostRev, newUsage, newScreen, newNetwork, setups, _):
+        case let .hello(id, hostRev, newUsage, newScreen, newNetwork, setups, _, pluginsRev):
             if let hostId, hostId != id {
                 // Different host database: start over.
                 resetMirror()
@@ -140,6 +146,9 @@ extension BotStore {
             windowFloors = requestedSince > 0 && !hostRewound ? loadedFloors() : [:]
             catchUpRev = hostRev
             bump(rev)
+            if let pluginsRev, pluginsRev > hostPluginsRev || !hostPluginsLoaded {
+                Task { [weak self] in await self?.syncHostPlugins() }
+            }
         case .bot(let received):
             let bot = putHostBot(received)
             dropEndedThreads()
@@ -196,6 +205,7 @@ extension BotStore {
             artifacts.upsert(artifact)
         case .resync:
             restartEvents()
+            Task { [weak self] in await self?.syncHostPlugins() }
         case .skipped:
             break
         case let .undecodable(type):
@@ -212,9 +222,18 @@ extension BotStore {
             }
         case let .workflow(event):
             applyWorkflow(event)
+        case let .pluginsSnapshot(rev, plugins):
+            applyHostPluginsSnapshot(rev: rev, plugins: plugins)
+        case let .pluginsChanged(event):
+            applyHostPluginsChanged(event)
         }
-        // Workflow events carry no rev and are not part of the bot mirror.
-        if case .workflow = event { return }
+        // Workflow and host plugin events carry their own revision and are not persisted into the bot cache.
+        switch event {
+        case .workflow, .pluginsSnapshot, .pluginsChanged:
+            return
+        default:
+            break
+        }
         scheduleSave()
     }
 
@@ -235,6 +254,12 @@ extension BotStore {
         refetched = nil
         workflows = []
         deletedWorkflows = []
+        hostPlugins = []
+        hostPluginsRev = 0
+        hostPluginsLoaded = false
+        hostPluginError = nil
+        invalidatePluginToken(nil)
+        onPluginsChanged?()
         saveCache()
     }
 

@@ -54,6 +54,9 @@ fun AppStore.setForeground(active: Boolean) {
     if (active && !state.value.loading) {
         connect()
         acknowledgeVisible()
+        if (channel?.state?.value is LinkState.Ready) {
+            contextScope.launch { syncHostPlugins() }
+        }
     }
     if (!active && !transportRequired) {
         connectionJob?.cancel()
@@ -114,7 +117,10 @@ fun AppStore.connect() {
                                     val cursor = withContext(Dispatchers.IO) { requireNotNull(database).revision() }
                                     try {
                                         consumeEvents(active, cursor)
-                                    } catch (_: Resync) { /* The cursor remains the last committed event. */ }
+                                    } catch (_: Resync) {
+                                        /* The cursor remains the last committed event. */
+                                        launch { syncHostPlugins() }
+                                    }
                                 }
                             }
                         }
@@ -195,6 +201,7 @@ private suspend fun AppStore.consumeEvents(active: EncryptedChannel, cursor: Lon
             batch.filterIsInstance<MirrorEvent.AutoOrder>().lastOrNull()?.let { showAutoOrder(it.enabled) }
             batch.filterIsInstance<MirrorEvent.ThreadKeepDays>().lastOrNull()?.let { heardThreadKeepDays(it.days) }
             receiveWorkflows(batch)
+            receiveHostPlugins(batch)
             hearCalls(batch)
             acknowledgeVisible(readAfter(batch, reading))
             readChats(batch, NotificationDisplay.alertKinds(application, local.referenceId, id)).forEach { NotificationDisplay.cancelAlert(application, local.referenceId, id, it) }
@@ -248,6 +255,10 @@ private fun AppStore.noteHello(hello: JsonObject) {
         // Its older threads are read again from this hello's computer.
         it.copy(hello = hello, unreadable = it.unreadable && same, hostUpdate = it.hostUpdate.takeIf { same }).droppingOlderThreads()
     }
+    val pluginsRev = hello["pluginsRev"]?.jsonPrimitive?.longOrNull ?: 0L
+    if (!state.value.hostPluginsLoaded || pluginsRev > state.value.hostPluginsRev) {
+        contextScope.launch { syncHostPlugins() }
+    }
     val offered = hello["workflows"]?.jsonPrimitive?.booleanOrNull == true
     if (!offered) {
         mutableState.update { it.copy(workflows = emptyList(), workflow = null, workflowsSupported = true) }
@@ -272,11 +283,13 @@ private fun AppStore.showConnection(link: LinkState) {
     val immediate = link is LinkState.Ready || link is LinkState.Failed && link.status in listOf(403, 426)
     if (immediate) {
         graceJob?.cancel()
+        if (link !is LinkState.Ready) invalidatePluginToken(null)
         mutableState.update { it.copy(connection = link) }
     } else if (graceJob?.isActive != true) {
         val grace = if (state.value.connection is LinkState.Ready) 5_000L else 1_000L
         graceJob = contextScope.launch {
             delay(grace)
+            if (state.value.actualConnection !is LinkState.Ready) invalidatePluginToken(null)
             mutableState.update { it.copy(connection = it.actualConnection) }
         }
     }

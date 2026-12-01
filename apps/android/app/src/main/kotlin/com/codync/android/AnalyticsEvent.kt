@@ -413,4 +413,5 @@ internal enum class AnalyticsScreen(override val wire: String) : CatalogValue {
     Account("account"), Pairing("pairing"), VoiceSettings("voice_settings"), RemoteScreen("remote_screen"),
     Library("library"), Artifact("artifact"), Network("network"), BotComputer("bot_computer"), Thread("thread"), AllWork("all_work"), ThreadUsage("thread_usage"),
     Workflows("workflows"), Workflow("workflow"), WorkflowRun("workflowRun"), WorkflowStep("workflowStep"),
+    Plugin("plugin"),
 }

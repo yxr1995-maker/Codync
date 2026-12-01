@@ -66,7 +66,7 @@ private data class Editing<T>(val computerId: String, val draft: T)
     var access by remember { mutableStateOf<CloudComputer?>(null) }
     var editor by remember { mutableStateOf<Editing<BotDraft>?>(null) }
     var groupEditor by remember { mutableStateOf<Editing<GroupDraft>?>(null) }
-    var tab by rememberSaveable { mutableStateOf(AppTab.Bots) }
+    var tab by rememberSaveable(stateSaver = AppTab.saver()) { mutableStateOf<AppTab>(AppTab.Bots) }
     // The last link shown, and the store that counted it: requests count from 0 again in each generation and each process.
     var handledNavigation by rememberSaveable { mutableStateOf(accounts.activityOwnerId to 0) }
     var handledGeneration by rememberSaveable { mutableIntStateOf(app.generation) }
@@ -75,7 +75,7 @@ private data class Editing<T>(val computerId: String, val draft: T)
         creating = null; access = null; editor = null; groupEditor = null
     }
     // A new account or a fresh start drops whatever was open for the old one.
-    LaunchedEffect(app.generation) { if (handledGeneration != app.generation) { closeAll(); showUsage = false; showStatus = false; pairingNew = false; handledGeneration = app.generation } }
+    LaunchedEffect(app.generation) { if (handledGeneration != app.generation) { closeAll(); showUsage = false; showStatus = false; pairingNew = false; if (tab is AppTab.Plugin) tab = AppTab.Bots; handledGeneration = app.generation } }
     // A notification, widget or link: close everything, then pick the tab as the iPhone does (usage on State, the rest over Bots)
     // and maybe show usage, the computers, extensions or a workflow.
     LaunchedEffect(app.navigationRequest) {

@@ -12,6 +12,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -204,6 +205,7 @@ sealed interface MirrorEvent {
         val network: NetworkView? = null,
         val workflows: Boolean = false,
         val agentSetups: List<AgentSetup>? = null,
+        val pluginsRev: Long? = null,
     ) : MirrorEvent
     data class BotChanged(val bot: Bot) : MirrorEvent
     data class EntryChanged(val entry: Entry) : MirrorEvent
@@ -229,6 +231,10 @@ sealed interface MirrorEvent {
     data class ThreadKeepDays(val days: Int) : MirrorEvent
     /** A workflow changed. Live only, no `rev`, so it never moves the sync cursor. */
     data class Workflow(val change: WorkflowChanged) : MirrorEvent
+    /** Host plugins snapshot pushed over the event stream: live only, never moves conversation cursor. */
+    data class PluginsSnapshot(val rev: Long, val plugins: List<PluginSummary>) : MirrorEvent
+    /** Host plugin changed/state/reloaded/uninstalled delta event: live only, never moves conversation cursor. */
+    data class PluginsChanged(val event: PluginsChangedEvent) : MirrorEvent
     data object Resync : MirrorEvent
     data object Ignored : MirrorEvent
 
@@ -240,7 +246,8 @@ sealed interface MirrorEvent {
                 value["usage"]?.jsonObject ?: JsonObject(emptyMap()), value["screen"]?.takeUnless { it == JsonNull }?.jsonObject,
                 value["network"]?.takeUnless { it == JsonNull }?.let { runCatching { NetworkView.decode(it) }.getOrNull() },
                 runCatching { value["workflows"]?.jsonPrimitive?.booleanOrNull }.getOrNull() == true,
-                value["agentSetups"]?.let { AgentSetup.list(it) })
+                value["agentSetups"]?.let { AgentSetup.list(it) },
+                value["pluginsRev"]?.jsonPrimitive?.longOrNull)
             "bot" -> BotChanged(HostClient.decode(value.getValue("bot").jsonObject))
             "entry" -> EntryChanged(Entry.decode(value.getValue("entry").jsonObject))
             // One this app can't read is passed over: the catch-up carries none, and the thread's page fetches them again.
@@ -265,11 +272,46 @@ sealed interface MirrorEvent {
             "threadKeepDays" -> runCatching { value["days"]?.jsonPrimitive?.intOrNull }.getOrNull()?.let(::ThreadKeepDays) ?: Ignored
             // A workflow event this app cannot read is ignored. It has no rev, so sync does not rewind.
             "workflow" -> runCatching { workflowEvent(value) }.getOrDefault(Ignored)
+            // Host plugin events never advance conversation rev; unreadable payloads are ignored rather than rewinding chat history.
+            "plugins.snapshot" -> runCatching {
+                val rev = value["rev"]?.jsonPrimitive?.longOrNull ?: 0L
+                val list = value.getValue("plugins").jsonArray.mapNotNull { item ->
+                    runCatching { PluginSummary.decodeLenient(item.jsonObject) }.getOrNull()
+                }
+                PluginsSnapshot(rev = rev, plugins = list)
+            }.getOrDefault(Ignored)
+            "plugins.changed", "plugin.state", "plugin.reloaded", "plugin.uninstalled" ->
+                runCatching { pluginChangedEvent(value.text("type").orEmpty(), value) }.getOrDefault(Ignored)
             "resync" -> Resync
             // Match the existing clients: unknown events do not advance the cursor.
             else -> Ignored
         }
     }
+}
+
+private fun pluginChangedEvent(type: String, value: JsonObject): MirrorEvent {
+    val rev = value["pluginsRev"]?.jsonPrimitive?.longOrNull
+        ?: value["rev"]?.jsonPrimitive?.longOrNull
+        ?: 0L
+    val plugins = (value["plugins"] as? JsonArray)?.mapNotNull { item ->
+        runCatching { PluginSummary.decodeLenient(item.jsonObject) }.getOrNull()
+    }
+    val plugin = (value["plugin"] as? JsonObject)?.let { runCatching { PluginSummary.decodeLenient(it) }.getOrNull() }
+    val pluginId = value.text("pluginId") ?: value.text("id") ?: plugin?.id
+    val state = value.text("state") ?: if (type == "plugin.uninstalled") "uninstalled" else plugin?.state
+    val uninstalled = type == "plugin.uninstalled" ||
+        state == "uninstalled" ||
+        (value["uninstalled"]?.jsonPrimitive?.booleanOrNull == true)
+    return MirrorEvent.PluginsChanged(
+        PluginsChangedEvent(
+            rev = rev,
+            plugins = plugins,
+            pluginId = pluginId,
+            state = state,
+            plugin = plugin,
+            uninstalled = uninstalled,
+        ),
+    )
 }
 
 private val WORKFLOW_CHANGES = setOf("graph", "enabled", "run", "step", "deleted")

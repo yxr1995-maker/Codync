@@ -908,6 +908,22 @@ async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
         .await
         .unwrap();
     assert_eq!(over_single.status(), 413);
+    assert!(!host.home.join("plugins/org-chart/data/kv/big_key.json").exists());
+
+    // 128 KiB route-level DefaultBodyLimit rejects oversized requests before JSON parsing and never touches disk.
+    let over_body_val = "b".repeat(140 * 1024);
+    for method in [reqwest::Method::PUT, reqwest::Method::POST] {
+        let over_limit = client
+            .request(method.clone(), format!("{}/api/plugins/bridge/storage/oversize_http", host.base))
+            .header("authorization", format!("Bridge {bridge_token}"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({"value": &over_body_val})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_limit.status(), 413, "{method} >128 KiB must fail with 413");
+        assert!(!host.home.join("plugins/org-chart/data/kv/oversize_http.json").exists());
+    }
 
     // 2 MiB cumulative quota -> 413 (33 * 63 KiB > 2 MiB).
     let chunk = "x".repeat(63 * 1024);

@@ -4,7 +4,7 @@ public enum HostEvent: Sendable {
     case icons([String: CustomIcon], revision: Int64)
     /// The stream's first event; `network` is nil from hosts before the network view, `agentSetups` from hosts
     /// before background installs. `catchUp` events follow before the live ones (nil from hosts before 2.32.0).
-    case hello(hostId: String, rev: Int64, usage: Usage, screen: ScreenState?, network: NetworkView?, agentSetups: [AgentSetup]?, catchUp: Int?)
+    case hello(hostId: String, rev: Int64, usage: Usage, screen: ScreenState?, network: NetworkView?, agentSetups: [AgentSetup]?, catchUp: Int?, pluginsRev: Int64? = nil)
     case bot(Bot)
     case botDeleted(id: String, rev: Int64)
     case entry(Entry)
@@ -34,6 +34,10 @@ public enum HostEvent: Sendable {
     case skipped
     /// A workflow change. It carries no `rev`; a decode failure is ignored, not `.undecodable`.
     case workflow(WorkflowEvent)
+    /// Host plugins snapshot caught up at stream connect. Carries its own `rev`.
+    case pluginsSnapshot(rev: Int64, plugins: [PluginSummary])
+    /// Live host plugin change (`plugins.changed`, `plugin.state`, `plugin.reloaded`, `plugin.uninstalled`).
+    case pluginsChanged(PluginsChangedEvent)
     /// An event this app version couldn't decode (host newer/older than the app).
     case undecodable(type: String)
 }
@@ -125,6 +129,7 @@ public struct HostClient: Sendable {
             var hostId: String?
             var rev: Int64?
             var catchUp: Int?
+            var pluginsRev: Int64?
         }
         struct BotWrap: Decodable { var bot: Bot }
         struct StubWrap: Decodable { var bot: BotStub }
@@ -144,7 +149,7 @@ public struct HostClient: Sendable {
             let screen = (try? d.decode(ScreenWrap.self, from: data))?.screen
             let network = (try? d.decode(NetworkWrap.self, from: data))?.network
             let setups = AgentSetup.list(in: data, event: false, decoder: d)
-            return .hello(hostId: env.hostId ?? "", rev: env.rev ?? 0, usage: usage, screen: screen, network: network, agentSetups: setups, catchUp: env.catchUp)
+            return .hello(hostId: env.hostId ?? "", rev: env.rev ?? 0, usage: usage, screen: screen, network: network, agentSetups: setups, catchUp: env.catchUp, pluginsRev: env.pluginsRev)
         case "bot":
             if let stub = try? d.decode(StubWrap.self, from: data), stub.bot.deleted == true {
                 return .botDeleted(id: stub.bot.id, rev: stub.bot.rev)
@@ -192,6 +197,29 @@ public struct HostClient: Sendable {
             // A workflow event this build can't read is dropped. It has no rev, so it must not rewind the stream.
             guard let event = try? d.decode(WorkflowEvent.self, from: data) else { return nil }
             return .workflow(event)
+        case "plugins.snapshot":
+            struct PluginsSnapWrap: Decodable { var rev: Int64?; var plugins: [PluginSummary] }
+            guard let snap = try? d.decode(PluginsSnapWrap.self, from: data) else { return nil }
+            return .pluginsSnapshot(rev: snap.rev ?? 0, plugins: snap.plugins)
+        case "plugins.changed", "plugin.state", "plugin.reloaded", "plugin.uninstalled":
+            struct PluginsChangedWrap: Decodable {
+                var rev: Int64?
+                var plugins: [PluginSummary]?
+                var pluginId: String?
+                var id: String?
+                var state: String?
+                var plugin: PluginSummary?
+            }
+            guard let raw = try? d.decode(PluginsChangedWrap.self, from: data) else { return nil }
+            let uninstalled = env.type == "plugin.uninstalled" || raw.state == "uninstalled"
+            return .pluginsChanged(PluginsChangedEvent(
+                rev: raw.rev ?? 0,
+                plugins: raw.plugins,
+                pluginId: raw.pluginId ?? raw.id ?? raw.plugin?.id,
+                state: uninstalled ? "uninstalled" : (raw.state ?? raw.plugin?.state),
+                plugin: raw.plugin,
+                uninstalled: uninstalled
+            ))
         default:
             return nil
         }

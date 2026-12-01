@@ -110,6 +110,15 @@ public final class BotStore {
     /// Installed on the computer, for the Plugins screen and bot settings.
     public internal(set) var installedConnectors: [InstalledConnector] = []
     public internal(set) var installedSkills: [InstalledSkill] = []
+    /// L1-L4 host plugins mirrored via `plugins.snapshot` / `plugins.changed`.
+    public internal(set) var hostPlugins: [PluginSummary] = []
+    public internal(set) var hostPluginsRev: Int64 = 0
+    public internal(set) var hostPluginsLoaded = false
+    public internal(set) var hostPluginError: String?
+    /// Native-only bridge tokens keyed by `pluginId` (never exposed to JS or AppState).
+    @ObservationIgnored var pluginBridgeTokens: [String: (token: String, bundleHash: String, expiresAt: Int64)] = [:]
+    @ObservationIgnored var pluginTokenTasks: [String: Task<String, Error>] = [:]
+    let pluginAssets = PluginAssetCache()
     /// Bots whose older history has been fully paged in.
     public internal(set) var historyComplete: Set<String> = []
     var composerDrafts: [String: String] = [:]
@@ -147,6 +156,8 @@ public final class BotStore {
     var onPromptSent: @MainActor () -> Void = { ReviewInvitation.shared.sent() }
     /// A bot appeared, changed or went away, or this stream's catch-up finished (`rosterIsCurrent`).
     var onRosterChanged: (@MainActor () -> Void)?
+    /// Loaded host plugins or their active navigation slots changed.
+    public var onPluginsChanged: (@MainActor () -> Void)?
     /// The computer's addresses or keys changed (merged from its `hello`); persist it.
     var onComputerChanged: (@MainActor (Computer) -> Void)?
 

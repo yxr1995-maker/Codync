@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
@@ -41,10 +41,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/plugins/bridge/storage", get(super::plugins::bridge_kv_list))
         .route(
             "/api/plugins/bridge/storage/{key}",
-            get(super::plugins::bridge_kv_get)
-                .put(super::plugins::bridge_kv_set)
-                .post(super::plugins::bridge_kv_set)
-                .delete(super::plugins::bridge_kv_remove),
+            get(super::plugins::bridge_kv_get).delete(super::plugins::bridge_kv_remove).merge(
+                put(super::plugins::bridge_kv_set)
+                    .post(super::plugins::bridge_kv_set)
+                    .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+            ),
         )
         .route("/api/plugins/bridge/call", post(super::plugins::bridge_http_call))
         .route("/api/{method}", post(command))

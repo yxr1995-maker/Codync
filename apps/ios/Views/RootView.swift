@@ -150,6 +150,7 @@ struct RootView: View {
         let shown = ComputerSelection(all: accounts.computers.map(\.id), hidden: hiddenComputers).shown
         let botsDot = accounts.roster.filter { shown.contains($0.ref.computerId) }.highestDot(\.bot.dot)
         let threadsDot = ThreadSections.dot(in: threads) { $0.bot }
+        let pluginSlots = visiblePluginSlots
         return TabView(selection: Bindable(app).tab) {
             Tab(L10n.tr("Bots"), image: "bot", value: AppTab.bots) {
                 NavigationStack(path: path) {
@@ -169,6 +170,36 @@ struct RootView: View {
             Tab(L10n.tr("Workflows"), image: "workflow", value: AppTab.workflows) {
                 WorkflowsTab()
                     .safeAreaInset(edge: .bottom, spacing: 0) { AccessBanners() }
+            }
+            ForEach(pluginSlots) { slot in
+                Tab(slot.title, systemImage: slot.icon, value: AppTab.plugin(computerId: slot.computerId, pluginId: slot.pluginId)) {
+                    if let store = accounts.store(for: slot.computerId) {
+                        PluginSandboxView(
+                            slot: slot,
+                            onOpenBot: { ref in
+                                app.tab = .bots
+                                accounts.selection = ref
+                            },
+                            onBackToBots: {
+                                app.tab = .bots
+                            },
+                            onOpenPluginSettings: {
+                                app.tab = .bots
+                                app.marketplace = slot.computerId
+                            }
+                        )
+                        .environment(store)
+                        .safeAreaInset(edge: .bottom, spacing: 0) { AccessBanners() }
+                    } else {
+                        VStack(spacing: 0) {
+                            ScreenHeader { EmptyView() } title: {
+                                Text(slot.title).font(.body.weight(.semibold)).foregroundStyle(Palette.text)
+                            } trailing: { EmptyView() }
+                            EmptyState(title: "This computer was removed", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+                        }
+                        .background(Palette.background)
+                    }
+                }
             }
             Tab(L10n.tr("Settings"), systemImage: "gearshape", value: AppTab.settings) {
                 SettingsView()
@@ -190,11 +221,33 @@ struct RootView: View {
         }
     }
 
+    private var visiblePluginSlots: [PluginNavSlot] {
+        var slots = accounts.mainNavPluginSlots
+        if case let .plugin(cid, pid) = app.tab,
+           !slots.contains(where: { $0.computerId == cid && $0.pluginId == pid }) {
+            let existing = accounts.store(for: cid)?.hostPlugins.first(where: { $0.id == pid })
+            let icon = PluginBridgePolicy.systemImage(
+                for: existing?.slots.first(where: { $0.slot == "main-nav" })?.icon
+            )
+            slots.append(PluginNavSlot(
+                key: "plugin:\(cid):\(pid)",
+                computerId: cid,
+                pluginId: pid,
+                bundleHash: "",
+                entry: "index.html",
+                title: existing?.name.isEmpty == false ? existing!.name : pid,
+                icon: icon
+            ))
+        }
+        return slots
+    }
+
     private var screen: AnalyticsEvent.Screen {
         switch app.tab {
         case .bots: .bots
         case .threads: .allWork
         case .workflows: .workflows
+        case .plugin: .plugin
         case .settings: .settings
         }
     }

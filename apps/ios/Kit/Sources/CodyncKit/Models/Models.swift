@@ -406,6 +406,10 @@ public struct Hello: Codable, Sendable {
     public var threadKeepDays: Int?
     /// The apps given MCP access can be listed and revoked here (`mcpClients`, `mcpClientRevoke`). Missing on older hosts.
     public var mcpAccess: Bool?
+    /// Current revision of the host's loaded plugins list. Missing on older hosts.
+    public var pluginsRev: Int64?
+    /// Plugin bridge capabilities announced by host (e.g. `["bridge/v1"]`). Missing on older hosts.
+    public var pluginCapabilities: [String]?
 }
 
 public struct RecentWorkspace: Codable, Sendable, Identifiable {

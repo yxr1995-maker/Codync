@@ -144,6 +144,10 @@ data class AppState(
     /** Counts the times [olderThreads] was dropped ([droppingOlderThreads]), so a page asked before is let go (iOS `olderThreadsGeneration`). */
     val olderThreadsGeneration: Int = 0,
     val plugins: PluginListing? = null,
+    val hostPlugins: List<PluginSummary> = emptyList(),
+    val hostPluginsRev: Long = 0L,
+    val hostPluginsLoaded: Boolean = false,
+    val hostPluginError: String? = null,
     val voice: VoiceCallViewState? = null,
     /** The computer's remote screen (`null`: the host predates it). */
     val screen: ScreenState? = null,
@@ -206,6 +210,14 @@ data class AppState(
         val head = hello?.get("rev")?.jsonPrimitive?.longOrNull ?: return false
         return !loading && rosterLoaded && actualConnection is LinkState.Ready && mirrorRevision >= head
     }
+
+    /** Active L4 main-nav plugin tabs when this computer is online. */
+    internal val mainNavPluginSlots: List<PluginNavSlot>
+        get() = if (connection is LinkState.Ready) {
+            PluginBridgePolicy.extractMainNavSlots(computer.id, hostPlugins)
+        } else {
+            emptyList()
+        }
 }
 
 /** Why a chat pages back no further: the computer has no older rows, or paging back no longer grows what the phone shows (its memory budget is spent). */

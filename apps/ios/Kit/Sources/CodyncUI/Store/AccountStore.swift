@@ -124,6 +124,11 @@ public final class AccountStore {
     /// Computers whose roster may still trail the host: the icon badge goes by their latest alert instead.
     public var computersBehind: Set<ComputerID> { Set(stores.filter { !$0.value.rosterIsCurrent }.keys) }
 
+    /// Active L4 `main-nav` plugin tabs across all connected computers.
+    public var mainNavPluginSlots: [PluginNavSlot] {
+        computers.flatMap { stores[$0.id]?.mainNavPluginSlots ?? [] }
+    }
+
     public func store(for id: ComputerID) -> BotStore? { stores[id] }
 
     // MARK: computers
@@ -412,6 +417,14 @@ public final class AccountStore {
         guard !retired else { return }
         isActive = active
         for store in stores.values { store.setActive(active) }
+    }
+
+    /// Incrementally checks every online computer for plugin updates using `sinceRev`.
+    public func syncPluginsAll(force: Bool = false) async {
+        guard !retired else { return }
+        for store in stores.values where store.connection == .online {
+            await store.syncHostPlugins(force: force)
+        }
     }
 
     /// Account switched or signed out: nothing from here writes into storage or calls back anymore.

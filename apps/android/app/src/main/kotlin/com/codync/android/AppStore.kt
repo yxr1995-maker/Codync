@@ -73,6 +73,11 @@ class AppStore internal constructor(
     /** Queued messages taken back here, by the `rev` they had; the state leaves them out until a newer one (`withRemovals`). */
     internal val pendingRemovals = mutableMapOf<String, Long>()
     internal var pluginsRefreshAgain = false
+    internal data class CachedPluginBridgeToken(val token: String, val bundleHash: String, val expiresAt: Long)
+    /** Plugin bridge tokens live strictly in native AppStore memory (never persisted or exposed to JS/AppState). */
+    internal val pluginBridgeTokens = ConcurrentHashMap<String, CachedPluginBridgeToken>()
+    internal val pluginTokenLocks = ConcurrentHashMap<String, Mutex>()
+    internal val pluginAssets by lazy { PluginAssetCache(application) }
     /** The host version an undecodable event already made the mirror fetch everything again for. */
     internal var rewoundFor: String? = null
     /** The open chat and the few opened last load deeply; the rest keep a short preview. Not saved. */
@@ -141,6 +146,8 @@ class AppStore internal constructor(
         pendingSectionMoves.clear(); mirrorBots = emptyList(); seenThreads.clear()
         pendingRemovals.clear()
         pluginsRefreshAgain = false
+        invalidatePluginToken(null)
+        pluginTokenLocks.clear()
         rewoundFor = null
         draftWriter = null; draftBook = null; savedDrafts = emptyMap()
         published = null; windows.clear(); floors.clear()
