@@ -223,7 +223,8 @@ impl PluginManager {
             new_entries.insert(id.clone(), entry);
         }
 
-        *self.entries.locked() = new_entries;
+        let mut entries = self.entries.locked();
+        *entries = new_entries;
 
         // Register newly seen plugins in KV, and clean stale KV records only when something changed.
         let needs_kv_sync = discovered.keys().any(|id| !kv.plugins.contains_key(id))
@@ -287,8 +288,8 @@ impl PluginManager {
 
     /// Returns a consistent snapshot backed by SQLite KV (`plugins_rev`) and runtime state.
     pub fn snapshot(&self, store: &Store) -> Result<PluginsSnapshot> {
-        let kv = store.plugins_state()?;
         let entries = self.entries.locked();
+        let kv = store.plugins_state()?;
         let plugins = entries
             .values()
             .map(|entry| {
@@ -436,11 +437,14 @@ impl PluginManager {
             rt.verified = None;
             rt.ui_bundle_hash = None;
         }
-        self.entries.locked().remove(id);
-        hub.store.update_plugins_state(|state| {
-            state.plugins.remove(id);
-            true
-        })?;
+        {
+            let mut entries = self.entries.locked();
+            entries.remove(id);
+            hub.store.update_plugins_state(|state| {
+                state.plugins.remove(id);
+                true
+            })?;
+        }
 
         analytics::plugin_lifecycle(hub, PluginLifecycleAction::Uninstalled, 0);
         self.broadcast_changed(hub)
@@ -495,7 +499,8 @@ impl PluginManager {
 
     /// Finds an entry or discovers a newly dropped directory `<plugins_root>/<id>` if valid.
     fn entry_or_rescan(self: &Arc<Self>, hub: &Hub, id: &str) -> Result<Arc<PluginEntry>> {
-        if let Some(existing) = self.entries.locked().get(id).cloned() {
+        let mut entries = self.entries.locked();
+        if let Some(existing) = entries.get(id).cloned() {
             return Ok(existing);
         }
         validate_plugin_id(id)?;
@@ -506,11 +511,11 @@ impl PluginManager {
             return Err(anyhow::Error::new(PluginNotFoundError(id.to_owned())));
         }
         let entry = PluginEntry::new(id.to_owned(), candidate);
-        self.entries.locked().insert(id.to_owned(), Arc::clone(&entry));
         hub.store.update_plugins_state(|state| {
             state.plugins.entry(id.to_owned()).or_default();
             true
         })?;
+        entries.insert(id.to_owned(), Arc::clone(&entry));
         Ok(entry)
     }
 

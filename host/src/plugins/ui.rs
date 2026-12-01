@@ -1,13 +1,17 @@
 //! Deterministic plugin UI bundle hashing and confined static asset serving.
 
 use super::manifest::{posix_rel, validate_rel_path};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+pub const MAX_UI_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_UI_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct UiAsset {
@@ -21,13 +25,16 @@ pub enum UiAssetError {
     InvalidPath(String),
     ForbiddenPath(String),
     NotFound(String),
+    PayloadTooLarge(String),
     Internal(anyhow::Error),
 }
 
 impl std::fmt::Display for UiAssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidPath(msg) | Self::ForbiddenPath(msg) | Self::NotFound(msg) => f.write_str(msg),
+            Self::InvalidPath(msg) | Self::ForbiddenPath(msg) | Self::NotFound(msg) | Self::PayloadTooLarge(msg) => {
+                f.write_str(msg)
+            }
             Self::Internal(err) => write!(f, "{err:#}"),
         }
     }
@@ -35,21 +42,68 @@ impl std::fmt::Display for UiAssetError {
 
 impl std::error::Error for UiAssetError {}
 
-/// Computes a deterministic SHA-256 hex digest over sorted relative paths and contents in `canon_ui_dir`.
+/// Computes a deterministic SHA-256 hex digest over sorted relative paths and contents in `canon_ui_dir`,
+/// streaming files in chunks and enforcing [`MAX_UI_FILE_BYTES`] and [`MAX_UI_BUNDLE_BYTES`].
 pub fn compute_bundle_hash(canon_ui_dir: &Path, canon_plugin_dir: &Path) -> Result<String> {
+    compute_bundle_hash_with_limits(canon_ui_dir, canon_plugin_dir, MAX_UI_FILE_BYTES, MAX_UI_BUNDLE_BYTES)
+}
+
+fn compute_bundle_hash_with_limits(
+    canon_ui_dir: &Path,
+    canon_plugin_dir: &Path,
+    max_file_bytes: u64,
+    max_bundle_bytes: u64,
+) -> Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     visited_dirs.insert(canon_ui_dir.to_path_buf());
-    collect_files(canon_ui_dir, canon_ui_dir, canon_plugin_dir, &mut visited_dirs, &mut files)?;
+    let mut collected_total: u64 = 0;
+    collect_files(
+        canon_ui_dir,
+        canon_ui_dir,
+        canon_plugin_dir,
+        max_file_bytes,
+        max_bundle_bytes,
+        &mut collected_total,
+        &mut visited_dirs,
+        &mut files,
+    )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    let mut streamed_total: u64 = 0;
     for (rel, path) in files {
-        let bytes = std::fs::read(&path).with_context(|| format!("reading UI asset {}", path.display()))?;
+        let meta = std::fs::metadata(&path).with_context(|| format!("inspecting UI asset {}", path.display()))?;
+        let expected_len = meta.len();
+        ensure!(
+            expected_len <= max_file_bytes,
+            "UI asset {} ({expected_len} bytes) exceeds max file limit ({max_file_bytes} bytes)",
+            path.display()
+        );
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        hasher.update(expected_len.to_le_bytes());
+
+        let mut file = std::fs::File::open(&path).with_context(|| format!("opening UI asset {}", path.display()))?;
+        let mut file_read: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).with_context(|| format!("reading UI asset {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+            file_read = file_read.checked_add(chunk_len).ok_or_else(|| anyhow!("UI asset size overflow"))?;
+            ensure!(
+                file_read <= max_file_bytes,
+                "UI asset {} exceeds max file limit ({max_file_bytes} bytes)",
+                path.display()
+            );
+            streamed_total = streamed_total.checked_add(chunk_len).ok_or_else(|| anyhow!("UI bundle size overflow"))?;
+            ensure!(streamed_total <= max_bundle_bytes, "UI bundle exceeds max total size ({max_bundle_bytes} bytes)");
+            hasher.update(&buf[..n]);
+        }
+        ensure!(file_read == expected_len, "UI asset {} changed concurrently while hashing", path.display());
         hasher.update(b"\0");
     }
     let digest = hasher.finalize();
@@ -60,10 +114,17 @@ pub fn compute_bundle_hash(canon_ui_dir: &Path, canon_plugin_dir: &Path) -> Resu
     Ok(hex)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal recursive walker carrying confinement roots and cumulative limits"
+)]
 fn collect_files(
     dir: &Path,
     canon_ui_dir: &Path,
     canon_plugin_dir: &Path,
+    max_file_bytes: u64,
+    max_bundle_bytes: u64,
+    total_bytes: &mut u64,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
@@ -84,9 +145,26 @@ fn collect_files(
                 bail!("directory symlink inside UI bundle is not allowed: {}", path.display());
             }
             if visited_dirs.insert(canon.clone()) {
-                collect_files(&canon, canon_ui_dir, canon_plugin_dir, visited_dirs, out)?;
+                collect_files(
+                    &canon,
+                    canon_ui_dir,
+                    canon_plugin_dir,
+                    max_file_bytes,
+                    max_bundle_bytes,
+                    total_bytes,
+                    visited_dirs,
+                    out,
+                )?;
             }
         } else if target_meta.is_file() {
+            let file_size = target_meta.len();
+            ensure!(
+                file_size <= max_file_bytes,
+                "UI asset {} ({file_size} bytes) exceeds max file limit ({max_file_bytes} bytes)",
+                path.display()
+            );
+            *total_bytes = total_bytes.checked_add(file_size).ok_or_else(|| anyhow!("UI bundle size overflow"))?;
+            ensure!(*total_bytes <= max_bundle_bytes, "UI bundle exceeds max total size ({max_bundle_bytes} bytes)");
             let rel_path = path.strip_prefix(canon_ui_dir).with_context(|| "computing UI relative path")?;
             out.push((posix_rel(rel_path), canon));
         }
@@ -94,7 +172,8 @@ fn collect_files(
     Ok(())
 }
 
-/// Safely reads one UI asset from `canon_ui_dir`, enforcing hash equality, lexical sanity, and symlink confinement.
+/// Safely reads one UI asset from `canon_ui_dir`, enforcing hash equality, lexical sanity,
+/// symlink confinement, and [`MAX_UI_FILE_BYTES`] size bounds.
 pub fn read_asset(
     canon_ui_dir: &Path,
     canon_plugin_dir: &Path,
@@ -102,6 +181,26 @@ pub fn read_asset(
     default_entry: &str,
     requested_hash: &str,
     requested_path: &str,
+) -> Result<UiAsset, UiAssetError> {
+    read_asset_with_limit(
+        canon_ui_dir,
+        canon_plugin_dir,
+        active_hash,
+        default_entry,
+        requested_hash,
+        requested_path,
+        MAX_UI_FILE_BYTES,
+    )
+}
+
+fn read_asset_with_limit(
+    canon_ui_dir: &Path,
+    canon_plugin_dir: &Path,
+    active_hash: &str,
+    default_entry: &str,
+    requested_hash: &str,
+    requested_path: &str,
+    max_file_bytes: u64,
 ) -> Result<UiAsset, UiAssetError> {
     if requested_hash.is_empty() || requested_hash != active_hash {
         return Err(UiAssetError::NotFound("plugin UI bundle hash is missing or stale".into()));
@@ -161,7 +260,22 @@ pub fn read_asset(
     if !meta.is_file() {
         return Err(UiAssetError::NotFound("UI asset is not a regular file".into()));
     }
-    let bytes = std::fs::read(&canon_file).map_err(|e| UiAssetError::Internal(e.into()))?;
+    if meta.len() > max_file_bytes {
+        return Err(UiAssetError::PayloadTooLarge(format!(
+            "UI asset exceeds maximum allowed size ({max_file_bytes} bytes)"
+        )));
+    }
+    let file = std::fs::File::open(&canon_file).map_err(|e| UiAssetError::Internal(e.into()))?;
+    let initial_cap = usize::try_from(meta.len().min(max_file_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| UiAssetError::Internal(e.into()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_bytes {
+        return Err(UiAssetError::PayloadTooLarge(format!(
+            "UI asset exceeds maximum allowed size ({max_file_bytes} bytes)"
+        )));
+    }
     Ok(UiAsset { content_type: mime_type(&canon_file), cache_control: CACHE_CONTROL_IMMUTABLE, bytes })
 }
 
@@ -237,6 +351,52 @@ mod tests {
             ));
             assert!(compute_bundle_hash(&canon_ui, &canon_root).is_err());
         }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn oversize_single_file_and_cumulative_bundle_are_rejected() {
+        let root = std::env::temp_dir().join(format!("codync-ui-limit-{}", Uuid::new_v4()));
+        let ui = root.join("ui");
+        fs::create_dir_all(&ui).unwrap();
+        fs::write(ui.join("index.html"), "<h1>ok</h1>").unwrap();
+
+        let canon_root = fs::canonicalize(&root).unwrap();
+        let canon_ui = fs::canonicalize(&ui).unwrap();
+        let ok_hash = compute_bundle_hash(&canon_ui, &canon_root).unwrap();
+
+        // 1. Single sparse file > MAX_UI_FILE_BYTES (16 MiB) is rejected without unbounded read.
+        let huge_path = ui.join("huge.bin");
+        let huge = fs::File::create(&huge_path).unwrap();
+        huge.set_len(MAX_UI_FILE_BYTES + 1).unwrap();
+        assert!(compute_bundle_hash(&canon_ui, &canon_root).is_err());
+        assert!(matches!(
+            read_asset(&canon_ui, &canon_root, &ok_hash, "index.html", &ok_hash, "huge.bin"),
+            Err(UiAssetError::PayloadTooLarge(_))
+        ));
+        fs::remove_file(&huge_path).unwrap();
+
+        // 2. Multiple sparse files each <= 16 MiB totaling > MAX_UI_BUNDLE_BYTES (64 MiB) are rejected.
+        for idx in 0..5 {
+            let chunk = fs::File::create(ui.join(format!("part-{idx}.bin"))).unwrap();
+            chunk.set_len(15 * 1024 * 1024).unwrap();
+        }
+        assert!(compute_bundle_hash(&canon_ui, &canon_root).is_err());
+
+        // 3. Also verify bounded read/hash with small concrete limits on real written bytes.
+        let small_root = root.join("small");
+        let small_ui = small_root.join("ui");
+        fs::create_dir_all(&small_ui).unwrap();
+        fs::write(small_ui.join("a.bin"), vec![b'a'; 200]).unwrap();
+        let canon_small_root = fs::canonicalize(&small_root).unwrap();
+        let canon_small_ui = fs::canonicalize(&small_ui).unwrap();
+        assert!(compute_bundle_hash_with_limits(&canon_small_ui, &canon_small_root, 128, 1024).is_err());
+        let h_small = compute_bundle_hash_with_limits(&canon_small_ui, &canon_small_root, 256, 256).unwrap();
+        assert!(matches!(
+            read_asset_with_limit(&canon_small_ui, &canon_small_root, &h_small, "a.bin", &h_small, "a.bin", 128),
+            Err(UiAssetError::PayloadTooLarge(_))
+        ));
 
         fs::remove_dir_all(&root).unwrap();
     }
