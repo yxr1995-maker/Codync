@@ -736,6 +736,7 @@ pub(crate) fn ask_group_member(
 
 fn parse_and_verify_group_meta(
     raw_meta: &Value,
+    from_agent: &str,
     from_computer: &str,
     slot_name: &str,
     several_slots: bool,
@@ -745,6 +746,12 @@ fn parse_and_verify_group_meta(
     anyhow::ensure!(
         crate::chat::group::valid_group_id(&meta.group_id),
         "invalid codyncGroup groupId: {}",
+        meta.group_id
+    );
+    let expected_sender = format!("group-{}", meta.group_id);
+    anyhow::ensure!(
+        from_agent == expected_sender,
+        "forged codyncGroup sender '{from_agent}' for group '{}'",
         meta.group_id
     );
     let (meta_comp, meta_net) = crate::network::split_computer(&meta.host_computer);
@@ -799,8 +806,13 @@ fn take_group(
     back: Return,
 ) -> Result<()> {
     let slot = hub.network.slot(Some(network))?;
-    let (meta, desired_ws) =
-        parse_and_verify_group_meta(raw_meta, &m.from.computer, &slot.name, hub.network.slots().len() > 1)?;
+    let (meta, desired_ws) = parse_and_verify_group_meta(
+        raw_meta,
+        &m.from.agent,
+        &m.from.computer,
+        &slot.name,
+        hub.network.slots().len() > 1,
+    )?;
     match meta.kind {
         crate::chat::group::RemoteGroupKind::WorkspaceSync => {
             apply_group_workspace_sync(hub, target, &meta, desired_ws, m.wake, m.reply_to.as_deref())
@@ -1120,7 +1132,7 @@ mod group_tests {
             "workspaceBound": true,
             "revoked": false
         });
-        let (meta, ws) = parse_and_verify_group_meta(&valid, "desk", "home", false).unwrap();
+        let (meta, ws) = parse_and_verify_group_meta(&valid, "group-grp-123", "desk", "home", false).unwrap();
         assert_eq!(meta.group_id, "grp-123");
         assert_eq!(ws.as_ref().map(|w| w.host_computer.as_str()), Some("desk"));
         assert_eq!(ws.as_ref().map(|w| w.access), Some(RemoteWorkspaceAccess::ReadWrite));
@@ -1133,8 +1145,13 @@ mod group_tests {
             "remoteWorkspaceAccess": "readOnly",
             "workspaceBound": true
         });
-        let (_, ws_multi) = parse_and_verify_group_meta(&qualified_ok, "desk", "home", true).unwrap();
+        let (_, ws_multi) = parse_and_verify_group_meta(&qualified_ok, "group-grp-123", "desk", "home", true).unwrap();
         assert_eq!(ws_multi.as_ref().map(|w| w.host_computer.as_str()), Some("desk.home"));
+
+        // Forged sender agent (normal agent or different group sender) -> rejected.
+        for bad_sender in ["coder", "owner", "group-other", "GROUP-grp-123", ""] {
+            assert!(parse_and_verify_group_meta(&valid, bad_sender, "desk", "home", false).is_err(), "{bad_sender}");
+        }
 
         // Forged hostComputer -> rejected.
         let forged_comp = json!({
@@ -1145,7 +1162,7 @@ mod group_tests {
             "remoteWorkspaceAccess": "readWrite",
             "workspaceBound": true
         });
-        assert!(parse_and_verify_group_meta(&forged_comp, "desk", "home", false).is_err());
+        assert!(parse_and_verify_group_meta(&forged_comp, "group-grp-123", "desk", "home", false).is_err());
 
         // Forged network qualifier -> rejected.
         let forged_net = json!({
@@ -1156,13 +1173,16 @@ mod group_tests {
             "remoteWorkspaceAccess": "readWrite",
             "workspaceBound": true
         });
-        assert!(parse_and_verify_group_meta(&forged_net, "desk", "home", true).is_err());
+        assert!(parse_and_verify_group_meta(&forged_net, "group-grp-123", "desk", "home", true).is_err());
 
         // Invalid groupId (path traversal / @) -> rejected.
         for bad_gid in ["", "../etc", "a/b", "grp@host", "a.b"] {
             let mut bad = valid.clone();
             bad["groupId"] = json!(bad_gid);
-            assert!(parse_and_verify_group_meta(&bad, "desk", "home", false).is_err(), "{bad_gid}");
+            assert!(
+                parse_and_verify_group_meta(&bad, &format!("group-{bad_gid}"), "desk", "home", false).is_err(),
+                "{bad_gid}"
+            );
         }
     }
 

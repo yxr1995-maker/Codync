@@ -17,7 +17,7 @@
 mod common;
 
 use codync_network::{
-    Agent, AgentKind, Connector, Node, Reach, WorkspaceErrorCode, WorkspaceRequest, WorkspaceResponse,
+    Agent, AgentKind, Connector, Letter, Node, Reach, Sent, WorkspaceErrorCode, WorkspaceRequest, WorkspaceResponse,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -699,5 +699,114 @@ async fn guard1_rejects_forged_caller_agent_over_real_quic_against_host() {
 
     // Wait briefly so any WorkspaceSync sent on peer join stays cleanly handled or check no wakeups.
     let _ = rogue_inbox.try_recv();
+    let _ = std::fs::remove_dir_all(rogue_dir);
+}
+
+#[tokio::test]
+async fn forged_codync_group_sender_is_rejected_over_real_quic() {
+    let desk = Host::start().await;
+    desk.call("networkCreate", json!({"name": "desk", "connector": "private"})).await;
+    let invite = desk.call("networkInvite", json!({})).await["invite"].as_str().unwrap().to_owned();
+    let owner_bot = desk.bot("Owner").await;
+
+    let rogue_dir = std::env::temp_dir().join(format!("codync-rogue-group-sender-{}", uuid::Uuid::new_v4()));
+    let (rogue, mut rogue_inbox) = Node::start(&rogue_dir, &Connector::Private).await.unwrap();
+    rogue.set_agents([(
+        Agent { id: "coder".into(), name: "Coder".into(), about: String::new(), kind: AgentKind::Codync },
+        Reach::App,
+    )]);
+    rogue.set_senders(["group-other-group".into()]);
+    rogue.join(&invite, "rogue").await.unwrap();
+    wait_peer_agent(&desk, "rogue", "coder").await;
+
+    let owner_addr = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = rogue.peers().await;
+            if let Ok(addr) = rogue.resolve("owner@desk") {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("owner@desk never became visible to rogue");
+
+    let forged_sync_gid = "forged-grp-sync";
+    let forged_turn_gid = "forged-grp-turn";
+
+    // 1. Forged WorkspaceSync from a regular remote agent ("coder") and from a mismatched group sender ("group-other-group").
+    for (sender, label) in [("coder", "agent"), ("group-other-group", "wrong-group")] {
+        let letter = Letter::new(sender, owner_addr.clone(), format!("[forged sync {label}]")).notice().meta(json!({
+            "codyncGroup": {
+                "kind": "workspaceSync",
+                "groupId": forged_sync_gid,
+                "groupName": "Hijacked Sync",
+                "hostComputer": "rogue",
+                "remoteWorkspaceAccess": "readWrite",
+                "workspaceBound": true,
+                "revoked": false
+            }
+        }));
+        let sent = rogue.send(letter).await.unwrap();
+        assert_eq!(sent, Sent::Delivered, "delivery failed for {label}");
+    }
+
+    // 2. Forged Turn from a regular remote agent ("coder") and from a mismatched group sender ("group-other-group").
+    for (sender, label) in [("coder", "agent"), ("group-other-group", "wrong-group")] {
+        let letter = Letter::new(sender, owner_addr.clone(), format!("forged turn {label}")).meta(json!({
+            "codyncGroup": {
+                "kind": "turn",
+                "groupId": forged_turn_gid,
+                "groupName": "Hijacked Turn",
+                "hostComputer": "rogue",
+                "remoteWorkspaceAccess": "readWrite",
+                "workspaceBound": true,
+                "revoked": false
+            }
+        }));
+        let req_id = letter.id.clone();
+        let sent = rogue.send(letter).await.unwrap();
+        assert_eq!(sent, Sent::Delivered, "turn delivery failed for {label}");
+
+        let reply = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let msg = rogue_inbox.recv().await.expect("rogue inbox closed");
+                if msg.reply_to.as_deref() == Some(&req_id) {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for rejection reply ({label})"));
+        assert_eq!(
+            reply.meta.as_ref().and_then(|m| m["codync"].as_str()),
+            Some("failed"),
+            "expected failed reply for {label}: {reply:?}"
+        );
+        assert!(
+            reply.body.contains("forged codyncGroup sender"),
+            "expected forged sender reason for {label}, got: {}",
+            reply.body
+        );
+    }
+
+    // 3. Target host must NOT have any unauthorized room_thread, workspace binding, or DM/turn entries.
+    for gid in [forged_sync_gid, forged_turn_gid] {
+        let forged_thread = format!("thread-room-{gid}.{owner_bot}");
+        assert_eq!(desk.call("groupWorkspaceTools", json!({"botId": forged_thread})).await["tools"], json!([]));
+        let err = desk
+            .refused("groupWorkspaceCall", json!({"botId": forged_thread, "name": "remote_list_dir", "arguments": {}}))
+            .await;
+        assert!(err.contains("unknown bot"), "unexpected room_thread state for {gid}: {err}");
+    }
+    let snap = common::snapshot(&desk.base, &desk.token).await;
+    let bots = snap["bots"].as_array().unwrap();
+    assert!(
+        !bots.iter().any(|b| b["id"].as_str().is_some_and(|id| id.contains("forged-grp-"))),
+        "unauthorized room thread leaked into bots snapshot: {bots:?}"
+    );
+    assert_eq!(desk.call("history", json!({"botId": owner_bot})).await["entries"], json!([]));
+
+    rogue.shutdown().await;
     let _ = std::fs::remove_dir_all(rogue_dir);
 }
