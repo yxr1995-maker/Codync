@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 const OUTBOX: &str = "outbox.reply.";
 const REQUEST_OUTBOX: &str = "outbox.request.";
 const SEEN: &str = "inbox.seen.";
+const WAITING_REMOTE: &str = "waiting.remote.";
 const PUMP_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +63,49 @@ fn outbox_key(reply_to: &str) -> String {
 
 fn seen_key(id: &str) -> String {
     format!("{SEEN}{id}")
+}
+
+fn waiting_remote_key(id: &str) -> String {
+    format!("{WAITING_REMOTE}{id}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RemoteWaiter {
+    sender_bot_id: String,
+    entry_id: String,
+    peer: String,
+    quote: String,
+    hops: u8,
+    created_at: i64,
+    until: Option<i64>,
+}
+
+fn save_remote_waiter(store: &Store, id: &str, waiter: &RemoteWaiter) -> Result<()> {
+    store.kv_set(&waiting_remote_key(id), &serde_json::to_string(waiter)?)
+}
+
+pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
+    let now = now_ms();
+    for key in hub.store.kv_prefix(WAITING_REMOTE) {
+        let Some(id) = key.strip_prefix(WAITING_REMOTE) else { continue };
+        let Some(raw) = hub.store.kv_get(&key) else { continue };
+        let Ok(saved) = serde_json::from_str::<RemoteWaiter>(&raw) else { continue };
+        if saved.until.is_some_and(|until| until <= now) || now - saved.created_at > SESSION_WAIT_MS {
+            let _ = hub.store.kv_delete(&key);
+            continue;
+        }
+        hub.waiting.insert(
+            id.to_owned(),
+            Waiter {
+                to: ReplyTo::Bot { id: saved.sender_bot_id.clone(), entry: saved.entry_id.clone() },
+                quote: saved.quote,
+                peer: saved.peer,
+                session: None,
+                hops: saved.hops,
+                until: saved.until,
+            },
+        );
+    }
 }
 
 fn save_outbox(store: &Store, reply_to: &str, row: &OutboxRow) -> Result<()> {
@@ -597,6 +641,20 @@ async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, lett
     record_request(&hub.store, &to.network, &letter)?;
     let (entry, heading) = open_request(hub, source, &id, &address, &peer, &letter.body, None)?;
     hub.waiting.wait_until(&id, wait_until(hub, to));
+    if hub.store.kv_get("outbox.disabled").as_deref() != Some("1") {
+        let saved = RemoteWaiter {
+            sender_bot_id: source.id.clone(),
+            entry_id: entry.clone(),
+            peer: peer.clone(),
+            quote: truncate(&letter.body, REQUEST_QUOTE_BYTES),
+            hops: letter.hops,
+            created_at: now_ms(),
+            until: wait_until(hub, to),
+        };
+        let _ = save_remote_waiter(&hub.store, &id, &saved).inspect_err(|error| {
+            tracing::warn!(request = %id, error = format!("{error:#}"), "couldn't persist a remote waiter");
+        });
+    }
     let said = match node.send(letter).await {
         Ok(Sent::Delivered) => {
             update_request(&hub.store, &id, RequestStatus::Sent, OutboxStatus::Sent);
@@ -649,6 +707,7 @@ fn open_request(
 /// Request `id` couldn't go: it waits no more and its notice ends failed.
 fn fail_request(hub: &Hub, id: &str, entry: &str, error: anyhow::Error) -> anyhow::Error {
     hub.waiting.take(id);
+    let _ = hub.store.kv_delete(&waiting_remote_key(id));
     finish_entry(hub, entry, RequestStatus::Failed, &format!("{error:#}"), None, None);
     error
 }
@@ -1191,6 +1250,7 @@ fn replied(
     access: codync_network::Access,
 ) {
     let peer = &waiter.peer;
+    let _ = hub.store.kv_delete(&waiting_remote_key(id));
     let final_status = status.unwrap_or(RequestStatus::Completed);
     update_request(&hub.store, id, final_status, OutboxStatus::Sent);
     let (sender, entry) = match waiter.to {
@@ -1276,6 +1336,75 @@ fn replied(
 mod waiting_tests {
     use super::*;
 
+    fn ledger_store() -> Store {
+        Store::open(std::path::Path::new(":memory:")).expect("a store")
+    }
+
+    #[test]
+    fn reply_outbox_persists_through_send_error_and_succeeds_on_retry() {
+        let store = ledger_store();
+        let to = Return {
+            network: "home".into(),
+            to: "reviewer@desk".parse().unwrap(),
+            request: "reply-ledger".into(),
+            from: "mika@desk".into(),
+        };
+        assert!(record_reply(&store, &to, "done", RequestStatus::Completed, 1).unwrap());
+        let row = load_outbox(&store, "reply-ledger").unwrap();
+        assert_eq!(row.status, OutboxStatus::Pending);
+        assert_eq!(letter_for(&row).id, "reply-ledger-reply");
+        assert_eq!(letter_for(&row).reply_to.as_deref(), Some("reply-ledger"));
+        send_failed(&store, "reply-ledger");
+        assert_eq!(load_outbox(&store, "reply-ledger").unwrap().attempts, 1);
+        mark_sent(&store, "reply-ledger");
+        assert_eq!(load_outbox(&store, "reply-ledger").unwrap().status, OutboxStatus::Sent);
+        store.kv_set("outbox.disabled", "1").unwrap();
+        assert_eq!(store.kv_get("outbox.disabled").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn inbox_dedupe_prevents_duplicate_bot_turn_on_replayed_request() {
+        let store = ledger_store();
+        assert!(!already_seen(&store, "letter-1"));
+        mark_seen(&store, "letter-1");
+        assert!(already_seen(&store, "letter-1"), "a replayed letter is dropped before requested()");
+    }
+
+    #[test]
+    fn remote_waiter_survives_host_restart_and_completes_on_late_reply() {
+        let store = ledger_store();
+        let id = "remote-restart";
+        let notice = store
+            .insert_entry(
+                &Lane::main("mika"),
+                EntryKind::Notice,
+                1,
+                &json!({"heading": "Messaged reviewer", "delegationId": id, "status": "sent",
+                    "botMessage": {"sourceBotId": "mika", "targetBotId": "reviewer@desk", "peerName": "Reviewer"}}),
+            )
+            .unwrap();
+        let saved = RemoteWaiter {
+            sender_bot_id: "mika".into(),
+            entry_id: notice.id.clone(),
+            peer: "Reviewer on desk".into(),
+            quote: "please review".into(),
+            hops: 1,
+            created_at: now_ms(),
+            until: None,
+        };
+        save_remote_waiter(&store, id, &saved).unwrap();
+        assert_eq!(store.expire_pending().unwrap().decisions, 0);
+        assert_eq!(store.entry(&notice.id).unwrap().data["status"], "sent", "the durable waiter prevents INTERRUPTED");
+
+        let dir = std::env::temp_dir().join(format!("codync-waiting-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "token".into(), 0);
+        restore_remote_waiters(&hub);
+        assert!(hub.waiting.take_for(id, None).is_some(), "waiter rebuilt at host start");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn only_a_wait_that_is_over_is_taken() {
         let waiting = Waiting::default();
@@ -1343,11 +1472,12 @@ mod waiting_tests {
         let claimed = claim_outbox(&store, "req-1").unwrap();
         assert_eq!(claimed.status, OutboxStatus::Inflight);
         assert_eq!(load_outbox(&store, "req-1").unwrap().status, OutboxStatus::Inflight);
+        let before_fail = now_ms();
         send_failed(&store, "req-1");
         let row = load_outbox(&store, "req-1").unwrap();
         assert_eq!(row.status, OutboxStatus::Pending);
         assert_eq!(row.attempts, 1);
-        assert_eq!(row.next_at_ms, now_ms() + pump_delay_ms());
+        assert!(row.next_at_ms >= before_fail + pump_delay_ms(), "a failed send backs off one pump interval");
         assert!(claim_outbox(&store, "req-1").is_none(), "a failed send waits before the next attempt");
         mark_sent(&store, "req-1");
         assert_eq!(load_outbox(&store, "req-1").unwrap().status, OutboxStatus::Sent);

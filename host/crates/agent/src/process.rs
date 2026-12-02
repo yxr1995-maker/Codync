@@ -125,7 +125,10 @@ impl ChildRegistry {
     }
 
     fn kill_sync(&self) {
-        let guard = self.0.locked();
+        let Ok(guard) = self.0.try_lock() else {
+            tracing::warn!("skipping recorded child tree kill because registry lock is held");
+            return;
+        };
         #[cfg(unix)]
         for &pid in &*guard {
             if let Ok(pid) = libc::pid_t::try_from(pid) {
@@ -573,6 +576,11 @@ mod tests {
 
         // Exercise an isolated registry so parallel tests' processes in LIVE_CHILDREN are untouched.
         registry.register(pid);
+        {
+            let _held = registry.0.locked();
+            registry.kill_sync();
+        }
+        assert!(!process.exited().unwrap_or(true), "try_lock contention must not block or kill");
         registry.kill_sync();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !process.exited().unwrap_or(false) && Instant::now() < deadline {

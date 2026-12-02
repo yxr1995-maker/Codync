@@ -503,6 +503,11 @@ impl Store {
                     decisions += 1;
                     continue;
                 } else if e.kind == EntryKind::Notice.as_str() {
+                    if let Some(request_id) = e.data["delegationId"].as_str()
+                        && self.kv_get(&format!("waiting.remote.{request_id}")).is_some()
+                    {
+                        continue;
+                    }
                     let heading = e.data["heading"].as_str().unwrap_or("Bot request");
                     e.data["text"] = format!("{heading}\n{INTERRUPTED}").into();
                     if let Some(message) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {

@@ -55,9 +55,9 @@ use crate::chat::context::{Identity, Snapshot};
 use crate::chat::group::GroupTurn;
 use crate::chat::memory;
 use crate::hub::{BotStatus, Hub};
-use crate::store::{BotConfig, Entry, EntryKind, Lane};
+use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
 use anyhow::{Result, anyhow};
-use codync_agent::acp::{self, Acp, Capabilities, Incoming};
+use codync_agent::acp::{self, Acp, Capabilities, Incoming, RpcError};
 use codync_agent::config::FastModeSupport;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -68,6 +68,63 @@ use tokio::sync::mpsc;
 
 /// Hard upper bound for a single agent turn when no activity/liveness stop already recovered it.
 const TURN_TIMEOUT: Duration = Duration::from_hours(2);
+const MAX_TRANSIENT_START_RETRIES: u8 = 1;
+const TRANSIENT_START_RETRY_DELAY: Duration = Duration::from_millis(1500);
+
+fn no_text_fallback_enabled(store: &Store) -> bool {
+    store.kv_get("fallback.no_text").as_deref() == Some("on")
+}
+
+fn is_transient_start_error(error: &anyhow::Error) -> bool {
+    use codync_agent::acp::{Failure, FailureKind};
+    error.chain().any(|cause| {
+        cause.downcast_ref::<Failure>().is_some_and(|f| {
+            matches!(
+                f.kind,
+                FailureKind::NotSetUp | FailureKind::Timeout | FailureKind::Exited | FailureKind::StartRace
+            )
+        }) || cause.downcast_ref::<RpcError>().is_some_and(|rpc| {
+            crate::agent::fallback::reason::of_rpc(rpc) == Some(crate::agent::fallback::Reason::Overloaded)
+        })
+    })
+}
+
+fn synthetic_cursor_end(
+    done: &Result<Value>,
+    stop_requested: bool,
+    backend: &str,
+    has_tools: bool,
+    text: Option<&str>,
+) -> Option<anyhow::Error> {
+    if stop_requested || backend != "cursor" || has_tools {
+        return None;
+    }
+    let Ok(value) = done else { return None };
+    if acp::StopReason::of(value) != acp::StopReason::EndTurn {
+        return None;
+    }
+    let text = text?.trim();
+    if text.is_empty()
+        || text.len() > 600
+        || text.contains("```")
+        || !text.starts_with("Error: RetriableError:")
+        || !(text.contains("http/2 stream closed with error code CANCEL")
+            || text.contains("stream closed with error code CANCEL")
+            || text.contains("[canceled]"))
+    {
+        return None;
+    }
+    Some(RpcError { code: acp::INTERNAL_ERROR, message: text.to_owned(), kind: Some("overloaded".into()) }.into())
+}
+
+fn final_text(actor: &Actor) -> Option<String> {
+    actor
+        .last_text
+        .as_ref()
+        .and_then(|id| actor.hub.store.entry(id))
+        .and_then(|entry| entry.data["text"].as_str().map(str::to_owned))
+        .filter(|text| !text.trim().is_empty())
+}
 
 fn turn_timeout() -> Duration {
     std::env::var("CODYNC_TURN_TIMEOUT_SECS")
@@ -124,6 +181,8 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         routine_completion: None,
         turn_deadline: None,
         turn_timed_out: false,
+        no_text_retried: false,
+        transient_start_retries: 0,
         session_fresh: false,
         unfiled: codex_section::Unfiled::default(),
         profile_resend: HashSet::new(),
@@ -324,6 +383,8 @@ struct Actor {
     routine_completion: Option<RoutineCompletion>,
     turn_deadline: Option<Instant>,
     turn_timed_out: bool,
+    no_text_retried: bool,
+    transient_start_retries: u8,
     /// True until the first prompt of a new ACP session has been sent.
     session_fresh: bool,
     /// The new Codex sessions that aren't in Codex's Codync section yet.
@@ -449,6 +510,19 @@ struct RoutineCompletion {
 type Done = Result<Value>;
 
 impl Actor {
+    fn synthetic_end_error(&self, done: &Result<Value>) -> Option<anyhow::Error> {
+        if self.hub.store.kv_get("fallback.cursor_end_error").as_deref() == Some("off") {
+            return None;
+        }
+        synthetic_cursor_end(
+            done,
+            self.stop_requested,
+            &self.cfg.backend,
+            !self.tools.is_empty(),
+            final_text(self).as_deref(),
+        )
+    }
+
     /// The running turn is over, with every steer answered (`turn_ended`): it finishes or goes on with the next agent.
     async fn on_turn_done(&mut self, done: Done, done_tx: &mpsc::UnboundedSender<Done>) {
         // Updates sent before the prompt response are already queued; apply them first.
@@ -466,6 +540,11 @@ impl Actor {
         }
         let done = background_tasks::joined_end(done, self.joined_failure.take());
         let done = codync_agent::pi::turn_result(done, self.agent_error.take());
+        if let Some(error) = self.synthetic_end_error(&done)
+            && self.fall_back(&error, done_tx).await
+        {
+            return;
+        }
         let empty_reply = match &done {
             Ok(value) => {
                 acp::StopReason::of(value) == acp::StopReason::EndTurn
@@ -476,7 +555,12 @@ impl Actor {
             }
             Err(_) => false,
         };
-        if empty_reply && self.fall_back_empty(done_tx).await {
+        if empty_reply
+            && !self.no_text_retried
+            && no_text_fallback_enabled(&self.hub.store)
+            && self.fall_back_empty(done_tx).await
+        {
+            self.no_text_retried = true;
             return;
         }
         if let Err(error) = &done

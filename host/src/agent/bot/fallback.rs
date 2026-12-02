@@ -590,6 +590,23 @@ impl Actor {
 
     /// A turn that couldn't start: on the next agent if one can take it, otherwise the failure as usual.
     pub(super) async fn start_error(&mut self, error: anyhow::Error, done_tx: &mpsc::UnboundedSender<Done>) {
+        if !self.stop_requested
+            && !self.relay.retrying
+            && self.transient_start_retries < super::MAX_TRANSIENT_START_RETRIES
+            && super::is_transient_start_error(&error)
+        {
+            self.transient_start_retries += 1;
+            tracing::info!(bot = %self.cfg.id, error = format!("{error:#}"), "retrying a transient start once");
+            self.kill_agent().await;
+            tokio::time::sleep(super::TRANSIENT_START_RETRY_DELAY).await;
+            let attempt = self.relay.attempt.clone();
+            if let Some(attempt) = attempt
+                && self.start_turn(attempt.lane, &attempt.entries, &attempt.text, false, done_tx).await.is_ok()
+            {
+                return;
+            }
+        }
+        self.transient_start_retries = 0;
         if !self.fall_back(&error, done_tx).await {
             self.start_failed(&error);
         }

@@ -21,6 +21,7 @@ const RECIPIENT_GONE: &str = "The recipient was deleted or hidden before it coul
 
 /// At host start, after the bots' actors and boxes: replies first, so a request this ends isn't relayed twice.
 pub fn restore(hub: &Arc<Hub>) {
+    super::remote::restore_remote_waiters(hub);
     match hub.store.unrelayed_replies() {
         Ok(notices) => notices.iter().for_each(|notice| relay(hub, notice)),
         Err(error) => host_error!(hub, "couldn't read the replies bots never took", error = format!("{error:#}")),

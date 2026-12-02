@@ -790,9 +790,49 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::bot::synthetic_cursor_end;
     use crate::agent::bot::{BotHandle, Reacted, Seg, launch};
     use crate::chat::calls::context::tests::{bot, hub};
     use serde_json::json;
+
+    #[test]
+    fn cursor_retriable_cancel_end_turn_routes_to_fallback_without_clearing_rest() {
+        let done = Ok(json!({"stopReason": "end_turn"}));
+        let text = "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)";
+        let error = synthetic_cursor_end(&done, false, "cursor", false, Some(text))
+            .expect("the exact Cursor retriable cancel text is a synthetic error");
+        let rpc = error.downcast_ref::<codync_agent::acp::RpcError>().expect("rpc error");
+        assert_eq!(rpc.kind.as_deref(), Some("overloaded"));
+        let hub = hub();
+        let login = crate::agent::fallback::login::key("cursor", None, None);
+        hub.store.kv_set("rest.cursor", "{\"until\":9999999999999,\"reason\":\"overloaded\",\"failures\":1}").unwrap();
+        assert!(crate::agent::fallback::rest::get(&hub.store, &login, 0).is_some(), "rest stays until fall_back acts");
+        assert!(synthetic_cursor_end(&done, false, "cursor", true, Some(text)).is_none(), "a tool was used");
+        assert!(
+            synthetic_cursor_end(&done, false, "cursor", false, Some("I explain Error: RetriableError: ...\n```\n"))
+                .is_none(),
+            "a real answer with a code block is not a failure"
+        );
+    }
+
+    #[test]
+    fn no_text_opt_in_retries_once_and_lost_never_falls_back() {
+        let hub = hub();
+        assert!(!super::super::no_text_fallback_enabled(&hub.store), "off by default");
+        hub.store.kv_set("fallback.no_text", "on").unwrap();
+        assert!(super::super::no_text_fallback_enabled(&hub.store));
+        let lost = anyhow::anyhow!("lost");
+        assert!(
+            crate::agent::fallback::reason::of(&lost).is_none(),
+            "Failure::Lost-like text is not a fallback reason"
+        );
+        let transient = codync_agent::acp::Failure::error(
+            codync_agent::acp::FailureKind::Exited,
+            "Internal error (IncompleteRead(0 bytes read))",
+        );
+        assert!(super::super::is_transient_start_error(&transient), "a transient start error is retryable");
+        assert_eq!(super::super::MAX_TRANSIENT_START_RETRIES, 1, "bounded to one retry");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -859,6 +899,8 @@ for line in sys.stdin:
             routine_completion: None,
             turn_deadline: None,
             turn_timed_out: false,
+            no_text_retried: false,
+            transient_start_retries: 0,
             session_fresh: false,
             unfiled: crate::agent::bot::codex_section::Unfiled::default(),
             profile_resend: std::collections::HashSet::new(),

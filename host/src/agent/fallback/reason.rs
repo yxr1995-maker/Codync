@@ -102,8 +102,21 @@ pub fn of_rpc(r: &RpcError) -> Option<Reason> {
         ) => Reason::Overloaded,
         Some("model_not_found") => Reason::ModelMissing,
         _ if usage_text => Reason::UsageLimit,
+        None if is_transient_rpc_transport(&r.message) => Reason::Overloaded,
         _ => return None,
     })
+}
+
+fn is_transient_rpc_transport(message: &str) -> bool {
+    const TRANSPORT: [&str; 5] = [
+        "IncompleteRead(0 bytes read)",
+        "http/2 stream closed",
+        "connection reset by peer",
+        "ECONNRESET",
+        "unexpected eof",
+    ];
+    let lower = message.to_ascii_lowercase();
+    TRANSPORT.iter().any(|needle| lower.contains(&needle.to_ascii_lowercase())) || lower.contains("broken pipe")
 }
 
 #[cfg(test)]
@@ -152,5 +165,20 @@ mod tests {
         assert_eq!(of(&rpc(-32603, "Internal error", Some("invalid_request"))), None);
         assert_eq!(of(&rpc(-32602, "Invalid params", None)), None);
         assert_eq!(of(&anyhow::anyhow!("no session")), None);
+    }
+
+    #[test]
+    fn antigravity_incomplete_read_classified_transient_keeping_generic_internal_error_none() {
+        for message in [
+            "Internal error (IncompleteRead(0 bytes read))",
+            "Internal error (http/2 stream closed with error code CANCEL (0x8))",
+            "Internal error (connection reset by peer)",
+            "Internal error (ECONNRESET)",
+            "Internal error (unexpected eof)",
+            "Internal error (broken pipe)",
+        ] {
+            assert_eq!(of(&rpc(-32603, message, None)), Some(Reason::Overloaded), "{message}");
+        }
+        assert_eq!(of(&rpc(-32603, "Internal error", None)), None, "the generic error is not a transport failure");
     }
 }

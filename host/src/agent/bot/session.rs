@@ -498,6 +498,8 @@ mod tests {
             routine_completion: None,
             turn_deadline: None,
             turn_timed_out: false,
+            no_text_retried: false,
+            transient_start_retries: 0,
             session_fresh: false,
             unfiled: codex_section::Unfiled::default(),
             profile_resend: HashSet::new(),

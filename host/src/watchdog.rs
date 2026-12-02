@@ -178,4 +178,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(data.join(LAST)).ok().as_deref(), Some("42"));
         let _ = std::fs::remove_dir_all(data);
     }
+
+    #[tokio::test]
+    async fn restart_invokes_kill_recorded_hook_and_process_pdeathsig() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").stdin(std::process::Stdio::null());
+        codync_agent::process::own_tree(&mut cmd);
+        let proc_child = codync_agent::process::Process::new(cmd.spawn().expect("sleep spawns")).expect("owned");
+        #[cfg(target_os = "linux")]
+        assert!(!proc_child.exited().unwrap_or(true), "the child starts under PR_SET_PDEATHSIG + setsid");
+        kill_trees_before_abort();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !proc_child.exited().unwrap_or(false) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(proc_child.exited().unwrap_or(false), "kill_trees_before_abort must terminate child");
+    }
 }

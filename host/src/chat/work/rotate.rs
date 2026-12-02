@@ -124,4 +124,19 @@ mod tests {
         assert_eq!(phase(&hub.work.rotate.locked(), &first, now, false), Phase::Cooling);
         assert_eq!(pick(&hub, &cfg, "t3", now + COOLDOWN).unwrap_or_default(), second);
     }
+
+    #[test]
+    fn lease_cooldown_and_release_on_finish_stop_reclaim() {
+        let hub = hub();
+        hub.store.kv_set("rotate.b", "1").unwrap();
+        let cfg = configured();
+        let now = Instant::now();
+        let first = pick(&hub, &cfg, "t1", now).unwrap();
+        assert!(pick(&hub, &cfg, "t2", now).unwrap() != first, "a second thread gets another profile");
+        release(&hub, "t1");
+        assert_eq!(phase(&hub.work.rotate.locked(), &first, now, false), Phase::Cooling);
+        assert!(pick(&hub, &cfg, "t3", now).is_none(), "the released profile cools down");
+        hub.store.kv_delete("rotate.b").unwrap();
+        assert_eq!(pick(&hub, &cfg, "t4", now + COOLDOWN), None, "unconfigured rotation is a no-op");
+    }
 }

@@ -612,6 +612,25 @@ mod tests {
     }
 
     #[test]
+    fn spent_skips_exhausted_step_while_allowing_reset_window() {
+        let now = crate::store::now_ms();
+        let checked = Checked { updated_at: now, failed_at: None };
+        let spent = spent_window(&[Window::new("five_hour", "5-hour", 99.5, Some(now + 60_000))], checked, "", now)
+            .expect("a fresh exhausted window is spent");
+        assert_eq!(spent.window_id, "five_hour");
+        assert!(spent_window(&[Window::new("five_hour", "5-hour", 99.5, Some(now - 1))], checked, "", now).is_none());
+        assert!(
+            spent_window(
+                &[Window::new("five_hour", "5-hour", 99.5, Some(now + 60_000))],
+                Checked { updated_at: now - STALE_AFTER_MS - 1, failed_at: Some(now) },
+                "",
+                now,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn not_knowing_the_usage_is_not_near_the_limit() {
         let now = crate::store::now_ms();
         let high = [Window::new("five_hour", "5-hour", 90.0, Some(now + 3_600_000))];
