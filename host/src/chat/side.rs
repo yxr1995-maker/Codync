@@ -70,7 +70,7 @@ fn is_current_inflight(hub_key: usize, bot_id: &str, run_id: u64) -> bool {
         .is_some_and(|job| job.run_id == run_id)
 
 /// Messages, and chars in each, a read-only side question gets from the app's snapshot.
-const READ_ONLY_LINES: usize = SNAPSHOT_LINES as usize;
+const READ_ONLY_LINES: usize = 24;
 const READ_ONLY_CHARS: usize = 1_200;
 /// Earlier side questions a follow-up carries.
 const READ_ONLY_HISTORY: usize = 8;
@@ -235,8 +235,7 @@ fn outcome_of(result: &Result<String>) -> crate::analytics::SideOutcome {
         Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
             crate::analytics::SideOutcome::Unsupported
         }
-        Err(_) => crate::analytics::SideOutcome::Failed,
-        Ok(_) => crate::analytics::SideOutcome::Failed,
+        Err(_) | Ok(_) => crate::analytics::SideOutcome::Failed,
     }
 }
 
