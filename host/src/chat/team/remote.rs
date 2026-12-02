@@ -14,15 +14,218 @@ use crate::analytics::NetworkStage;
 use crate::hub::Hub;
 use crate::network::Target;
 use crate::network::sessions::{Mail, Session};
-use crate::store::{BotConfig, EntryKind, Lane};
+use crate::store::{BotConfig, EntryKind, Lane, Store, now_ms};
 use anyhow::{Context, Result, anyhow};
 use codync_agent::acp::truncate;
 use codync_network::AgentKind;
 use codync_network::{Address, Letter, Message, Node, Sent};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
+
+const OUTBOX: &str = "outbox.reply.";
+const REQUEST_OUTBOX: &str = "outbox.request.";
+const SEEN: &str = "inbox.seen.";
+const PUMP_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OutboxStatus {
+    Pending,
+    Inflight,
+    Sent,
+    Dead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OutboxRow {
+    letter_id: String,
+    network: String,
+    from: String,
+    to: String,
+    body: String,
+    reply_to: String,
+    outcome: RequestStatus,
+    hops: u8,
+    status: OutboxStatus,
+    attempts: u32,
+    next_at_ms: i64,
+    created_at: i64,
+}
+
+fn outbox_key(reply_to: &str) -> String {
+    format!("{OUTBOX}{reply_to}")
+}
+
+fn seen_key(id: &str) -> String {
+    format!("{SEEN}{id}")
+}
+
+fn save_outbox(store: &Store, reply_to: &str, row: &OutboxRow) -> Result<()> {
+    store.kv_set(&outbox_key(reply_to), &serde_json::to_string(row)?)
+}
+
+fn load_outbox(store: &Store, reply_to: &str) -> Option<OutboxRow> {
+    store.kv_get(&outbox_key(reply_to)).and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn request_key(id: &str) -> String {
+    format!("{REQUEST_OUTBOX}{id}")
+}
+
+fn record_request(store: &Store, network: &str, letter: &Letter) -> Result<()> {
+    let now = now_ms();
+    store.kv_set(
+        &request_key(&letter.id),
+        &serde_json::to_string(&OutboxRow {
+            letter_id: letter.id.clone(),
+            network: network.to_owned(),
+            from: letter.from.clone(),
+            to: letter.to.to_string(),
+            body: letter.body.clone(),
+            reply_to: letter.id.clone(),
+            outcome: RequestStatus::Queued,
+            hops: letter.hops,
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_at_ms: now,
+            created_at: now,
+        })?,
+    )
+}
+
+fn update_request(store: &Store, id: &str, outcome: RequestStatus, status: OutboxStatus) {
+    let Some(raw) = store.kv_get(&request_key(id)) else { return };
+    let Ok(mut row) = serde_json::from_str::<OutboxRow>(&raw) else { return };
+    row.outcome = outcome;
+    row.status = status;
+    if let Err(error) = store.kv_set(&request_key(id), &serde_json::to_string(&row).unwrap_or_default()) {
+        tracing::warn!(request = id, error = format!("{error:#}"), "couldn't update a request ledger row");
+    }
+}
+
+fn pump_delay_ms() -> i64 {
+    i64::try_from(PUMP_EVERY.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn record_reply(store: &Store, to: &Return, body: &str, status: RequestStatus, hops: u8) -> Result<bool> {
+    let now = now_ms();
+    if let Some(row) = load_outbox(store, &to.request)
+        && row.status != OutboxStatus::Dead
+    {
+        return Ok(false);
+    }
+    save_outbox(
+        store,
+        &to.request,
+        &OutboxRow {
+            letter_id: format!("{}-reply", to.request),
+            network: to.network.clone(),
+            from: to.from.clone(),
+            to: to.to.to_string(),
+            body: body.to_owned(),
+            reply_to: to.request.clone(),
+            outcome: status,
+            hops,
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_at_ms: now,
+            created_at: now,
+        },
+    )?;
+    Ok(true)
+}
+
+fn mark_sent(store: &Store, reply_to: &str) {
+    if let Some(mut row) = load_outbox(store, reply_to) {
+        row.status = OutboxStatus::Sent;
+        let _ = save_outbox(store, reply_to, &row);
+    }
+}
+
+fn send_failed(store: &Store, reply_to: &str) {
+    if let Some(mut row) = load_outbox(store, reply_to) {
+        row.status = OutboxStatus::Pending;
+        row.attempts = row.attempts.saturating_add(1);
+        row.next_at_ms = now_ms() + pump_delay_ms();
+        let _ = save_outbox(store, reply_to, &row);
+    }
+}
+
+fn letter_for(row: &OutboxRow) -> Letter {
+    let to = row.to.parse::<Address>().expect("ledger addresses are written from Address");
+    let mut letter = Letter::new(row.from.clone(), to, row.body.clone()).hops(row.hops);
+    letter.id.clone_from(&row.letter_id);
+    letter.reply_to = Some(row.reply_to.clone());
+    letter.meta = Some(json!({"codync": row.outcome}));
+    letter
+}
+
+fn claim_outbox(store: &Store, reply_to: &str) -> Option<OutboxRow> {
+    let mut row = load_outbox(store, reply_to)?;
+    if !matches!(row.status, OutboxStatus::Pending | OutboxStatus::Inflight) || row.next_at_ms > now_ms() {
+        return None;
+    }
+    row.status = OutboxStatus::Inflight;
+    row.next_at_ms = now_ms() + pump_delay_ms();
+    save_outbox(store, reply_to, &row).ok()?;
+    Some(row)
+}
+
+/// Sends every reply the last host process left pending. Only replies: replaying a request could run
+/// work on the other computer twice.
+pub(crate) async fn pump_loop(hub: Arc<Hub>) {
+    let mut timer = tokio::time::interval(PUMP_EVERY);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        pump(&hub).await;
+    }
+}
+
+pub(super) async fn pump(hub: &Arc<Hub>) {
+    if hub.store.kv_get("outbox.disabled").as_deref() == Some("1") {
+        return;
+    }
+    let now = now_ms();
+    for key in hub.store.kv_prefix(OUTBOX) {
+        let Some(reply_to) = key.strip_prefix(OUTBOX) else { continue };
+        let Some(row) = claim_outbox(&hub.store, reply_to) else { continue };
+        if now - row.created_at > SESSION_WAIT_MS {
+            if let Some(mut dead) = load_outbox(&hub.store, reply_to) {
+                dead.status = OutboxStatus::Dead;
+                let _ = save_outbox(&hub.store, reply_to, &dead);
+            }
+            continue;
+        }
+        if row.to.parse::<Address>().is_err() {
+            send_failed(&hub.store, reply_to);
+            continue;
+        }
+        let Ok(slot) = hub.network.slot(Some(&row.network)) else {
+            send_failed(&hub.store, reply_to);
+            continue;
+        };
+        let letter = letter_for(&row);
+        match slot.node.send(letter).await {
+            Ok(_) => mark_sent(&hub.store, reply_to),
+            Err(_) => send_failed(&hub.store, reply_to),
+        }
+    }
+}
+
+fn already_seen(store: &Store, id: &str) -> bool {
+    store.kv_get(&seen_key(id)).is_some()
+}
+
+fn mark_seen(store: &Store, id: &str) {
+    if let Err(error) = store.kv_set(&seen_key(id), "1") {
+        tracing::warn!(letter = id, error = format!("{error:#}"), "couldn't remember a letter was taken");
+    }
+}
 
 /// Requests this computer's bots sent to other computers or to a session's mailbox here, by
 /// letter id, until their outcome comes back.
@@ -194,7 +397,7 @@ enum Answer {
 /// Ends requests whose wait ran out, every hour, so one to a session that never answers doesn't
 /// wait on in the asker's chat until the next request comes.
 pub(crate) async fn expire_loop(hub: Arc<Hub>) {
-    let mut timer = tokio::time::interval(std::time::Duration::from_hours(1));
+    let mut timer = tokio::time::interval(Duration::from_hours(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
@@ -204,7 +407,7 @@ pub(crate) async fn expire_loop(hub: Arc<Hub>) {
 
 /// Ends the requests that waited their full time for an agent that never answered, as failed.
 fn expire(hub: &Hub) {
-    for (id, waiter) in hub.waiting.expired(crate::store::now_ms()) {
+    for (id, waiter) in hub.waiting.expired(now_ms()) {
         let why = "No answer within a week: it never read or answered this.";
         if let Some((_, _, kind)) = &waiter.session {
             crate::analytics::network_session(hub, crate::analytics::SessionAction::Expired, *kind);
@@ -216,7 +419,7 @@ fn expire(hub: &Hub) {
 
 /// When a request to `to` stops waiting: never for a Codync bot.
 fn wait_until(hub: &Hub, to: &Target) -> Option<i64> {
-    (!offers_bot(hub, to)).then(|| crate::store::now_ms() + SESSION_WAIT_MS)
+    (!offers_bot(hub, to)).then(|| now_ms() + SESSION_WAIT_MS)
 }
 
 /// Where the outcome of a request from another computer goes.
@@ -240,9 +443,14 @@ pub async fn listen(hub: Arc<Hub>, network: String, mut inbox: mpsc::Receiver<Me
 }
 
 fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
+    if already_seen(&hub.store, &m.id) {
+        tracing::debug!(letter = %m.id, "dropping a letter this computer already took");
+        return Ok(());
+    }
     if let Some((id, waiter)) = m.reply_to.as_deref().and_then(|id| Some((id, hub.waiting.take_for(id, None)?))) {
         let status = m.meta.as_ref().and_then(|meta| serde_json::from_value(meta["codync"].clone()).ok());
         replied(hub, id, waiter, &m.body, status, m.hops, m.access);
+        mark_seen(&hub.store, &m.id);
         return Ok(());
     }
     let back = Return { network: network.to_owned(), to: m.from.clone(), request: m.id.clone(), from: m.to.clone() };
@@ -268,9 +476,13 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
             let err_back =
                 Return { network: network.to_owned(), to: m.from.clone(), request: m.id.clone(), from: m.to.clone() };
             match take_group(hub, network, &target, access, m, raw_meta, back) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    mark_seen(&hub.store, &m.id);
+                    Ok(())
+                }
                 Err(error) if m.wake && m.reply_to.is_none() => {
                     send_back(hub, &err_back, format!("Couldn't take it: {error:#}"), RequestStatus::Failed, m.hops);
+                    mark_seen(&hub.store, &m.id);
                     Err(error)
                 }
                 Err(error) => Err(error),
@@ -279,13 +491,19 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
         // A note, or a reply this computer no longer waits for (it restarted): the chat shows it.
         Ok((target, _)) if !m.wake || m.reply_to.is_some() => {
             note(hub, network, &target, m);
+            mark_seen(&hub.store, &m.id);
             Ok(())
         }
-        Ok((target, access)) => requested(hub, network, &target, m, access, back),
+        Ok((target, access)) => {
+            requested(hub, network, &target, m, access, back)?;
+            mark_seen(&hub.store, &m.id);
+            Ok(())
+        }
         // The bot went away after this computer took the request, or it doesn't take the sender's
         // requests: the sender would wait for good.
         Err(error) if m.wake && m.reply_to.is_none() => {
             send_back(hub, &back, format!("Couldn't take it: {error:#}"), RequestStatus::Failed, m.hops);
+            mark_seen(&hub.store, &m.id);
             Err(error)
         }
         Err(error) => Err(error),
@@ -376,19 +594,23 @@ async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, lett
     let (id, address, computer) = (letter.id.clone(), hub.network.address_text(to), letter.to.computer.clone());
     let peer = peer_name(hub, &to.network, &letter.to);
     expire(hub);
+    record_request(&hub.store, &to.network, &letter)?;
     let (entry, heading) = open_request(hub, source, &id, &address, &peer, &letter.body, None)?;
     hub.waiting.wait_until(&id, wait_until(hub, to));
     let said = match node.send(letter).await {
         Ok(Sent::Delivered) => {
+            update_request(&hub.store, &id, RequestStatus::Sent, OutboxStatus::Sent);
             waiting(hub, &entry, &format!("{heading}\nRunning on {computer}…"), RequestStatus::Sent);
             format!("Queued on {computer}.")
         }
         Ok(Sent::Queued) => {
+            update_request(&hub.store, &id, RequestStatus::Queued, OutboxStatus::Sent);
             let away = format!("{computer} is away; it gets this when it's back (within a day).");
             waiting(hub, &entry, &format!("{heading}\n{away}"), RequestStatus::Queued);
             away
         }
         Err(error) => {
+            update_request(&hub.store, &id, RequestStatus::Failed, OutboxStatus::Dead);
             crate::analytics::network_failed(hub, NetworkStage::Send);
             return Err(fail_request(hub, &id, &entry, error));
         }
@@ -418,7 +640,7 @@ fn open_request(
     let (session, hops) =
         session.map_or((None, 0), |(to, hops, signed)| (Some((to.key.clone(), signed, to.kind)), hops));
     // A session may never answer: its request stops waiting after a while.
-    let until = session.is_some().then(|| crate::store::now_ms() + SESSION_WAIT_MS);
+    let until = session.is_some().then(|| now_ms() + SESSION_WAIT_MS);
     let waiter = Waiter { to, quote: truncate(body, REQUEST_QUOTE_BYTES), peer: peer.to_owned(), session, hops, until };
     hub.waiting.insert(id.to_owned(), waiter);
     Ok((entry, heading))
@@ -928,19 +1150,31 @@ pub(super) fn cancelled(hub: &Arc<Hub>, to: &Return, hops: u8) {
 }
 
 fn send_back(hub: &Arc<Hub>, to: &Return, mut body: String, status: RequestStatus, hops: u8) {
-    let Ok(slot) = hub.network.slot(Some(&to.network)) else { return };
-    let (node, hub) = (slot.node, hub.clone());
     if body.trim().is_empty() {
         body = "(no reply)".into();
     }
-    let letter = Letter::new(to.from.clone(), to.to.clone(), truncate(&body, codync_network::MAX_BODY))
-        .reply_to(to.request.clone())
-        .hops(hops)
-        .meta(json!({"codync": status}));
+    let body = truncate(&body, codync_network::MAX_BODY);
+    if !record_reply(&hub.store, to, &body, status, hops).unwrap_or_else(|error| {
+        tracing::warn!(error = format!("{error:#}"), "couldn't keep a reply for another computer");
+        false
+    }) {
+        return;
+    }
+    let Ok(slot) = hub.network.slot(Some(&to.network)) else {
+        tracing::warn!(network = %to.network, "no network slot to send a reply; it stays in the ledger");
+        return;
+    };
+    let (node, hub) = (slot.node, hub.clone());
+    let request = to.request.clone();
+    let letter = letter_for(&load_outbox(&hub.store, &request).expect("recorded just above"));
     tokio::spawn(async move {
-        if let Err(error) = node.send(letter).await {
-            tracing::warn!(error = format!("{error:#}"), "couldn't send a reply to another computer");
-            crate::analytics::network_failed(&hub, NetworkStage::Reply);
+        match node.send(letter).await {
+            Ok(_) => mark_sent(&hub.store, &request),
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "couldn't send a reply to another computer");
+                crate::analytics::network_failed(&hub, NetworkStage::Reply);
+                send_failed(&hub.store, &request);
+            }
         }
     });
 }
@@ -957,6 +1191,8 @@ fn replied(
     access: codync_network::Access,
 ) {
     let peer = &waiter.peer;
+    let final_status = status.unwrap_or(RequestStatus::Completed);
+    update_request(&hub.store, id, final_status, OutboxStatus::Sent);
     let (sender, entry) = match waiter.to {
         ReplyTo::Bot { id: sender, entry } => (sender, entry),
         ReplyTo::Replies => {
@@ -1086,6 +1322,62 @@ mod waiting_tests {
         waiting.insert("gone".into(), to_bot);
         assert!(matches!(waiting.answer("gone", "codex:t", "b", "b", |_| false), Answer::Ended(false)));
         assert_eq!(ended("codex:t", "gone"), Some(false));
+    }
+
+    #[test]
+    fn a_failed_outbox_send_goes_back_to_pending_with_a_delay() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let to = Return {
+            network: "home".into(),
+            to: "reviewer@desk".parse().unwrap(),
+            request: "req-1".into(),
+            from: "mika@desk".into(),
+        };
+        assert!(record_reply(&store, &to, "ok", RequestStatus::Completed, 2).unwrap());
+        assert!(!record_reply(&store, &to, "later", RequestStatus::Failed, 2).unwrap(), "one reply per request");
+        let row = load_outbox(&store, "req-1").unwrap();
+        assert_eq!(row.status, OutboxStatus::Pending);
+        assert_eq!(row.outcome, RequestStatus::Completed);
+        assert_eq!(row.hops, 2);
+
+        let claimed = claim_outbox(&store, "req-1").unwrap();
+        assert_eq!(claimed.status, OutboxStatus::Inflight);
+        assert_eq!(load_outbox(&store, "req-1").unwrap().status, OutboxStatus::Inflight);
+        send_failed(&store, "req-1");
+        let row = load_outbox(&store, "req-1").unwrap();
+        assert_eq!(row.status, OutboxStatus::Pending);
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.next_at_ms, now_ms() + pump_delay_ms());
+        assert!(claim_outbox(&store, "req-1").is_none(), "a failed send waits before the next attempt");
+        mark_sent(&store, "req-1");
+        assert_eq!(load_outbox(&store, "req-1").unwrap().status, OutboxStatus::Sent);
+        assert!(claim_outbox(&store, "req-1").is_none(), "a sent reply is never replayed");
+    }
+
+    #[test]
+    fn a_seen_letter_is_not_taken_twice() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(!already_seen(&store, "letter-1"));
+        mark_seen(&store, "letter-1");
+        assert!(already_seen(&store, "letter-1"));
+        assert!(!already_seen(&store, "letter-2"));
+    }
+
+    #[test]
+    fn a_request_keeps_its_phase_and_outcome_in_the_kv_ledger() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let letter = Letter::new("mika@desk", "reviewer@desk".parse().unwrap(), "please review").hops(3);
+        let id = letter.id.clone();
+        record_request(&store, "home", &letter).unwrap();
+        let row: OutboxRow = serde_json::from_str(&store.kv_get(&request_key(&id)).unwrap()).unwrap();
+        assert_eq!(row.network, "home");
+        assert_eq!(row.body, "please review");
+        assert_eq!(row.hops, 3);
+        assert_eq!(row.outcome, RequestStatus::Queued);
+        update_request(&store, &id, RequestStatus::Completed, OutboxStatus::Sent);
+        let saved: OutboxRow = serde_json::from_str(&store.kv_get(&request_key(&id)).unwrap()).unwrap();
+        assert_eq!(saved.outcome, RequestStatus::Completed);
+        assert_eq!(saved.status, OutboxStatus::Sent);
     }
 }
 

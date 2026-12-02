@@ -540,25 +540,18 @@ fn thread_bot(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
         // Its folder is its own: the bot's projects are the bot's to send work to, with their shared folders.
         projects: Vec::new(),
         shared_folders: std::collections::BTreeMap::new(),
-        ..task.setup.over(&rotated(hub, cfg, task))
+        ..task.setup.over(&fallback::threads(cfg))
     };
-    as_thread(cfg, base, format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4()), now_ms())
-}
-
-/// A bot with rotation on uses its next free login profile for a new thread. The lease is held
-/// until the task's turn ends (`work::finished`).
-fn rotated(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
-    let mut base = fallback::threads(cfg);
-    if task.setup.login_profile.is_some() {
-        return base;
+    let id = format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4());
+    let mut thread = as_thread(cfg, base, id, now_ms());
+    if task.setup.login_profile.is_none()
+        && let Some(profile) = super::rotate::pick(hub, &thread, &thread.id, std::time::Instant::now())
+    {
+        thread.login_profile = Some(profile);
+        let mut seen = std::collections::HashSet::from([fallback::login::of(&thread)]);
+        thread.fallbacks.retain(|fallback| seen.insert(fallback::step_login_for(fallback)));
     }
-    let thread = task.thread.clone().unwrap_or_else(|| task.id.clone());
-    if let Some(profile) = super::rotate::pick(hub, &base, &thread, std::time::Instant::now()) {
-        base.login_profile = Some(profile);
-        let mut seen = std::collections::HashSet::from([fallback::login::of(&base)]);
-        base.fallbacks.retain(|fallback| seen.insert(fallback::step_login_for(fallback)));
-    }
-    base
+    thread
 }
 
 /// `base` as thread `id` of bot `cfg`: without what stays with the chat, whatever kind of thread it is (a task's
