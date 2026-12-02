@@ -23,7 +23,7 @@
         "properties": {
           "group_id": {
             "type": "string",
-            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+            "description": "Target group or bot ID. Must match the current conversation context; a different id is rejected. Omit to use the context."
           }
         },
         "additionalProperties": false
@@ -37,7 +37,7 @@
         "properties": {
           "group_id": {
             "type": "string",
-            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+            "description": "Target group or bot ID. Must match the current conversation context; a different id is rejected. Omit to use the context."
           },
           "goal": {
             "type": "string",
@@ -60,7 +60,7 @@
         "properties": {
           "group_id": {
             "type": "string",
-            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+            "description": "Target group or bot ID. Must match the current conversation context; a different id is rejected. Omit to use the context."
           },
           "id": {
             "type": "string",
@@ -113,7 +113,7 @@
         "properties": {
           "group_id": {
             "type": "string",
-            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+            "description": "Target group or bot ID. Must match the current conversation context; a different id is rejected. Omit to use the context."
           },
           "id": {
             "type": "string",
