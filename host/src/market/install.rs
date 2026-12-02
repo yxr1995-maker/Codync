@@ -385,10 +385,13 @@ async fn install_server(
         }
         _ => bail!("unknown install option"),
     }
-    if let Some(url) = &c.url
-        && oauth::required(url, &c.headers).await
-    {
-        c.oauth = Some(oauth::OAuth::default());
+    if let Some(url) = &c.url {
+        if super::has_credential_header(&c.headers) {
+            // A registry install that brings an API-key/Authorization header is header auth.
+            c.new_auth_revision();
+        } else if oauth::required(url, &c.headers).await {
+            c.oauth = Some(oauth::OAuth::default());
+        }
     }
     let mut out = add_connector(store, c)?;
     if rebuilt {

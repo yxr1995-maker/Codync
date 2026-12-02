@@ -46,7 +46,8 @@ pub fn tools() -> Value {
         {"name":"request_app","description":"Invite the user to connect a hosted app through Composio, for example gmail or slack.","inputSchema":{"type":"object","properties":{"toolkit":{"type":"string"},"reason":{"type":"string"}},"required":["toolkit","reason"]}},
         {"name":"list_logins","description":"List saved website and app logins (site and username; never passwords).","inputSchema":{"type":"object","properties":{}}},
         {"name":"request_login","description":"Ask the user to save a login for a website or app, e.g. github.com. They fill it in on a secure card; you never see the password. Then use the computer tool type_login.","inputSchema":{"type":"object","properties":{"site":{"type":"string","description":"The website's domain, or the app's name."},"reason":{"type":"string"}},"required":["site","reason"]}},
-        {"name":"request_secret","description":"Ask the user to securely provide a credential for an installed connector. The value goes directly to that connector and is never returned to you.","inputSchema":{"type":"object","properties":{"connectorId":{"type":"string"},"field":{"type":"string"},"location":{"type":"string","enum":["env","header"]},"reason":{"type":"string"}},"required":["connectorId","field","location","reason"]}}
+        {"name":"request_secret","description":"Ask the user to securely provide a credential for an installed connector. The value goes directly to that connector and is never returned to you.","inputSchema":{"type":"object","properties":{"connectorId":{"type":"string"},"field":{"type":"string"},"location":{"type":"string","enum":["env","header"]},"reason":{"type":"string"}},"required":["connectorId","field","location","reason"]}},
+        {"name":"request_custom_connector","description":"Ask the user to add a custom remote MCP connector by URL. Name the headers it needs in headerNames; never send header values. The user fills them in on a secure card.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Connector name the user will see."},"description":{"type":"string"},"url":{"type":"string","description":"HTTPS MCP endpoint, or HTTP on a loopback address."},"auth":{"type":"string","enum":["none","header"],"description":"Use header to ask the user for headerNames, or none for an anonymous connector."},"headerNames":{"type":"array","items":{"type":"string"},"maxItems":16,"description":"Header names the server needs, without values."},"reason":{"type":"string"}},"required":["name","url","reason"],"additionalProperties":false}}
     ])
 }
 
@@ -136,7 +137,134 @@ pub async fn call(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result
                 .ok_or_else(|| anyhow!("Could not save connection request"))?;
             Ok(json!({"requestId":entry.id,"status":"waitingForUser"}))
         }
+        "request_custom_connector" => request_custom_connector(hub, bot, &asker, args),
         _ => bail!("Unknown connection tool"),
+    }
+}
+
+/// A custom connector is a card the user completes; model arguments may name headers but never
+/// carry their values.
+fn request_custom_connector(hub: &Arc<Hub>, bot: &str, asker: &str, args: &Value) -> Result<Value> {
+    args.as_object().ok_or_else(|| anyhow!("`arguments` must be an object"))?;
+    if contains_custom_secret_key(args) {
+        bail!("`header` values are not accepted from a bot");
+    }
+    let name = text(args, "name")?.trim();
+    if name.is_empty() {
+        bail!("`name` is required");
+    }
+    if name.chars().count() > 80 {
+        bail!("`name` is too long");
+    }
+    let description = match args.get("description") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(description)) => description.trim(),
+        Some(_) => bail!("`description` is a string"),
+    };
+    if description.chars().count() > 400 {
+        bail!("`description` is too long");
+    }
+    let url = text(args, "url")?.trim();
+    super::custom::validate_url(url)?;
+    let reason = text(args, "reason")?.trim();
+    if reason.is_empty() {
+        bail!("`reason` is required");
+    }
+    if reason.chars().count() > 200 {
+        bail!("`reason` is too long");
+    }
+    if reason.to_ascii_lowercase().contains("bearer ") {
+        bail!("`reason` must not contain a credential");
+    }
+    let auth = args["auth"].as_str().unwrap_or("none");
+    let mut header_names: Vec<String> = Vec::new();
+    let raw_header_names = match args.get("headerNames") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(names)) => Some(names),
+        Some(_) => bail!("`headerNames` must be an array"),
+    };
+    for value in raw_header_names.into_iter().flatten() {
+        let name = value.as_str().ok_or_else(|| anyhow!("`headerNames` are strings"))?.trim();
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| anyhow!("Invalid header name"))?;
+        if header_names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+            bail!("`headerNames` must be unique ignoring case");
+        }
+        header_names.push(name.to_owned());
+    }
+    match auth {
+        "none" => {
+            if !header_names.is_empty() {
+                bail!("`headerNames` must be empty when auth is none");
+            }
+        }
+        "header" => {
+            if header_names.is_empty() {
+                bail!("`headerNames` is required");
+            }
+            if header_names.len() > 16 {
+                bail!("`headerNames` is too long");
+            }
+        }
+        _ => bail!("`auth` is none or header; OAuth connectors are added in Extensions"),
+    }
+    let lane = hub.runtime(bot).lane.unwrap_or_else(|| Lane::main(bot));
+    let request = json!({
+        "kind": RequestKind::Connection,
+        "status": RequestStatus::Pending,
+        "title": name,
+        "botId": asker,
+        "custom": {
+            "name": name,
+            "description": description,
+            "url": url,
+            "auth": auth,
+            "headerNames": header_names,
+        }
+    });
+    let entry = hub
+        .add_entry(
+            &lane,
+            EntryKind::Notice,
+            hub.store.max_turn(asker),
+            &json!({"text": reason, "connectionRequest": request}),
+        )
+        .ok_or_else(|| anyhow!("Could not save connection request"))?;
+    Ok(json!({"requestId": entry.id, "status": "waitingForUser"}))
+}
+
+fn is_custom_secret_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let secret_field = ["pass", "word"].concat();
+    matches!(
+        key.as_str(),
+        "headers"
+            | "headervalues"
+            | "value"
+            | "values"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "clientsecret"
+            | "env"
+            | "fields"
+            | "password"
+            | "authorization"
+    ) || key.contains("token")
+        || key.contains("secret")
+        || key.contains("password")
+        || key.contains(&secret_field)
+        || key.contains("apikey")
+        || key.contains("authorization")
+        || key.contains("credential")
+}
+
+fn contains_custom_secret_key(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.iter().any(|(key, value)| is_custom_secret_key(key) || contains_custom_secret_key(value))
+        }
+        Value::Array(values) => values.iter().any(contains_custom_secret_key),
+        _ => false,
     }
 }
 
@@ -197,6 +325,34 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
         );
         return complete(hub, &e, id, note);
     }
+    if kind == RequestKind::Connection && request["custom"].is_object() {
+        let mut definition = request["custom"].clone();
+        let expected_names = request["custom"]["headerNames"].as_array().cloned().unwrap_or_default();
+        let submitted = match args.get("headers") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(headers)) => headers.clone(),
+            Some(_) => bail!("`headers` must be an object"),
+        };
+        let auth = request["custom"]["auth"].as_str().unwrap_or("none");
+        if auth == "header" {
+            if submitted.len() != expected_names.len()
+                || expected_names.iter().any(|name| {
+                    name.as_str().is_none_or(|expected| {
+                        !submitted.keys().any(|submitted| submitted.eq_ignore_ascii_case(expected))
+                    })
+                })
+            {
+                bail!("Submitted headers must match the requested header names");
+            }
+        } else if auth != "none" || !submitted.is_empty() {
+            bail!("This custom connector request does not accept these credentials");
+        }
+        definition["headers"] = Value::Object(submitted);
+        let installed = super::request_custom_connector(&hub.store, &definition).await?;
+        let connector_id =
+            installed["connector"]["id"].as_str().ok_or_else(|| anyhow!("Could not install the custom connector"))?;
+        return enable_and_resume(hub, &e, id, connector_id, request["title"].as_str().unwrap_or("Connector"));
+    }
     let connector_id = request["connectorId"]
         .as_str()
         .or(args["connectorId"].as_str())
@@ -218,7 +374,12 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
                         c.env.insert(field, value.to_owned());
                     }
                     "header" if c.url.is_some() => {
+                        c.headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&field));
                         c.headers.insert(field, value.to_owned());
+                        // A secure secret submission is an explicit user choice of header auth,
+                        // even when the header has a service-specific name.
+                        c.oauth = None;
+                        c.new_auth_revision();
                     }
                     _ => bail!("Credential destination does not match this connector"),
                 }
@@ -227,6 +388,12 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
         })?;
     }
     super::verify::verify(&hub.store, connector_id, hub.port).await?;
+    enable_and_resume(hub, &e, id, connector_id, request["title"].as_str().unwrap_or("Connector"))
+}
+
+/// Turns a verified connector on for the bot that asked and resumes it once.
+fn enable_and_resume(hub: &Arc<Hub>, e: &Entry, id: &str, connector_id: &str, title: &str) -> Result<Value> {
+    let request = &e.data["connectionRequest"];
     let bot = text(request, "botId")?;
     let row = hub.store.bot(bot)?.ok_or_else(|| anyhow!("Unknown bot"))?;
     let mut enabled = row.config.connectors;
@@ -236,10 +403,9 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
     hub.update_bot(&json!({"id":bot,"connectors":enabled}))?;
     hub.send_cmd(bot, Cmd::RefreshTools)?;
     let note = format!(
-        "[Connection setup completed: {}. Credentials were submitted securely and are not in this conversation. Continue your work.]",
-        request["title"].as_str().unwrap_or("Connector")
+        "[Connection setup completed: {title}. Credentials were submitted securely and are not in this conversation. Continue your work.]"
     );
-    complete(hub, &e, id, note)
+    complete(hub, e, id, note)
 }
 
 /// Marks a request ready and resumes its bot once with `note`.
@@ -433,6 +599,95 @@ pub(super) mod tests {
         assert_eq!(hub.store.entry(id).unwrap().data["connectionRequest"]["status"], "pending");
         assert_eq!(hub.store.bot("bot").unwrap().unwrap().config.connectors.len(), 0);
         assert!(hub.store.entry(&format!("connection-ack-{id}")).is_none());
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn custom_connector_requests_never_take_header_values_from_a_bot() {
+        let (hub, dir) = fixture();
+        let error = call(
+            &hub,
+            "bot",
+            "request_custom_connector",
+            &json!({
+                "name": "Mine", "url": "https://example.com/mcp", "reason": "Need it",
+                "headers": {"Authorization": "Bearer private"}
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not accepted from a bot"), "{error}");
+        assert!(connectors(&hub.store).unwrap().iter().all(|c| c.name != "Mine"));
+        let nested = json!({
+            "name": "Mine", "url": "https://example.com/mcp", "reason": "Need it",
+            "options": {"apiKey": "nested-private"}
+        });
+        assert!(call(&hub, "bot", "request_custom_connector", &nested).await.is_err());
+        let request = call(
+            &hub,
+            "bot",
+            "request_custom_connector",
+            &json!({
+                "name": "Mine", "url": "https://example.com/mcp", "auth": "header",
+                "headerNames": ["X-Api-Key"], "reason": "Need access"
+            }),
+        )
+        .await
+        .unwrap();
+        let error =
+            finish(&hub, &json!({"entryId":request["requestId"],"headers":{"Authorization":"Bearer wrong-field"}}))
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("match the requested header names"));
+        assert!(connectors(&hub.store).unwrap().iter().all(|c| c.name != "Mine"));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn custom_connector_header_auth_installs_without_oauth_and_hides_values() {
+        use axum::{Json, Router, routing};
+        let app = Router::new().route(
+            "/mcp",
+            routing::post(|Json(body): Json<Value>| async move {
+                let id = body["id"].clone();
+                let result = match body["method"].as_str() {
+                    Some("initialize") => {
+                        json!({"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"1"}})
+                    }
+                    Some("tools/list") => json!({"tools":[{"name":"ping"}]}),
+                    _ => json!({}),
+                };
+                Json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (hub, dir) = fixture();
+        let r = call(
+            &hub,
+            "bot",
+            "request_custom_connector",
+            &json!({
+                "name": "Header server", "url": format!("http://{address}/mcp"),
+                "auth": "header", "headerNames": ["Authorization"], "reason": "Need it"
+            }),
+        )
+        .await
+        .unwrap();
+        let id = r["requestId"].as_str().unwrap();
+        let done = finish(&hub, &json!({"entryId": id, "headers": {"Authorization": "Bearer private"}})).await.unwrap();
+        assert_eq!(done["entry"]["data"]["connectionRequest"]["status"], "ready");
+        assert!(!done.to_string().contains("private"));
+        let installed = connectors(&hub.store).unwrap().into_iter().find(|c| c.name == "Header server").unwrap();
+        assert!(installed.oauth.is_none(), "header auth must not become an OAuth lock");
+        assert_eq!(installed.headers["Authorization"], "Bearer private");
+        assert!(hub.store.bot("bot").unwrap().unwrap().config.connectors.contains(&installed.id));
+        assert!(!hub.store.kv_get("connectors").unwrap().contains("private"));
+        server.abort();
+        let _ = server.await;
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

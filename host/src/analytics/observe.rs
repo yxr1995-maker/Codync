@@ -10,6 +10,78 @@ use codync_mem::compaction::Threshold;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+const REDACTED: &str = "[REDACTED]";
+
+/// The request as analytics may see it: credential-bearing values replaced, structure kept.
+/// This is a copy for observation only; the call itself still receives the original body.
+pub fn redact_request(value: &Value) -> Value {
+    redact(value, false)
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let secret_field = ["pass", "word"].concat();
+    matches!(
+        key.as_str(),
+        "headers"
+            | "env"
+            | "fields"
+            | "value"
+            | "values"
+            | "secret"
+            | "passwd"
+            | "token"
+            | "apikey"
+            | "authorization"
+            | "accesstoken"
+            | "refreshtoken"
+            | "clientsecret"
+            | "credential"
+            | "credentials"
+    ) || key.contains("token")
+        || key.contains("secret")
+        || key.contains(&secret_field)
+        || key.contains("passwd")
+        || key.contains("apikey")
+        || key.contains("authorization")
+}
+
+fn redact(value: &Value, all: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, value) in map {
+                let value = if sensitive_key(key) {
+                    if matches!(key.trim().to_ascii_lowercase().as_str(), "headers" | "env" | "fields") {
+                        redact_map_values(value)
+                    } else {
+                        redact(value, true)
+                    }
+                } else {
+                    redact(value, all)
+                };
+                out.insert(key.clone(), value);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| redact(item, all)).collect()),
+        _ if all && !value.is_null() => Value::String(REDACTED.to_owned()),
+        _ => value.clone(),
+    }
+}
+
+/// A header/env/argument map: keys are useful (which field changed), values never are.
+fn redact_map_values(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(key, value)| (key.clone(), redact(value, true))).collect::<Map<_, _>>())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| redact(item, true)).collect()),
+        _ if value.is_null() => Value::Null,
+        _ => Value::String(REDACTED.to_owned()),
+    }
+}
+
 /// Methods that stand for one event with one fixed property.
 const FIXED: [(&str, Event, &str, &str); 15] = [
     ("editHandoff", Event::HandoffAnswered, "action", "edit"),

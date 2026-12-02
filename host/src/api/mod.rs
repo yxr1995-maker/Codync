@@ -66,7 +66,9 @@ fn str_arg<'a>(b: &'a Value, k: &str) -> Result<&'a str> {
 /// Runs one API method for `caller` (permissions per spec §6.6).
 pub async fn dispatch(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Result<Value> {
     devices::permit(caller, method)?;
-    let observed = crate::analytics::observe_call(hub, caller, method, &b);
+    // Observation gets a redacted copy: credentials in headers, env, values and tokens must
+    // never reach analytics. `route` still receives the untouched request.
+    let observed = crate::analytics::observe_call(hub, caller, method, &crate::analytics::redact_request(&b));
     let result = route(hub, caller, method, b).await;
     let report = observed.and_then(|(event, properties)| match &result {
         Ok(answer) => crate::analytics::answered(event, properties, answer).map(|p| (event, p)),

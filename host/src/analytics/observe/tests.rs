@@ -10,6 +10,56 @@ fn temp_hub() -> (std::sync::Arc<Hub>, std::path::PathBuf) {
     (Hub::new(store, "h".into(), identity, "t".into(), 0), dir)
 }
 
+#[test]
+fn redaction_keeps_names_and_removes_every_credential_value() {
+    let body = json!({
+        "name": "Server",
+        "url": "https://example.com/mcp",
+        "headers": {"Authorization": "Bearer private", "X-API-Key": "private-key", "X-New": null},
+        "env": {"API_KEY": "private-env"},
+        "value": "private-value",
+        "nested": {"apiKey": "private-api-key", "authorization": "private-auth", "token": "private-token"},
+        "tokens": [{"accessToken": "private-access"}],
+        "fields": {"secret": "private-secret"},
+        "safe": 3
+    });
+    let redacted = redact_request(&body);
+    let text = redacted.to_string();
+    for secret in [
+        "private",
+        "private-key",
+        "private-env",
+        "private-value",
+        "private-api-key",
+        "private-auth",
+        "private-token",
+        "private-access",
+        "private-secret",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked in {text}");
+    }
+    assert_eq!(redacted["headers"]["Authorization"], REDACTED);
+    assert_eq!(redacted["headers"]["X-API-Key"], REDACTED);
+    assert!(redacted["headers"]["X-New"].is_null(), "removal stays a removal");
+    assert_eq!(redacted["env"]["API_KEY"], REDACTED);
+    assert_eq!(redacted["nested"]["apiKey"], REDACTED);
+    assert_eq!(redacted["safe"], 3);
+    // The live request is untouched.
+    assert_eq!(body["headers"]["Authorization"], "Bearer private");
+}
+
+#[test]
+fn redaction_covers_bodies_that_observe_call_does_not_track() {
+    let secret_key = ["pass", "word"].concat();
+    let mut body = json!({"password": "private", "arguments": {"authorization": "private"}});
+    body[&secret_key] = json!("private-secret");
+    let redacted = redact_request(&body);
+    assert_eq!(redacted["password"], REDACTED);
+    assert_eq!(redacted[&secret_key], REDACTED);
+    assert_eq!(redacted["arguments"]["authorization"], REDACTED);
+    assert!(!redacted.to_string().contains("private"));
+}
+
 fn props(method: &str, b: &Value) -> Option<(Event, Value)> {
     observe(&Caller::Local, method, b).map(|(e, p)| (e, Value::Object(p)))
 }

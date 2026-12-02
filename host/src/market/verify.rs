@@ -20,6 +20,78 @@ pub async fn verify(store: &Store, id: &str, port: u16) -> Result<Value> {
     check_connector(store, &c, port).await
 }
 
+/// Checks a remote server that authenticates with static headers before it is saved. The normal
+/// `check_connector` spawns this host's `mcp remote` proxy and can only address a saved id; this
+/// probes the definition directly, so a failed key never reaches the vault.
+pub(super) async fn probe_remote_headers(
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<Value> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| anyhow!("Invalid header name"))?;
+        let value = HeaderValue::from_str(value).map_err(|_| anyhow!("Invalid header value"))?;
+        map.insert(name, value);
+    }
+    let check = async {
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":crate::mcp::PROTOCOL_VERSION,"capabilities":{},
+            "clientInfo":{"name":"Codync","version":env!("CARGO_PKG_VERSION")}}});
+        let reply = rpc(url, &map, &init).await?;
+        if reply.get("error").is_some() {
+            bail!("Connector rejected setup. Check its credentials and try again.");
+        }
+        if !reply["result"]["protocolVersion"].is_string() {
+            bail!("Invalid MCP handshake");
+        }
+        let _ = rpc(url, &map, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+        let reply = rpc(url, &map, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await?;
+        if reply.get("error").is_some() {
+            bail!("Connector rejected setup. Check its credentials and try again.");
+        }
+        let tools = reply["result"]["tools"].as_array().ok_or_else(|| anyhow!("Connector did not return its tools"))?;
+        Ok(json!({"status":"ready","toolCount":tools.len()}))
+    };
+    tokio::time::timeout(Duration::from_secs(90), check)
+        .await
+        .map_err(|_| anyhow!("Connector setup timed out. Check the runtime and connection, then retry."))?
+}
+
+async fn rpc(url: &str, headers: &reqwest::header::HeaderMap, body: &Value) -> Result<Value> {
+    let res = crate::http()
+        .post(url)
+        .headers(headers.clone())
+        .header("accept", "application/json, text/event-stream")
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| anyhow!("Connector rejected setup. Check its credentials and try again."))?;
+    if !res.status().is_success() {
+        bail!("Connector rejected setup. Check its credentials and try again.");
+    }
+    let event_stream = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
+    let text = res.text().await?;
+    if text.len() > 4 * 1024 * 1024 {
+        bail!("Connector response too large");
+    }
+    if event_stream {
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:")
+                && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+            {
+                return Ok(value);
+            }
+        }
+        bail!("Connector did not return its tools");
+    }
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
 /// The same check for a definition that doesn't have to be saved yet.
 pub(super) async fn check_connector(store: &Store, c: &super::Connector, port: u16) -> Result<Value> {
     if c.oauth.as_ref().is_some_and(|o| !o.signed_in()) {

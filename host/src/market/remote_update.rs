@@ -78,7 +78,10 @@ async fn save_remote(store: &crate::store::Store, before: &Connector, b: &Value)
         for (key, value) in &edited.headers {
             headers.insert(key.clone(), passwords::resolve(store, value).await?);
         }
-        if oauth::required(edited.url.as_deref().ok_or_else(|| anyhow!("Missing remote URL"))?, &headers).await {
+        if b.get("authMode").is_none()
+            && !super::has_credential_header(&edited.headers)
+            && oauth::required(edited.url.as_deref().ok_or_else(|| anyhow!("Missing remote URL"))?, &headers).await
+        {
             edited.oauth = Some(oauth::OAuth::default());
         }
     }
@@ -118,6 +121,10 @@ fn prepare(before: &Connector, b: &Value) -> Result<Connector> {
         edited.url = Some(url);
     }
     let moved = edited.url != before.url;
+    let auth_mode = b["authMode"].as_str().map(str::trim);
+    if auth_mode == Some("header") {
+        edited.oauth = None;
+    }
     if moved {
         if b.get("headers").is_none() {
             bail!("A changed URL requires replacement `headers`; use {{}} to send no saved headers");
@@ -128,10 +135,47 @@ fn prepare(before: &Connector, b: &Value) -> Result<Connector> {
     if let Some(headers) = b.get("headers") {
         merge_headers(&mut edited, headers)?;
     }
-    if edited.url != before.url || edited.headers != before.headers {
+    match auth_mode {
+        Some("header") => {
+            if edited.headers.is_empty() {
+                bail!("`authMode` header requires `headers`");
+            }
+            edited.oauth = None;
+        }
+        Some("none") => {
+            if !edited.headers.is_empty() {
+                bail!("`authMode` none sends no headers");
+            }
+            edited.oauth = None;
+        }
+        Some("oauth") => {
+            if edited.headers.keys().any(|key| key.eq_ignore_ascii_case("authorization")) {
+                bail!("`Authorization` is set by sign-in, not by header auth");
+            }
+            edited.oauth = Some(oauth::OAuth::default());
+        }
+        Some(_) => bail!("`authMode` is header, oauth or none"),
+        None if b.get("authMode").is_none()
+            && !super::has_credential_header(&before.headers)
+            && explicitly_sets_credential_header(b) =>
+        {
+            // A credential header supplied by a non-header-auth connector is an explicit
+            // switch to header auth. Rotating a credential on a connector that already uses
+            // both OAuth and a header preserves its existing mode.
+            edited.oauth = None;
+        }
+        None => {}
+    }
+    if edited.url != before.url || edited.headers != before.headers || edited.oauth != before.oauth {
         edited.new_auth_revision();
     }
     Ok(edited)
+}
+
+fn explicitly_sets_credential_header(patch: &Value) -> bool {
+    patch["headers"].as_object().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| super::is_credential_header(name) && !value.is_null())
+    })
 }
 
 fn merge_headers(c: &mut Connector, value: &Value) -> Result<()> {

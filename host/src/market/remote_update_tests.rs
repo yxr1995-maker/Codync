@@ -130,6 +130,21 @@ fn remote_urls_use_parsed_hosts_and_every_move_invalidates_old_auth() {
     assert_eq!(prepare(&c, &json!({"url":c.url})).unwrap(), c);
 }
 
+#[test]
+fn a_new_credential_header_switches_off_oauth_but_ordinary_headers_do_not() {
+    let (_, mut c) = fixture();
+    c.headers.remove("X-Api-Key");
+    assert!(c.oauth.is_some());
+    let ordinary = prepare(&c, &json!({"headers":{"X-New":"still a hint"}})).unwrap();
+    assert!(ordinary.oauth.is_some(), "an ordinary header edit must not unlock sign-in");
+    let keyed = prepare(&c, &json!({"headers":{"X-API-Key":"private"}})).unwrap();
+    assert!(keyed.oauth.is_none(), "explicitly setting an API key is header auth");
+    let explicit = prepare(&c, &json!({"authMode":"header","headers":{"X-New":"tenant"}})).unwrap();
+    assert!(explicit.oauth.is_none(), "authMode header is explicit");
+    let oauth = prepare(&c, &json!({"authMode":"oauth"})).unwrap();
+    assert!(oauth.oauth.is_some());
+}
+
 #[tokio::test]
 async fn replacement_endpoint_receives_only_explicit_headers_and_requires_new_sign_in() {
     use axum::{

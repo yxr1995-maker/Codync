@@ -38,7 +38,7 @@ mod skills;
 mod updates;
 
 pub use connector_update::update_connector;
-pub use custom::add_custom_connector;
+pub use custom::{add_custom_connector, request_custom_connector};
 pub use install::{InstallRefused, import_connectors, install_connector, list_connectors, remove_connector};
 pub use registry::{browse_connectors, connector_info, refresh_first_page};
 pub use skills::{
@@ -66,6 +66,16 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The largest value a connector keeps in its environment or headers.
 pub const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
+
+/// A header that is the user's own credential rather than a sign-in hint. Setting one of these
+/// means header auth: the connector must never be switched to OAuth behind the user's back.
+pub(crate) fn is_credential_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+}
+
+pub(crate) fn has_credential_header(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|name| is_credential_header(name))
+}
 
 // MARK: stored items
 

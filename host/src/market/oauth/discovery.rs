@@ -28,11 +28,11 @@ pub async fn required(url: &str, headers: &std::collections::BTreeMap<String, St
         req = req.header(k, v);
     }
     let Ok(res) = req.send().await else { return false };
-    // A 401 to an Authorization the user gave is a rejected key, not a sign-in request: OAuth
-    // would own that header and leave no way to retry with the right key.
-    let own_authorization = headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
+    // A 401 to a credential the user gave is a rejected key, not a sign-in request: OAuth would
+    // own the headers and leave no way to retry with the right key. `X-API-Key` counts here too.
+    let own_credential = headers.keys().any(|k| super::super::is_credential_header(k));
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return !own_authorization;
+        return !own_credential;
     }
     if res.status().is_success() {
         // Headers the user gave (an API key) are their way in; don't ask for sign-in on top.
@@ -47,7 +47,7 @@ pub async fn required(url: &str, headers: &std::collections::BTreeMap<String, St
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    !own_authorization && req.send().await.is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
+    !own_credential && req.send().await.is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
 }
 
 /// `resource_metadata="…"` from a `WWW-Authenticate: Bearer …` header.
@@ -154,5 +154,7 @@ mod tests {
         assert!(required(&lazy, &none).await);
         let key = std::collections::BTreeMap::from([("x-api-key".to_owned(), "k".to_owned())]);
         assert!(!required(&lazy, &key).await);
+        // A rejected key is not a sign-in request, even when it is not `Authorization`.
+        assert!(!required(&server(401, false).await, &key).await);
     }
 }
