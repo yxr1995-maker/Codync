@@ -147,16 +147,31 @@ async fn project_blackboard_e2e_mcp_bridge_ui_fallback_lifecycle_and_orphans() {
                     "blocker": "请拍板是否发布"
                 }
             }}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "board_get",
+                "arguments": {}
+            }}),
         ];
+        // `codync-host mcp` spawns a Tokio task per stdin line, so dependent calls must wait
+        // for the previous reply before sending the next request.
         for req in requests {
             writeln!(stdin, "{req}").unwrap();
-        }
-        stdin.flush().unwrap();
-        for _ in 0..5 {
+            stdin.flush().unwrap();
             let mut line = String::new();
             let n = stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "unexpected EOF from codync-host mcp plugins");
-            mcp_replies.push(serde_json::from_str(&line).unwrap());
+            assert!(n > 0, "unexpected EOF from codync-host mcp plugins for req {}", req["id"]);
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], req["id"], "unexpected MCP reply id: {reply}");
+            assert!(reply.get("error").is_none(), "MCP JSON-RPC error for req {}: {reply}", req["id"]);
+            if req["method"] == "tools/call" {
+                assert_ne!(
+                    reply["result"]["isError"],
+                    json!(true),
+                    "MCP tools/call returned isError for {}: {reply}",
+                    req["params"]["name"]
+                );
+            }
+            mcp_replies.push(reply);
         }
         drop(stdin);
     }
@@ -168,6 +183,11 @@ async fn project_blackboard_e2e_mcp_bridge_ui_fallback_lifecycle_and_orphans() {
     for expected in ["board_get", "board_set_goal", "board_upsert_card", "board_move_card"] {
         assert!(tool_names.contains(&expected), "missing MCP tool {expected}: {tool_names:?}");
     }
+    let mcp_get_text =
+        mcp_replies.iter().find(|r| r["id"] == 6).unwrap()["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_get_json: Value = serde_json::from_str(mcp_get_text).unwrap();
+    assert_eq!(mcp_get_json["board"]["goal"], "交付 L4 项目黑板 MVP");
+    assert_eq!(mcp_get_json["board"]["cards"][0]["column"], "blocked_waiting_user");
 
     // Verify `<ws>/.codync/blackboard.json` SSOT persisted on disk.
     let ssot_path = ws.join(".codync/blackboard.json");
