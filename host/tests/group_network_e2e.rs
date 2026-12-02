@@ -457,8 +457,10 @@ async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
     .await
     .expect("reviewer@desk never started working");
 
-    // Epoch 2: a new user message preempts the remote wait; Lead answers the new epoch.
-    laptop.call("send", json!({"botId": &group, "text": "@lead second turn"})).await;
+    // Epoch 2: queueing then steering a user message preempts the remote wait; Lead answers the new epoch.
+    let queued = laptop.call("send", json!({"botId": &group, "text": "@lead second turn"})).await;
+    assert_eq!(queued["entry"]["data"]["status"], "queued");
+    laptop.call("steer", json!({"botId": &group, "entryId": queued["entry"]["id"]})).await;
     let lead_reply = laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == lead).await;
     assert_eq!(lead_reply["data"]["text"], "reply: group");
     let settled = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
