@@ -1,9 +1,198 @@
-(function () {
+(function (root) {
   'use strict';
 
-  var M = window.BlackboardModel;
+  var M = (typeof window !== 'undefined' && window.BlackboardModel) || (typeof require === 'function' ? require('./board.js') : null);
   var BOARD_REL_PATH = '.codync/blackboard.json';
   var POLL_INTERVAL_MS = 5000;
+
+  function unwrapBotsList(res) {
+    if (Array.isArray(res)) return res;
+    if (res && Array.isArray(res.bots)) return res.bots;
+    return [];
+  }
+
+  function unwrapWorkspacesList(res) {
+    if (Array.isArray(res)) return res;
+    if (res && Array.isArray(res.workspaces)) return res.workspaces;
+    return [];
+  }
+
+  function unwrapStorageGet(res) {
+    if (res === null || res === undefined) return null;
+    if (
+      typeof res === 'object' &&
+      typeof res.found === 'boolean' &&
+      !('schemaVersion' in res) &&
+      !('cards' in res)
+    ) {
+      return res.found ? (res.value !== undefined ? res.value : null) : null;
+    }
+    return res;
+  }
+
+  function unwrapPluginCall(res) {
+    if (
+      res &&
+      typeof res === 'object' &&
+      'result' in res &&
+      typeof res.html !== 'string' &&
+      !('ok' in res)
+    ) {
+      return res.result;
+    }
+    return res;
+  }
+
+  function indexWorkspaces(wsList) {
+    var wsMap = Object.create(null);
+    for (var i = 0; i < wsList.length; i++) {
+      var ws = wsList[i];
+      if (ws && ws.botId) {
+        wsMap[ws.botId] = ws;
+      }
+    }
+    return wsMap;
+  }
+
+  function hasBoundProjectInMap(workspacesById, groupId) {
+    if (!groupId || !workspacesById) return false;
+    var ws = workspacesById[groupId];
+    return Boolean(ws && ws.hasProject);
+  }
+
+  function pickDefaultGroupIdFromData(bots, workspacesById, activeBotId) {
+    if (activeBotId) {
+      for (var k = 0; k < bots.length; k++) {
+        if (bots[k] && bots[k].id === activeBotId) return activeBotId;
+      }
+      if (workspacesById && workspacesById[activeBotId]) return activeBotId;
+    }
+    for (var i = 0; i < bots.length; i++) {
+      if (bots[i] && bots[i].kind === 'group') return bots[i].id;
+    }
+    for (var j = 0; j < bots.length; j++) {
+      if (bots[j] && hasBoundProjectInMap(workspacesById, bots[j].id)) return bots[j].id;
+    }
+    if (bots.length > 0 && bots[0]) return bots[0].id;
+    var wsKeys = workspacesById ? Object.keys(workspacesById) : [];
+    return wsKeys.length > 0 ? wsKeys[0] : 'default';
+  }
+
+  async function fetchRosterWithApi(api, isInitial) {
+    if (!api) {
+      return { bots: [], workspacesById: Object.create(null), activeBotId: null };
+    }
+    var botsPromise = api.host && typeof api.host.getBots === 'function'
+      ? api.host.getBots().catch(function () { return []; })
+      : Promise.resolve([]);
+    var wsPromise = api.workspaces && typeof api.workspaces.list === 'function'
+      ? api.workspaces.list().catch(function () { return []; })
+      : Promise.resolve([]);
+    var ctxPromise = isInitial && api.host && typeof api.host.getActiveContext === 'function'
+      ? api.host.getActiveContext().catch(function () { return { activeBotId: null }; })
+      : Promise.resolve(null);
+
+    var results = await Promise.all([botsPromise, wsPromise, ctxPromise]);
+    var bots = unwrapBotsList(results[0]);
+    var wsList = unwrapWorkspacesList(results[1]);
+    var workspacesById = indexWorkspaces(wsList);
+    var activeBotId = results[2] && results[2].activeBotId ? results[2].activeBotId : null;
+    return {
+      bots: bots,
+      workspacesById: workspacesById,
+      activeBotId: activeBotId,
+    };
+  }
+
+  async function loadBoardWithApi(api, workspacesById, groupId) {
+    if (!groupId) {
+      return { storageKind: 'kv', board: M.emptyBoard('default') };
+    }
+    if (api && hasBoundProjectInMap(workspacesById, groupId) && api.workspace && typeof api.workspace.readText === 'function') {
+      try {
+        var res = await api.workspace.readText({ botId: groupId, relativePath: BOARD_REL_PATH });
+        var parsed = res && typeof res.content === 'string' && res.content.trim() ? JSON.parse(res.content) : null;
+        return { storageKind: 'workspace', board: M.normalizeBoard(parsed, groupId) };
+      } catch (err) {
+        if (err && (err.status === 404 || String(err.message || '').toLowerCase().indexOf('not found') >= 0)) {
+          return { storageKind: 'workspace', board: M.emptyBoard(groupId) };
+        }
+        throw err;
+      }
+    }
+    if (api && api.storage && typeof api.storage.get === 'function') {
+      var kvKey = M.kvKeyForGroup(groupId);
+      var kvRes = await api.storage.get(kvKey);
+      var stored = unwrapStorageGet(kvRes);
+      var board = stored && typeof stored === 'object' ? M.normalizeBoard(stored, groupId) : M.emptyBoard(groupId);
+      return { storageKind: 'kv', board: board };
+    }
+    return { storageKind: 'kv', board: M.emptyBoard(groupId) };
+  }
+
+  async function persistBoardWithApi(api, workspacesById, groupId, nextBoard, updatedBy) {
+    var targetGroupId = groupId || nextBoard.groupId || 'default';
+    var toSave = Object.assign({}, nextBoard, {
+      schemaVersion: 1,
+      groupId: targetGroupId,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'user',
+    });
+
+    var storageKind = 'kv';
+    if (api && hasBoundProjectInMap(workspacesById, targetGroupId) && api.workspace && typeof api.workspace.writeText === 'function') {
+      storageKind = 'workspace';
+      var content = JSON.stringify(toSave, null, 2) + '\n';
+      await api.workspace.writeText({
+        botId: targetGroupId,
+        relativePath: BOARD_REL_PATH,
+        content: content,
+      });
+    } else if (api && api.storage && typeof api.storage.set === 'function') {
+      storageKind = 'kv';
+      await api.storage.set(M.kvKeyForGroup(targetGroupId), toSave);
+    }
+
+    return {
+      storageKind: storageKind,
+      board: M.normalizeBoard(toSave, targetGroupId),
+    };
+  }
+
+  async function exportBoardHtmlWithApi(api, groupId, board) {
+    var res = await api.plugin.call('board.exportHtml', {
+      groupId: groupId,
+      board: board,
+    });
+    var payload = unwrapPluginCall(res);
+    return payload && typeof payload.html === 'string' ? payload.html : '';
+  }
+
+  var dataLayer = {
+    BOARD_REL_PATH: BOARD_REL_PATH,
+    unwrapBotsList: unwrapBotsList,
+    unwrapWorkspacesList: unwrapWorkspacesList,
+    unwrapStorageGet: unwrapStorageGet,
+    unwrapPluginCall: unwrapPluginCall,
+    indexWorkspaces: indexWorkspaces,
+    hasBoundProjectInMap: hasBoundProjectInMap,
+    pickDefaultGroupIdFromData: pickDefaultGroupIdFromData,
+    fetchRosterWithApi: fetchRosterWithApi,
+    loadBoardWithApi: loadBoardWithApi,
+    persistBoardWithApi: persistBoardWithApi,
+    exportBoardHtmlWithApi: exportBoardHtmlWithApi,
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = dataLayer;
+  }
+  if (root) {
+    root.BlackboardBridge = dataLayer;
+  }
+
+  if (typeof document === 'undefined' || (root && root.__BLACKBOARD_NO_AUTOBOOT__)) {
+    return;
+  }
 
   var state = {
     bots: [],
@@ -91,8 +280,7 @@
   }
 
   function hasBoundProject(groupId) {
-    var ws = currentWorkspaceMeta(groupId);
-    return Boolean(ws && ws.hasProject);
+    return hasBoundProjectInMap(state.workspacesById, groupId);
   }
 
   function findBot(botId) {
@@ -119,21 +307,6 @@
     }
   }
 
-  function pickDefaultGroupId(activeBotId) {
-    if (activeBotId && (findBot(activeBotId) || state.workspacesById[activeBotId])) {
-      return activeBotId;
-    }
-    for (var i = 0; i < state.bots.length; i++) {
-      if (state.bots[i].kind === 'group') return state.bots[i].id;
-    }
-    for (var j = 0; j < state.bots.length; j++) {
-      if (hasBoundProject(state.bots[j].id)) return state.bots[j].id;
-    }
-    if (state.bots.length > 0) return state.bots[0].id;
-    var wsKeys = Object.keys(state.workspacesById);
-    return wsKeys.length > 0 ? wsKeys[0] : 'default';
-  }
-
   function renderGroupSelect() {
     clearNode(els.groupSelect);
     var seen = Object.create(null);
@@ -141,7 +314,7 @@
 
     for (var i = 0; i < state.bots.length; i++) {
       var bot = state.bots[i];
-      if (seen[bot.id]) continue;
+      if (!bot || !bot.id || seen[bot.id]) continue;
       seen[bot.id] = true;
       items.push({
         id: bot.id,
@@ -515,28 +688,9 @@
     if (!groupId) return;
     state.loading = true;
     try {
-      if (api && hasBoundProject(groupId)) {
-        state.storageKind = 'workspace';
-        try {
-          var res = await api.workspace.readText({ botId: groupId, relativePath: BOARD_REL_PATH });
-          var parsed = res && typeof res.content === 'string' && res.content.trim() ? JSON.parse(res.content) : null;
-          state.board = M.normalizeBoard(parsed, groupId);
-        } catch (err) {
-          if (err && (err.status === 404 || String(err.message || '').toLowerCase().indexOf('not found') >= 0)) {
-            state.board = M.emptyBoard(groupId);
-          } else {
-            throw err;
-          }
-        }
-      } else if (api && api.storage) {
-        state.storageKind = 'kv';
-        var kvKey = M.kvKeyForGroup(groupId);
-        var kvRes = await api.storage.get(kvKey);
-        state.board = kvRes && kvRes.found ? M.normalizeBoard(kvRes.value, groupId) : M.emptyBoard(groupId);
-      } else {
-        state.storageKind = 'kv';
-        state.board = M.emptyBoard(groupId);
-      }
+      var loaded = await loadBoardWithApi(api, state.workspacesById, groupId);
+      state.storageKind = loaded.storageKind;
+      state.board = loaded.board;
       render();
     } catch (err) {
       showToast('读取黑板失败: ' + (err && err.message ? err.message : '未知错误'));
@@ -547,26 +701,9 @@
 
   async function persistBoard(nextBoard) {
     var api = bridge();
-    var groupId = state.selectedGroupId || nextBoard.groupId || 'default';
-    nextBoard.schemaVersion = 1;
-    nextBoard.groupId = groupId;
-    nextBoard.updatedAt = Date.now();
-    nextBoard.updatedBy = 'user';
-
-    if (api && hasBoundProject(groupId)) {
-      state.storageKind = 'workspace';
-      var content = JSON.stringify(nextBoard, null, 2) + '\n';
-      await api.workspace.writeText({
-        botId: groupId,
-        relativePath: BOARD_REL_PATH,
-        content: content,
-      });
-    } else if (api && api.storage) {
-      state.storageKind = 'kv';
-      await api.storage.set(M.kvKeyForGroup(groupId), nextBoard);
-    }
-
-    state.board = M.normalizeBoard(nextBoard, groupId);
+    var saved = await persistBoardWithApi(api, state.workspacesById, state.selectedGroupId, nextBoard, 'user');
+    state.storageKind = saved.storageKind;
+    state.board = saved.board;
     render();
   }
 
@@ -764,11 +901,7 @@
       return;
     }
     try {
-      var res = await api.plugin.call('board.exportHtml', {
-        groupId: state.selectedGroupId,
-        board: state.board,
-      });
-      var htmlStr = res && res.result ? res.result.html : '';
+      var htmlStr = await exportBoardHtmlWithApi(api, state.selectedGroupId, state.board);
       if (!htmlStr) throw new Error('未返回 HTML 内容');
       els.exportHtmlOutput.value = htmlStr;
       els.exportModalBackdrop.classList.remove('hidden');
@@ -783,27 +916,16 @@
       render();
       return;
     }
-    var botsPromise = api.host.getBots().catch(function () { return { bots: [] }; });
-    var wsPromise = api.workspaces ? api.workspaces.list().catch(function () { return { workspaces: [] }; }) : Promise.resolve({ workspaces: [] });
-    var ctxPromise = isInitial && api.host.getActiveContext
-      ? api.host.getActiveContext().catch(function () { return { activeBotId: null }; })
-      : Promise.resolve(null);
-
-    var results = await Promise.all([botsPromise, wsPromise, ctxPromise]);
-    var botsRes = results[0];
-    var wsRes = results[1];
-    var ctxRes = results[2];
-
-    state.bots = botsRes && Array.isArray(botsRes.bots) ? botsRes.bots : [];
-    var wsMap = Object.create(null);
-    var wsList = wsRes && Array.isArray(wsRes.workspaces) ? wsRes.workspaces : [];
-    for (var i = 0; i < wsList.length; i++) {
-      wsMap[wsList[i].botId] = wsList[i];
-    }
-    state.workspacesById = wsMap;
+    var roster = await fetchRosterWithApi(api, isInitial);
+    state.bots = roster.bots;
+    state.workspacesById = roster.workspacesById;
 
     if (isInitial || !state.selectedGroupId) {
-      state.selectedGroupId = pickDefaultGroupId(ctxRes ? ctxRes.activeBotId : null);
+      state.selectedGroupId = pickDefaultGroupIdFromData(
+        state.bots,
+        state.workspacesById,
+        roster.activeBotId
+      );
     }
 
     renderGroupSelect();
@@ -947,4 +1069,4 @@
   }
 
   void boot();
-})();
+})(typeof window !== 'undefined' ? window : globalThis);

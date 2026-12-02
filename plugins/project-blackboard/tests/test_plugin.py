@@ -171,6 +171,30 @@ class ProjectBlackboardTests(unittest.TestCase):
         with self.assertRaises(mod.ValidationError):
             self.invoke_tool("board_get", {})
 
+    def test_parent_dir_and_lock_symlink_rejected_and_readonly_get_does_not_create_dir(self) -> None:
+        # Read-only board_get on fresh workspace does not prematurely create .codync
+        res = self.invoke_tool("board_get", {})
+        self.assertTrue(res["ok"])
+        self.assertFalse((self.ws / ".codync").exists())
+
+        # Symlinked .codync parent directory is rejected via O_DIRECTORY | O_NOFOLLOW
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir()
+        os.symlink(outside_dir, self.ws / ".codync")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_get", {})
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_set_goal", {"goal": "must not escape"})
+
+        # Replace with real directory, but plant symlinked lock file
+        (self.ws / ".codync").unlink()
+        (self.ws / ".codync").mkdir()
+        outside_lock = self.root / "outside.lock"
+        outside_lock.write_text("", encoding="utf-8")
+        os.symlink(outside_lock, self.ws / ".codync" / "blackboard.json.lock")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_set_goal", {"goal": "lock symlink blocked"})
+
     def test_concurrent_atomic_writes_never_drop_cards(self) -> None:
         errors: list[Exception] = []
         total = 24

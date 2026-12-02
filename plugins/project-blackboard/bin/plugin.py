@@ -2,6 +2,7 @@
 """JSON-RPC 2.0 backend & SSOT manager for the project-blackboard L4 plugin."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import html
@@ -9,13 +10,14 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SCHEMA_VERSION = 1
 COLUMNS = ("todo", "in_progress", "blocked_waiting_user", "done")
@@ -158,87 +160,134 @@ def validate_workspace_root(raw_ws: Any) -> Path | None:
     return canon
 
 
-def _ensure_safe_dir(parent: Path, child_name: str) -> Path:
-    target = parent / child_name
-    if os.path.lexists(target):
-        if os.path.islink(target):
-            raise ValidationError(f"symlink is not allowed at {target}")
-        if not target.is_dir():
-            raise ValidationError(f"expected directory at {target}")
-    else:
-        target.mkdir(parents=True, exist_ok=True)
-    canon_parent = Path(os.path.realpath(parent))
-    canon_target = Path(os.path.realpath(target))
-    if not _is_within(canon_target, canon_parent):
-        raise ValidationError(f"directory escapes root: {target}")
-    return canon_target
+class TargetSpec(NamedTuple):
+    root: Path
+    rel_dirs: tuple[str, ...]
+    filename: str
+    ensure_root: bool = False
 
 
-def _is_within(child: Path, root: Path) -> bool:
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_NOFOLLOW_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_pinned_parent_fd(spec: TargetSpec, create: bool) -> int | None:
+    if spec.ensure_root and create:
+        spec.root.mkdir(parents=True, exist_ok=True)
     try:
-        child.relative_to(root)
-        return True
-    except ValueError:
-        return False
+        cur_fd = os.open(str(spec.root), _ROOT_FLAGS)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    except OSError as exc:
+        raise ValidationError(f"cannot safely open root directory {spec.root}: {exc}") from exc
+
+    for seg in spec.rel_dirs:
+        if create:
+            try:
+                os.mkdir(seg, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                os.close(cur_fd)
+                raise ValidationError(f"cannot create directory {seg!r}: {exc}") from exc
+        try:
+            next_fd = os.open(seg, _DIR_FLAGS, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.close(cur_fd)
+            if not create:
+                return None
+            raise ValidationError(f"directory {seg!r} disappeared during open")
+        except OSError as exc:
+            os.close(cur_fd)
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValidationError(f"symlink or non-directory is not allowed at {seg!r}") from exc
+            raise ValidationError(f"cannot safely open directory {seg!r}: {exc}") from exc
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
 
 
-def _ensure_safe_target_file(root: Path, rel_parts: tuple[str, ...]) -> Path:
-    cur = Path(os.path.realpath(root))
-    for part in rel_parts[:-1]:
-        cur = _ensure_safe_dir(cur, part)
-    target = cur / rel_parts[-1]
-    if os.path.lexists(target):
-        if os.path.islink(target):
-            raise ValidationError(f"symlink is not allowed at {target}")
-        if target.is_dir():
-            raise ValidationError(f"target path is a directory: {target}")
-        canon_target = Path(os.path.realpath(target))
-        if not _is_within(canon_target, Path(os.path.realpath(root))):
-            raise ValidationError(f"target file escapes root: {target}")
-    return target
+def _assert_safe_existing_entry(dir_fd: int, name: str) -> None:
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValidationError(f"symlink is not allowed at {name!r}")
+    if stat.S_ISDIR(st.st_mode):
+        raise ValidationError(f"target path is a directory: {name!r}")
 
 
 @contextmanager
-def _locked_file(target: Path):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(f"{target}.lock")
+def _locked_target(spec: TargetSpec, create: bool = True):
     with _PROCESS_LOCK:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        dir_fd = _open_pinned_parent_fd(spec, create=create)
+        if dir_fd is None:
+            yield None
+            return
+        lock_fd = None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
+            _assert_safe_existing_entry(dir_fd, spec.filename)
+            lock_name = f"{spec.filename}.lock"
+            _assert_safe_existing_entry(dir_fd, lock_name)
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+                lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | _NOFOLLOW_FLAGS, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValidationError(f"symlink is not allowed at {lock_name!r}") from exc
+                raise
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            _assert_safe_existing_entry(dir_fd, spec.filename)
+            yield dir_fd
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            os.close(dir_fd)
 
 
-def _atomic_write_json(target: Path, payload: Any) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = f".tmp.{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
-    tmp_path = target.parent / tmp_name
+def _atomic_write_json(dir_fd: int, filename: str, payload: Any) -> None:
+    _assert_safe_existing_entry(dir_fd, filename)
+    tmp_name = f".tmp.{filename}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
     raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAGS, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
     except Exception:
         try:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
         raise
 
 
-def _read_json_or_none(target: Path) -> Any:
-    if not target.exists():
+def _read_json_or_none(dir_fd: int | None, filename: str) -> Any:
+    if dir_fd is None:
         return None
-    text = target.read_text(encoding="utf-8")
+    _assert_safe_existing_entry(dir_fd, filename)
+    try:
+        fd = os.open(filename, os.O_RDONLY | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidationError(f"symlink is not allowed at {filename!r}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        text = fh.read()
     if not text.strip():
         return None
     return json.loads(text)
@@ -323,28 +372,28 @@ def _normalize_board(raw: Any, group_id: str) -> dict[str, Any]:
     }
 
 
-def _workspace_index_path(data_dir: Path) -> Path:
-    return data_dir / "workspace_index.json"
+def _workspace_index_spec(data_dir: Path) -> TargetSpec:
+    return TargetSpec(root=data_dir, rel_dirs=(), filename="workspace_index.json", ensure_root=True)
 
 
 def _record_workspace_binding(data_dir: Path, group_id: str, canon_ws: Path) -> None:
-    idx_path = _workspace_index_path(data_dir)
-    with _locked_file(idx_path):
-        existing = _read_json_or_none(idx_path)
+    spec = _workspace_index_spec(data_dir)
+    with _locked_target(spec, create=True) as dir_fd:
+        assert dir_fd is not None
+        existing = _read_json_or_none(dir_fd, spec.filename)
         mapping = existing if isinstance(existing, dict) else {}
         ws_str = str(canon_ws)
         if mapping.get(group_id) == ws_str:
             return
         mapping[group_id] = ws_str
-        _atomic_write_json(idx_path, mapping)
+        _atomic_write_json(dir_fd, spec.filename, mapping)
 
 
 def _lookup_workspace_binding(data_dir: Path, group_id: str) -> Path | None:
-    idx_path = _workspace_index_path(data_dir)
-    if not idx_path.exists():
-        return None
+    spec = _workspace_index_spec(data_dir)
     try:
-        mapping = _read_json_or_none(idx_path)
+        with _locked_target(spec, create=False) as dir_fd:
+            mapping = _read_json_or_none(dir_fd, spec.filename)
     except Exception:
         return None
     if not isinstance(mapping, dict):
@@ -362,21 +411,21 @@ def _resolve_board_location(
     group_id: str,
     workspace_root: Path | None,
     data_dir: Path,
-) -> tuple[Path, str, str]:
-    """Returns `(file_path, storage_kind, display_path)`."""
+) -> tuple[TargetSpec, str, str]:
+    """Returns `(target_spec, storage_kind, display_path)`."""
     if workspace_root is not None:
-        target = _ensure_safe_target_file(workspace_root, (".codync", "blackboard.json"))
-        return target, "workspace", ".codync/blackboard.json"
+        spec = TargetSpec(root=workspace_root, rel_dirs=(".codync",), filename="blackboard.json", ensure_root=False)
+        return spec, "workspace", ".codync/blackboard.json"
     key = kv_key_for_group(group_id)
-    target = _ensure_safe_target_file(data_dir, ("kv", f"{key}.json"))
-    return target, "kv", key
+    spec = TargetSpec(root=data_dir, rel_dirs=("kv",), filename=f"{key}.json", ensure_root=True)
+    return spec, "kv", key
 
 
 def _resolve_target_for_tool(
     arguments: dict[str, Any],
     context: dict[str, Any],
     data_dir: Path,
-) -> tuple[str, Path, str, str, str]:
+) -> tuple[str, TargetSpec, str, str, str]:
     ctx_group = context.get("groupId")
     ctx_bot = context.get("botId")
     raw_group = arguments.get("group_id") or arguments.get("groupId") or ctx_group or ctx_bot or "default"
@@ -408,7 +457,7 @@ def _resolve_target_for_tool(
     return group_id, target, storage_kind, display_path, default_actor
 
 
-def _resolve_target_for_ui(params: dict[str, Any], data_dir: Path) -> tuple[str, Path, str, str, str]:
+def _resolve_target_for_ui(params: dict[str, Any], data_dir: Path) -> tuple[str, TargetSpec, str, str, str]:
     raw_group = params.get("groupId") or params.get("group_id") or params.get("botId") or "default"
     group_id = validate_identifier(raw_group, "groupId")
     ws_root = _lookup_workspace_binding(data_dir, group_id)
@@ -426,9 +475,9 @@ def _column_counts(board: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
-def op_get_board(group_id: str, target: Path, storage_kind: str, display_path: str) -> dict[str, Any]:
-    with _locked_file(target):
-        raw = _read_json_or_none(target)
+def op_get_board(group_id: str, target: TargetSpec, storage_kind: str, display_path: str) -> dict[str, Any]:
+    with _locked_target(target, create=False) as dir_fd:
+        raw = _read_json_or_none(dir_fd, target.filename)
         board = _normalize_board(raw, group_id)
     return {
         "ok": True,
@@ -441,7 +490,7 @@ def op_get_board(group_id: str, target: Path, storage_kind: str, display_path: s
 
 def op_set_goal(
     group_id: str,
-    target: Path,
+    target: TargetSpec,
     storage_kind: str,
     display_path: str,
     goal: Any,
@@ -452,13 +501,14 @@ def op_set_goal(
     cleaned_goal = goal.strip()
     if len(cleaned_goal) > 2000:
         raise ValidationError("`goal` must be <= 2000 characters")
-    with _locked_file(target):
-        raw = _read_json_or_none(target)
+    with _locked_target(target, create=True) as dir_fd:
+        assert dir_fd is not None
+        raw = _read_json_or_none(dir_fd, target.filename)
         board = _normalize_board(raw, group_id)
         board["goal"] = cleaned_goal
         board["updatedAt"] = now_ms()
         board["updatedBy"] = actor
-        _atomic_write_json(target, board)
+        _atomic_write_json(dir_fd, target.filename, board)
     return {
         "ok": True,
         "storage": storage_kind,
@@ -470,7 +520,7 @@ def op_set_goal(
 
 def op_upsert_card(
     group_id: str,
-    target: Path,
+    target: TargetSpec,
     storage_kind: str,
     display_path: str,
     params: dict[str, Any],
@@ -514,8 +564,9 @@ def op_upsert_card(
     artifacts = validate_artifacts(params.get("artifacts")) if has_artifacts else None
 
     ts = now_ms()
-    with _locked_file(target):
-        raw = _read_json_or_none(target)
+    with _locked_target(target, create=True) as dir_fd:
+        assert dir_fd is not None
+        raw = _read_json_or_none(dir_fd, target.filename)
         board = _normalize_board(raw, group_id)
         cards: list[dict[str, Any]] = board["cards"]
 
@@ -569,7 +620,7 @@ def op_upsert_card(
 
         board["updatedAt"] = ts
         board["updatedBy"] = actor
-        _atomic_write_json(target, board)
+        _atomic_write_json(dir_fd, target.filename, board)
 
     return {
         "ok": True,
@@ -584,7 +635,7 @@ def op_upsert_card(
 
 def op_move_card(
     group_id: str,
-    target: Path,
+    target: TargetSpec,
     storage_kind: str,
     display_path: str,
     params: dict[str, Any],
@@ -606,8 +657,9 @@ def op_move_card(
     summary = str(params.get("summary") or "").strip() if has_summary else None
 
     ts = now_ms()
-    with _locked_file(target):
-        raw = _read_json_or_none(target)
+    with _locked_target(target, create=True) as dir_fd:
+        assert dir_fd is not None
+        raw = _read_json_or_none(dir_fd, target.filename)
         board = _normalize_board(raw, group_id)
         cards: list[dict[str, Any]] = board["cards"]
         match_idx = next((idx for idx, item in enumerate(cards) if item["id"] == card_id), None)
@@ -627,7 +679,7 @@ def op_move_card(
 
         board["updatedAt"] = ts
         board["updatedBy"] = actor
-        _atomic_write_json(target, board)
+        _atomic_write_json(dir_fd, target.filename, board)
 
     return {
         "ok": True,
@@ -641,7 +693,7 @@ def op_move_card(
 
 def op_delete_card(
     group_id: str,
-    target: Path,
+    target: TargetSpec,
     storage_kind: str,
     display_path: str,
     params: dict[str, Any],
@@ -649,8 +701,9 @@ def op_delete_card(
 ) -> dict[str, Any]:
     card_id = validate_identifier(params.get("id"), "id", max_len=64)
     ts = now_ms()
-    with _locked_file(target):
-        raw = _read_json_or_none(target)
+    with _locked_target(target, create=True) as dir_fd:
+        assert dir_fd is not None
+        raw = _read_json_or_none(dir_fd, target.filename)
         board = _normalize_board(raw, group_id)
         before = len(board["cards"])
         board["cards"] = [c for c in board["cards"] if c["id"] != card_id]
@@ -658,7 +711,7 @@ def op_delete_card(
             raise NotFoundError(f"card `{card_id}` not found on blackboard `{group_id}`")
         board["updatedAt"] = ts
         board["updatedBy"] = actor
-        _atomic_write_json(target, board)
+        _atomic_write_json(dir_fd, target.filename, board)
     return {
         "ok": True,
         "deletedId": card_id,
