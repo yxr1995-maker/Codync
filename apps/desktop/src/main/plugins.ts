@@ -377,7 +377,7 @@ async function executeHostBridgeCall(
 
 /** Before app.whenReady(). */
 export function registerPluginScheme() {
-  protocol.registerSchemesAsPrivileged([{ scheme: PLUGIN_SCHEME, privileges: { standard: true, secure: true } }])
+  protocol.registerSchemesAsPrivileged([{ scheme: PLUGIN_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } }])
 }
 
 /**
