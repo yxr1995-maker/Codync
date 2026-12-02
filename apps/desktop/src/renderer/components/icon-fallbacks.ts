@@ -70,6 +70,7 @@ const map: Record<string, IconNode> = {
   calendar: L.Calendar,
   'chart.bar': L.ChartColumn,
   'chart.bar.doc.horizontal': L.FileChartColumn,
+  'chart.bar.xaxis': L.ChartColumn,
   checklist: L.ListChecks,
   checkmark: L.Check,
   'checkmark.circle': L.CircleCheck,
@@ -105,6 +106,7 @@ const map: Record<string, IconNode> = {
   'doc.plaintext': L.FileText,
   'doc.richtext': L.FileText,
   'doc.text': L.FileText,
+  'doc.text.magnifyingglass': L.FileSearch,
   'doc.zipper': L.FileArchive,
   ellipsis: L.Ellipsis,
   'ellipsis.circle': L.CircleEllipsis,
@@ -114,6 +116,7 @@ const map: Record<string, IconNode> = {
   'exclamationmark.circle.fill': L.CircleAlert,
   'exclamationmark.triangle': L.TriangleAlert,
   'exclamationmark.triangle.fill': L.TriangleAlert,
+  description: L.FileText,
   eye: L.Eye,
   'eye.slash': L.EyeOff,
   film: L.Film,
@@ -195,6 +198,7 @@ const map: Record<string, IconNode> = {
   shippingbox: L.Package,
   'sidebar.left': L.PanelLeft,
   'sidebar.right': L.PanelRight,
+  side_navigation: L.PanelRight,
   'line.3.horizontal': L.Menu,
   'line.3.horizontal.decrease': L.ListFilter,
   'slider.horizontal.3': L.SlidersHorizontal,
@@ -214,10 +218,12 @@ const map: Record<string, IconNode> = {
   'stop.fill': L.Square,
   terminal: L.Terminal,
   'text.bubble': L.MessageSquareText,
+  summarize: L.FileText,
   tray: L.Inbox,
   'tray.and.arrow.up': L.ArchiveRestore,
   trash: L.Trash2,
   viewfinder: L.Scan,
+  view_kanban: L.ClipboardList,
   waveform: L.AudioLines,
   wifi: L.Wifi,
   'wifi.slash': L.WifiOff,
@@ -229,10 +235,23 @@ const map: Record<string, IconNode> = {
 
 const cache = new Map<string, string>()
 
+/** A clear single-color icon for a name the table doesn't know: pick by what the name describes rather than
+ * leaving an empty circle where a plugin's own symbol is missing. */
+function guessed(name: string): IconNode {
+  if (/chart|graph/.test(name)) return L.ChartColumn
+  if (/magnif|search|zoom/.test(name)) return L.Search
+  if (/kanban|board|clipboard/.test(name)) return L.ClipboardList
+  if (/doc|file|text|pdf/.test(name)) return L.FileText
+  if (/list|checklist|task/.test(name)) return L.ListChecks
+  if (/sidebar|panel|column|navigation/.test(name)) return L.PanelRight
+  if (/puzzle|extension|plugin/.test(name)) return L.Puzzle
+  return L.Square
+}
+
 export function fallbackSvg(name: string): string {
   const hit = cache.get(name)
   if (hit !== undefined) return hit
-  const node = map[name] ?? L.Circle
+  const node = map[name] ?? guessed(name)
   const svg = node
     .map(([tag, attrs]) => `<${tag} ${Object.entries(attrs).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}="${v}"`).join(' ')}/>`)
     .join('')
@@ -244,7 +263,7 @@ export function fallbackSvg(name: string): string {
 export function fallbackPath(name: string): Path2D {
   const path = new Path2D()
   const n = (v: unknown) => Number(v ?? 0)
-  for (const [tag, a] of map[name] ?? L.Circle) {
+  for (const [tag, a] of map[name] ?? guessed(name)) {
     if (tag === 'path') path.addPath(new Path2D(String(a.d)))
     else if (tag === 'rect') path.roundRect(n(a.x), n(a.y), n(a.width), n(a.height), n(a.rx))
     else if (tag === 'line') {

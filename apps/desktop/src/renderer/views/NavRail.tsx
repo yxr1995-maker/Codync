@@ -1,6 +1,5 @@
 import { createContext, useRef, useState } from 'react'
 import { fill } from '@shared/fill'
-import type { PluginNavSlotEntry } from '@shared/plugin-bridge'
 import { IconButton } from '../components/Controls'
 import { Icon } from '../components/Icon'
 import { NotificationDot } from '../components/NotificationDot'
@@ -13,7 +12,7 @@ import { useApp } from '../store/context'
 import { ProfileAvatar } from './PanelMenus'
 import { UpdateBadge } from './UpdateButton'
 import type { ExtensionFocus } from './marketplace/market-models'
-import type { PluginPageKey } from './plugin-sandbox'
+import { railEntries, type NativePage } from './nav-rail-entries'
 import './nav-rail.css'
 
 /** What the chat window shows: one entry of the rail each. */
@@ -21,63 +20,35 @@ import './nav-rail.css'
  * optionally on one tab and agent. */
 export const OpenExtensions = createContext<((computerId: string, focus?: ExtensionFocus) => void) | null>(null)
 
-export type AppPage = 'bots' | 'threads' | 'workflows' | 'computers' | 'network' | 'extensions' | 'usage' | 'settings' | PluginPageKey
-
-const ENTRIES: { id: AppPage; title: string; icon: string }[] = [
-  { id: 'bots', title: 'Bots', icon: 'bot' },
-  { id: 'threads', title: 'Threads', icon: 'checklist' },
-  { id: 'workflows', title: 'Workflows', icon: 'flowchart' },
-  { id: 'computers', title: 'Computers', icon: 'desktopcomputer' },
-  { id: 'network', title: 'Network', icon: 'codync.network' },
-  { id: 'extensions', title: 'Extensions', icon: 'square.grid.2x2' },
-  { id: 'usage', title: 'Usage', icon: 'gauge.with.dots.needle.33percent' },
-]
+export type AppPage = NativePage | 'settings'
 
 /** A page's rail icon, also shown beside its list's title. */
-export const pageIcon = (page: AppPage) => ENTRIES.find((entry) => entry.id === page)?.icon ?? 'gearshape'
+export const pageIcon = (page: AppPage) => railEntries(true).find((entry) => entry.id === page)?.icon ?? 'gearshape'
 
 /**
  * The window's pages down its leading edge, icons only: Bots, Threads, Workflows (`workflows`: while a computer
- * offers them), Computers, Network, Extensions and Usage, dynamic plugin slots,
- * then an available update, the account notice, Settings and the account's avatar, which opens the account's menu. `dots`
+ * offers them), Computers, Network, Extensions and Usage, then an available update, the account notice,
+ * Settings and the account's avatar, which opens the account's menu. `dots`
  * marks an entry with the highest notification dot of what is in it (Bots, Threads, Extensions), no count;
  * `approvals` counts the devices waiting to be let in (on Computers).
  */
-export function NavRail({ page, go, dots, approvals, workflows, pluginSlots = [] }: {
+export function NavRail({ page, go, dots, approvals, workflows }: {
   page: AppPage
   go: (page: AppPage) => void
   dots: Partial<Record<AppPage, Dot | null>>
   approvals: number
   workflows: boolean
-  pluginSlots?: readonly PluginNavSlotEntry[]
 }) {
   const tr = useTr()
   return (
     <nav className="nav-rail drag">
-      {ENTRIES.filter((entry) => workflows || entry.id !== 'workflows').map(({ id, title, icon }) => (
+      {railEntries(workflows).map(({ id, title, icon }) => (
         <button key={id} data-page={id} className={`nav-rail-entry no-drag ${id === page ? 'selected' : ''}`} title={tr(title)} aria-label={tr(title)} aria-current={id === page ? 'page' : undefined} onClick={() => go(id)}>
           <Icon name={icon} size={16} weight="medium" />
           {dots[id] ? <span className="nav-rail-dot"><NotificationDot dot={dots[id]} /></span> : null}
           {id === 'computers' && approvals ? <span className="nav-rail-count" aria-hidden>{approvals}</span> : null}
         </button>
       ))}
-      {pluginSlots.map((slot) => {
-        const key = slot.key as PluginPageKey
-        return (
-          <button
-            key={slot.key}
-            data-page={slot.key}
-            data-plugin-id={slot.pluginId}
-            className={`nav-rail-entry no-drag ${key === page ? 'selected' : ''}`}
-            title={slot.title}
-            aria-label={slot.title}
-            aria-current={key === page ? 'page' : undefined}
-            onClick={() => go(key)}
-          >
-            <Icon name={slot.icon || 'puzzlepiece'} size={16} weight="medium" />
-          </button>
-        )
-      })}
       <span className="nav-rail-space" />
       <AccountNotice />
       <UpdateBadge size={32} />

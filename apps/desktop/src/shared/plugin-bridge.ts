@@ -201,6 +201,31 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
   var seq = 0;
   var parentOrigin = null;
   var bridgePort = null;
+  var THEME_TOKEN = /^--[A-Za-z0-9-]+$/;
+
+  // The desktop sends its resolved theme.css tokens (light or dark). Apply them to the plugin document so a
+  // plugin workbench uses the same native colors, radii, type and spacing as the window around it.
+  function applyTheme(theme) {
+    if (!theme || typeof theme !== 'object') return false;
+    var mode = theme.mode === 'dark' || theme.resolved === 'dark' ? 'dark' : 'light';
+    var root = document.documentElement;
+    root.setAttribute('data-theme', mode);
+    root.style.colorScheme = mode;
+    var tokens = theme.tokens;
+    if (tokens && typeof tokens === 'object') {
+      for (var name in tokens) {
+        if (Object.prototype.hasOwnProperty.call(tokens, name) && THEME_TOKEN.test(name)) {
+          root.style.setProperty(name, String(tokens[name]));
+        }
+      }
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('codync-theme', { detail: { mode: mode, tokens: tokens || {} } }));
+    } catch (e) {
+      // CustomEvent is available in every supported renderer; a plugin's own JS may still be older.
+    }
+    return true;
+  }
 
   function safeTargetOrigin() {
     if (parentOrigin && /^https?:\\/\\//i.test(parentOrigin)) return parentOrigin;
@@ -248,11 +273,13 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
         };
         if (typeof bridgePort.start === 'function') bridgePort.start();
       }
+      if (data.theme) applyTheme(data.theme);
       flushEarlyQueue();
       return;
     }
     if (data.kind !== KIND || data.apiVersion !== API_VERSION) return;
     if (typeof data.event === 'string') {
+      if (data.event === 'theme') applyTheme(data.payload);
       var set = watchers.get(data.event);
       if (set) {
         set.forEach(function (fn) {
@@ -355,7 +382,12 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       list: function () { return call('storage.list', {}); }
     }),
     ui: Object.freeze({
-      getTheme: function () { return call('ui.getTheme', {}); },
+      getTheme: function () {
+        return call('ui.getTheme', {}).then(function (theme) {
+          applyTheme(theme);
+          return theme;
+        });
+      },
       openBot: function (botId) { return call('ui.openBot', { botId: botId }); },
       draftMessage: function (params) { return call('ui.draftMessage', params || {}); },
       sendMessage: function (params) { return call('ui.sendMessage', params || {}); },

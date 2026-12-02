@@ -68,9 +68,6 @@ import { useTraySummary } from './tray-summary'
 import { useIslandSummary } from './island-summary'
 import { useSSH, useSSHAttachments } from './settings/ssh-model'
 import { useCloudAttachments } from '../store/cloud-attachments'
-import { extractMainNavSlots } from '@shared/plugin-bridge'
-import { PluginSandboxView } from './PluginSandboxView'
-import { isPluginPage, parsePluginPageKey } from './plugin-sandbox'
 import './chat-window.css'
 import './sidebar-header.css'
 import { useTr } from '../lib/use-language'
@@ -607,12 +604,6 @@ function ChatSplitView() {
   ]
   // Grouping or sorting the list another way slides its rows to their new places.
   useListFlip(sidebar, page, page === 'threads' ? `${threadsGroup}/${threadsByStatus}/${threadsByActivity}` : `${botsByComputer}/${botsByStatus}/${byActivity}`)
-  const orderedPluginStores = app.local && onlineStores.includes(app.local)
-    ? [app.local, ...onlineStores.filter((s) => s !== app.local)]
-    : onlineStores
-  const pluginSlots = orderedPluginStores.flatMap((store) => extractMainNavSlots(store.computer.id, store.plugins))
-  const activePluginTarget = isPluginPage(page) ? parsePluginPageKey(page) : null
-  const activePluginSlot = activePluginTarget ? pluginSlots.find((s) => s.key === page) : undefined
   const settingsPages: Partial<Record<AppPage, SettingsPage>> = { computers: 'computers', network: 'network', usage: 'usage', settings: settingsPage }
   return (
     <OpenExtensions.Provider value={openExtensions}>
@@ -624,7 +615,7 @@ function ChatSplitView() {
         setTitle={setBarTitle}
         setEnd={setBarEnd}
       />
-      <NavRail page={page} go={go} dots={railDots} approvals={app.approvals.length} workflows={!!workflowStore} pluginSlots={pluginSlots} />
+      <NavRail page={page} go={go} dots={railDots} approvals={app.approvals.length} workflows={!!workflowStore} />
       <div className="page-frame">
       {list ? (
         <>
@@ -719,22 +710,7 @@ function ChatSplitView() {
       ) : listed ? null : (
         <main className="app-page">
           <div className="app-page-drag drag" />
-          {activePluginTarget ? (
-            <PluginSandboxView
-              key={page}
-              computerId={activePluginTarget.computerId}
-              pluginId={activePluginTarget.pluginId}
-              expectedEntry={activePluginSlot?.entry}
-              activeBotId={app.selection?.computerId === activePluginTarget.computerId ? app.selection.botId : null}
-              store={app.store(activePluginTarget.computerId) ?? null}
-              onOpenSettings={() => {
-                setSettingsPage('plugins')
-                setPage('settings')
-              }}
-              onBackToBots={() => setPage('bots')}
-              onOpenBot={openBot}
-            />
-          ) : page !== 'extensions' ? (
+          {page !== 'extensions' ? (
             <SettingsView page={settingsPages[page] ?? settingsPage} setPage={setSettingsPage} />
           ) : extensionsStore && extensionsReady ? (
             <StoreContext.Provider value={extensionsStore}>

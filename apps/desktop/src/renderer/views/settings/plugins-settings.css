@@ -1,0 +1,138 @@
+/* Settings → Plugins: calm native rows over the settings card. */
+.plugin-settings-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.plugin-settings-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.plugin-settings-icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-s);
+  background: var(--chat-agent);
+}
+
+.plugin-settings-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.plugin-settings-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.plugin-settings-mount {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-agent);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  line-height: 16px;
+}
+
+.plugin-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+}
+
+.plugin-settings-actions .switch {
+  width: auto;
+  flex: none;
+}
+
+.plugin-settings-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.plugin-settings-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--tertiary);
+}
+
+.plugin-settings-dot.running {
+  background: var(--success);
+}
+
+.plugin-settings-dot.warn {
+  background: var(--attention);
+}
+
+.plugin-settings-disclosure {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--tertiary);
+  border-radius: var(--radius-xs);
+}
+
+.plugin-settings-disclosure:hover {
+  background: var(--group);
+  color: var(--text);
+}
+
+.plugin-settings-disclosure svg,
+.plugin-settings-disclosure span {
+  transition: transform var(--hover);
+}
+
+.plugin-settings-disclosure.open svg,
+.plugin-settings-disclosure.open span {
+  transform: rotate(180deg);
+}
+
+.plugin-settings-details {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 12px;
+  border-radius: var(--radius-s);
+  background: var(--group);
+}
+
+.plugin-settings-capabilities {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.plugin-settings-error {
+  padding-left: 40px;
+}
+
+.plugin-settings-empty {
+  padding: 12px 0;
+}
+

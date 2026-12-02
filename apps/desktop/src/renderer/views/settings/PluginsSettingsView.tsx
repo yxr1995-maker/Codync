@@ -1,165 +1,96 @@
 import { useState } from 'react'
-import type { PluginState, PluginSummary } from '@shared/models'
-import { Button, CardForm, CardSection, Spinner } from '../../components/Controls'
+import type { PluginSummary } from '@shared/models'
+import { Button, CardForm, CardSection, Spinner, Switch } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
-import { HStack, Spacer, VStack } from '../../components/Stack'
+import { HStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useModel } from '../../lib/observable'
 import { useTr } from '../../lib/use-language'
 import { useApp } from '../../store/context'
 import type { BotStore } from '../../store/bot-store'
 import { errorText, isMac, thisMac } from './parts'
-
-function stateLabel(state: PluginState): string {
-  switch (state) {
-    case 'running':
-      return 'Running'
-    case 'installed':
-      return 'Installed'
-    case 'verified':
-      return 'Verified'
-    case 'draining':
-      return 'Draining'
-    case 'disabled':
-      return 'Disabled'
-    case 'degraded':
-      return 'Degraded'
-    case 'uninstalled':
-      return 'Uninstalled'
-    default:
-      return state
-  }
-}
-
-function stateTone(state: PluginState): 'running' | 'muted' | 'warn' {
-  if (state === 'running' || state === 'verified') return 'running'
-  if (state === 'degraded') return 'warn'
-  return 'muted'
-}
+import { pluginMountIcon, pluginRowFacts, runningPluginCount } from './plugin-settings'
+import './plugins-settings.css'
 
 function PluginRow({
   plugin,
   busy,
+  expanded,
+  onToggleDetails,
   onEnable,
   onDisable,
   onReload,
 }: {
   plugin: PluginSummary
   busy: boolean
+  expanded: boolean
+  onToggleDetails: () => void
   onEnable: () => void
   onDisable: () => void
   onReload: () => void
 }) {
   const tr = useTr()
-  const tone = stateTone(plugin.state)
-  const scopes = plugin.scopes ?? []
-  const badgeBg =
-    tone === 'running'
-      ? 'rgba(46, 160, 67, 0.14)'
-      : tone === 'warn'
-        ? 'rgba(220, 80, 60, 0.14)'
-        : 'rgba(var(--text-rgb), 0.08)'
-  const badgeColor =
-    tone === 'running'
-      ? 'var(--success, #238636)'
-      : tone === 'warn'
-        ? 'var(--attention, #cf222e)'
-        : 'var(--secondary)'
+  const facts = pluginRowFacts(plugin)
+  const stateTone = facts.stateTone === 'running' ? 'secondary' : facts.stateTone === 'warn' ? 'attention' : 'tertiary'
 
   return (
-    <div
-      data-plugin-row={plugin.id}
-      data-plugin-state={plugin.state}
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 8,
-        padding: '12px 0',
-        borderTop: '1px solid rgba(var(--text-rgb), 0.06)',
-      }}
-    >
-      <HStack gap={10} align="center">
-        <VStack grow gap={2} className="settings-stack">
-          <HStack gap={8} align="center">
-            <Text weight="semibold" tone="text">{plugin.name || plugin.id}</Text>
-            <Text size="caption" tone="secondary" className="settings-mono">v{plugin.version}</Text>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 600,
-                padding: '2px 8px',
-                borderRadius: 999,
-                background: badgeBg,
-                color: badgeColor,
-              }}
-            >
-              {tr(stateLabel(plugin.state))}
-            </span>
-            {plugin.crashCount > 0 ? (
-              <Text size="caption" tone="attention">
-                {tr('{count} crashes').replaceAll('{count}', String(plugin.crashCount))}
-              </Text>
-            ) : null}
-          </HStack>
-          <Text size="caption" tone="secondary" className="settings-mono">
-            {plugin.id}
-            {plugin.ui?.bundleHash ? ` · ui:${plugin.ui.bundleHash.slice(0, 8)}` : ''}
-          </Text>
-        </VStack>
-        <HStack gap={6}>
-          {plugin.state === 'disabled' ? (
-            <Button
-              kind="primary"
-              disabled={busy}
-              onClick={onEnable}
-              label={`Enable ${plugin.name || plugin.id}`}
-            >
-              Enable
-            </Button>
-          ) : (
-            <>
-              <Button
-                kind="secondary"
-                disabled={busy}
-                onClick={onReload}
-                label={`Reload ${plugin.name || plugin.id}`}
-              >
-                Reload
-              </Button>
-              <Button
-                kind="secondary"
-                disabled={busy}
-                onClick={onDisable}
-                label={`Disable ${plugin.name || plugin.id}`}
-              >
-                Disable
-              </Button>
-            </>
-          )}
-        </HStack>
-      </HStack>
-      {scopes.length > 0 ? (
-        <HStack gap={6} style={{ flexWrap: 'wrap' }}>
-          <Text size="caption" tone="tertiary">{tr('Scopes:')}</Text>
-          {scopes.map((scope) => (
-            <span
-              key={scope}
-              className="settings-mono"
-              style={{
-                fontSize: 11,
-                padding: '1px 6px',
-                borderRadius: 6,
-                background: 'rgba(var(--text-rgb), 0.06)',
-                color: 'var(--secondary)',
-              }}
-            >
-              {scope}
-            </span>
-          ))}
-        </HStack>
+    <div className="plugin-settings-row" data-plugin-state={plugin.state}>
+      <div className="plugin-settings-summary">
+        <span className="plugin-settings-icon" aria-hidden>
+          <Icon name={pluginMountIcon(plugin)} size={15} color="var(--secondary)" />
+        </span>
+        <div className="plugin-settings-copy">
+          <div className="plugin-settings-heading">
+            <Text size="body" weight="semibold" tone="text">{facts.name}</Text>
+            <Text size="caption" tone="tertiary">v{facts.version}</Text>
+            <span className="plugin-settings-mount">{tr(facts.mountLabel)}</span>
+          </div>
+          <Text size="callout" tone="secondary" truncate>{tr(facts.purpose)}</Text>
+        </div>
+        <div className="plugin-settings-actions">
+          <span className="plugin-settings-status">
+            <span className={`plugin-settings-dot ${facts.stateTone}`} aria-hidden />
+            <Text size="caption" tone={stateTone}>{tr(facts.stateLabel)}</Text>
+          </span>
+          <Switch
+            on={facts.enabled}
+            disabled={busy}
+            label={facts.enabled ? 'Disable plugin' : 'Enable plugin'}
+            onChange={(on) => (on ? onEnable() : onDisable())}
+          />
+          <button
+            type="button"
+            className={`plugin-settings-disclosure${expanded ? ' open' : ''}`}
+            aria-expanded={expanded}
+            aria-label={tr(expanded ? 'Hide details' : 'Show details')}
+            onClick={onToggleDetails}
+          >
+            <Icon name="chevron.down" size={9} weight="semibold" color="var(--tertiary)" />
+          </button>
+        </div>
+      </div>
+      {expanded ? (
+        <div className="plugin-settings-details">
+          <div className="plugin-settings-capabilities">
+            <Text size="caption" tone="tertiary">{tr('Permissions')}</Text>
+            <Text size="caption" tone="secondary">
+              {facts.capabilities.length
+                ? facts.capabilities.map((capability) => tr(capability)).join(' · ')
+                : tr('No extra permissions')}
+            </Text>
+          </div>
+          <Button kind="secondary" disabled={busy} onClick={onReload} label="Reload plugin">
+            {tr('Reload plugin')}
+          </Button>
+        </div>
+      ) : null}
+      {facts.crashCount > 0 ? (
+        <Text size="caption" tone="attention" className="plugin-settings-error">
+          {tr('{count} crashes').replaceAll('{count}', String(facts.crashCount))}
+        </Text>
       ) : null}
       {plugin.lastError ? (
-        <Text size="caption" tone="attention" className="settings-output">
+        <Text size="caption" tone="attention" className="settings-output plugin-settings-error">
           {plugin.lastError}
         </Text>
       ) : null}
@@ -173,13 +104,16 @@ export function PluginsSettingsView() {
   const local = useModel(app.local) as BotStore | null
   const [busyId, setBusyId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
 
   if (!local || local.connection.kind !== 'online') {
     return (
       <CardForm>
         <CardSection title="Plugins">
           <Text tone="secondary">
-            {tr(isMac ? "Plugins are managed by This Mac's host, which isn't running." : "Plugins are managed by {computer}'s host, which isn't running.").replaceAll('{computer}', () => thisMac)}
+            {isMac
+              ? tr("Plugins are managed by This Mac's host, which isn't running.")
+              : tr("Plugins are managed by {computer}'s host, which isn't running.").replaceAll('{computer}', () => thisMac)}
           </Text>
         </CardSection>
       </CardForm>
@@ -198,33 +132,45 @@ export function PluginsSettingsView() {
     }
   }
 
+  const toggleDetails = (id: string) => {
+    setExpanded((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const running = runningPluginCount(local.plugins)
+
   return (
     <CardForm>
       <CardSection
         title="Installed plugins"
-        footer="Plugins run isolated on this computer and appear in the left rail when they declare a main-nav view."
+        footer="Plugins run isolated on this computer. Turning one off doesn't affect the current conversation, and you can turn it back on later."
+        accessory={
+          <HStack gap={8} align="center">
+            <Text size="caption" tone="tertiary">
+              {local.pluginsLoaded
+                ? tr('{count} running').replaceAll('{count}', String(running))
+                : tr('Loading plugins…')}
+            </Text>
+            {!local.pluginsLoaded ? <Spinner size={14} /> : null}
+            <Button
+              kind="secondary"
+              disabled={busyId !== null}
+              onClick={() => void runAction('__refresh__', () => local.syncPlugins(true))}
+            >
+              Refresh
+            </Button>
+          </HStack>
+        }
       >
-        <HStack gap={8} align="center">
-          <Text size="caption" tone="secondary">
-            {local.pluginsLoaded
-              ? tr('{count} installed').replaceAll('{count}', String(local.plugins.length))
-              : tr('Loading plugins…')}
-          </Text>
-          <Spacer />
-          {!local.pluginsLoaded ? <Spinner size={14} /> : null}
-          <Button
-            kind="secondary"
-            disabled={busyId !== null}
-            onClick={() => void runAction('__refresh__', () => local.syncPlugins(true))}
-          >
-            Refresh
-          </Button>
-        </HStack>
         {actionError ?? local.pluginError ? (
           <Text size="caption" tone="attention">{actionError ?? local.pluginError}</Text>
         ) : null}
         {local.pluginsLoaded && local.plugins.length === 0 ? (
-          <HStack gap={10} align="center" style={{ padding: '12px 0' }}>
+          <HStack gap={10} align="center" className="plugin-settings-empty">
             <Icon name="puzzlepiece" size={18} color="var(--tertiary)" />
             <Text tone="secondary">
               {tr('No plugins installed yet. Place plugin directories in ~/.codync/plugins/.')}
@@ -236,6 +182,8 @@ export function PluginsSettingsView() {
             key={plugin.id}
             plugin={plugin}
             busy={busyId === plugin.id}
+            expanded={expanded.has(plugin.id)}
+            onToggleDetails={() => toggleDetails(plugin.id)}
             onEnable={() => void runAction(plugin.id, () => local.enablePlugin(plugin.id))}
             onDisable={() => void runAction(plugin.id, () => local.disablePlugin(plugin.id))}
             onReload={() => void runAction(plugin.id, () => local.reloadPlugin(plugin.id))}

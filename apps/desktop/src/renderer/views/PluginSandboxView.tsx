@@ -16,6 +16,7 @@ import { Dialog, ModalHeader, Sheet, SheetPage } from '../components/Overlay'
 import { HStack, Spacer } from '../components/Stack'
 import { Text } from '../components/Text'
 import { useModel } from '../lib/observable'
+import { useDark } from '../lib/theme'
 import { useTr } from '../lib/use-language'
 import type { BotRef } from '../store/app-model'
 import type { BotStore } from '../store/bot-store'
@@ -26,6 +27,7 @@ import {
   sanitizeWatchTopic,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
+import { pluginThemeSnapshot } from './plugin-theme'
 import './plugin-sandbox.css'
 
 interface Props {
@@ -54,13 +56,6 @@ interface PreviewFileState {
   bytes: number
 }
 
-function resolveTheme(): 'dark' | 'light' {
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
-    return 'dark'
-  }
-  return 'light'
-}
-
 export function PluginSandboxView({
   computerId,
   pluginId,
@@ -72,6 +67,7 @@ export function PluginSandboxView({
   onOpenBot,
 }: Props) {
   const tr = useTr()
+  const dark = useDark()
   const model = useModel(store)
   const online = !!model && model.connection.kind === 'online' && !model.mismatch
   const plugin = model?.plugins.find((p) => p.id === pluginId) ?? null
@@ -205,8 +201,10 @@ export function PluginSandboxView({
           }
           case 'host.getActiveContext':
             return replyOk({ computerId, activeBotId: activeBotId ?? null })
-          case 'ui.getTheme':
-            return replyOk({ resolved: resolveTheme() })
+          case 'ui.getTheme': {
+            const theme = pluginThemeSnapshot(document.documentElement, dark)
+            return replyOk({ resolved: theme.mode, ...theme })
+          }
           case 'ui.openBot': {
             const botId = req.params.botId
             if (typeof botId !== 'string' || !botId.trim()) {
@@ -301,7 +299,7 @@ export function PluginSandboxView({
         replyErr(typeof err?.status === 'number' ? err.status : 500, err?.message ?? 'Bridge request failed')
       }
     },
-    [activeBotId, computerId, effectiveHash, model?.bots, onOpenBot, plugin?.scopes, pluginId, resolution.status, sendToFrame, showToast, store],
+    [activeBotId, computerId, dark, effectiveHash, model?.bots, onOpenBot, plugin?.scopes, pluginId, resolution.status, sendToFrame, showToast, store],
   )
 
   // Listen to direct window.parent.postMessage calls from the sandbox iframe with strict source + origin + method check.
@@ -336,23 +334,18 @@ export function PluginSandboxView({
     }
   }, [model, model?.bots, model?.pluginsRev, resolution.status, sendToFrame])
 
-  // Notify watched `theme` topic on OS color-scheme switches.
+  // Push the desktop's computed theme whenever the appearance changes: the iframe applies the same tokens
+  // without having to poll, whether or not it watches the `theme` topic.
   useEffect(() => {
-    const mq = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-color-scheme: dark)') : null
-    if (!mq) return
-    const onTheme = () => {
-      if (watchedTopicsRef.current.has('theme')) {
-        sendToFrame({
-          kind: PLUGIN_BRIDGE_MESSAGE_KIND,
-          apiVersion: PLUGIN_BRIDGE_API_VERSION,
-          event: 'theme',
-          payload: { resolved: resolveTheme() },
-        })
-      }
-    }
-    mq.addEventListener('change', onTheme)
-    return () => mq.removeEventListener('change', onTheme)
-  }, [sendToFrame])
+    if (resolution.status !== 'ready' || !effectiveHash) return
+    const theme = pluginThemeSnapshot(document.documentElement, dark)
+    sendToFrame({
+      kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+      apiVersion: PLUGIN_BRIDGE_API_VERSION,
+      event: 'theme',
+      payload: { resolved: theme.mode, ...theme },
+    })
+  }, [dark, effectiveHash, resolution.status, sendToFrame])
 
   const sendInit = useCallback(() => {
     const win = iframeRef.current?.contentWindow
@@ -371,11 +364,12 @@ export function PluginSandboxView({
         apiVersion: PLUGIN_BRIDGE_API_VERSION,
         type: 'init',
         parentOrigin: window.location.origin,
+        theme: pluginThemeSnapshot(document.documentElement, dark),
       },
       expectedOrigin,
       [channel.port2],
     )
-  }, [closePort, expectedOrigin, handleBridgeRequest])
+  }, [closePort, dark, expectedOrigin, handleBridgeRequest])
 
   if (resolution.status !== 'ready' || !effectiveHash) {
     return (
