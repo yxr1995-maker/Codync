@@ -504,7 +504,15 @@ impl Store {
                     continue;
                 } else if e.kind == EntryKind::Notice.as_str() {
                     if let Some(request_id) = e.data["delegationId"].as_str()
-                        && self.kv_get(&format!("waiting.remote.{request_id}")).is_some()
+                        && let Some(raw) = self.kv_get(&format!("waiting.remote.{request_id}"))
+                        && serde_json::from_str::<Value>(&raw).is_ok_and(|saved| {
+                            let now = now_ms();
+                            let created = saved["createdAt"].as_i64().unwrap_or(0);
+                            let until = saved["until"].as_i64();
+                            created > 0
+                                && now.saturating_sub(created) <= crate::chat::team::SESSION_WAIT_MS
+                                && until.is_none_or(|until| until > now)
+                        })
                     {
                         continue;
                     }

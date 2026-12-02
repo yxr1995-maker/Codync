@@ -117,6 +117,8 @@ impl Actor {
     /// `start_turn`, once the turn has its lane and number: picks the agent. Not for hidden turns.
     pub(super) async fn relay_turn(&mut self, lane: &Lane, entries: &[String], text: &str) {
         if !std::mem::take(&mut self.relay.retrying) {
+            self.no_text_retried = false;
+            self.transient_start_retries = 0;
             self.relay.tried.clear();
             self.relay.failed.clear();
             self.relay.signed_out.clear();

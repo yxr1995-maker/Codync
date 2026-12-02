@@ -420,7 +420,6 @@ impl Actor {
         self.prompt_id = None;
         self.turn_deadline = None;
         self.turn_timed_out = false;
-        self.no_text_retried = false;
         self.transient_start_retries = 0;
         self.turn_memory_revision.clear();
         self.announce = None;

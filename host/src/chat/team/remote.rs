@@ -70,14 +70,15 @@ fn waiting_remote_key(id: &str) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct RemoteWaiter {
-    sender_bot_id: String,
-    entry_id: String,
-    peer: String,
-    quote: String,
-    hops: u8,
-    created_at: i64,
-    until: Option<i64>,
+pub(crate) struct RemoteWaiter {
+    pub(crate) sender_bot_id: String,
+    pub(crate) entry_id: String,
+    pub(crate) peer: String,
+    pub(crate) quote: String,
+    pub(crate) hops: u8,
+    #[serde(rename = "createdAt")]
+    pub(crate) created_at: i64,
+    pub(crate) until: Option<i64>,
 }
 
 fn save_remote_waiter(store: &Store, id: &str, waiter: &RemoteWaiter) -> Result<()> {
@@ -307,7 +308,7 @@ struct Waiter {
 }
 
 /// How long a request to an agent that isn't a Codync bot waits for its answer.
-const SESSION_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const SESSION_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Where an answer goes.
 enum ReplyTo {
@@ -1402,7 +1403,57 @@ mod waiting_tests {
         let hub = Hub::new(store, "test".into(), identity, "token".into(), 0);
         restore_remote_waiters(&hub);
         assert!(hub.waiting.take_for(id, None).is_some(), "waiter rebuilt at host start");
+        let saved = RemoteWaiter {
+            sender_bot_id: "mika".into(),
+            entry_id: notice.id.clone(),
+            peer: "Reviewer on desk".into(),
+            quote: "please review".into(),
+            hops: 1,
+            created_at: now_ms(),
+            until: None,
+        };
+        save_remote_waiter(&hub.store, id, &saved).unwrap();
+        restore_remote_waiters(&hub);
+        let message = Message {
+            id: "late-reply".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "done".into(),
+            wake: true,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": RequestStatus::Completed})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &message).unwrap();
+        assert_eq!(hub.store.entry(&notice.id).unwrap().data["status"], "completed");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_expired_remote_waiter_does_not_hold_a_notice_open() {
+        let store = ledger_store();
+        let id = "remote-expired";
+        let notice = store
+            .insert_entry(
+                &Lane::main("mika"),
+                EntryKind::Notice,
+                1,
+                &json!({"heading": "Messaged reviewer", "delegationId": id, "status": "sent",
+                    "botMessage": {"sourceBotId": "mika", "targetBotId": "reviewer@remote", "peerName": "Reviewer"}}),
+            )
+            .unwrap();
+        let saved = RemoteWaiter {
+            sender_bot_id: "mika".into(),
+            entry_id: notice.id.clone(),
+            peer: "Reviewer".into(),
+            quote: "old".into(),
+            hops: 1,
+            created_at: now_ms() - SESSION_WAIT_MS - 1,
+            until: None,
+        };
+        save_remote_waiter(&store, id, &saved).unwrap();
+        assert_eq!(store.expire_pending().unwrap().closed, 1, "an old waiter cannot keep a notice open");
     }
 
     #[test]

@@ -78,14 +78,12 @@ fn no_text_fallback_enabled(store: &Store) -> bool {
 fn is_transient_start_error(error: &anyhow::Error) -> bool {
     use codync_agent::acp::{Failure, FailureKind};
     error.chain().any(|cause| {
-        cause.downcast_ref::<Failure>().is_some_and(|f| {
-            matches!(
-                f.kind,
-                FailureKind::NotSetUp | FailureKind::Timeout | FailureKind::Exited | FailureKind::StartRace
-            )
-        }) || cause.downcast_ref::<RpcError>().is_some_and(|rpc| {
-            crate::agent::fallback::reason::of_rpc(rpc) == Some(crate::agent::fallback::Reason::Overloaded)
-        })
+        cause
+            .downcast_ref::<Failure>()
+            .is_some_and(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Exited | FailureKind::StartRace))
+            || cause.downcast_ref::<RpcError>().is_some_and(|rpc| {
+                crate::agent::fallback::reason::of_rpc(rpc) == Some(crate::agent::fallback::Reason::Overloaded)
+            })
     })
 }
 
@@ -538,12 +536,15 @@ impl Actor {
             self.held_done = Some(done);
             return;
         }
-        let done = background_tasks::joined_end(done, self.joined_failure.take());
-        let done = codync_agent::pi::turn_result(done, self.agent_error.take());
-        if let Some(error) = self.synthetic_end_error(&done)
-            && self.fall_back(&error, done_tx).await
-        {
-            return;
+        let mut done = background_tasks::joined_end(done, self.joined_failure.take());
+        done = codync_agent::pi::turn_result(done, self.agent_error.take());
+        let synthetic_end = self.synthetic_end_error(&done);
+        let synthetic_end_matched = synthetic_end.is_some();
+        if let Some(error) = synthetic_end {
+            if self.fall_back(&error, done_tx).await {
+                return;
+            }
+            done = Err(error);
         }
         let empty_reply = match &done {
             Ok(value) => {
@@ -555,15 +556,14 @@ impl Actor {
             }
             Err(_) => false,
         };
-        if empty_reply
-            && !self.no_text_retried
-            && no_text_fallback_enabled(&self.hub.store)
-            && self.fall_back_empty(done_tx).await
-        {
+        if empty_reply && !self.no_text_retried && no_text_fallback_enabled(&self.hub.store) {
             self.no_text_retried = true;
-            return;
+            if self.fall_back_empty(done_tx).await {
+                return;
+            }
         }
-        if let Err(error) = &done
+        if !synthetic_end_matched
+            && let Err(error) = &done
             && self.fall_back(error, done_tx).await
         {
             return;
