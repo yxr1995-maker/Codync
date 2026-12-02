@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -319,6 +320,294 @@ class PdfAnnotatorTests(unittest.TestCase):
         self.assertEqual(lines[2]["result"]["storage"], "kv")
         self.assertEqual(lines[3]["result"]["documents"][0]["relativePath"], "manual/guide.pdf")
         self.assertTrue(lines[4]["result"]["ok"])
+
+    def test_cross_group_and_dm_group_id_hijack_rejected(self) -> None:
+        ws_a = self.root / "wsA"
+        ws_b = self.root / "wsB"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        (ws_a / "a.pdf").write_bytes(b"%PDF-1.4\n%group-a\n%%EOF\n")
+        (ws_b / "secret.pdf").write_bytes(b"%PDF-1.4\n%group-b\n%%EOF\n")
+
+        ctx_a = {"botId": "bot-A", "groupId": "group-A", "isGroup": True, "workspaceRoot": str(ws_a)}
+        ctx_b = {"botId": "bot-B", "groupId": "group-B", "isGroup": True, "workspaceRoot": str(ws_b)}
+
+        b_add = mod.handle_tool_invoke(
+            {
+                "name": "pdf_add_annotation",
+                "arguments": {"relative_path": "secret.pdf", "page": 1, "comment": "SECRET-B-NOTE"},
+                "context": ctx_b,
+            },
+            self.data_dir,
+        )
+        b_ann_id = b_add["annotation"]["id"]
+        b_sidecar_path = ws_b / b_add["sidecarPath"]
+        b_before = b_sidecar_path.read_text(encoding="utf-8")
+
+        for bad_arg in (
+            {"group_id": "group-B"},
+            {"groupId": "group-B"},
+            {"group_id": "bot-A"},
+            {"group_id": ""},
+        ):
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_list_annotations",
+                        "arguments": {**bad_arg, "relative_path": "secret.pdf"},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_list_annotations",
+                        "arguments": {**bad_arg},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_add_annotation",
+                        "arguments": {**bad_arg, "relative_path": "secret.pdf", "page": 1, "comment": "INJECTED-BY-A"},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_resolve_annotation",
+                        "arguments": {**bad_arg, "relative_path": "secret.pdf", "id": b_ann_id, "status": "resolved"},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+
+        # Group B sidecar and workspace_index.json remain completely intact
+        self.assertEqual(b_sidecar_path.read_text(encoding="utf-8"), b_before)
+        idx_map = json.loads((self.data_dir / "workspace_index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_map, {"group-B": str(ws_b.resolve())})
+        self.assertFalse((ws_a / ".codync").exists())
+
+        # DM bot cannot target group-B or another bot's id
+        ws_dm = self.root / "wsDM"
+        ws_dm.mkdir()
+        (ws_dm / "dm.pdf").write_bytes(b"%PDF-1.4\n%dm\n%%EOF\n")
+        ctx_dm = {"botId": "dm-bot", "groupId": None, "isGroup": False, "workspaceRoot": str(ws_dm)}
+        for bad_dm_arg in ({"group_id": "group-B"}, {"group_id": "other-bot"}):
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_list_annotations",
+                        "arguments": {**bad_dm_arg, "relative_path": "secret.pdf"},
+                        "context": ctx_dm,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_add_annotation",
+                        "arguments": {**bad_dm_arg, "relative_path": "secret.pdf", "page": 1, "comment": "DM-INJECT"},
+                        "context": ctx_dm,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_resolve_annotation",
+                        "arguments": {**bad_dm_arg, "relative_path": "secret.pdf", "id": b_ann_id, "status": "resolved"},
+                        "context": ctx_dm,
+                    },
+                    self.data_dir,
+                )
+
+        # Empty context cannot specify group_id
+        with self.assertRaises(mod.ValidationError):
+            mod.handle_tool_invoke(
+                {
+                    "name": "pdf_list_annotations",
+                    "arguments": {"group_id": "group-B"},
+                    "context": {"workspaceRoot": str(ws_a)},
+                },
+                self.data_dir,
+            )
+        self.assertEqual(b_sidecar_path.read_text(encoding="utf-8"), b_before)
+
+        # Matching explicit group_id succeeds for both Group and DM contexts
+        ok_a = mod.handle_tool_invoke(
+            {
+                "name": "pdf_add_annotation",
+                "arguments": {"group_id": "group-A", "relative_path": "a.pdf", "page": 1, "comment": "Legit A"},
+                "context": ctx_a,
+            },
+            self.data_dir,
+        )
+        self.assertTrue(ok_a["ok"])
+        ok_dm = mod.handle_tool_invoke(
+            {
+                "name": "pdf_add_annotation",
+                "arguments": {"group_id": "dm-bot", "relative_path": "dm.pdf", "page": 1, "comment": "Legit DM"},
+                "context": ctx_dm,
+            },
+            self.data_dir,
+        )
+        self.assertTrue(ok_dm["ok"])
+
+    def test_fifo_and_non_regular_files_rejected_without_blocking(self) -> None:
+        # 1. FIFO at source PDF path
+        fifo_pdf = self.ws / "pipe.pdf"
+        os.mkfifo(fifo_pdf)
+        t0 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            mod.handle_tool_invoke(
+                {
+                    "name": "pdf_add_annotation",
+                    "arguments": {"relative_path": "pipe.pdf", "page": 1, "comment": "fifo"},
+                    "context": {"botId": "b1", "groupId": "g-fifo", "isGroup": True, "workspaceRoot": str(self.ws)},
+                },
+                self.data_dir,
+            )
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # Bypass _assert_safe_existing_entry to verify O_NONBLOCK + post-open fstat S_ISREG
+        orig_assert = mod._assert_safe_existing_entry
+        mod._assert_safe_existing_entry = lambda _dir_fd, _name: None
+        try:
+            t1 = time.monotonic()
+            with self.assertRaises(mod.ValidationError):
+                mod._compute_pdf_sha256_readonly(self.ws, "pipe.pdf")
+            self.assertLess(time.monotonic() - t1, 0.5)
+        finally:
+            mod._assert_safe_existing_entry = orig_assert
+
+        # 2. FIFO at sidecar path must not block list or get
+        ann_dir = self.ws / ".codync" / "pdf-annotations"
+        ann_dir.mkdir(parents=True, exist_ok=True)
+        fifo_sidecar = ann_dir / "pipe-000000000000.annotations.json"
+        os.mkfifo(fifo_sidecar)
+        t2 = time.monotonic()
+        listed = mod.handle_tool_invoke(
+            {
+                "name": "pdf_list_annotations",
+                "arguments": {},
+                "context": {"botId": "b1", "groupId": "g-fifo", "isGroup": True, "workspaceRoot": str(self.ws)},
+            },
+            self.data_dir,
+        )
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["documents"], [])
+        self.assertLess(time.monotonic() - t2, 0.5)
+
+    def test_two_step_lock_creation_concurrent_and_safe(self) -> None:
+        (self.ws / "locktest.pdf").write_bytes(b"%PDF-1.4\n%lock\n%%EOF\n")
+        sc_rel = mod.sidecar_rel_path("locktest.pdf")
+        sc_path = self.ws / sc_rel
+        sc_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # FIFO at lock path must be rejected without blocking
+        os.mkfifo(sc_path.with_name(sc_path.name + ".lock"))
+        t0 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            mod.handle_tool_invoke(
+                {
+                    "name": "pdf_add_annotation",
+                    "arguments": {"relative_path": "locktest.pdf", "page": 1, "comment": "fifo-lock"},
+                    "context": {"botId": "b1", "groupId": "g-lock", "isGroup": True, "workspaceRoot": str(self.ws)},
+                },
+                self.data_dir,
+            )
+        self.assertLess(time.monotonic() - t0, 0.5)
+        sc_path.with_name(sc_path.name + ".lock").unlink()
+
+        # Symlink at lock path must be rejected
+        outside_lock = self.root / "outside.lock"
+        outside_lock.write_text("", encoding="utf-8")
+        os.symlink(outside_lock, sc_path.with_name(sc_path.name + ".lock"))
+        with self.assertRaises(mod.ValidationError):
+            mod.handle_tool_invoke(
+                {
+                    "name": "pdf_add_annotation",
+                    "arguments": {"relative_path": "locktest.pdf", "page": 1, "comment": "sym-lock"},
+                    "context": {"botId": "b1", "groupId": "g-lock", "isGroup": True, "workspaceRoot": str(self.ws)},
+                },
+                self.data_dir,
+            )
+        sc_path.with_name(sc_path.name + ".lock").unlink()
+
+        # Concurrent two-step lock writes preserve all annotations
+        errors: list[Exception] = []
+
+        def worker(i: int) -> None:
+            try:
+                mod.handle_tool_invoke(
+                    {
+                        "name": "pdf_add_annotation",
+                        "arguments": {"relative_path": "locktest.pdf", "page": 1, "comment": f"conc-{i}"},
+                        "context": {"botId": f"b-{i}", "groupId": "g-lock", "isGroup": True, "workspaceRoot": str(self.ws)},
+                    },
+                    self.data_dir,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        listed = mod.handle_tool_invoke(
+            {
+                "name": "pdf_list_annotations",
+                "arguments": {"relative_path": "locktest.pdf"},
+                "context": {"botId": "b-0", "groupId": "g-lock", "isGroup": True, "workspaceRoot": str(self.ws)},
+            },
+            self.data_dir,
+        )
+        self.assertEqual(listed["total"], 10)
+
+    def test_ui_call_ignores_arbitrary_workspace_root(self) -> None:
+        arbitrary_ws = self.root / "arbitrary-target"
+        arbitrary_ws.mkdir()
+        (arbitrary_ws / "victim.pdf").write_bytes(b"%PDF-1.4\n%victim\n%%EOF\n")
+
+        # ui/call with arbitrary workspaceRoot must not write into arbitrary_ws (falls back to KV because unbound)
+        add_res = mod.handle_ui_call(
+            {
+                "method": "pdf.addAnnotation",
+                "params": {
+                    "groupId": "unbound-ui-group",
+                    "workspaceRoot": str(arbitrary_ws),
+                    "relativePath": "victim.pdf",
+                    "page": 1,
+                    "comment": "should-not-hit-arbitrary-ws",
+                },
+            },
+            self.data_dir,
+        )
+        self.assertEqual(add_res["storage"], "kv")
+        self.assertFalse((arbitrary_ws / ".codync").exists())
+
+        exp_res = mod.handle_ui_call(
+            {
+                "method": "pdf.exportMarkdown",
+                "params": {
+                    "groupId": "unbound-ui-group",
+                    "workspaceRoot": str(arbitrary_ws),
+                    "relativePath": "victim.pdf",
+                    "writeToWorkspace": True,
+                },
+            },
+            self.data_dir,
+        )
+        self.assertFalse(exp_res["written"])
+        self.assertFalse((arbitrary_ws / ".codync").exists())
 
 
 if __name__ == "__main__":
