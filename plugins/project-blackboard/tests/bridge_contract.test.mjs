@@ -367,3 +367,51 @@ test('Blocker 3: Desktop unwrapped plugin.call("board.exportHtml") returns HTML 
   const wrappedUnwrapped = bridgeApp.unwrapPluginCall({ result: { ok: true, html: '<p>legacy</p>' } });
   assert.equal(wrappedUnwrapped.html, '<p>legacy</p>');
 });
+
+test('Drift guard (W1): apps/desktop/src/main/plugins.ts mapBridgeMethodToHost unwrap shapes match test harness', () => {
+  const repoRoot = path.resolve(PLUGIN_ROOT, '..', '..');
+  const desktopPluginsTs = path.join(repoRoot, 'apps', 'desktop', 'src', 'main', 'plugins.ts');
+  const src = fs.readFileSync(desktopPluginsTs, 'utf8');
+
+  const fnStart = src.indexOf('function mapBridgeMethodToHost(');
+  assert.ok(fnStart >= 0, 'mapBridgeMethodToHost not found in apps/desktop/src/main/plugins.ts');
+  const fnEnd = src.indexOf('\nasync function executeHostBridgeCall(', fnStart);
+  assert.ok(fnEnd > fnStart, 'executeHostBridgeCall boundary not found');
+  const fnBody = src.slice(fnStart, fnEnd);
+
+  assert.match(
+    fnBody,
+    /case\s+['"]host\.getBots['"]:[\s\S]*?hostMethod:\s*['"]bots\.list['"][\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\.bots\s*\?\?\s*\[\]/,
+    'host.getBots unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]workspaces\.list['"]:[\s\S]*?hostMethod:\s*['"]workspaces\.list['"][\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\.workspaces\s*\?\?\s*\[\]/,
+    'workspaces.list unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]storage\.get['"]:[\s\S]*?hostMethod:\s*['"]storage\.get['"][\s\S]*?unwrap:\s*\(v\)\s*=>\s*\(?v\.found\s*\?\s*v\.value\s*:\s*null\)?/,
+    'storage.get unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]plugin\.call['"]:[\s\S]*?hostMethod:\s*['"]plugin\.call['"][\s\S]*?unwrap:\s*\(v\)\s*=>\s*\(?['"]result['"]\s+in\s+v\s*\?\s*v\.result\s*:\s*null\)?/,
+    'plugin.call unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]storage\.set['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\b/,
+    'storage.set unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]workspace\.readText['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\b/,
+    'workspace.readText unwrap drifted in Desktop main process',
+  );
+  assert.match(
+    fnBody,
+    /case\s+['"]workspace\.writeText['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\b/,
+    'workspace.writeText unwrap drifted in Desktop main process',
+  );
+});

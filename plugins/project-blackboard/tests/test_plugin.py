@@ -195,6 +195,83 @@ class ProjectBlackboardTests(unittest.TestCase):
         with self.assertRaises(mod.ValidationError):
             self.invoke_tool("board_set_goal", {"goal": "lock symlink blocked"})
 
+    def test_workspace_root_symlink_and_toctou_nofollow_anchoring(self) -> None:
+        outside_ws = self.root / "outside-ws"
+        outside_ws.mkdir()
+
+        # 1. Direct symlink passed as workspaceRoot (with or without trailing slash) must be rejected
+        sym_ws = self.root / "sym-ws"
+        os.symlink(outside_ws, sym_ws)
+        for bad_root in (str(sym_ws), str(sym_ws) + "/", str(sym_ws) + "/."):
+            with self.assertRaises(mod.ValidationError):
+                mod.validate_workspace_root(bad_root)
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "board_set_goal",
+                        "arguments": {"goal": "must not escape via root symlink"},
+                        "context": {"botId": "b1", "groupId": "g-sym", "isGroup": True, "workspaceRoot": bad_root},
+                    },
+                    self.data_dir,
+                )
+        self.assertFalse((outside_ws / ".codync").exists())
+
+        # 2. Real workspace inside a symlinked system-style parent (like macOS /tmp -> /private/tmp) must work
+        real_parent = self.root / "private_var"
+        real_parent.mkdir()
+        sys_parent_link = self.root / "var_alias"
+        os.symlink(real_parent, sys_parent_link)
+        nested_real_ws = real_parent / "user-ws"
+        nested_real_ws.mkdir()
+        via_parent_alias = str(sys_parent_link / "user-ws") + "/"
+        canon_ws = mod.validate_workspace_root(via_parent_alias)
+        self.assertEqual(canon_ws, nested_real_ws.resolve())
+        res = mod.handle_tool_invoke(
+            {
+                "name": "board_set_goal",
+                "arguments": {"goal": "alias parent works"},
+                "context": {"botId": "b1", "groupId": "g-parent", "isGroup": True, "workspaceRoot": via_parent_alias},
+            },
+            self.data_dir,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["board"]["goal"], "alias parent works")
+
+        # 3. Direct _open_pinned_root_fd rejects both final-component and intermediate symlinks (O_NOFOLLOW)
+        with self.assertRaises(mod.ValidationError):
+            mod._open_pinned_root_fd(sym_ws)
+        with self.assertRaises(mod.ValidationError):
+            mod._open_pinned_root_fd(sys_parent_link / "user-ws")
+
+        # 4. Simulated TOCTOU: validate_workspace_root returns a path that turns into a symlink before open
+        toctou_outside = self.root / "toctou-outside"
+        toctou_outside.mkdir()
+        race_ws = self.root / "race-ws"
+        race_ws.mkdir()
+        orig_validate = mod.validate_workspace_root
+
+        def validate_then_swap(raw_ws: object):
+            resolved = orig_validate(raw_ws)
+            if resolved == race_ws.resolve():
+                race_ws.rmdir()
+                os.symlink(toctou_outside, race_ws)
+            return resolved
+
+        mod.validate_workspace_root = validate_then_swap
+        try:
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "board_set_goal",
+                        "arguments": {"goal": "toctou blocked"},
+                        "context": {"botId": "b1", "groupId": "g-race", "isGroup": True, "workspaceRoot": str(race_ws)},
+                    },
+                    self.data_dir,
+                )
+        finally:
+            mod.validate_workspace_root = orig_validate
+        self.assertFalse((toctou_outside / ".codync").exists())
+
     def test_concurrent_atomic_writes_never_drop_cards(self) -> None:
         errors: list[Exception] = []
         total = 24

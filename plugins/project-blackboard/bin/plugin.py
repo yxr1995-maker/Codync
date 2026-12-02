@@ -141,6 +141,11 @@ def kv_key_for_group(group_id: str) -> str:
     return f"board.{digest}"
 
 
+def _strip_trailing_slashes(raw_path: str) -> str:
+    no_trailing = raw_path.rstrip("/")
+    return no_trailing if no_trailing else "/"
+
+
 def validate_workspace_root(raw_ws: Any) -> Path | None:
     if raw_ws is None:
         return None
@@ -151,13 +156,33 @@ def validate_workspace_root(raw_ws: Any) -> Path | None:
         return None
     if "\x00" in stripped:
         raise ValidationError("workspaceRoot contains NUL byte")
-    p = Path(stripped)
-    if not p.is_absolute():
+    no_trailing = _strip_trailing_slashes(stripped)
+    raw_p = Path(no_trailing)
+    if not raw_p.is_absolute():
         raise ValidationError("workspaceRoot must be an absolute path")
-    canon = Path(os.path.realpath(p))
+    if ".." in raw_p.parts:
+        raise ValidationError("workspaceRoot must not contain '..'")
+    norm_p = Path(os.path.normpath(no_trailing))
+    if norm_p.is_symlink():
+        raise ValidationError("workspaceRoot must not be a symlink")
+    canon = Path(os.path.realpath(norm_p))
     if not canon.is_dir():
         raise ValidationError("workspaceRoot is not an existing directory")
     return canon
+
+
+def _canonicalize_data_dir(data_dir: Path) -> Path:
+    raw_str = str(data_dir).strip()
+    if not raw_str:
+        raise ValidationError("data_dir must not be empty")
+    no_trailing = _strip_trailing_slashes(raw_str)
+    raw_p = Path(no_trailing)
+    if ".." in raw_p.parts:
+        raise ValidationError("data_dir must not contain '..'")
+    norm_p = Path(os.path.normpath(no_trailing))
+    if norm_p.is_symlink():
+        raise ValidationError("data_dir must not be a symlink")
+    return Path(os.path.realpath(norm_p))
 
 
 class TargetSpec(NamedTuple):
@@ -167,47 +192,107 @@ class TargetSpec(NamedTuple):
     ensure_root: bool = False
 
 
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-_ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_ROOT_BASE_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS = _ROOT_BASE_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 _NOFOLLOW_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
-def _open_pinned_parent_fd(spec: TargetSpec, create: bool) -> int | None:
-    if spec.ensure_root and create:
-        spec.root.mkdir(parents=True, exist_ok=True)
+def _open_pinned_root_fd(canonical_root: Path, create_missing: bool = False) -> int:
+    if not canonical_root.is_absolute():
+        raise ValidationError(f"root path must be absolute: {canonical_root!r}")
+    parts = canonical_root.parts
+    if not parts or parts[0] != os.sep:
+        raise ValidationError(f"unsupported root anchor: {canonical_root!r}")
+
+    cur_fd: int | None = None
     try:
-        cur_fd = os.open(str(spec.root), _ROOT_FLAGS)
-    except FileNotFoundError:
+        try:
+            cur_fd = os.open(parts[0], _ROOT_BASE_FLAGS)
+        except OSError as exc:
+            raise ValidationError(f"cannot safely open filesystem root: {exc}") from exc
+
+        for seg in parts[1:]:
+            if not seg or seg in (".", ".."):
+                raise ValidationError(f"invalid path component in root: {seg!r}")
+            try:
+                next_fd = os.open(seg, _DIR_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ValidationError(f"cannot create root directory component {seg!r}: {exc}") from exc
+                try:
+                    next_fd = os.open(seg, _DIR_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValidationError(f"symlink or non-directory is not allowed at {seg!r}") from exc
+                    raise ValidationError(f"cannot safely open root component {seg!r}: {exc}") from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValidationError(f"symlink or non-directory is not allowed at {seg!r}") from exc
+                raise ValidationError(f"cannot safely open root component {seg!r}: {exc}") from exc
+
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValidationError(f"root path is not a directory: {canonical_root}")
+        pinned_fd = cur_fd
+        cur_fd = None
+        return pinned_fd
+    finally:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _open_pinned_parent_fd(spec: TargetSpec, create: bool) -> int | None:
+    try:
+        cur_fd = _open_pinned_root_fd(spec.root, create_missing=(spec.ensure_root and create))
+    except FileNotFoundError as exc:
         if not create:
             return None
-        raise
-    except OSError as exc:
-        raise ValidationError(f"cannot safely open root directory {spec.root}: {exc}") from exc
+        raise ValidationError(f"root directory does not exist: {spec.root}") from exc
 
-    for seg in spec.rel_dirs:
-        if create:
+    try:
+        for seg in spec.rel_dirs:
+            if create:
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ValidationError(f"cannot create directory {seg!r}: {exc}") from exc
             try:
-                os.mkdir(seg, 0o755, dir_fd=cur_fd)
-            except FileExistsError:
-                pass
+                next_fd = os.open(seg, _DIR_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError as exc:
+                if not create:
+                    return None
+                raise ValidationError(f"directory {seg!r} disappeared during open") from exc
             except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValidationError(f"symlink or non-directory is not allowed at {seg!r}") from exc
+                raise ValidationError(f"cannot safely open directory {seg!r}: {exc}") from exc
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+        pinned_fd = cur_fd
+        cur_fd = None
+        return pinned_fd
+    finally:
+        if cur_fd is not None:
+            try:
                 os.close(cur_fd)
-                raise ValidationError(f"cannot create directory {seg!r}: {exc}") from exc
-        try:
-            next_fd = os.open(seg, _DIR_FLAGS, dir_fd=cur_fd)
-        except FileNotFoundError:
-            os.close(cur_fd)
-            if not create:
-                return None
-            raise ValidationError(f"directory {seg!r} disappeared during open")
-        except OSError as exc:
-            os.close(cur_fd)
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise ValidationError(f"symlink or non-directory is not allowed at {seg!r}") from exc
-            raise ValidationError(f"cannot safely open directory {seg!r}: {exc}") from exc
-        os.close(cur_fd)
-        cur_fd = next_fd
-    return cur_fd
+            except OSError:
+                pass
 
 
 def _assert_safe_existing_entry(dir_fd: int, name: str) -> None:
@@ -373,7 +458,7 @@ def _normalize_board(raw: Any, group_id: str) -> dict[str, Any]:
 
 
 def _workspace_index_spec(data_dir: Path) -> TargetSpec:
-    return TargetSpec(root=data_dir, rel_dirs=(), filename="workspace_index.json", ensure_root=True)
+    return TargetSpec(root=_canonicalize_data_dir(data_dir), rel_dirs=(), filename="workspace_index.json", ensure_root=True)
 
 
 def _record_workspace_binding(data_dir: Path, group_id: str, canon_ws: Path) -> None:
@@ -417,7 +502,7 @@ def _resolve_board_location(
         spec = TargetSpec(root=workspace_root, rel_dirs=(".codync",), filename="blackboard.json", ensure_root=False)
         return spec, "workspace", ".codync/blackboard.json"
     key = kv_key_for_group(group_id)
-    spec = TargetSpec(root=data_dir, rel_dirs=("kv",), filename=f"{key}.json", ensure_root=True)
+    spec = TargetSpec(root=_canonicalize_data_dir(data_dir), rel_dirs=("kv",), filename=f"{key}.json", ensure_root=True)
     return spec, "kv", key
 
 
