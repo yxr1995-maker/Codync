@@ -71,6 +71,8 @@ enum ReplyTo {
         member_id: String,
         member_name: String,
         lane: Lane,
+        /// Room epoch that dispatched this ask; Stop / a newer user message supersedes it.
+        epoch: u64,
         tx: tokio::sync::oneshot::Sender<Result<Option<String>>>,
     },
     /// The asker's replies, by the letter's id: the cloud assistant's, or an agent's on this
@@ -127,6 +129,22 @@ impl Waiting {
         let mut all = self.all.locked();
         let fits = all.get(id).is_some_and(|w| w.session.as_ref().map(|(k, ..)| k.as_str()) == key);
         fits.then(|| all.remove(id)).flatten()
+    }
+
+    /// Drops every pending remote group waiter for `group` (Stop / new user epoch / watchdog trip).
+    /// Late letters then find no waiter; in-flight `run` sees a closed oneshot and treats it as a pass.
+    pub(crate) fn take_group_waiters(&self, group: &str) -> usize {
+        let mut all = self.all.locked();
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|(_, w)| matches!(&w.to, ReplyTo::Group { lane, .. } if lane.chat == group))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            all.remove(&id);
+        }
+        n
     }
 
     /// Request `id` to the session `key` ended, answered or not. Called with `all` locked.
@@ -661,7 +679,20 @@ pub(crate) fn send_group_workspace_sync(hub: &Hub, group: &BotConfig, member_id:
     });
 }
 
+/// Drops pending remote group waiters for `group` when Stop / a newer user epoch / a watchdog trip
+/// supersedes the room turn that asked. Restores the cancel path lost when `ask_group` was replaced.
+pub(crate) fn cancel_group_waiters(hub: &Hub, group: &str) {
+    let n = hub.waiting.take_group_waiters(group);
+    if n > 0 {
+        tracing::debug!(group, cancelled = n, "dropped superseded remote group waiters");
+    }
+}
+
 /// Sends a remote group turn to `to` and returns the oneshot receiver awaited by `chat::group::run`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group turn identity, lane, epoch, and prompt are distinct call-site fields"
+)]
 pub(crate) fn ask_group_member(
     hub: &Arc<Hub>,
     group: &BotConfig,
@@ -669,6 +700,7 @@ pub(crate) fn ask_group_member(
     member_name: &str,
     to: &Target,
     lane: &Lane,
+    epoch: u64,
     prompt: &str,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<Option<String>>>> {
     let slot = hub.network.slot(Some(&to.network))?;
@@ -687,6 +719,7 @@ pub(crate) fn ask_group_member(
                 member_id: member_id.to_owned(),
                 member_name: member_name.to_owned(),
                 lane: lane.clone(),
+                epoch,
                 tx,
             },
             quote: truncate(&body, REQUEST_QUOTE_BYTES),
@@ -934,11 +967,19 @@ fn replied(
             }
             return;
         }
-        ReplyTo::Group { member_id, member_name, lane, tx } => {
+        ReplyTo::Group { member_id, member_name, lane, epoch, tx } => {
+            // Stop / a newer user message / watchdog trip bumped the room epoch: drop silently —
+            // no late final and no error notice (matches user Stop and epoch-preempt contracts).
+            if !hub.groups.current(&lane, epoch) {
+                let _ = tx.send(Ok(None));
+                return;
+            }
             match status {
                 Some(RequestStatus::Cancelled) => {
+                    // Same shape as Failed (and the pre-#20 GroupOutcome path): Error notice the room can match.
                     let detail = format!("{member_name} was stopped before finishing.");
-                    let data = json!({"text": detail, "style": NoticeStyle::Info});
+                    let text = format!("{member_name} couldn't answer here: {detail}");
+                    let data = json!({"text": text, "style": NoticeStyle::Error});
                     hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&lane.chat), &data);
                     let _ = tx.send(Err(anyhow!("{detail}")));
                 }

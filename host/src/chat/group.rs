@@ -203,12 +203,15 @@ pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
         }
     }
     let turn = hub.groups.start(&lane);
+    // Supersede any in-flight remote ask from the previous epoch before the new turn asks again.
+    super::team::remote::cancel_group_waiters(hub, &group.id);
     spawn(hub, group.id.clone(), lane, turn);
 }
 
 /// A bot posted into a group lane via `message_group` at `seq`: start a room turn from that entry.
 pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
     let turn = hub.groups.start_from(&lane, seq);
+    super::team::remote::cancel_group_waiters(hub, &group.id);
     spawn(hub, group.id.clone(), lane, turn);
 }
 
@@ -217,6 +220,7 @@ pub fn stop(hub: &Hub, group: &str) {
     if !hub.groups.stop(group) {
         return;
     }
+    super::team::remote::cancel_group_waiters(hub, group);
     let Ok(Some(row)) = hub.store.bot(group) else { return };
     notify_group_runtime(hub, &row.config);
     for member in &row.config.members {
@@ -378,6 +382,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                         &member.name,
                         &target,
                         lane,
+                        turn.epoch,
                         &prompt,
                     ) {
                         Ok(answer) => answer,
@@ -497,6 +502,7 @@ fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>
     let Some(_cancelled) = hub.groups.trip(group_id, expected_epoch) else {
         return;
     };
+    super::team::remote::cancel_group_waiters(hub, group_id);
     if let Ok(Some(row)) = hub.store.bot(group_id) {
         notify_group_runtime(hub, &row.config);
         for member in &row.config.members {
@@ -592,15 +598,9 @@ fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
             })
         }
         Ok(crate::network::Recipient::There(target)) => {
-            let info = hub.network.slot(Some(&target.network)).ok().and_then(|slot| {
-                slot.node
-                    .directory()
-                    .into_iter()
-                    .find(|p| p.name == target.address.computer)
-                    .and_then(|p| p.agents.into_iter().find(|a| a.id == target.address.agent))
-            });
-            let (name, description) =
-                info.map_or_else(|| (target.address.agent.clone(), String::new()), |a| (a.name, a.about));
+            // Cross-machine UX / Letter::body / deny notices expect `"Name on computer"`.
+            let name = hub.bot_name(raw_id);
+            let description = hub.network.remote_member_info(raw_id).map(|i| i.about).unwrap_or_default();
             Some(GroupMember {
                 id: raw_id.to_owned(),
                 name,
@@ -609,12 +609,15 @@ fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
                 kind: MemberKind::Remote { address: target.address.clone(), target: Some(target) },
             })
         }
-        Err(_) => raw_id.parse::<codync_network::Address>().ok().map(|address| GroupMember {
-            id: raw_id.to_owned(),
-            name: address.agent.clone(),
-            description: String::new(),
-            skills: Vec::new(),
-            kind: MemberKind::Remote { address, target: None },
+        Err(_) => raw_id.parse::<codync_network::Address>().ok().map(|address| {
+            let name = hub.bot_name(raw_id);
+            GroupMember {
+                id: raw_id.to_owned(),
+                name,
+                description: String::new(),
+                skills: Vec::new(),
+                kind: MemberKind::Remote { address, target: None },
+            }
         }),
     }
 }
@@ -856,9 +859,9 @@ fn member_prompt(
         for p in &peers {
             let about =
                 if p.description.trim().is_empty() { String::new() } else { format!(" ({})", p.description.trim()) };
-            if let MemberKind::Remote { address, .. } = &p.kind {
-                let computer = address.computer.clone();
-                out.push(format!("- {} on {computer} (@{}){about}", p.name, p.id));
+            // `p.name` for remotes is already `"Name on computer"` (see `remote_member`).
+            if let MemberKind::Remote { .. } = &p.kind {
+                out.push(format!("- {} (@{}){about}", p.name, p.id));
             } else {
                 out.push(format!("- {}{about}", p.name));
             }

@@ -281,12 +281,14 @@ async fn remote_deny_and_cancellation_post_error_notices_without_stalling_group(
     assert_eq!(local_reply["data"]["text"], "reply: group");
     laptop.wait_bot(&group, |b| b["status"] == "idle").await;
 
-    // Peer cancellation via stopWork while waiting on a permission posts an error notice and settles.
+    // Peer cancellation while waiting on a permission: room-thread cards live on
+    // `thread-room-<group>.<member>` (not listed in the client bot roster), so Stop that actor.
     let allow = json!({"rules": [{"fromComputer": "*", "fromAgent": "*", "toAgent": "*", "access": "allow"}]});
     desk.call("setNetworkRules", allow).await;
     laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk PERMISSION edit"})).await;
-    desk.wait_for(&reviewer, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
-    desk.call("stopWork", json!({"botId": &reviewer})).await;
+    let room_thread = format!("thread-room-{group}.{reviewer}");
+    desk.wait_for(&room_thread, |e| e["kind"] == "permission" && e["data"]["status"] == "pending").await;
+    desk.call("stop", json!({"botId": &room_thread})).await;
     let cancelled_notice = laptop
         .wait_for(&group, |e| {
             e["kind"] == "notice"
@@ -512,9 +514,10 @@ async fn cross_machine_letter_body_contains_only_group_snapshot_and_no_credentia
     laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == "reviewer@desk").await;
     laptop.wait_bot(&group, |b| b["status"] == "idle").await;
 
-    // Inspect the exact Letter::body received by desk (`data.botMessage.text` on Reviewer's inbox notice).
+    // Inspect the exact Letter::body: remote group turns land as BotRequest notices on the room thread.
+    let room_thread = format!("thread-room-{group}.{reviewer}");
     let notice =
-        desk.wait_for(&reviewer, |e| e["kind"] == "notice" && e["data"]["botMessage"]["text"].is_string()).await;
+        desk.wait_for(&room_thread, |e| e["kind"] == "notice" && e["data"]["botMessage"]["text"].is_string()).await;
     let letter_body = notice["data"]["botMessage"]["text"].as_str().unwrap();
 
     for expected in [
@@ -523,7 +526,7 @@ async fn cross_machine_letter_body_contains_only_group_snapshot_and_no_credentia
         "[Group chat: \"Payload Room\" - with Lead]",
         "New messages in the room (oldest first):",
         "User: @reviewer@desk inspect payload",
-        "It's your turn, Reviewer.",
+        "It's your turn, Reviewer on desk.",
     ] {
         assert!(letter_body.contains(expected), "missing {expected:?} in Letter::body: {letter_body}");
     }
