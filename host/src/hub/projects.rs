@@ -48,10 +48,15 @@ pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<
     }
     dedupe(&mut cfg.projects);
     if cfg.is_group() {
+        // Groups keep workspace only in `projects`; never leave a leftover `cwd` on the group row.
+        cfg.cwd.clear();
         cfg.shared_folders.clear();
         ensure!(cfg.projects.len() <= 1, "a group can bind at most one workspace folder");
         for project in &cfg.projects {
-            if !before.is_some_and(|b| b.projects.contains(project)) {
+            if before.is_some_and(|b| b.projects.contains(project)) {
+                // Unrelated saves must still refuse a previously stored dangerous/relative path.
+                crate::agent::workspace::check_project_safety(project)?;
+            } else {
                 check(project)?;
                 crate::network::workspace_proxy::validate_group_workspace_dir(Path::new(project))?;
             }
@@ -64,9 +69,6 @@ pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<
         } else {
             check(project)?;
         }
-    }
-    if cfg.is_group() {
-        return Ok(());
     }
     shared_folders(cfg)
 }
