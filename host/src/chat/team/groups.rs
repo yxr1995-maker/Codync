@@ -24,7 +24,7 @@ pub(super) fn tools() -> [Value; 4] {
         }),
         json!({
             "name": "create_group",
-            "description": "Create a group chat with local bots and/or cross-computer remote agents (IDs from list_bots, e.g. agent@computer or agent@computer.network). Cloud assistants (@cloud) and nested groups are not allowed. If a group with the exact same members already exists, returns that existing group. Returns the group's ID, name and members.",
+            "description": "Create a group chat with local bots and/or cross-computer remote agents (IDs from list_bots, e.g. agent@computer or agent@computer.network). Cloud assistants (@cloud) and nested groups are not allowed. Optionally bind one shared local workspace folder via workspace or projects. If a group with the exact same members and workspace already exists, returns that existing group.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -36,6 +36,13 @@ pub(super) fn tools() -> [Value; 4] {
                         "description": "Member bot IDs from list_bots (local bot IDs or remote addresses such as agent@computer or agent@computer.network).",
                     },
                     "title": {"type": "string", "description": format!("Optional group title or purpose, at most {MAX_INSTRUCTIONS_CHARS} characters.")},
+                    "workspace": {"type": "string", "description": "Optional absolute path to a shared project workspace folder on this computer."},
+                    "projects": {
+                        "type": "array",
+                        "maxItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Optional single-item array with the shared project workspace folder (alternative to workspace).",
+                    },
                 },
                 "required": ["name", "members"],
             },
@@ -44,13 +51,20 @@ pub(super) fn tools() -> [Value; 4] {
         }),
         json!({
             "name": "update_group",
-            "description": "Update an existing group chat's name, title/description, or members (replace with members, or edit incrementally with addMembers and/or removeMembers). Cannot delete a group or leave it with zero members.",
+            "description": "Update an existing group chat's name, title/description, shared workspace (via workspace or projects), or members (replace with members, or edit incrementally with addMembers and/or removeMembers). Cannot delete a group or leave it with zero members.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "groupId": {"type": "string", "description": "The group's ID from list_groups."},
                     "name": {"type": "string", "description": format!("Optional new non-empty group name, at most {MAX_NAME_CHARS} characters.")},
                     "title": {"type": "string", "description": format!("Optional new group title or purpose (empty string clears it), at most {MAX_INSTRUCTIONS_CHARS} characters.")},
+                    "workspace": {"type": "string", "description": "Optional new shared project workspace folder path (empty string clears it)."},
+                    "projects": {
+                        "type": "array",
+                        "maxItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Optional replacement array of project workspace folders ([] clears it, [path] binds it).",
+                    },
                     "members": {
                         "type": "array",
                         "minItems": 1,
@@ -114,7 +128,8 @@ pub(super) fn create(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     let title = optional_title(args)?.unwrap_or_default();
     let raw_members = parse_string_array(args, "members", false)?;
     let members = resolve_members(hub, "", &raw_members)?;
-    let existed = crate::chat::group::with_members(&hub.store, &members, &[])?.is_some();
+    let projects = optional_projects(args)?.unwrap_or_default();
+    let existed = crate::chat::group::with_members(&hub.store, &members, &projects)?.is_some();
 
     let cfg: BotConfig = serde_json::from_value(json!({
         "id": "",
@@ -122,6 +137,7 @@ pub(super) fn create(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
         "name": name,
         "description": title,
         "members": members,
+        "projects": projects,
     }))
     .context("invalid group configuration")?;
 
@@ -131,7 +147,8 @@ pub(super) fn create(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     let mut out = group_json(hub, &saved.config);
     out["alreadyExisted"] = existed.into();
     if existed {
-        out["note"] = "A group with these exact members already exists. Use update_group to edit it.".into();
+        out["note"] =
+            "A group with these exact members and workspace already exists. Use update_group to edit it.".into();
     }
     Ok(out)
 }
@@ -159,6 +176,9 @@ pub(super) fn update(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     }
     if let Some(title) = optional_title(args)? {
         patch.insert("description".into(), json!(title));
+    }
+    if let Some(projects) = optional_projects(args)? {
+        patch.insert("projects".into(), json!(projects));
     }
 
     let has_members = args.get("members").is_some_and(|v| !v.is_null());
@@ -206,7 +226,7 @@ pub(super) fn update(hub: &Arc<Hub>, _source: &BotConfig, turn: &str, args: &Val
     }
 
     if patch.len() == 1 {
-        bail!("nothing to update: provide name, title, members, addMembers, or removeMembers");
+        bail!("nothing to update: provide name, title, workspace, projects, members, addMembers, or removeMembers");
     }
 
     hub.update_bot(&Value::Object(patch))?;
@@ -369,6 +389,34 @@ fn optional_title(args: &Value) -> Result<Option<String>> {
     Ok(Some(checked_instructions(text)?.to_owned()))
 }
 
+fn optional_projects(args: &Value) -> Result<Option<Vec<String>>> {
+    let workspace = args.get("workspace").filter(|v| !v.is_null());
+    let projects = args.get("projects").filter(|v| !v.is_null());
+    if workspace.is_some() && projects.is_some() {
+        bail!("cannot combine workspace and projects");
+    }
+    if let Some(ws) = workspace {
+        let path = ws.as_str().ok_or_else(|| anyhow!("workspace must be a string"))?.trim();
+        return Ok(Some(if path.is_empty() { Vec::new() } else { vec![path.to_owned()] }));
+    }
+    if let Some(list) = projects {
+        let arr = list.as_array().ok_or_else(|| anyhow!("projects must be an array of folder paths"))?;
+        if arr.len() > 1 {
+            bail!("a group chat can have at most one project workspace");
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let path = item.as_str().ok_or_else(|| anyhow!("each entry in projects must be a string path"))?.trim();
+            if path.is_empty() {
+                bail!("workspace path cannot be empty");
+            }
+            out.push(path.to_owned());
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
 fn parse_string_array(args: &Value, key: &str, allow_empty: bool) -> Result<Vec<String>> {
     let Some(items) = args.get(key).and_then(Value::as_array) else {
         bail!("{key} must be an array of bot IDs");
@@ -486,9 +534,13 @@ fn group_json(hub: &Hub, cfg: &BotConfig) -> Value {
         "name": cfg.name,
         "description": cfg.description,
         "members": cfg.members,
+        "projects": cfg.projects,
         "memberDetails": member_details,
         "hasRemoteMembers": has_remote,
     });
+    if let Some(ws) = cfg.projects.first() {
+        out["workspace"] = ws.clone().into();
+    }
     if !cfg.description.is_empty() {
         out["title"] = cfg.description.clone().into();
     }
@@ -854,6 +906,69 @@ mod tests {
 
         // Stop any triggered room turn before teardown.
         crate::chat::group::stop(&f.hub, &group_id);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn create_and_update_group_with_workspace() {
+        let f = Fixture::new();
+        let dir = std::env::temp_dir().join(format!("codync-team-ws-{}", uuid::Uuid::new_v4()));
+        let ws1 = dir.join("ws1");
+        let ws2 = dir.join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        let unbound =
+            call(&f.hub, "a", "a", "create_group", &json!({"name": "Unbound", "members": ["a", "b"]})).unwrap();
+        assert_eq!(unbound["projects"], json!([]));
+        assert!(unbound.get("workspace").is_none());
+
+        let bound =
+            call(&f.hub, "a", "a", "create_group", &json!({"name": "Bound", "members": ["a", "b"], "workspace": ws1}))
+                .unwrap();
+        let bound_id = bound["id"].as_str().unwrap().to_owned();
+        assert_ne!(bound_id, unbound["id"]);
+        assert_eq!(bound["projects"], json!([ws1]));
+        assert_eq!(bound["workspace"], json!(ws1));
+        assert_eq!(bound["alreadyExisted"], false);
+
+        let dup =
+            call(&f.hub, "a", "a", "create_group", &json!({"name": "Dup", "members": ["b", "a"], "projects": [&ws1]}))
+                .unwrap();
+        assert_eq!(dup["id"], bound_id);
+        assert_eq!(dup["alreadyExisted"], true);
+
+        let updated =
+            call(&f.hub, "a", "a", "update_group", &json!({"groupId": &bound_id, "projects": [&ws2]})).unwrap();
+        assert_eq!(updated["projects"], json!([ws2]));
+        assert_eq!(updated["workspace"], json!(ws2));
+
+        let cleared = call(&f.hub, "a", "a", "update_group", &json!({"groupId": &bound_id, "workspace": ""})).unwrap();
+        assert_eq!(cleared["projects"], json!([]));
+        assert!(cleared.get("workspace").is_none());
+
+        assert!(
+            call(
+                &f.hub,
+                "a",
+                "a",
+                "create_group",
+                &json!({"name": "Bad", "members": ["a"], "workspace": dir.join("missing")})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &f.hub,
+                "a",
+                "a",
+                "update_group",
+                &json!({"groupId": &bound_id, "workspace": &ws1, "projects": [&ws2]})
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         f.shutdown().await;
     }
 }
