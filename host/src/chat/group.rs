@@ -134,11 +134,10 @@ pub fn valid_members(store: &Store, group_id: &str, ids: &[String]) -> Result<Ve
         if id.is_empty() || id == group_id || duplicate {
             continue;
         }
+        // `@` members must be fully qualified remote addresses (`is_remote_address`); bare
+        // `agent@cloud` parses as an Address but is rejected (needs `agent@cloud.<network>`).
         if id.contains('@') {
-            if id.len() <= codync_network::MAX_ADDRESS
-                && !id.chars().any(char::is_whitespace)
-                && id.parse::<codync_network::Address>().is_ok()
-            {
+            if remote {
                 out.push(id.to_owned());
             }
             continue;
