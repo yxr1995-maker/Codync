@@ -115,6 +115,10 @@ fn step_login(f: &Fallback) -> String {
     login::key(&f.backend, f.command.as_deref(), f.login_profile.as_deref())
 }
 
+pub(crate) fn step_login_for(f: &Fallback) -> String {
+    step_login(f)
+}
+
 /// The login step `step` runs on (`login`): what tells the chain's steps apart, and whose usage a rest is about.
 pub fn login(cfg: &BotConfig, step: usize) -> String {
     fallback_at(cfg, step).map_or_else(|| login::of(cfg), step_login)

@@ -151,25 +151,44 @@ struct Server {
 async fn ask(client: &reqwest::Client, base: &str, csrf: &str) -> Option<Vec<Window>> {
     for method in ["RetrieveUserQuotaSummary", "GetUserStatus"] {
         let url = format!("{base}/exa.language_server_pb.LanguageServerService/{method}");
-        let response = client
-            .post(&url)
-            .header("X-Codeium-Csrf-Token", csrf)
-            .header("Connect-Protocol-Version", "1")
-            .header("Content-Type", "application/json")
-            .body(BODY)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            continue;
-        }
-        let body: Value = response.json().await.ok()?;
-        let windows = parse(&body);
-        if !windows.is_empty() {
-            return Some(windows);
+        for attempt in 0..2 {
+            let response = client
+                .post(&url)
+                .header("X-Codeium-Csrf-Token", csrf)
+                .header("Connect-Protocol-Version", "1")
+                .header("Content-Type", "application/json")
+                .body(BODY)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                break;
+            }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) if attempt == 0 => continue,
+                Err(_) => break,
+            };
+            if truncated(&bytes) && attempt == 0 {
+                continue;
+            }
+            if truncated(&bytes) {
+                break;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { break };
+            let windows = parse(&body);
+            if !windows.is_empty() {
+                return Some(windows);
+            }
+            break;
         }
     }
     None
+}
+
+fn truncated(bytes: &[u8]) -> bool {
+    let last = bytes.iter().rfind(|byte| !byte.is_ascii_whitespace());
+    last.is_none_or(|byte| *byte != b'}')
 }
 
 fn find_server() -> Option<Server> {
@@ -412,6 +431,14 @@ mod tests {
         assert_eq!(flag(line, "--csrf_token").as_deref(), Some("secret"));
         assert_eq!(flag(line, "--extension_server_port").as_deref(), Some("1234"));
         assert!(!is_antigravity("agy --help"));
+    }
+
+    #[test]
+    fn a_truncated_quota_body_is_told_from_a_complete_one() {
+        assert!(truncated(b""));
+        assert!(truncated(b"{\"quota\":"));
+        assert!(!truncated(b"{\"ok\":true}"));
+        assert!(!truncated(b"  {\"a\":1}\n"));
     }
 
     #[cfg(unix)]

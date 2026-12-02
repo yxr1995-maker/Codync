@@ -45,6 +45,35 @@ pub fn near_limit(hub: &Hub, cfg: &crate::store::BotConfig) -> bool {
     windows.is_some_and(|(windows, checked)| over_headroom(&windows, checked, crate::store::now_ms()))
 }
 
+/// A login whose plan window is spent: usage read recently, at least 99.5% used, and a reset in the future.
+/// Notes and windows that already reset don't spend a login; a stale reading isn't trusted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spent {
+    pub resets_at: Option<i64>,
+    pub window_id: String,
+}
+
+pub fn spent(hub: &Hub, cfg: &crate::store::BotConfig) -> Option<Spent> {
+    let profile = crate::agent::login_profiles::of_bot(&hub.store, &cfg.backend, cfg);
+    let model = cfg.model.as_deref().unwrap_or_default();
+    let usage = hub.usage.locked();
+    let (windows, checked) = usage.plan(&cfg.backend, profile)?;
+    spent_window(windows, checked, model, crate::store::now_ms())
+}
+
+fn spent_window(windows: &[Window], checked: Checked, model: &str, now: i64) -> Option<Spent> {
+    let stale = checked.updated_at == 0 || (checked.failed_at.is_some() && now - checked.updated_at >= STALE_AFTER_MS);
+    if stale {
+        return None;
+    }
+    for window in for_model(windows, model) {
+        if window.text.is_none() && window.percent >= 99.5 && window.resets_at.is_none_or(|at| at > now) {
+            return Some(Spent { resets_at: window.resets_at, window_id: window.id });
+        }
+    }
+    None
+}
+
 /// The windows that hold back `model`: a model's own weekly window (Claude's `seven_day_opus`, `seven_day_sonnet`,
 /// `seven_day_fable`) only for that model, so a full Opus week doesn't slow a bot on Sonnet. A bot on its agent's
 /// default model can't tell which one it runs on: not knowing is not near.
@@ -546,6 +575,40 @@ mod tests {
         let note = Window { percent: 99.0, ..Window::note("cost", "Cost today", "$9") };
         assert!(!over_headroom(&[note], checked, now));
         assert!(over_headroom(&[Window::new("five_hour", "5-hour", 80.0, None)], checked, now));
+    }
+
+    #[test]
+    fn a_spent_plan_window_is_recognized_only_while_fresh() {
+        let now = crate::store::now_ms();
+        let full = Window::new("five_hour", "5-hour", 100.0, Some(now + 3_600_000));
+        let cases = [
+            (
+                vec![Window::new("five_hour", "5-hour", 99.0, Some(now + 3_600_000))],
+                Checked { updated_at: now, failed_at: None },
+                false,
+            ),
+            (vec![full.clone()], Checked { updated_at: now, failed_at: None }, true),
+            (vec![full.clone()], Checked { updated_at: now - STALE_AFTER_MS - 1, failed_at: Some(now) }, false),
+            (vec![full.clone()], Checked { updated_at: now, failed_at: Some(now) }, true),
+            (
+                vec![Window::new("five_hour", "5-hour", 100.0, Some(now - 1))],
+                Checked { updated_at: now, failed_at: None },
+                false,
+            ),
+            (
+                vec![Window { percent: 100.0, ..Window::note("cost", "Cost", "$9") }],
+                Checked { updated_at: now, failed_at: None },
+                false,
+            ),
+        ];
+        for (windows, checked, expected) in cases {
+            let got = spent_window(&windows, checked, "", now);
+            assert_eq!(got.is_some(), expected, "{windows:?} {checked:?}");
+        }
+        assert_eq!(
+            spent_window(&[full], Checked { updated_at: now, failed_at: None }, "", now).unwrap().window_id,
+            "five_hour"
+        );
     }
 
     #[test]

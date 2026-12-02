@@ -31,6 +31,7 @@ mod prompts;
 pub mod pull;
 mod recall;
 mod rename;
+pub mod rotate;
 mod seen;
 mod sources;
 mod steer;
@@ -194,6 +195,8 @@ pub struct Work {
     pulls: pull::Looks,
     /// Host-level liveness probes and single-flight reclaim state (`liveness`).
     liveness: Mutex<liveness::State>,
+    /// Leases of login profiles a thread holds (`rotate`).
+    rotate: Mutex<rotate::State>,
 }
 
 impl Work {
@@ -450,6 +453,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
     if matches!(outcome, Outcome::Stopped | Outcome::Failed(..)) && liveness::is_reclaiming(hub, &cfg.id) {
         return false;
     }
+    rotate::release(hub, &cfg.id);
     let left = matches!(outcome, Outcome::LeftRunning { .. } | Outcome::Waiting { .. });
     let mut goes_on = false;
     let ended = tasks::change(hub, bot, |tasks| {

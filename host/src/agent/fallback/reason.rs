@@ -23,6 +23,8 @@ pub enum Reason {
     ModelMissing,
     /// A fallback step lacks the mode the bot works in and any no freer than it, or won't switch to it.
     ModeMissing,
+    /// The agent ended normally without a reply for a request or group turn.
+    EmptyReply,
 }
 
 impl Reason {
@@ -37,6 +39,7 @@ impl Reason {
             Self::NotStarting => "couldn't start",
             Self::ModelMissing => "doesn't have this bot's model",
             Self::ModeMissing => "doesn't have this bot's mode",
+            Self::EmptyReply => "finished without a reply",
         }
     }
 }

@@ -102,7 +102,16 @@ impl Actor {
     /// rests too: the sign-in state an app last checked can be stale.
     fn next_step(&self, now: i64) -> Option<usize> {
         let passed = |login: &str| self.relay.tried.iter().chain(&self.relay.skipped).any(|l| l == login);
-        fallback::first_step(&self.hub.store, &self.base, now, passed)
+        let mut skipped = Vec::new();
+        for step in 0..fallback::steps(&self.base) {
+            let cfg = fallback::effective(&self.base, step);
+            if passed(&fallback::login(&self.base, step)) || crate::usage::spent(&self.hub, &cfg).is_some() {
+                skipped.push(step);
+            }
+        }
+        (0..fallback::steps(&self.base)).find(|&step| {
+            !skipped.contains(&step) && rest::get(&self.hub.store, &fallback::login(&self.base, step), now).is_none()
+        })
     }
 
     /// `start_turn`, once the turn has its lane and number: picks the agent. Not for hidden turns.
@@ -120,6 +129,21 @@ impl Actor {
         self.relay.handing_off = false;
         self.relay.attempt = Some(Attempt { lane: lane.clone(), entries: entries.to_vec(), text: text.to_owned() });
         let now = now_ms();
+        // A spent login can't answer: rest it on the plan's reset time so every bot skips it and the chat says why.
+        for step in 0..fallback::steps(&self.base) {
+            let cfg = fallback::effective(&self.base, step);
+            let Some(spent) = crate::usage::spent(&self.hub, &cfg) else {
+                continue;
+            };
+            let key = fallback::login(&self.base, step);
+            if rest::get(&self.hub.store, &key, now).is_none() {
+                let resets = spent.resets_at;
+                if let Some(rest) = rest::record(&self.hub.store, &key, Reason::UsageLimit, now, resets) {
+                    fallback::tell_bots(&self.hub, &key);
+                    tracing::info!(step, until = rest.until, "skipping a spent login");
+                }
+            }
+        }
         let target = self.next_step(now).unwrap_or(0);
         self.left_signed_out_before(target, now);
         let from = self.cfg.clone();
@@ -407,9 +431,27 @@ impl Actor {
         if self.stop_requested || self.routine_timed_out || self.compacting.is_some() || self.turn.is_none() {
             return false;
         }
-        let (Some(mut reason), Some(attempt)) = (fallback::reason::of(error), self.relay.attempt.clone()) else {
+        let Some(reason) = fallback::reason::of(error) else {
             return false;
         };
+        self.fall_back_with_reason(reason, error, done_tx).await
+    }
+
+    pub(super) async fn fall_back_empty(&mut self, done_tx: &mpsc::UnboundedSender<Done>) -> bool {
+        if self.stop_requested || self.routine_timed_out || self.compacting.is_some() || self.turn.is_none() {
+            return false;
+        }
+        self.fall_back_with_reason(Reason::EmptyReply, &anyhow::anyhow!("agent finished without a reply"), done_tx)
+            .await
+    }
+
+    async fn fall_back_with_reason(
+        &mut self,
+        mut reason: Reason,
+        error: &anyhow::Error,
+        done_tx: &mpsc::UnboundedSender<Done>,
+    ) -> bool {
+        let Some(attempt) = self.relay.attempt.clone() else { return false };
         let mut start_error: Option<anyhow::Error> = None;
         loop {
             let now = now_ms();

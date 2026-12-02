@@ -60,6 +60,7 @@ pub fn record(store: &Store, login: &str, reason: Reason, now: i64, resets_at: O
         Reason::SignedOut => SIGNED_OUT_ELSEWHERE,
         Reason::NotStarting => NOT_STARTING,
         Reason::RateLimited | Reason::Overloaded => BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)],
+        Reason::EmptyReply => 0,
     };
     let rest = Rest { until: now + wait, reason, failures };
     let saved = serde_json::to_string(&rest).map_err(anyhow::Error::from).and_then(|v| store.kv_set(&key(login), &v));

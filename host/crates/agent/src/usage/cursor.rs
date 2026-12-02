@@ -10,6 +10,40 @@ use std::time::Duration;
 
 use super::{Window, iso_ms};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorTextError {
+    RateLimit,
+    Auth,
+    ContextOverflow,
+    Transient,
+}
+
+pub fn classify_cursor_text(text: &str) -> Option<CursorTextError> {
+    let text = text.to_ascii_lowercase();
+    let number = |needle: &str| {
+        text.match_indices(needle).any(|(at, _)| {
+            let before = text.as_bytes().get(at.wrapping_sub(1));
+            let after = text.as_bytes().get(at + needle.len());
+            !before.is_some_and(u8::is_ascii_digit) && !after.is_some_and(u8::is_ascii_digit)
+        })
+    };
+    if ["incomplete", "unexpected eof", "connection reset", "broken pipe"].iter().any(|s| text.contains(s)) {
+        Some(CursorTextError::Transient)
+    } else if text.contains("rate limit") || text.contains("too many requests") || number("429") {
+        Some(CursorTextError::RateLimit)
+    } else if ["context length", "maximum context", "context window"].iter().any(|s| text.contains(s)) {
+        Some(CursorTextError::ContextOverflow)
+    } else if ["not authenticated", "logged in", "log in", "signed in", "sign in", "unauthorized"]
+        .iter()
+        .any(|s| text.contains(s))
+        || number("401")
+    {
+        Some(CursorTextError::Auth)
+    } else {
+        None
+    }
+}
+
 /// Whether the dashboard last named a unified plan, so a failed poll keeps its weekly reading.
 static LAST_UNIFIED: AtomicBool = AtomicBool::new(false);
 
@@ -218,6 +252,18 @@ mod tests {
         }
         let windows = parse_unified(&json!({"usagePercent": 0})).unwrap();
         assert!(windows[0].percent.abs() < f64::EPSILON, "an explicit zero is a valid reading");
+    }
+
+    #[test]
+    fn cursor_text_errors_are_classified_without_matching_model_numbers() {
+        assert_eq!(classify_cursor_text("429 too many requests"), Some(CursorTextError::RateLimit));
+        assert_eq!(classify_cursor_text("You are not currently logged in"), Some(CursorTextError::Auth));
+        assert_eq!(classify_cursor_text("unauthorized"), Some(CursorTextError::Auth));
+        assert_eq!(classify_cursor_text("maximum context length exceeded"), Some(CursorTextError::ContextOverflow));
+        assert_eq!(classify_cursor_text("unexpected eof"), Some(CursorTextError::Transient));
+        assert_eq!(classify_cursor_text("connection reset by peer"), Some(CursorTextError::Transient));
+        assert_eq!(classify_cursor_text("model 4010 is fine"), None);
+        assert_eq!(classify_cursor_text("cursor usage request was refused"), None);
     }
 
     #[test]

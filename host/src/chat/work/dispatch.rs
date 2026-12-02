@@ -407,7 +407,7 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
             }
             plan.join.push((thread, task.clone()));
         } else {
-            let mut thread = thread_bot(cfg, task);
+            let mut thread = thread_bot(hub, cfg, task);
             task.began = false;
             // One it has from before (it gave way, or is tried again) is where its work is.
             task.worktree.take_if(|w| !worktree::usable(w));
@@ -534,15 +534,31 @@ fn checkouts(hub: &Hub, tasks: &[Task], except: &str) -> Vec<std::path::PathBuf>
 
 /// A thread bot for `cfg`: its config (on the threads' own agent, in Advisor mode) with what `task`'s `setup`
 /// changes, without what stays with the chat: it works in `task.folder(cfg)` and has no projects.
-fn thread_bot(cfg: &BotConfig, task: &Task) -> BotConfig {
+fn thread_bot(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
     let base = BotConfig {
         cwd: task.folder(cfg),
         // Its folder is its own: the bot's projects are the bot's to send work to, with their shared folders.
         projects: Vec::new(),
         shared_folders: std::collections::BTreeMap::new(),
-        ..task.setup.over(&fallback::threads(cfg))
+        ..task.setup.over(&rotated(hub, cfg, task))
     };
     as_thread(cfg, base, format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4()), now_ms())
+}
+
+/// A bot with rotation on uses its next free login profile for a new thread. The lease is held
+/// until the task's turn ends (`work::finished`).
+fn rotated(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
+    let mut base = fallback::threads(cfg);
+    if task.setup.login_profile.is_some() {
+        return base;
+    }
+    let thread = task.thread.clone().unwrap_or_else(|| task.id.clone());
+    if let Some(profile) = super::rotate::pick(hub, &base, &thread, std::time::Instant::now()) {
+        base.login_profile = Some(profile);
+        let mut seen = std::collections::HashSet::from([fallback::login::of(&base)]);
+        base.fallbacks.retain(|fallback| seen.insert(fallback::step_login_for(fallback)));
+    }
+    base
 }
 
 /// `base` as thread `id` of bot `cfg`: without what stays with the chat, whatever kind of thread it is (a task's
@@ -613,9 +629,10 @@ mod tests {
     #[test]
     fn a_thread_gets_its_bots_computer_use_and_manage_the_team() {
         let on = BotConfig { computer: true, manage_team: true, ..bot("b", "Bot", "/tmp") };
-        let thread = thread_bot(&on, &task("a", Status::Waiting, 0));
+        let hub = hub();
+        let thread = thread_bot(&hub, &on, &task("a", Status::Waiting, 0));
         assert_eq!((thread.computer, thread.manage_team), (true, true));
-        let thread = thread_bot(&bot("b", "Bot", "/tmp"), &task("a", Status::Waiting, 0));
+        let thread = thread_bot(&hub, &bot("b", "Bot", "/tmp"), &task("a", Status::Waiting, 0));
         assert_eq!((thread.computer, thread.manage_team), (false, false));
     }
 

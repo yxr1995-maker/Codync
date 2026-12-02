@@ -466,6 +466,19 @@ impl Actor {
         }
         let done = background_tasks::joined_end(done, self.joined_failure.take());
         let done = codync_agent::pi::turn_result(done, self.agent_error.take());
+        let empty_reply = match &done {
+            Ok(value) => {
+                acp::StopReason::of(value) == acp::StopReason::EndTurn
+                    && self.sent.is_empty()
+                    && self.last_text.is_none()
+                    && self.files.summary.is_none()
+                    && (self.in_request() || (!self.in_routine() && self.active_group.is_some()))
+            }
+            Err(_) => false,
+        };
+        if empty_reply && self.fall_back_empty(done_tx).await {
+            return;
+        }
         if let Err(error) = &done
             && self.fall_back(error, done_tx).await
         {
