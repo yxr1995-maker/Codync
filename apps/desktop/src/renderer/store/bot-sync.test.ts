@@ -178,6 +178,7 @@ test('groups resolve remote network members and author names without dropping th
   const group: Bot = {
     id: 'grp-1',
     kind: 'group',
+    remoteWorkspaceAccess: 'off',
     members: ['local-a', 'chief@oracle-sj-node', 'worker@offline-box'],
     name: 'Squad',
     description: '',

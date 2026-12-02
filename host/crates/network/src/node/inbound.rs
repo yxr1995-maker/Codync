@@ -98,6 +98,7 @@ impl Inner {
             Request::Deliver { envelope } => self.take(peer, envelope).await,
             Request::Manage { caller, from_agent, payload } => {
                 self.handle_manage(peer, &roster, caller, from_agent, payload).await
+            }
             Request::WorkspaceOp { caller_agent, group_id, op } => {
                 let peer_name = roster.name(&peer);
                 self.handle_workspace_op(peer, peer_name, caller_agent, group_id, op).await
@@ -145,6 +146,8 @@ impl Inner {
         match handler(req).await {
             Ok(payload) => Response::Manage { payload },
             Err(reason) => refuse(reason),
+        }
+    }
 
     async fn handle_workspace_op(
         self: &Arc<Self>,

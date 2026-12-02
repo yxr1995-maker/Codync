@@ -570,7 +570,7 @@ impl Node {
             }
         }
         let request = Request::Manage { caller, from_agent: from_agent.to_owned(), payload };
-        match self.inner.call_within(id, &request, timeout).await {
+        match self.inner.call_with_timeout(id, &request, timeout).await {
             Ok(Response::Manage { payload }) => Ok(payload),
             Ok(Response::Refused { reason } | Response::Later { reason }) => bail!("{reason}"),
             Ok(_) => bail!("{peer_name} gave an unexpected answer"),
@@ -578,6 +578,9 @@ impl Node {
                 self.inner.saw(id, None);
                 bail!("target host '{peer_name}' is offline or unreachable: {e:#}");
             }
+        }
+    }
+
     /// Registers the host handler for inbound cross-machine workspace RPC calls.
     pub fn set_workspace_handler(&self, handler: Arc<dyn WorkspaceHandler>) {
         *locked(&self.inner.workspace_handler) = Some(handler);

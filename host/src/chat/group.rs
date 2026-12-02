@@ -304,12 +304,15 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                             "replies": replies,
                         }),
                     };
-                    match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await {
+                    match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await
+                    {
                         crate::plugins::HookVerdict::Fuse { reason } => {
                             tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
                             continue;
                         }
-                        other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other),
+                        other => {
+                            crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other)
+                        }
                     }
                     let (prompt, shown) = ask(hub, &group, &members, &member, lane, fresh)?;
                     asked.insert(member.id.clone(), shown);

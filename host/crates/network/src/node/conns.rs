@@ -28,7 +28,7 @@ impl Inner {
         self.call_with_timeout(id, request, WORKSPACE_OP_TIMEOUT).await
     }
 
-    async fn call_with_timeout(
+    pub(super) async fn call_with_timeout(
         self: &Arc<Self>,
         id: EndpointId,
         request: &Request,

@@ -1061,6 +1061,5 @@ export interface GroupDraft {
   members: string[]
   projects?: string[]
   pinned?: boolean
-  projects?: string[]
   remoteWorkspaceAccess?: RemoteWorkspaceAccess
 }
