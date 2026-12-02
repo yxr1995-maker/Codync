@@ -1,7 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { draftOf, isGroup, isWorking, isWorkingIn, type Bot, type BotDraft, type Entry, type ReplyQuote } from '@shared/models'
-import { BotAvatar, GroupAvatar } from '../../components/Avatar'
+import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
 import { Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { Sheet } from '../../components/Overlay'
@@ -174,7 +174,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           {bar.title ? createPortal(<>
           <button className={`title-pill ${calling ? 'hidden-by-call' : ''}`} inert={calling} onClick={openFromTitle} aria-label={tr('{name}, view details').replaceAll('{name}', () => bot?.name ?? tr('Conversation'))} title={tr('View conversation details')}>
             <HStack as="span" gap={7}>
-              {bot ? isGroup(bot) ? <GroupAvatar members={store.members(bot)} size={22} /> : <BotAvatar bot={bot} size={22} /> : null}
+              {bot ? <BotOrGroupAvatar bot={bot} members={isGroup(bot) ? store.members(bot) : []} size={22} /> : null}
               <Text size="body" weight="medium" tone="text" truncate>{bot?.name ?? ''}</Text>
               <DevServerTitle summary={devServers} />
               {/* Grok Bot's hint on hover: the pill opens the details. */}
@@ -389,7 +389,7 @@ function GroupIntroCard({ group }: { group: Bot }) {
   const workspace = group.projects[0]
   return (
     <div className="intro-card">
-      <GroupAvatar members={members} size={72} />
+      <BotOrGroupAvatar bot={group} members={members} size={72} />
       <Text as="div" size="title2" weight="semibold" tone="text">{group.name}</Text>
       {workspace ? (
         <HStack gap={6} justify="center" align="center" className="intro-card-path">

@@ -28,11 +28,15 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
   const [agent, setAgent] = useState<Backend | null>(null)
   const [value, setValue] = useState('')
   const [username, setUsername] = useState('')
+  const [headers, setHeaders] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const isLogin = request.kind === 'login'
   const isSecret = request.kind === 'secret'
   const isAgent = request.kind === 'agent'
+  const custom = request.custom
+  const customHeaders = custom?.auth === 'header' ? custom.headerNames ?? [] : []
+  const missingHeader = customHeaders.some((name) => !headers[name]?.trim())
 
   const connect = async () => {
     const client = store.client
@@ -53,6 +57,8 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
       } else if (isSecret) {
         await market.finishConnectionRequest(client, entry.id, { value })
         setValue('')
+      } else if (custom) {
+        await market.finishConnectionRequest(client, entry.id, { headers })
       } else if (request.connectorId) {
         const id = request.connectorId
         const connector = (await market.connectors(client)).find((c) => c.id === id)
@@ -81,7 +87,7 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
         {pending ? (
           <HStack gap={6} className="request-card-trailing">
             {busy ? <Spinner /> : null}
-            <Button disabled={busy || ((isSecret || isLogin) && !value)} onClick={() => void connect()}>
+            <Button disabled={busy || ((isSecret || isLogin) && !value) || (!!custom && missingHeader)} onClick={() => void connect()}>
               {tr(isAgent ? 'Sign in' : isLogin ? 'Save' : 'Connect')}
             </Button>
           </HStack>
@@ -92,6 +98,7 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
           </HStack>
         )}
       </HStack>
+      {custom?.url ? <Text size="caption" tone="secondary" truncate title={custom.url}>{custom.url}</Text> : null}
       <ThreadLine entry={entry} />
       {pending && isLogin ? (
         <>
@@ -103,6 +110,14 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
         <>
           <Text size="caption" tone="secondary">{`${request.field ?? tr(`Credential`)} · ${request.location ?? ''}`}</Text>
           <Field value={value} onChange={setValue} placeholder="Credential or op:// reference" secret />
+          <Text size="caption" tone="secondary">{tr(`Saved securely on this computer. Never added to the conversation.`)}</Text>
+        </>
+      ) : pending && customHeaders.length ? (
+        <>
+          {customHeaders.map((name) => (
+            <Field key={name} value={headers[name] ?? ''} secret
+              placeholder={name} onChange={(next) => setHeaders((all) => ({ ...all, [name]: next }))} />
+          ))}
           <Text size="caption" tone="secondary">{tr(`Saved securely on this computer. Never added to the conversation.`)}</Text>
         </>
       ) : null}

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { isGroup, type Bot, type RemoteWorkspaceAccess } from '@shared/models'
-import { BotAvatar, GroupAvatar } from '../../components/Avatar'
+import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
 import { Button, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { Dialog, ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
@@ -17,6 +17,7 @@ import {
   nextAccessForPickedWorkspace,
 } from './group-workspace'
 import { AutoTextArea } from './parts'
+import { CustomIconEditor } from './CustomIconEditor'
 import './bots.css'
 import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
@@ -71,6 +72,7 @@ export function GroupEditorView({ group }: { group: Bot }) {
   // "Alice, Bob" when no name is typed.
   const defaultName = picked.length ? picked.map((b) => b.name).join(', ') : 'Name'
   const current = store.bots.get(group.id)
+  const shownGroup = current ?? group
   const selectedAccessOption = REMOTE_WORKSPACE_ACCESS_OPTIONS.find((o) => o.id === remoteWorkspaceAccess)
 
   const toggle = (id: string) => {
@@ -106,7 +108,8 @@ export function GroupEditorView({ group }: { group: Bot }) {
       <div className="group-scroll">
         <div className="group-form">
           <div className="group-identity">
-            <GroupAvatar members={picked} size={84} />
+            <BotOrGroupAvatar bot={shownGroup} members={picked} size={84} />
+            {store.hello?.icons ? <CustomIconEditor target={`bot:${group.id}`} /> : null}
             <input className="group-name" value={name} placeholder={defaultName} aria-label={tr('Name')} onChange={(e) => setName(e.target.value)} />
             <AutoTextArea className="group-about" value={about} placeholder="What this group works on" minRows={1} maxRows={4} onChange={setAbout} />
           </div>

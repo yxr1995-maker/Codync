@@ -291,7 +291,12 @@ export function GroupAvatar({ members, size = 40, animated = true }: { members: 
 
 /** A bot's character, or a group's members (Android `BotAvatar`). */
 export function BotOrGroupAvatar({ bot, members = [], size = 44, animated = true }: { bot: Bot; members?: Bot[]; size?: number; animated?: boolean }) {
-  return isGroup(bot) && !bot.customIcon ? <GroupAvatar members={members} size={size} animated={animated} /> : <BotAvatar bot={bot} size={size} animated={animated} />
+  if (isGroup(bot)) {
+    return bot.customIcon
+      ? <CustomIcon icon={bot.customIcon} size={size} color={avatarColor(bot.avatarColor)} fallback={<GroupAvatar members={members} size={size} animated={animated} />} />
+      : <GroupAvatar members={members} size={size} animated={animated} />
+  }
+  return <BotAvatar bot={bot} size={size} animated={animated} />
 }
 
 /** Avatar with the needs-you badge (the row's notification dot says what is unread). A group shows its members; `agent`

@@ -347,6 +347,11 @@ function ChatSplitView() {
   const [barEnd, setBarEnd] = useState<HTMLElement | null>(null)
   /** The rail: another page, or, on the entry of the page shown, its list folded away and brought back. */
   const go = (next: AppPage) => {
+    if (next === 'extensions') {
+      // The rail means "Extensions for what is selected now", not the computer pinned earlier.
+      setExtensionsOf(null)
+      setExtensionsFocus(null)
+    }
     if (next !== page) setPage(next)
     else if (listed) setListHidden(!listHidden)
   }
@@ -460,6 +465,7 @@ function ChatSplitView() {
   const workflowHomes = shownStores.filter(canOpenWorkflows)
   const newWorkflowItems = (): MenuItem[] => workflowHomes.map((s) => ({ title: s.hostName, verbatim: true, icon: computerSymbol(s.computer.device), action: () => newWorkflow(s.computer.id) }))
   const extensionsStore = (extensionsOf ? app.store(extensionsOf) : null) ?? selectedStore ?? app.local ?? onlineStores[0] ?? null
+  const extensionsReady = !!extensionsStore && extensionsStore.connection.kind === 'online' && !extensionsStore.mismatch
   const extensionsChoice = computerChoice(onlineStores, extensionsStore?.computer.id, setExtensionsOf)
 
   // One plain list. The lead stays in sight: no hide.
@@ -730,10 +736,15 @@ function ChatSplitView() {
             />
           ) : page !== 'extensions' ? (
             <SettingsView page={settingsPages[page] ?? settingsPage} setPage={setSettingsPage} />
-          ) : extensionsStore ? (
+          ) : extensionsStore && extensionsReady ? (
             <StoreContext.Provider value={extensionsStore}>
               <MarketplaceView key={extensionsStore.computer.id} computer={extensionsChoice} focus={extensionsFocus} />
             </StoreContext.Provider>
+          ) : extensionsStore ? (
+            <div className="empty-detail" data-testid="extensions-offline" role="status">
+              <Text as="div" tone="secondary">{tr(`Waiting for a computer`)}</Text>
+              <Button kind="secondary" onClick={() => setPage('computers')}>{tr('Manage computers')}</Button>
+            </div>
           ) : (
             <div className="empty-detail">
               <Text as="div" tone="secondary">{tr(`Waiting for a computer`)}</Text>
