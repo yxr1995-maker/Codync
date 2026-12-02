@@ -84,8 +84,10 @@ test('Return runs the highlighted command, but sends a skill already typed out',
 test('side question is listed in a bot chat, not in a group, and fills the draft', () => {
   const bot = normalizeBot({ id: 'b', fastModeSupport: 'offered' })
   const own = slashCommands(bot, 'side', installed)
-  assert.equal(own.find((c) => c.name === 'side')?.action.kind, 'side')
-  assert.equal(returnRuns(own.find((c) => c.name === 'side')!, '/side'), true, 'a bare /side fills in the question')
+  const side = own.find((c) => c.name === 'side')
+  assert.equal(side?.action.kind, 'side')
+  assert.equal(side?.detail, 'Ask one question about the chat so far, without tools or a new turn')
+  assert.equal(returnRuns(side!, '/side'), true, 'a bare /side fills in the question')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
   assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side'), undefined)
   assert.equal(builtInCommand(bot, '/side')?.action.kind, 'side')

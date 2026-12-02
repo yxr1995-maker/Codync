@@ -49,7 +49,7 @@ function builtIn(bot: Bot, members: Bot[], hostVersion: string | undefined): Sla
   const fastCommand = fast ? [{ name: 'fast', icon: 'bolt', title: 'Fast mode', detail: fast.detail, warning: fast.state === 'refused', action: { kind: 'fast' as const } }] : []
   // `/side` is a host command: one read-only question from the chat so far. Only a bot's own chat, never a group.
   const sideCommand = canSideQuestion(bot, hostVersion)
-    ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn (Claude Code, CodeBuddy Code)', warning: false, action: { kind: 'side' as const } }]
+    ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn', warning: false, action: { kind: 'side' as const } }]
     : []
   return [...fastCommand, ...sideCommand]
 }

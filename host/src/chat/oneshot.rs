@@ -24,6 +24,18 @@ pub enum Tools {
     Off,
 }
 
+/// How [`one_shot_with`] disables tools and session persistence when [`Tools::Off`] is requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolSuppression {
+    ClaudeSessionOptions,
+    CodeBuddyCli,
+    /// Integration-tested custom ACP commands whose adapter capability is verified before `session/new`.
+    VerifiedAcp {
+        delete_session: bool,
+    },
+    Refuse,
+}
+
 /// The harness has no way to open a session without tools (`Tools::Off`).
 #[derive(Debug)]
 pub struct ToolsCannotBeOff;
@@ -36,6 +48,23 @@ impl std::fmt::Display for ToolsCannotBeOff {
 
 impl std::error::Error for ToolsCannotBeOff {}
 
+/// Whether `cfg` specifies a custom ACP launch command instead of a built-in harness launcher.
+pub(crate) fn has_custom_command(cfg: &BotConfig) -> bool {
+    cfg.command.as_deref().map(str::trim).is_some_and(|c| !c.is_empty())
+}
+
+/// Determines the verified tool-suppression strategy for `cfg` prior to launching any ACP process.
+pub fn tool_suppression(cfg: &BotConfig) -> ToolSuppression {
+    if has_custom_command(cfg) {
+        return ToolSuppression::VerifiedAcp { delete_session: true };
+    }
+    match codync_agent::backends::agent_id(&cfg.backend) {
+        "claude" => ToolSuppression::ClaudeSessionOptions,
+        "codebuddy" => ToolSuppression::CodeBuddyCli,
+        _ => ToolSuppression::Refuse,
+    }
+}
+
 /// Options attached to a throwaway Claude Code session: no built-in or MCP tools and no saved session,
 /// while inheriting `~/.claude/settings.json` (Base URL / Auth Token) and the bot's own model selection.
 fn claude_session_options() -> Value {
@@ -44,9 +73,9 @@ fn claude_session_options() -> Value {
 
 /// Whether `cfg` is a verified CLI launch that supports disabling all tools and persistence via ACP CLI flags.
 /// Custom `cfg.command` overrides are excluded because they may point to an arbitrary wrapper or fixture.
+#[cfg(test)]
 fn supports_no_tools_flags(cfg: &BotConfig) -> bool {
-    let custom_command = cfg.command.as_deref().map(str::trim).is_some_and(|c| !c.is_empty());
-    !custom_command && codync_agent::backends::agent_id(&cfg.backend) == "codebuddy"
+    tool_suppression(cfg) == ToolSuppression::CodeBuddyCli
 }
 
 fn append_no_tools_flags(cmd: &mut codync_agent::registry::Cmd) {
@@ -56,6 +85,45 @@ fn append_no_tools_flags(cmd: &mut codync_agent::registry::Cmd) {
     } else {
         cmd.args.push(' ');
         cmd.args.push_str(&flags);
+    }
+}
+
+struct TempSideDir(Option<std::path::PathBuf>);
+
+impl TempSideDir {
+    fn cleanup_now(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(err) = std::fs::remove_dir_all(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %path.display(), error = %err, "couldn't remove temporary side directory");
+        }
+    }
+}
+
+impl Drop for TempSideDir {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+struct KillOnDrop(Option<Arc<Acp>>);
+
+impl KillOnDrop {
+    fn disarm(&mut self) -> Option<Arc<Acp>> {
+        self.0.take()
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(acp) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                acp.kill().await;
+            });
+        }
     }
 }
 
@@ -69,18 +137,30 @@ pub async fn one_shot(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: &str)
 }
 
 /// [`one_shot`], with `tools` saying whether the agent may use any: [`Tools::Off`] fails on a harness that can't
-/// open a session without them, before that session is created.
+/// open a session without them, before that harness or session is started.
 pub async fn one_shot_with(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: &str, tools: Tools) -> Result<String> {
-    let cwd = crate::service::data_dir().join("background");
-    tokio::fs::create_dir_all(&cwd).await?;
-    let cwd = cwd.to_string_lossy().into_owned();
+    let suppression = tool_suppression(cfg);
+    if tools == Tools::Off && suppression == ToolSuppression::Refuse {
+        return Err(anyhow::Error::new(ToolsCannotBeOff));
+    }
+
+    let (cwd_path, mut temp_side_dir) = if tools == Tools::Off {
+        let dir = crate::service::data_dir().join("background").join("side").join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&dir).await?;
+        (dir.clone(), TempSideDir(Some(dir)))
+    } else {
+        let dir = crate::service::data_dir().join("background");
+        tokio::fs::create_dir_all(&dir).await?;
+        (dir, TempSideDir(None))
+    };
+    let cwd = cwd_path.to_string_lossy().into_owned();
     let profile = cfg.login_profile.as_deref();
     if crate::agent::auth::launch_reads_vault(&hub.store, &cfg.backend, profile)? {
         crate::market::vault::unlock(hub.clone()).await?;
     }
     let (env, grants) = crate::agent::auth::launch_env(&hub.store, &cfg.backend, profile)?;
     let candidates = crate::agent::bot::launch_commands(cfg)?;
-    let codebuddy_no_tools = tools == Tools::Off && supports_no_tools_flags(cfg);
+    let codebuddy_no_tools = tools == Tools::Off && suppression == ToolSuppression::CodeBuddyCli;
     let workspace = cwd.as_str();
     let mut conn = crate::agent::bot::start_first(candidates, &env, |candidate, mut env, _| async move {
         let mut cmd = candidate.resolve(|_| {}).await?;
@@ -102,9 +182,20 @@ pub async fn one_shot_with(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: 
     .await?;
     grants.held_by(&conn.acp);
     let acp = conn.acp.clone();
+    let mut kill_guard = KillOnDrop(Some(acp.clone()));
+    let allowed_off = match suppression {
+        ToolSuppression::ClaudeSessionOptions | ToolSuppression::VerifiedAcp { .. } => {
+            conn.adapter() == Adapter::Claude
+        }
+        ToolSuppression::CodeBuddyCli => true,
+        ToolSuppression::Refuse => false,
+    };
     // A harness without a way to turn tools off never gets the session: the job would run with its own tools.
-    if tools == Tools::Off && conn.adapter() != Adapter::Claude && !codebuddy_no_tools {
-        acp.kill().await;
+    if tools == Tools::Off && !allowed_off {
+        if let Some(acp) = kill_guard.disarm() {
+            acp.kill().await;
+        }
+        temp_side_dir.cleanup_now();
         return Err(anyhow::Error::new(ToolsCannotBeOff));
     }
     let mut opened = None;
@@ -153,10 +244,18 @@ pub async fn one_shot_with(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: 
         Ok(out)
     }
     .await;
-    if let Some(sid) = opened.filter(|_| conn.deletes_sessions() && conn.adapter() != Adapter::Claude) {
+    let delete_session = match suppression {
+        ToolSuppression::VerifiedAcp { delete_session } => delete_session,
+        ToolSuppression::ClaudeSessionOptions | ToolSuppression::CodeBuddyCli | ToolSuppression::Refuse => true,
+    };
+    if let Some(sid) = opened.filter(|_| delete_session && conn.deletes_sessions() && conn.adapter() != Adapter::Claude)
+    {
         forget(&acp, &cfg.id, &sid).await;
     }
-    acp.kill().await;
+    if let Some(acp) = kill_guard.disarm() {
+        acp.kill().await;
+    }
+    temp_side_dir.cleanup_now();
     result
 }
 
@@ -311,6 +410,27 @@ mod tests {
             // Tools::On still runs normally.
             let ok = one_shot_with(&hub, &cfg, "sys", "hello", Tools::On).await.unwrap();
             assert!(ok.contains("reply:"), "{backend}: {ok}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tool_suppression_refuses_non_claude_harnesses_before_spawning() {
+        let dir = temp();
+        let standard = |backend: &str| -> BotConfig {
+            serde_json::from_value(json!({
+                "id": format!("bot-{backend}"), "name": "B", "backend": backend, "cwd": &dir,
+            }))
+            .unwrap()
+        };
+        assert_eq!(tool_suppression(&standard("claude")), ToolSuppression::ClaudeSessionOptions);
+        assert_eq!(tool_suppression(&standard("codebuddy")), ToolSuppression::CodeBuddyCli);
+        for backend in ["codex", "antigravity", "gemini", "opencode", "workbuddy"] {
+            let cfg = standard(backend);
+            assert_eq!(tool_suppression(&cfg), ToolSuppression::Refuse, "{backend}");
+            let hub = test_hub(&dir, &cfg);
+            let err = one_shot_with(&hub, &cfg, "sys", "hello", Tools::Off).await.unwrap_err();
+            assert!(err.downcast_ref::<ToolsCannotBeOff>().is_some(), "{backend}: {err:#}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }

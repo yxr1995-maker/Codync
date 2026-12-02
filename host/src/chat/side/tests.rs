@@ -309,3 +309,230 @@ async fn a_side_question_with_selected_part_quotes_only_that_part() {
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn non_claude_without_custom_command_refuses_before_spawning_acp() {
+    let dir = temp();
+    let cwd = dir.join("codex");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg: BotConfig = serde_json::from_value(json!({
+        "id": "codex-bot", "name": "Codex", "backend": "codex", "cwd": &cwd, "notify": false,
+    }))
+    .unwrap();
+    let hub = hub(&dir, &cfg);
+
+    start_with_fallback(&hub, &cfg, "what changed?", None, Some(Ok(None)));
+    let notice_entry = side_notice(&hub, "codex-bot").await;
+    let text = notice_entry.data["text"].as_str().unwrap();
+    assert!(text.contains("Codex"), "expected backend name in notice: {text}");
+    assert!(text.contains(fallback::ENV_URL), "expected fallback env hint: {text}");
+    assert_eq!(notice_entry.data["side"], true);
+    assert_eq!(hub.runtime("codex-bot").status, BotStatus::Idle);
+    assert!(!cwd.join("prompts.jsonl").exists());
+
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn non_claude_side_uses_openai_compatible_fallback_without_tools() {
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+
+    type CapturedRequests = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+    #[derive(Clone)]
+    struct MockState {
+        captured: CapturedRequests,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn completions(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> impl IntoResponse {
+        let auth = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        state.captured.locked().push((auth, body));
+        if state.fail_next.load(Ordering::Relaxed) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded with sk-secret-side-key").into_response();
+        }
+        axum::Json(json!({
+            "choices": [{
+                "message": {"content": "Build passed on the last commit."}
+            }]
+        }))
+        .into_response()
+    }
+
+    let state = MockState {
+        captured: Arc::new(Mutex::new(Vec::new())),
+        fail_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let app = Router::new().route("/v1/chat/completions", post(completions)).with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = temp();
+    let cwd = dir.join("codex");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg: BotConfig = serde_json::from_value(json!({
+        "id": "codex-bot", "name": "Codex", "backend": "codex", "cwd": &cwd, "notify": false,
+    }))
+    .unwrap();
+    let hub = hub(&dir, &cfg);
+    let main = Lane::main("codex-bot");
+    hub.add_entry(&main, EntryKind::User, 3, &json!({"text": "run cargo test", "status": "sent"})).unwrap();
+    hub.add_entry(&main, EntryKind::Agent, 3, &json!({"text": "all 42 tests passed", "final": true})).unwrap();
+
+    let fb = fallback::SideFallbackConfig::from_vars(
+        Some(&format!("http://{addr}")),
+        Some("local-side"),
+        Some("sk-secret-side-key"),
+    )
+    .unwrap()
+    .unwrap();
+
+    start_with_fallback(&hub, &cfg, "did tests pass?", None, Some(Ok(Some(fb.clone()))));
+    let answer = side_notice(&hub, "codex-bot").await;
+    assert_eq!(answer.turn, 3);
+    assert_eq!(answer.data["side"], true);
+    let text = answer.data["text"].as_str().unwrap();
+    assert!(text.contains("Build passed on the last commit."), "{text}");
+    assert!(text.contains("local-side"), "{text}");
+    assert_eq!(hub.runtime("codex-bot").status, BotStatus::Idle);
+    assert_eq!(
+        hub.store.history("codex-bot", i64::MAX, 100).unwrap().iter().filter(|e| e.kind == "agent").count(),
+        1,
+        "no new agent entry added to transcript"
+    );
+
+    {
+        let captured = state.captured.locked();
+        assert_eq!(captured.len(), 1);
+        let (auth, body) = &captured[0];
+        assert_eq!(auth.as_deref(), Some("Bearer sk-secret-side-key"));
+        assert!(body.get("tools").is_none(), "fallback must never send tools: {body}");
+        assert!(body.get("functions").is_none(), "fallback must never send functions: {body}");
+        assert_eq!(body["stream"], json!(false));
+        assert_eq!(body["model"], json!("local-side"));
+        let user_msg = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user_msg.contains("all 42 tests passed"), "{user_msg}");
+        assert!(user_msg.contains("Question: did tests pass?"), "{user_msg}");
+    }
+
+    // Error path: returns error notice and redacts API key.
+    state.fail_next.store(true, Ordering::Relaxed);
+    let prev_id = answer.id.clone();
+    start_with_fallback(&hub, &cfg, "and now?", None, Some(Ok(Some(fb))));
+    let err_notice = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entries = hub.store.history("codex-bot", i64::MAX, 100).unwrap();
+            if let Some(e) =
+                entries.into_iter().find(|e| e.kind == "notice" && e.data["side"] == true && e.id != prev_id)
+            {
+                break e;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(err_notice.data["style"], json!("error"));
+    let err_text = err_notice.data["text"].as_str().unwrap();
+    assert!(err_text.contains("500"), "{err_text}");
+    assert!(!err_text.contains("sk-secret-side-key"), "API key leaked in error: {err_text}");
+
+    server.abort();
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn rapid_side_questions_cancel_previous_inflight_and_clean_temp_cwd() {
+    let dir = temp();
+    let cwd = dir.join("a");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg = bot(&cwd, "a");
+    let hub = hub(&dir, &cfg);
+
+    crate::api::dispatch(&hub, &Caller::Local, "send", json!({"botId": "a", "text": "/side BLOCK first"}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    crate::api::dispatch(&hub, &Caller::Local, "send", json!({"botId": "a", "text": "/side second"})).await.unwrap();
+
+    let first_notice = side_notice(&hub, "a").await;
+    let first_text = first_notice.data["text"].as_str().unwrap();
+    assert!(first_text.contains("Question: second"), "expected only second answer: {first_text}");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let notices: Vec<Entry> = hub
+        .store
+        .history("a", i64::MAX, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "notice" && e.data["side"] == true)
+        .collect();
+    assert_eq!(notices.len(), 1, "cancelled first side question must not leave a second notice: {notices:?}");
+
+    let side_root = crate::service::data_dir().join("background").join("side");
+    let hub_key = Arc::as_ptr(&hub) as usize;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let active_in_hub = inflight_map().locked().get(&hub_key).is_some_and(|m| !m.is_empty());
+            let remaining = std::fs::read_dir(&side_root).map_or(0, Iterator::count);
+            if !active_in_hub && remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("temporary background/side directories should be cleaned after cancellation and completion");
+
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn side_concurrency_cap_rejects_fifth_concurrent_question_with_notice() {
+    let dir = temp();
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let b1 = bot(&cwd, "b1");
+    let hub = hub(&dir, &b1);
+    for id in ["b2", "b3", "b4", "b5"] {
+        hub.store.save_bot(&bot(&cwd, id)).unwrap();
+    }
+
+    for id in ["b1", "b2", "b3", "b4"] {
+        start_with_fallback(&hub, &bot(&cwd, id), "BLOCK wait", None, None);
+    }
+    start_with_fallback(&hub, &bot(&cwd, "b5"), "fifth", None, None);
+
+    let fifth = side_notice(&hub, "b5").await;
+    assert_eq!(fifth.data["text"], TOO_MANY_SIDE_JOBS);
+
+    // Trigger cancellation of the four blocked jobs by shutting down after releasing/cancelling slots.
+    let hub_key = Arc::as_ptr(&hub) as usize;
+    let remaining: Vec<Inflight> = {
+        let mut all = inflight_map().locked();
+        all.remove(&hub_key).map_or_else(Vec::new, |m| m.into_values().collect())
+    };
+    for job in remaining {
+        let _ = job.cancel.send(true);
+        job.abort.abort();
+    }
+
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}

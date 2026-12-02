@@ -8,17 +8,67 @@
 //! at all — so a bot on another harness says so instead of answering with tools it can't put down. The same text
 //! without the command is an ordinary message, and a group has no single bot to ask.
 
+mod fallback;
+
+use crate::LockExt;
 use crate::agent::bot::NoticeStyle;
 use crate::hub::Hub;
 use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
 use anyhow::Result;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::watch;
 
 /// Messages the snapshot shows the side agent: what a long turn has found, not the whole history.
 const SNAPSHOT_LINES: i64 = 24;
 /// Chars one snapshot line is clipped to: a pasted log shouldn't crowd out the question.
 const LINE_CHARS: usize = 2000;
+/// Maximum concurrent `/side` jobs per hub.
+const MAX_SIDE_JOBS: usize = 4;
+const TOO_MANY_SIDE_JOBS: &str = "Too many side questions are running. Try again in a moment.";
+
+struct Inflight {
+    run_id: u64,
+    cancel: watch::Sender<bool>,
+    abort: tokio::task::AbortHandle,
+}
+
+struct InflightGuard {
+    hub_key: usize,
+    bot_id: String,
+    run_id: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut all = inflight_map().locked();
+        if let Some(hub_jobs) = all.get_mut(&self.hub_key) {
+            if hub_jobs.get(&self.bot_id).is_some_and(|job| job.run_id == self.run_id) {
+                hub_jobs.remove(&self.bot_id);
+            }
+            if hub_jobs.is_empty() {
+                all.remove(&self.hub_key);
+            }
+        }
+    }
+}
+
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+static INFLIGHT: OnceLock<Mutex<HashMap<usize, HashMap<String, Inflight>>>> = OnceLock::new();
+
+fn inflight_map() -> &'static Mutex<HashMap<usize, HashMap<String, Inflight>>> {
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_current_inflight(hub_key: usize, bot_id: &str, run_id: u64) -> bool {
+    inflight_map()
+        .locked()
+        .get(&hub_key)
+        .and_then(|hub_jobs| hub_jobs.get(bot_id))
+        .is_some_and(|job| job.run_id == run_id)
+}
 
 /// The question in a `/side` message, or `None` when the text isn't one. `Some("")` is `/side` alone.
 /// (`/sidebar` and `/sideswipe` are other commands, and `@bot /side …` is an ordinary message.)
@@ -75,55 +125,168 @@ fn prompt(snapshot: &str, question: &str, quote: Option<&str>) -> String {
     format!("Conversation so far, oldest first:\n\n{conversation}\n\n{quote}Question: {question}")
 }
 
-/// Asks the throwaway agent `question` about the chat's snapshot and returns its answer.
-async fn ask(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) -> Result<String> {
-    let snapshot = snapshot(&hub.store, &cfg.id, SNAPSHOT_LINES)?;
-    let tools = crate::chat::oneshot::Tools::Off;
-    crate::chat::oneshot::one_shot_with(hub, cfg, SYSTEM, &prompt(&snapshot, question, quote), tools).await
-}
-
 /// What the user is told when the bot's harness can't open a session without tools.
 const UNSUPPORTED: &str =
     "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.";
 
+fn unsupported_for_backend(backend: &str) -> String {
+    let name = codync_agent::backends::harness_of(backend).map_or(backend, |h| h.name);
+    format!(
+        "Side questions without tools aren't supported natively by {name} (only Claude Code and CodeBuddy Code can open tool-free sessions). Set {} to configure an OpenAI-compatible tool-free fallback endpoint.",
+        fallback::ENV_URL
+    )
+}
+
 /// Answers `question` (a reply to `quote`) in the background, as a notice in `cfg`'s chat: the bot's own turn never sees it.
 fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
-    let hub = hub.clone();
-    let cfg = cfg.clone();
-    let question = question.to_owned();
-    let quote = quote.map(str::to_owned);
-    crate::analytics::side_asked(&hub, &cfg.backend);
-    tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let (text, style, outcome) = match ask(&hub, &cfg, &question, quote.as_deref()).await {
-            Ok(answer) if !answer.trim().is_empty() => {
-                (answer.trim().to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Answered)
-            }
-            Ok(_) => (
-                "The side question got no answer.".to_owned(),
-                NoticeStyle::Error,
-                crate::analytics::SideOutcome::Failed,
-            ),
-            Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
-                (UNSUPPORTED.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
-            }
-            Err(error) => {
-                tracing::warn!(bot = %cfg.id, error = format!("{error:#}"), "side question failed");
-                (
-                    format!("The side question failed: {error:#}"),
-                    NoticeStyle::Error,
-                    crate::analytics::SideOutcome::Failed,
-                )
-            }
-        };
-        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        crate::analytics::side_answered(&hub, &cfg.backend, outcome, ms);
-        // The bot (or its chat) may be gone by the time the answer lands.
-        if hub.store.bot(&cfg.id).ok().flatten().is_none_or(|r| r.deleted) {
+    start_with_fallback(hub, cfg, question, quote, None);
+}
+
+fn start_with_fallback(
+    hub: &Arc<Hub>,
+    cfg: &BotConfig,
+    question: &str,
+    quote: Option<&str>,
+    fallback_override: Option<Result<Option<fallback::SideFallbackConfig>>>,
+) {
+    let hub_key = Arc::as_ptr(hub) as usize;
+    let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    let prev = {
+        let mut all = inflight_map().locked();
+        let hub_jobs = all.entry(hub_key).or_default();
+        if !hub_jobs.contains_key(&cfg.id) && hub_jobs.len() >= MAX_SIDE_JOBS {
+            drop(all);
+            notice(hub, cfg, TOO_MANY_SIDE_JOBS, NoticeStyle::Info);
             return;
         }
-        notice(&hub, &cfg, &text, style);
-    });
+        let hub_task = hub.clone();
+        let cfg_task = cfg.clone();
+        let question = question.to_owned();
+        let quote = quote.map(str::to_owned);
+        crate::analytics::side_asked(&hub_task, &cfg_task.backend);
+
+        let handle = tokio::spawn(async move {
+            let _guard = InflightGuard { hub_key, bot_id: cfg_task.id.clone(), run_id };
+            let started = std::time::Instant::now();
+            let (text, style, outcome) = match snapshot(&hub_task.store, &cfg_task.id, SNAPSHOT_LINES) {
+                Err(error) => {
+                    tracing::warn!(bot = %cfg_task.id, error = format!("{error:#}"), "side question snapshot failed");
+                    (
+                        format!("The side question failed: {error:#}"),
+                        NoticeStyle::Error,
+                        crate::analytics::SideOutcome::Failed,
+                    )
+                }
+                Ok(snapshot_text) => {
+                    let user_prompt = prompt(&snapshot_text, &question, quote.as_deref());
+                    let native = crate::chat::oneshot::one_shot_with(
+                        &hub_task,
+                        &cfg_task,
+                        SYSTEM,
+                        &user_prompt,
+                        crate::chat::oneshot::Tools::Off,
+                    )
+                    .await;
+                    match native {
+                        Ok(answer) if !answer.trim().is_empty() => {
+                            (answer.trim().to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Answered)
+                        }
+                        Ok(_) => (
+                            "The side question got no answer.".to_owned(),
+                            NoticeStyle::Error,
+                            crate::analytics::SideOutcome::Failed,
+                        ),
+                        Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
+                            let fallback_cfg = match fallback_override {
+                                Some(over) => over,
+                                None => fallback::SideFallbackConfig::from_env(),
+                            };
+                            match fallback_cfg {
+                                Ok(Some(fb_cfg)) => {
+                                    match fallback::ask_openai_compatible(&fb_cfg, SYSTEM, &user_prompt, &mut cancel_rx)
+                                        .await
+                                    {
+                                        Ok(answer) if !answer.trim().is_empty() => (
+                                            format!(
+                                                "{}\n\n_(Answered via side fallback: {})_",
+                                                answer.trim(),
+                                                fb_cfg.model
+                                            ),
+                                            NoticeStyle::Info,
+                                            crate::analytics::SideOutcome::Answered,
+                                        ),
+                                        Ok(_) => (
+                                            "The side question got no answer.".to_owned(),
+                                            NoticeStyle::Error,
+                                            crate::analytics::SideOutcome::Failed,
+                                        ),
+                                        Err(err) if err.downcast_ref::<fallback::Cancelled>().is_some() => return,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                bot = %cfg_task.id,
+                                                error = format!("{err:#}"),
+                                                "side fallback failed"
+                                            );
+                                            (
+                                                format!("The side question failed: {err:#}"),
+                                                NoticeStyle::Error,
+                                                crate::analytics::SideOutcome::Failed,
+                                            )
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    let message = if crate::chat::oneshot::has_custom_command(&cfg_task) {
+                                        UNSUPPORTED.to_owned()
+                                    } else {
+                                        unsupported_for_backend(&cfg_task.backend)
+                                    };
+                                    (message, NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        bot = %cfg_task.id,
+                                        error = format!("{err:#}"),
+                                        "invalid side fallback configuration"
+                                    );
+                                    (
+                                        format!("The side question failed: {err:#}"),
+                                        NoticeStyle::Error,
+                                        crate::analytics::SideOutcome::Failed,
+                                    )
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(bot = %cfg_task.id, error = format!("{error:#}"), "side question failed");
+                            (
+                                format!("The side question failed: {error:#}"),
+                                NoticeStyle::Error,
+                                crate::analytics::SideOutcome::Failed,
+                            )
+                        }
+                    }
+                }
+            };
+            if *cancel_rx.borrow() || !is_current_inflight(hub_key, &cfg_task.id, run_id) {
+                return;
+            }
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            crate::analytics::side_answered(&hub_task, &cfg_task.backend, outcome, ms);
+            // The bot (or its chat) may be gone by the time the answer lands.
+            if hub_task.store.bot(&cfg_task.id).ok().flatten().is_none_or(|r| r.deleted) {
+                return;
+            }
+            notice(&hub_task, &cfg_task, &text, style);
+        });
+        hub_jobs.insert(cfg.id.clone(), Inflight { run_id, cancel: cancel_tx, abort: handle.abort_handle() })
+    };
+    if let Some(prev) = prev {
+        let _ = prev.cancel.send(true);
+        prev.abort.abort();
+    }
 }
 
 /// A side notice, in the turn the chat is on (`Store::live_turn`): the running turn's steps stay in view.
