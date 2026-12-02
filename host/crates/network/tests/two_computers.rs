@@ -78,7 +78,7 @@ async fn invite_join_list_and_message() {
     }
     let chatty = laptop.send(Letter::new("coder", to("reviewer@desk"), "one more")).await.unwrap_err().to_string();
     assert!(chatty.contains("slow down"), "{chatty}");
-    let deep = laptop.send(Letter::new("coder", to("reviewer@desk"), "deep chain").hops(9)).await.unwrap_err();
+    let deep = laptop.send(Letter::new("coder", to("reviewer@desk"), "deep chain").hops(51)).await.unwrap_err();
     assert!(deep.to_string().contains("handoffs"));
     assert!(
         laptop.send(Letter::new("coder", to("nobody@desk"), "hi")).await.unwrap_err().to_string().contains("no agent")

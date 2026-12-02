@@ -153,7 +153,6 @@ if (!out('lsof', ['-nP', '-tiTCP:' + port, '-sTCP:LISTEN'], { allowFail: true })
 }
 const sandbox = mkdtempSync(join(tmpdir(), 'codync-self-'))
 const userData = join(sandbox, 'user-data')
-mkdirSync(userData, { recursive: true })
 const stderrFile = join(sandbox, 'app.stderr.log')
 const stderr = openSync(stderrFile, 'w')
 const electron = join(appDir, 'Contents/MacOS', config.productName)
@@ -166,7 +165,11 @@ const appEnv = {
   CODYNC_SHOW_INACTIVE: '1',
 }
 for (const k of ['CODYNC_REMOTE_DEBUG', 'CODYNC_DEV_SIGN_IN_TICKET', 'CODYNC_CLERK_SECRET_KEY']) delete appEnv[k]
-const appProc = spawn(electron, [], {
+// The dev build sets its own userData under CODYNC_HOME (environment.ts); a main build has no such
+// override, so the switch must keep Chromium's profile in the same sandbox. Neither may touch the
+// installed app's data.
+const expectedUserData = env === 'dev' ? join(sandbox, 'desktop') : userData
+const appProc = spawn(electron, [`--user-data-dir=${userData}`], {
   env: appEnv,
   stdio: ['ignore', 'ignore', stderr],
 })
@@ -180,10 +183,16 @@ try {
   const pids = out('pgrep', ['-P', String(appProc.pid)], { allowFail: true })
   liveChildren = pids.split('\n').filter(Boolean).map(Number)
   console.log(`  ok 3s cold start: pid ${appProc.pid}, child pids ${liveChildren.join(',') || '(none)'}`)
-  console.log(`  ok port ${port}, CODYNC_HOME=${sandbox}, userData=${userData}`)
-  // The app itself must put its userData under the isolated CODYNC_HOME, not in the system app data.
-  if (!existsSync(userData)) throw new Error(`Gate 2: app did not create the isolated userData at ${userData}`)
-  console.log('  ok app userData created inside the isolated CODYNC_HOME')
+  console.log(`  ok port ${port}, CODYNC_HOME=${sandbox}`)
+  // The app must have written runtime data under the isolated home. Poll briefly so a slower first
+  // launch isn't failed for being early; a pre-created empty directory would not pass this.
+  let entries = []
+  for (let i = 0; i < 24 && entries.length === 0; i++) {
+    try { entries = readdirSync(expectedUserData) } catch {}
+    if (entries.length === 0) await new Promise((r) => setTimeout(r, 250))
+  }
+  if (entries.length === 0) throw new Error(`Gate 2: the app wrote no runtime data under ${expectedUserData}`)
+  console.log(`  ok userData written by the app: ${expectedUserData} (${entries.length} entries: ${entries.slice(0, 6).join(', ')})`)
   gate2 = 'PASS'
 } finally {
   // Signal only the PID we spawned and its direct children, never a process found by name or port.
