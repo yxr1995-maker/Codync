@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -390,6 +391,163 @@ class DataChartsTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+    def test_cross_group_and_dm_group_id_hijack_rejected(self) -> None:
+        ws_a = self.root / "wsA"
+        ws_a.mkdir()
+        (ws_a / "sales.csv").write_text("x,y\nA,10\n", encoding="utf-8")
+        ctx_a = {"botId": "bot-A", "groupId": "group-A", "isGroup": True, "workspaceRoot": str(ws_a)}
+
+        for bad_arg in (
+            {"group_id": "group-B"},
+            {"groupId": "group-B"},
+            {"group_id": "bot-A"},
+            {"group_id": ""},
+        ):
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {**bad_arg, "id": "hijack-spec", "title": "Hijack", "chart_type": "bar"},
+                    ctx_a,
+                )
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_from_csv",
+                    {**bad_arg, "relative_path": "sales.csv", "id": "hijack-csv", "x_field": "x", "y_fields": ["y"]},
+                    ctx_a,
+                )
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool("chart_list", bad_arg, ctx_a)
+
+        idx_path = self.data_dir / "workspace_index.json"
+        self.assertFalse(idx_path.exists())
+        self.assertFalse((ws_a / ".codync").exists())
+
+        # DM bot must not forge another group_id or another bot's id
+        ws_dm = self.root / "wsDM"
+        ws_dm.mkdir()
+        (ws_dm / "dm.csv").write_text("x,y\nB,20\n", encoding="utf-8")
+        ctx_dm = {"botId": "dm-bot", "groupId": None, "isGroup": False, "workspaceRoot": str(ws_dm)}
+        for bad_dm_arg in ({"group_id": "group-B"}, {"group_id": "other-bot"}):
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {**bad_dm_arg, "id": "dm-hijack", "title": "DM Hijack", "chart_type": "bar"},
+                    ctx_dm,
+                )
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_from_csv",
+                    {**bad_dm_arg, "relative_path": "dm.csv", "x_field": "x"},
+                    ctx_dm,
+                )
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool("chart_list", bad_dm_arg, ctx_dm)
+
+        # Empty context cannot claim an arbitrary group_id
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool(
+                "chart_save_spec",
+                {"group_id": "group-B", "id": "anon", "title": "Anon", "chart_type": "bar"},
+                {"workspaceRoot": str(ws_a)},
+            )
+        self.assertFalse(idx_path.exists())
+
+        # Matching explicit group_id succeeds for both Group and DM contexts
+        ok_grp = self.invoke_tool(
+            "chart_save_spec",
+            {"group_id": "group-A", "id": "legit-a", "title": "Legit A", "chart_type": "bar", "data_rows": [{"x": "A", "y": 1}]},
+            ctx_a,
+        )
+        self.assertTrue(ok_grp["ok"])
+        ok_dm = self.invoke_tool(
+            "chart_save_spec",
+            {"group_id": "dm-bot", "id": "legit-dm", "title": "Legit DM", "chart_type": "bar", "data_rows": [{"x": "B", "y": 2}]},
+            ctx_dm,
+        )
+        self.assertTrue(ok_dm["ok"])
+        idx_map = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(idx_map.keys()), {"group-A", "dm-bot"})
+
+    def test_workspace_fifo_and_non_regular_files_rejected_without_blocking(self) -> None:
+        fifo_path = self.ws / "pipe.csv"
+        os.mkfifo(fifo_path)
+
+        t0 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool(
+                "chart_from_csv",
+                {"relative_path": "pipe.csv", "x_field": "a"},
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, f"FIFO check took too long or blocked: {elapsed:.3f}s")
+
+        # Direct _read_workspace_text_file post-open fstat check with bypassed _assert_safe_existing_entry
+        orig_assert = mod._assert_safe_existing_entry
+        mod._assert_safe_existing_entry = lambda _dir_fd, _name: None
+        try:
+            t1 = time.monotonic()
+            with self.assertRaises(mod.ValidationError):
+                mod._read_workspace_text_file(self.ws, "pipe.csv")
+            self.assertLess(time.monotonic() - t1, 0.5)
+        finally:
+            mod._assert_safe_existing_entry = orig_assert
+
+        # FIFO inside .codync/charts/*.chart.json must not block chart_list or chart.get
+        charts_dir = self.ws / ".codync" / "charts"
+        charts_dir.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(charts_dir / "hang.chart.json")
+        t2 = time.monotonic()
+        listed = self.invoke_tool("chart_list", {})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["charts"], [])
+        self.assertLess(time.monotonic() - t2, 0.5)
+
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_ui("chart.get", {"groupId": "grp-charts", "id": "hang"})
+
+    def test_two_step_lock_creation_concurrent_and_safe(self) -> None:
+        # Symlink or FIFO at lock path must be rejected without creating/blocking
+        charts_dir = self.ws / ".codync" / "charts"
+        charts_dir.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(charts_dir / "fifo-chart.chart.json.lock")
+        t0 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool(
+                "chart_save_spec",
+                {"id": "fifo-chart", "title": "FIFO Lock", "chart_type": "bar"},
+            )
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        outside_lock = self.root / "outside.lock"
+        outside_lock.write_text("", encoding="utf-8")
+        os.symlink(outside_lock, charts_dir / "sym-chart.chart.json.lock")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool(
+                "chart_save_spec",
+                {"id": "sym-chart", "title": "Sym Lock", "chart_type": "bar"},
+            )
+
+        # Concurrent writes to workspace charts using two-step lock creation succeed cleanly
+        errors: list[Exception] = []
+
+        def ws_worker(i: int) -> None:
+            try:
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {"id": f"ws-conc-{i}", "title": f"WS {i}", "chart_type": "bar", "data_rows": [{"x": "A", "y": i}]},
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=ws_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        listed = self.invoke_tool("chart_list", {})
+        self.assertEqual(len(listed["charts"]), 12)
 
 
 if __name__ == "__main__":

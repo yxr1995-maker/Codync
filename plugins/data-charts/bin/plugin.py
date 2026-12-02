@@ -325,6 +325,8 @@ def _assert_safe_existing_entry(dir_fd: int, name: str) -> None:
         raise ValidationError(f"symlink is not allowed at {name!r}")
     if stat.S_ISDIR(st.st_mode):
         raise ValidationError(f"target path is a directory: {name!r}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValidationError(f"target path is not a regular file: {name!r}")
 
 
 @contextmanager
@@ -340,11 +342,36 @@ def _locked_target(spec: TargetSpec, create: bool = True):
             lock_name = f"{spec.filename}.lock"
             _assert_safe_existing_entry(dir_fd, lock_name)
             try:
-                lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | _NOFOLLOW_FLAGS, 0o600, dir_fd=dir_fd)
+                lock_fd = os.open(
+                    lock_name,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                _assert_safe_existing_entry(dir_fd, lock_name)
+                try:
+                    lock_fd = os.open(
+                        lock_name,
+                        os.O_RDWR
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NONBLOCK", 0),
+                        dir_fd=dir_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ValidationError(f"symlink is not allowed at {lock_name!r}") from exc
+                    raise ValidationError(f"cannot open lock file {lock_name!r}: {exc}") from exc
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValidationError(f"symlink is not allowed at {lock_name!r}") from exc
-                raise
+                raise ValidationError(f"cannot create lock file {lock_name!r}: {exc}") from exc
+
+            st = os.fstat(lock_fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(lock_fd)
+                lock_fd = None
+                raise ValidationError(f"lock path is not a regular file: {lock_name!r}")
+
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             _assert_safe_existing_entry(dir_fd, spec.filename)
             yield dir_fd
@@ -389,7 +416,11 @@ def _read_json_or_none(dir_fd: int | None, filename: str) -> Any:
         return None
     _assert_safe_existing_entry(dir_fd, filename)
     try:
-        fd = os.open(filename, os.O_RDONLY | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+        fd = os.open(
+            filename,
+            os.O_RDONLY | _NOFOLLOW_FLAGS | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=dir_fd,
+        )
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -397,6 +428,9 @@ def _read_json_or_none(dir_fd: int | None, filename: str) -> Any:
             raise ValidationError(f"symlink is not allowed at {filename!r}") from exc
         raise
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidationError(f"target path is not a regular file: {filename!r}")
         text = fh.read()
     if not text.strip():
         return None
@@ -412,7 +446,11 @@ def _read_workspace_text_file(workspace_root: Path, rel_path: str) -> tuple[str,
     try:
         _assert_safe_existing_entry(dir_fd, filename)
         try:
-            fd = os.open(filename, os.O_RDONLY | _NOFOLLOW_FLAGS, dir_fd=dir_fd)
+            fd = os.open(
+                filename,
+                os.O_RDONLY | _NOFOLLOW_FLAGS | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=dir_fd,
+            )
         except FileNotFoundError as exc:
             raise NotFoundError(f"dataset file not found: {clean_rel}") from exc
         except OSError as exc:
@@ -704,10 +742,38 @@ def _resolve_target_for_tool(
     context: dict[str, Any],
     data_dir: Path,
 ) -> tuple[str, Path | None, str]:
-    ctx_group = context.get("groupId")
-    ctx_bot = context.get("botId")
-    raw_group = arguments.get("group_id") or arguments.get("groupId") or ctx_group or ctx_bot or "default"
-    group_id = validate_identifier(raw_group, "group_id")
+    raw_ctx_group = context.get("groupId")
+    ctx_group = (
+        validate_identifier(raw_ctx_group, "context.groupId")
+        if raw_ctx_group is not None and str(raw_ctx_group).strip()
+        else None
+    )
+    raw_ctx_bot = context.get("botId")
+    ctx_bot = (
+        validate_identifier(raw_ctx_bot, "context.botId")
+        if raw_ctx_bot is not None and str(raw_ctx_bot).strip()
+        else None
+    )
+
+    raw_gid_snake = arguments.get("group_id")
+    raw_gid_camel = arguments.get("groupId")
+    if raw_gid_snake is not None and raw_gid_camel is not None and raw_gid_snake != raw_gid_camel:
+        raise ValidationError("conflicting `group_id` and `groupId` arguments")
+    raw_requested = raw_gid_snake if raw_gid_snake is not None else raw_gid_camel
+
+    requested_group: str | None = None
+    if raw_requested is not None:
+        requested_group = validate_identifier(raw_requested, "group_id")
+        if ctx_group is not None:
+            if requested_group != ctx_group:
+                raise ValidationError("`group_id` must match the caller's group context")
+        elif ctx_bot is not None:
+            if requested_group != ctx_bot:
+                raise ValidationError("`group_id` must match the caller bot in DM context")
+        else:
+            raise ValidationError("`group_id` cannot be specified without caller context")
+
+    group_id = requested_group or ctx_group or ctx_bot or "default"
 
     raw_ws = context.get("workspaceRoot")
     if raw_ws is not None and str(raw_ws).strip():
