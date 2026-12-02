@@ -216,7 +216,7 @@ async fn execute(args: &SendArgs) -> Result<Exit, Failure> {
 async fn send(base: &str, token: &str, body: &Value) -> Result<Value, Failure> {
     let mut attempts = 1;
     loop {
-        let sent = crate::http()
+        let sent = crate::local_http()
             .post(format!("{base}/api/send"))
             .bearer_auth(token)
             .json(body)

@@ -405,7 +405,6 @@ fn status(hub: &Hub, bot: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::MAX_HOPS;
     use super::*;
 
     fn waiting(after: Option<&str>) -> Task {
@@ -562,7 +561,7 @@ mod tests {
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
         let hub = Hub::new(store, "test".into(), identity, "test".into(), 0);
         hub.set_runtime("bot", |r| r.lane = Some(crate::store::Lane::main("bot")));
-        hub.work.answering("bot", MAX_HOPS);
+        hub.work.answering("bot", hub.team.max_hops());
         for _ in 0..2 {
             let (outcome, _) =
                 admit(&hub, "bot", &json!({"title": "Dig", "brief": "Look"})).expect_err("past the limit");

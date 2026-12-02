@@ -218,7 +218,6 @@
 }
 .message.user {
   align-items: flex-end;
-  padding-left: 56px;
 }
 .message.agent {
   align-items: flex-start;

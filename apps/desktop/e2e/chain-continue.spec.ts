@@ -30,7 +30,7 @@ test('a chain stopped at the handoff limit leaves a notice whose Continue sends 
     await page.locator('.roster-row', { hasText: `Chain first ${stamp}` }).click()
     await typeMessage(page, 'CHAIN')
     const transcript = page.locator('.transcript')
-    const notice = transcript.getByText('This work went on 8 steps in a row without you, the most it can. Continue to let it go on.')
+    const notice = transcript.getByText('This work went on 50 steps in a row without you, the most it can. Continue to let it go on.')
     await expect(notice).toBeVisible({ timeout: 30_000 })
     const button = transcript.getByRole('button', { name: 'Continue', exact: true })
     await expect(button).toHaveCount(1)

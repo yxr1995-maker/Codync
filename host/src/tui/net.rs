@@ -67,7 +67,7 @@ impl Client {
         let token = self.token().ok_or(NOT_INSTALLED)?;
         let started = std::time::Instant::now();
         let res = loop {
-            let sent = crate::http()
+            let sent = crate::local_http()
                 .post(format!("{}/api/{method}", self.base))
                 .bearer_auth(&token)
                 .json(body)
@@ -101,7 +101,7 @@ impl Client {
         let _ = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             let sent =
-                reqwest::Client::new().post(url).bearer_auth(token).json(&body).timeout(Duration::from_secs(3)).send();
+                crate::local_http().post(url).bearer_auth(token).json(&body).timeout(Duration::from_secs(3)).send();
             let _ = rt.block_on(sent);
         })
         .join();
@@ -177,7 +177,7 @@ impl Client {
         let c = self.clone();
         tokio::spawn(async move {
             let Some(token) = c.token() else { return };
-            let res = crate::http().get(format!("{}/term/{id}", c.base)).bearer_auth(token).send().await;
+            let res = crate::local_http().get(format!("{}/term/{id}", c.base)).bearer_auth(token).send().await;
             let Ok(res) = res.and_then(reqwest::Response::error_for_status) else {
                 let _ = tx.send(Msg::Term(id, json!({"type": "exit", "code": -1})));
                 return;
@@ -233,7 +233,7 @@ impl Client {
                 let since = c.rev.load(Ordering::Relaxed);
                 let url = format!("{}/events?since={since}&client=tui", c.base);
                 if let Some(token) = c.token()
-                    && let Ok(res) = crate::http().get(url).bearer_auth(token).send().await
+                    && let Ok(res) = crate::local_http().get(url).bearer_auth(token).send().await
                     && res.status().is_success()
                 {
                     if tx.send(Msg::Online(true)).is_err() || tx.send(Msg::Connected { since }).is_err() {

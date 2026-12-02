@@ -8,6 +8,7 @@
 use crate::LockExt;
 use crate::shell;
 use anyhow::{Context, Result, anyhow, bail};
+use futures::future::BoxFuture;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -323,6 +324,65 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     })
 }
 
+/// How many times a download is tried, and how long it waits before each try after the first (`1s → 2s → 4s`).
+/// Three tries use the first two waits; a fourth would use the third, so the sequence stays as specified.
+const DOWNLOAD_TRIES: usize = 3;
+const BACKOFFS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// The fetch and wait steps of [`download`], as trait objects so a test can inject a fetcher that fails on
+/// purpose and a wait that returns at once.
+type Fetch<'a> = dyn Fn(&str) -> BoxFuture<'a, Result<Vec<u8>>> + Send + Sync + 'a;
+type Backoff<'a> = dyn Fn(Duration) -> BoxFuture<'a, ()> + Send + Sync + 'a;
+
+/// Downloads `url` into memory, trying up to [`DOWNLOAD_TRIES`] times with a growing wait between the tries.
+///
+/// A non-2xx status, a timeout, a stream that breaks mid-read and a checksum mismatch all retry: each can come
+/// from a flaky mirror or a proxy that gives up on a slow connection. The last error is returned when every
+/// try fails.
+async fn download(url: &str, want: Option<&str>, fetch: &Fetch<'_>, backoff: &Backoff<'_>) -> Result<Vec<u8>> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..DOWNLOAD_TRIES {
+        if attempt > 0 {
+            backoff(BACKOFFS[attempt - 1]).await;
+            tracing::warn!(url, attempt, "retrying an agent download");
+        }
+        match fetch(url).await {
+            Ok(bytes) => {
+                if let Some(want) = want
+                    && !sha256_hex(&bytes).eq_ignore_ascii_case(want)
+                {
+                    tracing::warn!(url, attempt, "downloaded bytes didn't match the registry checksum");
+                    last = Some(anyhow!("download checksum mismatch"));
+                    continue;
+                }
+                return Ok(bytes);
+            }
+            Err(error) => {
+                tracing::warn!(url, attempt, error = format!("{error:#}"), "agent download failed");
+                last = Some(error);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("the download was never tried")))
+}
+
+/// The real fetch: the process's shared client, which follows the system proxy (the CDN is public, never
+/// loopback). A non-2xx status is an error and a stream that ends early fails in `bytes()`.
+fn cdn_fetch(client: &'static reqwest::Client) -> impl Fn(&str) -> BoxFuture<'static, Result<Vec<u8>>> + Send + Sync {
+    move |url: &str| {
+        let url = url.to_owned();
+        Box::pin(async move {
+            Ok(client.get(url).timeout(DOWNLOAD_TIMEOUT).send().await?.error_for_status()?.bytes().await?.to_vec())
+        })
+    }
+}
+
+/// The real wait between tries.
+fn real_backoff() -> impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync {
+    |wait: Duration| Box::pin(async move { tokio::time::sleep(wait).await })
+}
+
 /// `~/.codync/agents/<id>/<version>`, where a binary distribution is unpacked.
 fn binary_dir(agent: &Value) -> Result<PathBuf> {
     let id = agent["id"].as_str().and_then(safe_component).ok_or_else(|| anyhow!("registry entry has a bad id"))?;
@@ -331,7 +391,18 @@ fn binary_dir(agent: &Value) -> Result<PathBuf> {
 }
 
 /// Downloads + extracts a binary distribution into [`binary_dir`].
-async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &impl Fn(&str)) -> Result<PathBuf> {
+///
+/// `fetch` and `backoff` are [`download`]'s two steps; a caller passes the real ones, a test passes its own.
+/// When every try fails, the newest older version already on this computer (if one is there and runs) is
+/// returned instead, so a bot starts on last week's build rather than not at all.
+async fn install_binary_with(
+    agent: &Value,
+    target: &Value,
+    cmd: &Path,
+    progress: &impl Fn(&str),
+    fetch: &Fetch<'_>,
+    backoff: &Backoff<'_>,
+) -> Result<PathBuf> {
     // A sign-in check and a usage reading can start the same agent at once: installing side by side,
     // each would delete the other's files.
     // ponytail: one lock for every agent's install, as npx has. Per agent if one big download holding up another hurts.
@@ -353,20 +424,20 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
         bail!("refusing a non-HTTPS download for {id}");
     }
     progress(&format!("Downloading {}…", agent["name"].as_str().unwrap_or(id)));
-    let bytes = (super::setup::get().http)()
-        .get(url)
-        .timeout(Duration::from_mins(10))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await
-        .with_context(|| format!("downloading {id}"))?;
-    if let Some(want) = target["sha256"].as_str()
-        && !sha256_hex(&bytes).eq_ignore_ascii_case(want)
-    {
-        bail!("download checksum mismatch for {id}");
-    }
+    let want = target["sha256"].as_str();
+    let bytes = match download(url, want, fetch, backoff).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // Nothing was written to `dir`: a half-installed version never gets `.installed`, so the next start
+            // tries the download again. Until then an older build that is all there runs.
+            if let Some(older) = previous_version(&dir, cmd) {
+                tracing::warn!(id, error = format!("{error:#}"), older = %older.display(), "falling back to the previous version");
+                progress("Using the previous version…");
+                return Ok(older);
+            }
+            return Err(error.context(format!("downloading {id}")));
+        }
+    };
     progress("Installing…");
     let file_name =
         url.rsplit('/').next().and_then(|f| f.split('?').next()).and_then(safe_component).unwrap_or("download");
@@ -384,6 +455,60 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
     .await?
     .with_context(|| format!("installing {id}"))?;
     Ok(dir)
+}
+
+async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &impl Fn(&str)) -> Result<PathBuf> {
+    let fetch = cdn_fetch((super::setup::get().http)());
+    let backoff = real_backoff();
+    install_binary_with(agent, target, cmd, progress, &fetch, &backoff).await
+}
+
+/// The newest version beside `dir` (another folder under the same agent) that finished installing and whose
+/// `cmd` is there to run: versions sort by semver, newest first, and a name that isn't semver sorts after them
+/// by name, then by time. A symlink or a name with a path separator is never followed.
+fn previous_version(dir: &Path, cmd: &Path) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    let mut candidates: Vec<(semver::Version, PathBuf)> = Vec::new();
+    let mut others: Vec<(String, std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        if path == dir || !path.is_dir() || path.is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(safe_component) else {
+            continue;
+        };
+        if !path.join(".installed").is_file() || !cmd_runs(&path.join(cmd)) {
+            continue;
+        }
+        match semver::Version::parse(name) {
+            Ok(version) => candidates.push((version, path)),
+            Err(_) => others.push((
+                name.to_owned(),
+                entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH),
+                path,
+            )),
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((_, path)) = candidates.first() {
+        return Some(path.clone());
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    others.first().map(|(_, _, path)| path.clone())
+}
+
+/// Whether `exe` is a file this user can run.
+fn cmd_runs(exe: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        exe.is_file()
+    }
 }
 
 /// The builds this host run has started agents from. One may still run: claude-agent-acp opens each new session with
@@ -550,5 +675,103 @@ mod tests {
         assert!(contained("./dist-package/cursor-agent").is_some());
         assert!(contained("../../bin/sh").is_none());
         assert!(contained("/bin/sh").is_none());
+    }
+
+    /// A fetcher that fails the first `fail` times and then serves `bytes`, counting its calls.
+    fn flaky_fetch(
+        fail: usize,
+        bytes: &'static [u8],
+    ) -> impl Fn(&str) -> BoxFuture<'static, Result<Vec<u8>>> + Send + Sync {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        move |_url: &str| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n < fail { Err(anyhow!("connection reset on try {}", n + 1)) } else { Ok(bytes.to_vec()) }
+            })
+        }
+    }
+
+    fn no_wait() -> impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync {
+        |_wait: Duration| Box::pin(async {})
+    }
+
+    fn agent_dir(id: &str) -> PathBuf {
+        crate::setup::get().data_dir.join("agents").join(id)
+    }
+
+    #[cfg(unix)]
+    fn installed_build(dir: &Path, cmd: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(".installed"), "").unwrap();
+        let exe = dir.join(cmd);
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_that_fails_twice_succeeds_on_the_third_try() {
+        let bytes = b"third time lucky";
+        let fetch = flaky_fetch(2, bytes);
+        let got = download("https://x/y", None, &fetch, &no_wait()).await.unwrap();
+        assert_eq!(got, bytes);
+    }
+
+    #[tokio::test]
+    async fn every_try_failing_falls_back_to_the_newest_older_version() {
+        let id = format!("fb-{}", uuid::Uuid::new_v4());
+        let root = agent_dir(&id);
+        for v in ["0.8.0", "0.9.0"] {
+            installed_build(&root.join(v), "claude");
+        }
+        let agent = json!({"id": id, "version": "0.10.0"});
+        let target = json!({"archive": "https://cdn.example/claude.tar.gz", "sha256": "00"});
+        let fetch = flaky_fetch(usize::MAX, b"never");
+        let got = install_binary_with(&agent, &target, Path::new("claude"), &|_| {}, &fetch, &no_wait()).await.unwrap();
+        assert_eq!(got, root.join("0.9.0"), "semver order picks the newest, not the last written");
+        assert!(!root.join("0.10.0").join(".installed").exists(), "a failed install leaves no marker");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn every_try_failing_with_no_older_version_reports_the_download_error() {
+        let id = format!("nf-{}", uuid::Uuid::new_v4());
+        let root = agent_dir(&id);
+        let agent = json!({"id": id, "version": "0.10.0"});
+        let target = json!({"archive": "https://cdn.example/claude.tar.gz", "sha256": "00"});
+        let fetch = flaky_fetch(usize::MAX, b"never");
+        let error = install_binary_with(&agent, &target, Path::new("claude"), &|_| {}, &fetch, &no_wait())
+            .await
+            .expect_err("nothing to fall back to");
+        assert!(format!("{error:#}").contains("downloading"), "{error:#}");
+        assert!(!root.join("0.10.0").exists(), "a failed install leaves no half-built folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_checksum_mismatch_is_retried_like_a_dropped_connection() {
+        let bytes = b"good bytes";
+        let fetch = flaky_fetch(0, bytes);
+        let want = sha256_hex(b"other bytes");
+        let error = download("https://x/y", Some(&want), &fetch, &no_wait()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("checksum"), "{error:#}");
+        let good = sha256_hex(bytes);
+        assert_eq!(download("https://x/y", Some(&good), &fetch, &no_wait()).await.unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_symlinked_or_uninstalled_folder_is_never_a_fallback() {
+        let root = std::env::temp_dir().join(format!("codync-fb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(root.join("0.9.0")).unwrap();
+        std::fs::write(root.join("0.9.0/.installed"), "").unwrap();
+        // No cmd: not runnable.
+        assert_eq!(previous_version(&root.join("1.0.0"), Path::new("claude")), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("elsewhere"), root.join("0.9.5")).unwrap();
+            assert_eq!(previous_version(&root.join("1.0.0"), Path::new("claude")), None, "a symlink is skipped");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

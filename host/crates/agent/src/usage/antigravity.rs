@@ -120,7 +120,9 @@ fn report_reset(text: &str) -> Option<i64> {
 
 async fn from_language_server() -> Option<Vec<Window>> {
     let target = tokio::task::spawn_blocking(find_server).await.ok().flatten()?;
+    // The language server is on loopback: no proxy, which would otherwise take the request off this computer.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))

@@ -27,7 +27,7 @@ tags:
           appId: com.pokai.Codync.android.dev
       - tapOn: "Chain android"
 - extendedWaitUntil:
-    visible: "This work went on 8 steps in a row without you, the most it can. Continue to let it go on."
+    visible: "This work went on 50 steps in a row without you, the most it can. Continue to let it go on."
     timeout: 20000
 - takeScreenshot: chain-continue-notice
 - tapOn: "Continue"

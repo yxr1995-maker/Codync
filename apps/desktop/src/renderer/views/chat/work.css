@@ -187,13 +187,19 @@
   padding-left: 10px;
   box-shadow: inset 3px 0 0 var(--border);
 }
-/* The user's own message, on the right as in the chat; fainter while it waits for the thread's turn. */
+/* The user's own message, on the right as in the chat; fainter while it waits for the thread's turn.
+   `fit-content` keeps a short bubble short (not stretched to the column) and lets a long one take the
+   whole row, where a fixed 86% squeezed wide text and clipped the trailing words. */
 .work-thread-mine {
   align-self: flex-end;
-  max-width: 86%;
+  width: fit-content;
+  max-width: 100%;
   min-width: 0;
 }
 .work-thread-mine .bubble {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   transition: opacity var(--fade);
 }
 .work-thread-mine.queued .bubble {

@@ -26,7 +26,8 @@
     "dist:linux:dev": "node tools/account-config.mjs dev && electron-vite build && electron-builder --linux --config tools/dev-builder.cjs",
     "dist:linux:main": "node tools/account-config.mjs main && electron-vite build && electron-builder --linux",
     "dist:win:dev": "node tools/account-config.mjs dev && node tools/native-host.mjs dev && electron-vite build && electron-builder --win --config tools/dev-builder.cjs",
-    "dist:win:main": "node tools/account-config.mjs main && node tools/native-host.mjs main && electron-vite build && electron-builder --win"
+    "dist:win:main": "node tools/account-config.mjs main && node tools/native-host.mjs main && electron-vite build && electron-builder --win",
+    "dist:mac:self": "node tools/build-mac-self.mjs"
   },
   "devDependencies": {
     "@noble/ciphers": "^2.4.0",

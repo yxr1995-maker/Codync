@@ -7,13 +7,15 @@ mod hello;
 mod inbound;
 mod outbox;
 
-use crate::guard::{self, Guard};
+use crate::guard::Guard;
 use crate::reach::{Held, Reach};
 use crate::roster::{self, Change, Role, Roster};
 use crate::rules::{self, Rule};
 use crate::types::{Address, Connector, Letter, Message, Peer, Sent};
 use crate::wire::{self, ALPN, Agent, Request, Response, Ticket};
-use crate::workspace::{WorkspaceErrorCode, WorkspaceHandler, WorkspaceRequest, WorkspaceRequestContext, WorkspaceResponse};
+use crate::workspace::{
+    WorkspaceErrorCode, WorkspaceHandler, WorkspaceRequest, WorkspaceRequestContext, WorkspaceResponse,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
@@ -407,6 +409,16 @@ impl Node {
         *locked(&self.inner.default_access)
     }
 
+    /// How many handoffs a chain may have before this computer refuses to carry it on: the user's handoff limit,
+    /// enforced on letters this computer sends and on letters it takes. Clamped to the range a setting may hold.
+    pub fn set_max_hops(&self, limit: u8) {
+        locked(&self.inner.guard).set_max_hops(limit);
+    }
+
+    pub fn max_hops(&self) -> u8 {
+        locked(&self.inner.guard).max_hops()
+    }
+
     /// What the app calls this network (`home`, `work`) when a computer is in several: the invites
     /// it makes carry the name, so the computer that joins can call it the same ([`crate::read_invite`]).
     pub fn set_network_name(&self, name: Option<String>) {
@@ -456,7 +468,7 @@ impl Node {
         {
             letter.hops = hops.saturating_add(1);
         }
-        guard::check_hops(letter.hops).map_err(anyhow::Error::msg)?;
+        locked(&self.inner.guard).check_hops(letter.hops).map_err(anyhow::Error::msg)?;
         let roster = locked(&self.inner.roster).clone();
         let id = match &roster {
             None => self.id(),
@@ -622,17 +634,11 @@ impl Node {
             };
             return Ok(handler.handle(ctx).await);
         }
-        let request = Request::WorkspaceOp {
-            caller_agent: caller_agent.to_owned(),
-            group_id: group_id.to_owned(),
-            op,
-        };
+        let request = Request::WorkspaceOp { caller_agent: caller_agent.to_owned(), group_id: group_id.to_owned(), op };
         let target_name = roster.name(&target_id);
         match self.inner.call_workspace(target_id, &request).await? {
             Response::Workspace(resp) => Ok(resp),
-            Response::Refused { reason } => {
-                Ok(WorkspaceResponse::err(WorkspaceErrorCode::UnauthorizedPeer, reason))
-            }
+            Response::Refused { reason } => Ok(WorkspaceResponse::err(WorkspaceErrorCode::UnauthorizedPeer, reason)),
             _ => bail!("{target_name} gave an unexpected answer to workspace_op"),
         }
     }

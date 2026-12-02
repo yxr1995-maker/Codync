@@ -455,8 +455,8 @@ async fn failed_message_admission_never_executes_or_leaks_capacity() {
 #[tokio::test]
 async fn hop_limit_refusal_leaves_the_user_a_notice() {
     let f = Fixture::new();
-    // 8: the handoff limit (`requests::MAX_REQUEST_HOPS`).
-    f.hub.team.start_turn("a", Turn::Chat(8));
+    // 50: the default handoff limit (`chat::team::hops::DEFAULT_MAX_HOPS`).
+    f.hub.team.start_turn("a", Turn::Chat(f.hub.team.max_hops()));
     let continues = || {
         let history = f.hub.store.history("a", i64::MAX, 100).unwrap();
         history.into_iter().filter(|e| e.kind == "notice" && !e.data["continueChain"].is_null()).collect::<Vec<_>>()
@@ -466,6 +466,11 @@ async fn hop_limit_refusal_leaves_the_user_a_notice() {
     }
     let notices = continues();
     assert_eq!(notices.len(), 1, "one notice a turn, however often the bot tries");
+    assert!(
+        notices[0].data["text"].as_str().unwrap().contains("50 steps"),
+        "the notice names the limit in force: {}",
+        notices[0].data["text"]
+    );
     let press = |id: &str| {
         crate::api::dispatch(&f.hub, &crate::api::devices::Caller::Local, "continueChain", json!({"entryId": id}))
     };
@@ -474,7 +479,7 @@ async fn hop_limit_refusal_leaves_the_user_a_notice() {
         history.iter().filter(|e| e.kind == "user" && e.data["text"] == "Continue").count()
     };
     // A second stopped turn's notice, for the bot whose actor is gone below.
-    f.hub.team.start_turn("a", Turn::Chat(8));
+    f.hub.team.start_turn("a", Turn::Chat(f.hub.team.max_hops()));
     assert!(f.message("one more handoff").is_err());
     let notices = continues();
     assert_eq!(notices.len(), 2);

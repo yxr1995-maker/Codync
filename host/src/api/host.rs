@@ -144,6 +144,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // The user may rename their threads (`renameWork`); a thread's work row carries how full its context is
             // (`context`) when its agent says. (Past `json!`'s recursion limit.)
             hello["renameThreads"] = true.into();
+            // How many steps bots may take in a row without the user (`setTeamMaxHops`).
+            hello["teamMaxHops"] = hub.team.max_hops().into();
             hello["pluginsRev"] = hub.plugins.snapshot(&hub.store)?.rev.into();
             hello["pluginCapabilities"] = json!(hub.plugins.capability_summary());
             hello
@@ -355,6 +357,20 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "setAutoOrder" => {
             hub.set_auto_order(b["enabled"].as_bool().context("enabled must be a boolean")?)?;
             json!({"enabled": hub.auto_order()})
+        }
+        "teamMaxHops" => json!({
+            "limit": hub.team.max_hops(),
+            "min": crate::chat::team::hops::MIN_MAX_HOPS,
+            "max": crate::chat::team::hops::MAX_MAX_HOPS,
+        }),
+        "setTeamMaxHops" => {
+            let limit =
+                b["limit"].as_u64().and_then(|n| u32::try_from(n).ok()).context("limit must be a whole number")?;
+            let limit = crate::chat::team::hops::set(&hub.store, limit)?;
+            hub.team.set_max_hops(limit);
+            hub.network.set_max_hops(limit);
+            let _ = hub.events.send(json!({"type": "teamMaxHops", "limit": limit}));
+            json!({"limit": limit})
         }
         "setScreenEnabled" => {
             hub.screen.set_enabled(&hub.store, b["enabled"].as_bool().unwrap_or(false)).await?;

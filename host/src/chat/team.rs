@@ -21,6 +21,7 @@ mod cloud_mail;
 pub mod control;
 mod directory;
 mod groups;
+pub mod hops;
 pub mod limit;
 pub mod mailbox;
 pub mod remote;

@@ -65,12 +65,22 @@ impl<T> LockExt<T> for Mutex<T> {
     }
 }
 
-/// One shared HTTP client (connection pool + TLS config) for the whole process.
+/// One shared HTTP client (connection pool + TLS config) for the whole process. It follows the system proxy,
+/// which is what public downloads and third-party providers need.
 pub fn http() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         // Only fails without system CA certificates (bare containers).
         reqwest::Client::builder().build().expect("TLS setup failed: install the ca-certificates package")
     });
+    &CLIENT
+}
+
+/// The host's own API is on loopback. reqwest's system proxy follows the environment and the OS proxy but not
+/// the OS exception list, so a CLI or TUI call to `127.0.0.1` would be sent to the proxy (and cut off) unless
+/// `NO_PROXY` happens to list it. This client never uses a proxy; use it for every request to the local host.
+pub fn local_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> =
+        LazyLock::new(|| reqwest::Client::builder().no_proxy().build().expect("TLS setup failed"));
     &CLIENT
 }
 

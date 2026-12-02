@@ -1,7 +1,8 @@
 //! Keeps agents from talking too much. Every message can wake an agent and cost a turn, so the
 //! receiving computer enforces budgets, whatever the sender's agents were told:
 //!
-//! - a chain of handoffs (A asks B, B's answer makes A ask C, …) ends after [`MAX_HOPS`];
+//! - a chain of handoffs (A asks B, B's answer makes A ask C, …) ends after the handoff limit
+//!   ([`DEFAULT_MAX_HOPS`] until the user picks another);
 //! - each pair of agents gets a small burst, then one message every [`REFILL`];
 //! - a pair repeating itself word for word within [`REPEAT_WINDOW`] is refused.
 
@@ -9,15 +10,27 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
-pub const MAX_HOPS: u8 = 8;
+/// The handoff limit a computer uses until the user picks one.
+pub const DEFAULT_MAX_HOPS: u8 = 50;
+/// The smallest handoff limit the user may pick.
+pub const MIN_MAX_HOPS: u8 = 1;
+/// The largest handoff limit the user may pick.
+pub const MAX_MAX_HOPS: u8 = 100;
 const BURST: f64 = 5.0;
 pub const REFILL: Duration = Duration::from_mins(2);
 pub const REPEAT_WINDOW: Duration = Duration::from_mins(10);
 
 /// One budget per (sending computer, sending agent, receiving agent).
-#[derive(Default)]
 pub struct Guard {
     pairs: HashMap<String, Pair>,
+    /// The handoff limit this computer enforces, on letters it sends and on letters it takes.
+    max_hops: u8,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self { pairs: HashMap::new(), max_hops: DEFAULT_MAX_HOPS }
+    }
 }
 
 struct Pair {
@@ -34,17 +47,30 @@ pub fn digest(parts: &[&str]) -> u64 {
     hasher.finish()
 }
 
-/// A chain of handoffs ends after [`MAX_HOPS`], on the sending computer and the receiving one.
-pub fn check_hops(hops: u8) -> Result<(), String> {
-    if hops > MAX_HOPS {
-        return Err(format!("this chain already had {MAX_HOPS} handoffs; ask your user before going on"));
+/// A chain of handoffs ends after `limit`, on the sending computer and the receiving one.
+pub fn check_hops(hops: u8, limit: u8) -> Result<(), String> {
+    if hops > limit {
+        return Err(format!("this chain already had {limit} handoffs; ask your user before going on"));
     }
     Ok(())
 }
 
 impl Guard {
+    /// The user's handoff limit, clamped to the range a setting may hold.
+    pub fn set_max_hops(&mut self, limit: u8) {
+        self.max_hops = limit.clamp(MIN_MAX_HOPS, MAX_MAX_HOPS);
+    }
+
+    pub fn max_hops(&self) -> u8 {
+        self.max_hops
+    }
+
+    pub fn check_hops(&self, hops: u8) -> Result<(), String> {
+        check_hops(hops, self.max_hops)
+    }
+
     pub fn admit(&mut self, pair: String, hops: u8, said: u64, now: Instant) -> Result<(), String> {
-        check_hops(hops)?;
+        self.check_hops(hops)?;
         // A pair quiet for this long says nothing a new one wouldn't.
         let forget = REFILL.mul_f64(BURST).max(REPEAT_WINDOW);
         self.pairs.retain(|_, p| now.duration_since(p.at) < forget);
@@ -109,11 +135,21 @@ mod tests {
     }
 
     #[test]
-    fn long_chains_stop() {
+    fn long_chains_stop_at_the_limit_in_force() {
         let mut guard = Guard::default();
         let t = Instant::now();
-        guard.admit("a>b".into(), MAX_HOPS, 1, t).unwrap();
-        assert!(guard.admit("a>b".into(), MAX_HOPS + 1, 2, t).unwrap_err().contains("handoffs"));
+        assert_eq!(guard.max_hops(), DEFAULT_MAX_HOPS);
+        guard.admit("a>b".into(), DEFAULT_MAX_HOPS, 1, t).unwrap();
+        let error = guard.admit("a>b".into(), DEFAULT_MAX_HOPS + 1, 2, t).unwrap_err();
+        assert!(error.contains(&DEFAULT_MAX_HOPS.to_string()), "{error}");
+        guard.set_max_hops(1);
+        assert!(guard.admit("c>d".into(), 2, 3, t).unwrap_err().contains("handoffs"));
+        guard.set_max_hops(100);
+        guard.admit("c>d".into(), 100, 4, t).unwrap();
+        guard.set_max_hops(0);
+        assert_eq!(guard.max_hops(), MIN_MAX_HOPS, "out-of-range values clamp");
+        guard.set_max_hops(200);
+        assert_eq!(guard.max_hops(), MAX_MAX_HOPS);
     }
 
     #[test]

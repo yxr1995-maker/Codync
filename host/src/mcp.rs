@@ -231,7 +231,7 @@ pub(crate) fn chat_tools(chat: ChatOf) -> Value {
 
 /// The `computer` tools the host offers; none when it can't be reached.
 async fn computer_tools(port: u16, token: &str) -> Value {
-    let res = crate::http()
+    let res = crate::local_http()
         .post(format!("http://127.0.0.1:{port}/api/computerTools"))
         .bearer_auth(token)
         .json(&json!({}))
@@ -246,7 +246,7 @@ async fn computer_tools(port: u16, token: &str) -> Value {
 
 /// The `group-workspace` tools the host offers for `bot`; empty unless `bot` is a bound room thread.
 async fn group_workspace_tools(port: u16, token: &str, bot: &str) -> Value {
-    let res = crate::http()
+    let res = crate::local_http()
         .post(format!("http://127.0.0.1:{port}/api/groupWorkspaceTools"))
         .bearer_auth(token)
         .json(&json!({"botId": bot}))
@@ -431,7 +431,7 @@ async fn host_call(
 ) -> reqwest::Result<reqwest::Response> {
     let gave_up = std::time::Instant::now() + HOST_RESTART;
     loop {
-        let res = crate::http()
+        let res = crate::local_http()
             .post(format!("http://127.0.0.1:{port}/api/{method}"))
             .bearer_auth(token)
             .json(body)
@@ -451,7 +451,7 @@ async fn host_call(
 pub async fn serve_local(connector: String, port: u16) -> Result<()> {
     use std::process::Stdio;
     let token = tokio::fs::read_to_string(crate::service::data_dir().join("token")).await?;
-    let res = crate::http()
+    let res = crate::local_http()
         .post(format!("http://127.0.0.1:{port}/api/connectorRuntime"))
         .bearer_auth(token.trim())
         .json(&json!({"id":connector}))

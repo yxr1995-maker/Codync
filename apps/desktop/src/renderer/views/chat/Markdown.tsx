@@ -1,55 +1,50 @@
 import { memo, type ReactNode } from 'react'
 import { parseMarkdown, type Block } from './markdown-blocks.ts'
+import { inline as parseInline, type Inline } from './markdown-inline.ts'
 import { Hairline } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import './markdown.css'
 
 // The Mac's Markdown for messages: the blocks from `markdown-blocks.ts`, with inline styling like
-// `AttributedString(markdown:)`.
+// `AttributedString(markdown:)`. The inline rules live in `markdown-inline.ts` (pure, so they're unit-tested);
+// this file only draws them.
 
 /** Inline Markdown: `code` (tinted), **bold**, *italic*, ~~strike~~, [links](url). */
 export function inline(text: string, key = 'i'): ReactNode[] {
-  const out: ReactNode[] = []
-  // Code spans first: nothing inside them is styled.
-  text.split(/(`[^`\n]+`)/).forEach((part, i) => {
-    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
-      out.push(
-        <code key={`${key}${i}`} className="md-code-span">
-          {part.slice(1, -1)}
-        </code>,
-      )
-    } else if (part) out.push(...emphasis(part, `${key}${i}-`))
-  })
-  return out
+  return parseInline(text).map((token, i) => draw(token, `${key}${i}`))
 }
 
-const pattern = /\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|(?<![\w])_([^_\n]+)_(?![\w])/
-function emphasis(text: string, key: string): ReactNode[] {
-  const out: ReactNode[] = []
-  let rest = text
-  let n = 0
-  while (rest) {
-    const m = pattern.exec(rest)
-    if (!m) {
-      out.push(rest)
-      break
-    }
-    if (m.index > 0) out.push(rest.slice(0, m.index))
-    const k = `${key}${n++}`
-    if (m[1] !== undefined) {
-      const url = m[2]!
-      out.push(
-        <a key={k} href={url} title={url} className="md-link" onClick={(e) => { e.preventDefault(); window.codync.app.openExternal(url) }}>
-          {emphasis(m[1], `${k}-`)}
-        </a>,
+function draw(token: Inline, key: string): ReactNode {
+  const inner = (tokens: Inline[]) => tokens.map((t, i) => draw(t, `${key}-${i}`))
+  switch (token.kind) {
+    case 'text':
+      return token.text
+    case 'code':
+      return (
+        <code key={key} className="md-code-span">
+          {token.text}
+        </code>
       )
-    } else if (m[3] !== undefined || m[4] !== undefined) out.push(<strong key={k} className="md-strong">{emphasis(m[3] ?? m[4]!, `${k}-`)}</strong>)
-    else if (m[5] !== undefined) out.push(<s key={k}>{emphasis(m[5], `${k}-`)}</s>)
-    else out.push(<em key={k}>{emphasis(m[6] ?? m[7]!, `${k}-`)}</em>)
-    rest = rest.slice(m.index + m[0].length)
+    case 'strong':
+      return (
+        <strong key={key} className="md-strong">
+          {inner(token.inner)}
+        </strong>
+      )
+    case 'em':
+      return (
+        <em key={key}>{inner(token.inner)}</em>
+      )
+    case 'strike':
+      return <s key={key}>{inner(token.inner)}</s>
+    case 'link':
+      return (
+        <a key={key} href={token.url} title={token.url} className="md-link" onClick={(e) => { e.preventDefault(); window.codync.app.openExternal(token.url) }}>
+          {inner(token.inner)}
+        </a>
+      )
   }
-  return out
 }
 
 const MarkdownBlock = memo(function MarkdownBlock({ block }: { block: Block }) {

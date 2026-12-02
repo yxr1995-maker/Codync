@@ -11,9 +11,15 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 
-/// The notice's text, which older clients show without the button. A translation key, so the limits it names are
-/// held to it where they are set (`requests::MAX_REQUEST_HOPS`, `work::MAX_HOPS`).
-const NOTICE: &str = "This work went on 8 steps in a row without you, the most it can. Continue to let it go on.";
+/// The notice's text, which older clients show without the button. A translation key: `{limit}` is the handoff
+/// limit in force, so clients that know the key fill in their own language, and an older client shows the sentence
+/// with the number the host filled in.
+const NOTICE: &str = "This work went on {limit} steps in a row without you, the most it can. Continue to let it go on.";
+
+/// The notice for `limit`.
+fn notice(limit: u8) -> String {
+    NOTICE.replace("{limit}", &limit.to_string())
+}
 
 /// Which limit stopped the chain; the `via` of `chain_limit_reached`.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -30,7 +36,7 @@ pub fn stopped(hub: &Hub, chat: &str, turn: &str, via: Via) {
     if !hub.team.first_stop(turn) {
         return;
     }
-    let data = json!({"text": NOTICE, "style": "info", "continueChain": true});
+    let data = json!({"text": notice(hub.team.max_hops()), "style": "info", "continueChain": true});
     if hub.add_entry(&Lane::main(chat), EntryKind::Notice, hub.store.max_turn(chat), &data).is_none() {
         tracing::warn!(bot = chat, "couldn't save the handoff limit notice");
         return;
@@ -71,4 +77,20 @@ pub fn continue_chain(hub: &Arc<Hub>, entry_id: &str) -> Result<Value> {
     // Saved, the message is in the chat even when the bot can't take it: with the button back, each press would add one.
     messages::hand_on(hub, &row.config, &entry)?;
     Ok(json!({"entry": entry}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_notice_names_the_limit_in_force() {
+        assert_eq!(
+            notice(50),
+            "This work went on 50 steps in a row without you, the most it can. Continue to let it go on."
+        );
+        assert!(notice(1).contains("1 steps"));
+        assert!(notice(100).contains("100 steps"));
+        assert!(!NOTICE.contains(" 8 "), "the old hardcoded step count is gone");
+    }
 }

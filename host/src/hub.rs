@@ -207,11 +207,13 @@ impl Hub {
         let screen = Arc::new(Screen::new(Screen::load_enabled(&store), events.clone()));
         let terms = Arc::new(crate::agent::term::Terms::new(events.clone()));
         let events_for_plugins = events.clone();
+        let team = crate::chat::team::Requests::default();
+        team.set_max_hops(crate::chat::team::hops::limit(&store));
         Arc::new(Self {
             analytics: crate::analytics::Analytics::load(&store),
             routines: crate::routines::Routines::default(),
             workflows: crate::workflows::Workflows::default(),
-            team: crate::chat::team::Requests::default(),
+            team,
             ceilings: crate::chat::team::Ceilings::default(),
             team_writes: crate::chat::manage::Writes::default(),
             control: crate::chat::team::control::Control::default(),

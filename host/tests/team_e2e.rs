@@ -10,8 +10,10 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
 
-/// How long a team flow may take: a chain of 8 handoffs each way runs close to 20 s on Windows CI.
+/// How long a team flow may take: a chain of 50 handoffs each way runs close to 20 s on Windows CI.
 const FLOW: Duration = Duration::from_mins(1);
+/// The default handoff limit (`chat::team::hops::DEFAULT_MAX_HOPS`).
+const LIMIT: u32 = 50;
 
 struct Host {
     child: Child,
@@ -248,7 +250,7 @@ async fn message_ping_pong_stops_at_the_hop_limit_and_a_new_user_turn_can_delega
             .wait_for(&first, |e| {
                 e["rev"].as_i64().unwrap_or(0) > previous_rev
                     && e["kind"] == "agent"
-                    && e["data"]["text"].as_str().is_some_and(|s| s.contains("hop limit (8)"))
+                    && e["data"]["text"].as_str().is_some_and(|s| s.contains(&format!("hop limit ({LIMIT})")))
             })
             .await;
         assert!(stopped["data"]["text"].as_str().unwrap().contains("Chain stopped"));
@@ -259,7 +261,7 @@ async fn message_ping_pong_stops_at_the_hop_limit_and_a_new_user_turn_can_delega
         let completed = entries.iter().find(|e| e["id"] == stopped["id"]).expect("completed stop entry");
         assert_eq!(completed["data"]["final"], true, "a reply turn answers the user");
         let notices = entries.iter().filter(|e| e["data"]["delegationId"].is_string()).count();
-        assert_eq!(notices, chain * 8 * 2, "the ninth handoff must never be queued");
+        assert_eq!(notices, chain * LIMIT as usize * 2, "the 51st handoff must never be queued");
         previous_rev = sync["rev"].as_i64().unwrap();
     }
     // Each stopped chain left the user one Continue notice, which sends `first` "Continue" as the user's message.

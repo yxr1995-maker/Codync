@@ -222,7 +222,7 @@ public enum L10n {
         "{hint}", "{error}", "{setup}", "{kind}", "{when}", "{status}", "{reason}", "{shortcut}", "{changes}",
     ]
     /// Slots that only ever hold a number, so free text ("…the host service isn't installed") never fills "{count} installed".
-    private static let numericSlots: Set<String> = ["{count}", "{unread}", "{cap}"]
+    private static let numericSlots: Set<String> = ["{count}", "{unread}", "{cap}", "{limit}"]
     /// A version slot holds only a version ("2.47.0", "2.47.0-dev"), so "You have reached your limit." never fills "You have {version}.".
     private static let versionShape = #"^\d+(\.\d+)*(-[\w.]+)?$"#
 

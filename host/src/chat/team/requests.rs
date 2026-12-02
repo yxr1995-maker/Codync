@@ -4,17 +4,22 @@ use crate::LockExt;
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::MAX_PENDING_MESSAGES;
+use super::hops::{DEFAULT_MAX_HOPS, MAX_MAX_HOPS, MIN_MAX_HOPS};
 
-const MAX_REQUEST_HOPS: u8 = 8;
-const _: () = assert!(MAX_REQUEST_HOPS == 8, "limit::NOTICE and its translations say 8");
 pub(super) const MAX_PENDING_MESSAGES_PER_SENDER: usize = 16;
 
 /// Nothing waits on a message, so there is no wait graph: capacity and the chain's hop count
 /// bound what bots can start.
-#[derive(Default)]
-pub struct Requests(pub(super) Mutex<RequestState>);
+pub struct Requests(pub(super) Mutex<RequestState>, AtomicU8);
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self(Mutex::default(), AtomicU8::new(DEFAULT_MAX_HOPS))
+    }
+}
 
 /// A running turn, as bot messages see it.
 #[derive(Clone, Copy)]
@@ -36,6 +41,16 @@ pub(super) struct RequestState {
 }
 
 impl Requests {
+    /// The handoff limit in force.
+    pub fn max_hops(&self) -> u8 {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    /// The user's new limit, clamped to the range it may hold.
+    pub fn set_max_hops(&self, limit: u8) {
+        self.1.store(limit.clamp(MIN_MAX_HOPS, MAX_MAX_HOPS), Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(super) fn reserve_message(&self, from: &str) -> Result<u8> {
         self.reserve_message_in(from, from)
@@ -45,7 +60,7 @@ impl Requests {
     /// its that acts as it. The chain's hops so far are that turn's.
     pub(super) fn reserve_message_in(&self, from: &str, turn: &str) -> Result<u8> {
         let mut state = self.0.locked();
-        let hops = state.next_hop(turn)?;
+        let hops = state.next_hop(turn, self.max_hops())?;
         if state.messages >= MAX_PENDING_MESSAGES {
             bail!("too many pending bot messages");
         }
@@ -85,7 +100,7 @@ impl Requests {
 
     /// Whether `turn`'s running turn may make no more handoffs.
     pub(super) fn at_hop_limit(&self, turn: &str) -> bool {
-        self.0.locked().at_hop_limit(turn)
+        self.0.locked().at_hop_limit(turn, self.max_hops())
     }
 
     /// Whether this is the first time `turn`'s running turn was stopped at a limit: the user gets one notice a turn.
@@ -107,14 +122,14 @@ impl Requests {
 }
 
 impl RequestState {
-    fn at_hop_limit(&self, turn: &str) -> bool {
-        matches!(self.active.get(turn), Some(&Turn::Chat(hops)) if hops >= MAX_REQUEST_HOPS)
+    fn at_hop_limit(&self, turn: &str, limit: u8) -> bool {
+        matches!(self.active.get(turn), Some(&Turn::Chat(hops)) if hops >= limit)
     }
 
-    fn next_hop(&self, from: &str) -> Result<u8> {
-        if self.at_hop_limit(from) {
+    fn next_hop(&self, from: &str, limit: u8) -> Result<u8> {
+        if self.at_hop_limit(from, limit) {
             bail!(
-                "bot request hop limit ({MAX_REQUEST_HOPS}) reached: the user has a Continue button in the chat to start a new chain; tell them where things stand and end your turn"
+                "bot request hop limit ({limit}) reached: the user has a Continue button in the chat to start a new chain; tell them where things stand and end your turn"
             )
         }
         match self.active.get(from) {
@@ -134,9 +149,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_limit_is_fifty() {
+        let requests = Requests::default();
+        assert_eq!(requests.max_hops(), DEFAULT_MAX_HOPS);
+        assert_eq!(DEFAULT_MAX_HOPS, 50);
+    }
+
+    #[test]
+    fn a_limit_past_the_range_is_clamped() {
+        let requests = Requests::default();
+        requests.set_max_hops(0);
+        assert_eq!(requests.max_hops(), MIN_MAX_HOPS);
+        requests.set_max_hops(200);
+        assert_eq!(requests.max_hops(), MAX_MAX_HOPS);
+    }
+
+    #[test]
+    fn the_limits_at_each_end_admit_exactly_that_many_handoffs() {
+        for limit in [MIN_MAX_HOPS, MAX_MAX_HOPS] {
+            let requests = Requests::default();
+            requests.set_max_hops(limit);
+            requests.start_turn("a", Turn::Chat(limit - 1));
+            assert_eq!(requests.reserve_message("a").unwrap(), limit);
+            requests.start_turn("a", Turn::Chat(limit));
+            assert!(requests.reserve_message("a").unwrap_err().to_string().contains("hop limit"));
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_limit_in_force() {
+        let requests = Requests::default();
+        requests.set_max_hops(7);
+        requests.start_turn("a", Turn::Chat(7));
+        let error = requests.reserve_message("a").unwrap_err().to_string();
+        assert!(error.contains("hop limit (7)"), "{error}");
+        assert!(!error.contains('8'), "the old hardcoded limit is gone: {error}");
+    }
+
+    #[test]
     fn exhausted_chain_rejects_messages_without_reserving_capacity() {
         let requests = Requests::default();
-        requests.start_turn("a", Turn::Chat(MAX_REQUEST_HOPS));
+        requests.start_turn("a", Turn::Chat(DEFAULT_MAX_HOPS));
         let message = requests.reserve_message("a");
         assert!(message.unwrap_err().to_string().contains("hop limit"));
         assert_eq!(requests.0.locked().messages, 0);
@@ -147,8 +200,8 @@ mod tests {
     #[test]
     fn last_allowed_handoff_is_admitted() {
         let requests = Requests::default();
-        requests.start_turn("a", Turn::Chat(MAX_REQUEST_HOPS - 1));
-        assert_eq!(requests.reserve_message("a").unwrap(), MAX_REQUEST_HOPS);
+        requests.start_turn("a", Turn::Chat(DEFAULT_MAX_HOPS - 1));
+        assert_eq!(requests.reserve_message("a").unwrap(), DEFAULT_MAX_HOPS);
     }
 
     #[test]

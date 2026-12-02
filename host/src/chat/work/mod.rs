@@ -75,10 +75,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tasks::Task;
 
-/// Work that goes on in a row with no message of the user's in between (a report's turn adding the next task, or
-/// telling an ended thread to go on).
-const MAX_HOPS: u8 = 8;
-const _: () = assert!(MAX_HOPS == 8, "chat::team::limit::NOTICE and its translations say 8");
 /// Tasks a box holds waiting at most.
 const MAX_WAITING: usize = 20;
 /// An ended task stays in its box this long, then goes to the [`archive`] with its thread, kept until the user's
@@ -207,17 +203,22 @@ impl Work {
     }
 }
 
-/// What the bot is told when more work would go on past [`MAX_HOPS`].
-const HOPS_OVER: &str = "too much work went on in a row without the user: the user has a Continue button in the chat; \
-tell them where things stand and end your turn";
+/// What the bot is told when more work would go on past the handoff limit in force.
+fn hops_over(limit: u8) -> String {
+    format!(
+        "too much work went on in a row without the user (the limit is {limit}): the user has a Continue button in \
+the chat; tell them where things stand and end your turn"
+    )
+}
 
-/// The hop that work `bot`'s running turn adds, or has go on, takes in its chain; past [`MAX_HOPS`] the user gets
-/// the Continue notice and the bot [`HOPS_OVER`].
-fn next_hop(hub: &Hub, bot: &str) -> Result<u8, &'static str> {
-    let hops = hub.work.hops(bot) + 1;
-    if hops > MAX_HOPS {
+/// The hop that work `bot`'s running turn adds, or has go on, takes in its chain; past the handoff limit the user
+/// gets the Continue notice and the bot [`hops_over`].
+fn next_hop(hub: &Hub, bot: &str) -> Result<u8, String> {
+    let limit = hub.team.max_hops();
+    let hops = hub.work.hops(bot).saturating_add(1);
+    if hops > limit {
         crate::chat::team::limit::stopped(hub, bot, bot, crate::chat::team::limit::Via::Work);
-        return Err(HOPS_OVER);
+        return Err(hops_over(limit));
     }
     Ok(hops)
 }
