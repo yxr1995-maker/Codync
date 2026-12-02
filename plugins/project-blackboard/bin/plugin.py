@@ -319,7 +319,16 @@ def _locked_target(spec: TargetSpec, create: bool = True):
             lock_name = f"{spec.filename}.lock"
             _assert_safe_existing_entry(dir_fd, lock_name)
             try:
-                lock_fd = os.open(lock_name, os.O_CREAT | os.O_RDWR | _NOFOLLOW_FLAGS, 0o600, dir_fd=dir_fd)
+                # Create new lock entries without O_NOFOLLOW: an O_CREAT
+                # openat(O_NOFOLLOW) racing with concurrent directory-entry
+                # churn can spuriously fail with ENOENT on macOS/APFS. The
+                # existing entry is checked above, and re-checked below
+                # before falling back to opening it, so symlinks stay blocked.
+                try:
+                    lock_fd = os.open(lock_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+                except FileExistsError:
+                    _assert_safe_existing_entry(dir_fd, lock_name)
+                    lock_fd = os.open(lock_name, os.O_RDWR | os.O_CLOEXEC, dir_fd=dir_fd)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValidationError(f"symlink is not allowed at {lock_name!r}") from exc
