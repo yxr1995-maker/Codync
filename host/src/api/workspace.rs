@@ -1,0 +1,449 @@
+//! Controlled workspace reads for the desktop preview workbench.
+
+use crate::api::devices::Caller;
+use crate::api::str_arg;
+use crate::hub::Hub;
+use crate::plugins::bridge::{
+    BridgeError, MAX_WORKSPACE_TEXT_BYTES, parse_workspace_rel_parts, resolve_bot_workspace_root,
+    resolve_existing_workspace_path,
+};
+use anyhow::Result;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use calamine::Reader as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use zip::ZipArchive;
+
+const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PREVIEW_SHEETS: usize = 32;
+const MAX_PREVIEW_ROWS: usize = 500;
+const MAX_PREVIEW_COLUMNS: usize = 64;
+const MAX_PREVIEW_CELL_CHARS: usize = 2_000;
+
+/// Guest-only preview methods. They read this computer's bound workspace and never enter the chat's
+/// upload store, so a document cannot be opened by guessing another message's attachment id.
+pub fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, body: &Value) -> Result<Option<Value>> {
+    if !matches!(caller, Caller::Local) {
+        return Ok(None);
+    }
+    match method {
+        "previewFiles" => Ok(list_files(hub, body).map(Some)?),
+        "previewRead" => Ok(read_preview(hub, body).map(Some)?),
+        _ => Ok(None),
+    }
+}
+
+fn text_kind(name: &str) -> Option<&'static str> {
+    let extension =
+        Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(extension.as_str(), "md" | "markdown" | "txt") {
+        Some("document")
+    } else if matches!(extension.as_str(), "csv" | "tsv") {
+        Some("sheet")
+    } else {
+        None
+    }
+}
+
+fn preview_kind(name: &str) -> Option<&'static str> {
+    let extension =
+        Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(extension.as_str(), "xlsx" | "xls") {
+        Some("sheet")
+    } else if extension == "pdf" {
+        Some("pdf")
+    } else {
+        text_kind(name)
+    }
+}
+
+fn is_pdf(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+fn is_xlsx(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
+}
+
+fn is_xls(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xls"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PdfQuery {
+    #[serde(rename = "botId")]
+    pub bot_id: String,
+    #[serde(rename = "relativePath")]
+    pub relative_path: String,
+}
+
+/// A dedicated PDF route: the browser receives bytes with an explicit type instead of sniffing a
+/// JSON envelope. The same loopback bearer token protects it as protects `/api/<method>`.
+pub async fn pdf_response(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<PdfQuery>,
+) -> Response {
+    if !super::http::authorized(&hub, &headers, peer) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let body = json!({"botId": query.bot_id, "relativePath": query.relative_path});
+    match local_target(&hub, &body).and_then(|(path, _, name)| {
+        if is_pdf(&name) {
+            guarded_read(&path, MAX_PREVIEW_PDF_BYTES, "PDF file")
+        } else {
+            Err(BridgeError::BadRequest("not a PDF".into()))
+        }
+    }) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/pdf"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Body::from(bytes),
+        )
+            .into_response(),
+        Err(error) => {
+            let status = match error {
+                BridgeError::Forbidden(_) => StatusCode::FORBIDDEN,
+                BridgeError::NotFound(_) => StatusCode::NOT_FOUND,
+                BridgeError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                BridgeError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            status.into_response()
+        }
+    }
+}
+
+fn local_target(hub: &Hub, body: &Value) -> std::result::Result<(PathBuf, Vec<String>, String), BridgeError> {
+    let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
+    let raw =
+        str_arg(body, "relativePath").map_err(|_| BridgeError::BadRequest("`relativePath` is required".into()))?;
+    let parts = parse_workspace_rel_parts(raw, false)?;
+    let name = parts.last().cloned().unwrap_or_default();
+    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let path = resolve_existing_workspace_path(&root, &parts)?;
+    Ok((path, parts, name))
+}
+
+fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
+    let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
+    let prefix = body["prefix"].as_str().unwrap_or("");
+    let parts = parse_workspace_rel_parts(prefix, true)?;
+    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let start = resolve_existing_workspace_path(&root, &parts)?;
+    if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
+        return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![(start, parts, 0_usize)];
+    while let Some((dir, parent, depth)) = dirs.pop() {
+        let mut entries: Vec<_> =
+            std::fs::read_dir(&dir).map_err(|e| BridgeError::Internal(e.into()))?.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let mut rel = parent.clone();
+            rel.push(name.clone());
+            if meta.is_dir() {
+                if files.len() < 500 && depth < 3 {
+                    dirs.push((entry.path(), rel, depth + 1));
+                }
+            } else if meta.is_file()
+                && let Some(kind) = preview_kind(&name)
+            {
+                if files.len() >= 200 {
+                    return Err(BridgeError::PayloadTooLarge("too many preview files".into()));
+                }
+                files.push(json!({
+                    "name": name,
+                    "relativePath": rel.join("/"),
+                    "kind": kind,
+                    "size": meta.len(),
+                }));
+            }
+        }
+    }
+    files.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    Ok(json!({ "files": files }))
+}
+
+fn guarded_read(path: &Path, limit: usize, label: &str) -> std::result::Result<Vec<u8>, BridgeError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| BridgeError::Internal(e.into()))?;
+    if !meta.is_file() {
+        return Err(BridgeError::BadRequest("preview target is not a regular file".into()));
+    }
+    if meta.len() > limit as u64 {
+        return Err(BridgeError::PayloadTooLarge(format!("{label} exceeds {limit} byte preview limit")));
+    }
+    std::fs::read(path).map_err(|e| BridgeError::Internal(e.into()))
+}
+
+fn read_preview(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
+    let (path, parts, name) = local_target(hub, body)?;
+    let relative_path = parts.join("/");
+    if text_kind(&name).is_some() {
+        let bytes = guarded_read(&path, MAX_WORKSPACE_TEXT_BYTES, "text file")?;
+        let content =
+            String::from_utf8(bytes).map_err(|_| BridgeError::BadRequest("file is not valid UTF-8 text".into()))?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": text_kind(&name).unwrap_or("document"),
+            "content": content,
+        }));
+    }
+    if is_pdf(&name) {
+        let bytes = guarded_read(&path, MAX_PREVIEW_PDF_BYTES, "PDF file")?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "pdf",
+            "encoding": "base64",
+            "data": STANDARD.encode(bytes),
+        }));
+    }
+    if is_xlsx(&name) {
+        let bytes = guarded_read(&path, MAX_PREVIEW_XLSX_BYTES, "spreadsheet")?;
+        let sheets = parse_xlsx(&bytes)?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "sheet",
+            "sheets": sheets,
+        }));
+    }
+    if is_xls(&name) {
+        let bytes = guarded_read(&path, MAX_PREVIEW_XLSX_BYTES, "spreadsheet")?;
+        let sheets = parse_xls(&bytes)?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "sheet",
+            "sheets": sheets,
+        }));
+    }
+    Err(BridgeError::BadRequest("unsupported preview file type".into()))
+}
+
+fn cell_text(value: calamine::Data) -> String {
+    let text = match value {
+        calamine::Data::String(text) => text,
+        calamine::Data::Empty => String::new(),
+        other => other.to_string(),
+    };
+    text.chars().take(MAX_PREVIEW_CELL_CHARS).collect()
+}
+
+fn sheet_json(name: &str, range: &calamine::Range<calamine::Data>) -> Value {
+    let rows: Vec<Vec<String>> = range
+        .rows()
+        .take(MAX_PREVIEW_ROWS)
+        .map(|row| row.iter().take(MAX_PREVIEW_COLUMNS).map(|cell| cell_text(cell.clone())).collect())
+        .collect();
+    json!({
+        "name": name,
+        "rows": rows,
+        "totalRows": range.height(),
+        "totalColumns": range.width(),
+    })
+}
+
+fn parse_xlsx(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive =
+        ZipArchive::new(cursor).map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
+    let mut inflated = 0_u64;
+    for index in 0..archive.len() {
+        let mut entry =
+            archive.by_index(index).map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let mut sink = std::io::sink();
+        let copied = std::io::copy(&mut entry, &mut sink)
+            .map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
+        inflated = inflated.saturating_add(copied);
+        if inflated > MAX_PREVIEW_UNCOMPRESSED_BYTES {
+            return Err(BridgeError::PayloadTooLarge("spreadsheet expands beyond the preview limit".into()));
+        }
+    }
+    let mut reader = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+        .map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
+    Ok(reader
+        .worksheets()
+        .into_iter()
+        .take(MAX_PREVIEW_SHEETS)
+        .map(|(name, range)| sheet_json(&name, &range))
+        .collect())
+}
+
+fn parse_xls(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
+    let mut reader = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+        .map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
+    Ok(reader
+        .worksheets()
+        .into_iter()
+        .take(MAX_PREVIEW_SHEETS)
+        .map(|(name, range)| sheet_json(&name, &range))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Hub;
+    use crate::remote::identity::Identity;
+    use crate::store::Store;
+    use zip::write::SimpleFileOptions;
+
+    struct Fixture {
+        hub: Arc<Hub>,
+        dir: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("codync-preview-{name}-{}", uuid::Uuid::new_v4()));
+            let workspace = dir.join("project");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let store = Store::open(&dir.join("test.db")).unwrap();
+            store
+                .save_bot(
+                    &serde_json::from_value(json!({
+                        "id": "b1", "name": "b", "backend": "codex", "cwd": workspace.to_string_lossy(),
+                        "projects": [workspace.to_string_lossy()],
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let identity = Identity::load_or_create(&dir).unwrap();
+            Self { hub: Hub::new(store, "test".into(), identity, "token".into(), 0), dir, workspace }
+        }
+
+        fn read(&self, path: &str) -> std::result::Result<Value, BridgeError> {
+            read_preview(&self.hub, &json!({"botId": "b1", "relativePath": path}))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn zip_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
+            for (name, bytes) in entries {
+                writer.start_file(*name, SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut writer, bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        output
+    }
+
+    #[test]
+    fn guest_callers_cannot_preview_workspace_files() {
+        let fixture = Fixture::new("guest");
+        let caller = Caller::Device { key: "phone".into(), scopes: vec![] };
+        assert!(call(&fixture.hub, &caller, "previewFiles", &json!({"botId": "b1"})).unwrap().is_none());
+        assert!(
+            call(&fixture.hub, &caller, "previewRead", &json!({"botId": "b1", "relativePath": "a.md"}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn path_traversal_and_external_symlinks_are_rejected() {
+        let fixture = Fixture::new("escape");
+        std::fs::create_dir_all(fixture.dir.join("outside")).unwrap();
+        std::fs::write(fixture.dir.join("outside/secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fixture.dir.join("outside"), fixture.workspace.join("escape")).unwrap();
+        assert!(matches!(fixture.read("../outside/secret.txt"), Err(BridgeError::Forbidden(_))));
+        #[cfg(unix)]
+        assert!(matches!(fixture.read("escape/secret.txt"), Err(BridgeError::Forbidden(_))));
+    }
+
+    #[test]
+    fn oversized_text_and_zip_bombs_are_rejected() {
+        let fixture = Fixture::new("limits");
+        std::fs::write(fixture.workspace.join("huge.md"), vec![b'a'; MAX_WORKSPACE_TEXT_BYTES + 1]).unwrap();
+        assert!(matches!(fixture.read("huge.md"), Err(BridgeError::PayloadTooLarge(_))));
+        let bomb = zip_bytes(&[(
+            "sheet.xml",
+            vec![b'x'; usize::try_from(MAX_PREVIEW_UNCOMPRESSED_BYTES + 1).expect("test limit fits usize")],
+        )]);
+        std::fs::write(fixture.workspace.join("bomb.xlsx"), bomb).unwrap();
+        assert!(matches!(fixture.read("bomb.xlsx"), Err(BridgeError::PayloadTooLarge(_))));
+    }
+
+    #[test]
+    fn markdown_csv_xlsx_and_pdf_previews_parse_locally() {
+        let fixture = Fixture::new("formats");
+        std::fs::write(fixture.workspace.join("report.md"), "# 发布复盘\n第二行").unwrap();
+        std::fs::write(fixture.workspace.join("channels.csv"), "渠道,成交\n图文,286").unwrap();
+        let xlsx = zip_bytes(&[
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
+            ),
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Channel</t></is></c><c r="B1" t="inlineStr"><is><t>Sales</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Image</t></is></c><c r="B2"><v>286</v></c></row></sheetData></worksheet>"#.to_vec(),
+            ),
+        ]);
+        std::fs::write(fixture.workspace.join("data.xlsx"), xlsx).unwrap();
+        std::fs::write(fixture.workspace.join("rules.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let markdown = fixture.read("report.md").unwrap();
+        assert_eq!(markdown["content"], "# 发布复盘\n第二行");
+        let sheet = fixture.read("channels.csv").unwrap();
+        assert_eq!(sheet["kind"], "sheet");
+        let workbook = fixture.read("data.xlsx").unwrap();
+        assert_eq!(workbook["kind"], "sheet");
+        let pdf = fixture.read("rules.pdf").unwrap();
+        assert_eq!(pdf["encoding"], "base64");
+        let files = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 4);
+    }
+}

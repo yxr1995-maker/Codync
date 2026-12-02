@@ -46,6 +46,8 @@ const LOCAL_ONLY: &[&str] = &[
     "resetCredentials",
     // An export file is a path on this computer.
     "previewImport",
+    "previewFiles",
+    "previewRead",
     "importBots",
     "pairing",
     "computerCall",

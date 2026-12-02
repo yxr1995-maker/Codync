@@ -31,7 +31,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -45,17 +45,26 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openAgent?: (botId: string) => void
   /** Opens an artifact card's artifact over the chat. */
   openArtifact?: (artifactId: string) => void
+  openPreview?: (path: string) => void
 }) {
   const store = useStore()
   const selected = useSelectedPart()
   const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
   const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
   const sideQuestion = onSideQuestion && isReplyable(entry) ? () => onSideQuestion(quote()) : undefined
+  const localPaths = [...(entry.data.text ?? '').matchAll(/(?:[\w\u4e00-\u9fff-]+\/)*[\w\u4e00-\u9fff-]+\.(?:md|markdown|txt|csv|tsv|xlsx|xls|pdf)/gi)]
+    .map((match) => match[0])
+    .filter((path) => !/^https?:\/\//i.test(path))
+  const previewTargets = [...(entry.data.text ?? '').match(/codync-preview:[^\s)]+/g) ?? []]
+    .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
+    .concat(localPaths.map((target) => ({ target, label: target })))
+    .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
   switch (entry.kind) {
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} />
+          {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <ReactionsRow entry={entry} />
         </VStack>
       )
@@ -64,6 +73,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
           <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} />
+          {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
           </VStack>

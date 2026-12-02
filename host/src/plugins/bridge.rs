@@ -560,7 +560,7 @@ fn required_bot_id(params: &Value) -> Result<&str, BridgeError> {
         .ok_or_else(|| BridgeError::BadRequest("`botId` is required".into()))
 }
 
-fn resolve_bot_workspace_root(hub: &Hub, bot_id: &str) -> Result<PathBuf, BridgeError> {
+pub(crate) fn resolve_bot_workspace_root(hub: &Hub, bot_id: &str) -> Result<PathBuf, BridgeError> {
     let row = hub
         .store
         .bot(bot_id)?
@@ -634,7 +634,7 @@ pub(crate) fn parse_workspace_rel_parts(raw: &str, allow_empty: bool) -> Result<
     Ok(parts)
 }
 
-fn resolve_existing_workspace_path(canon_root: &Path, parts: &[String]) -> Result<PathBuf, BridgeError> {
+pub(crate) fn resolve_existing_workspace_path(canon_root: &Path, parts: &[String]) -> Result<PathBuf, BridgeError> {
     let mut cur = canon_root.to_path_buf();
     for part in parts {
         cur.push(part);

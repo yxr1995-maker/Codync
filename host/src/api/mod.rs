@@ -15,6 +15,7 @@ mod network;
 mod plugins;
 mod remote;
 mod workflows;
+mod workspace;
 
 pub use events::{events_stream, term_events};
 pub use http::router;
@@ -101,6 +102,9 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
     }
     if method == "readFile" {
         return files::read(hub, &b).await;
+    }
+    if let Some(result) = workspace::call(hub, caller, method, &b)? {
+        return Ok(result);
     }
     // Each method group answers its own methods and hands the body back otherwise.
     let b = match plugins::call(hub, caller, method, b).await? {

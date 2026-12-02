@@ -18,6 +18,7 @@ import { parseAlert, type HostAlert } from '@shared/alerts'
 import type { AgentModels } from '@shared/agent-models'
 import type { Artifact, ArtifactChunk, LibraryItem } from '@shared/artifacts'
 import type { SideContextLine, SideHistoryTurn } from '@shared/side-ask'
+import type { PreviewContent, PreviewFile } from '@shared/preview'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
 import { fromOldAnswer, fromOldEvent, toHost } from '@shared/old-host'
@@ -280,6 +281,16 @@ export function parseEvent(line: string): HostEvent | null {
 export class HostClient {
   readFile(entryId: string, fileId: string, offset: number): Promise<{ data: string; size: number }> {
     return this.call('readFile', { entryId, fileId, offset })
+  }
+
+  /** Workspace files that can be previewed in the right-hand workbench. */
+  previewFiles(botId: string): Promise<{ files: PreviewFile[] }> {
+    return this.call('previewFiles', { botId })
+  }
+
+  /** A controlled text, spreadsheet or PDF read from the conversation's bound workspace. */
+  previewRead(botId: string, relativePath: string): Promise<PreviewContent> {
+    return this.call('previewRead', { botId, relativePath })
   }
 
   library(botId: string): Promise<{ items: LibraryItem[] }> {
