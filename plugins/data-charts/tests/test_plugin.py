@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+PLUGIN_PY = PLUGIN_DIR / "bin" / "plugin.py"
+RUN_SH = PLUGIN_DIR / "bin" / "run.sh"
+
+_SPEC = importlib.util.spec_from_file_location("data_charts_plugin", PLUGIN_PY)
+assert _SPEC and _SPEC.loader
+mod = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = mod
+_SPEC.loader.exec_module(mod)
+
+
+SAMPLE_PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
+    b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class DataChartsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.data_dir = self.root / "data"
+        self.data_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def invoke_tool(self, name: str, arguments: dict | None = None, context: dict | None = None) -> dict:
+        ctx = context if context is not None else {
+            "botId": "bot-analyst",
+            "groupId": "grp-charts",
+            "isGroup": True,
+            "workspaceRoot": str(self.ws),
+        }
+        return mod.handle_tool_invoke(
+            {"name": name, "arguments": arguments or {}, "context": ctx},
+            self.data_dir,
+        )
+
+    def invoke_ui(self, method: str, params: dict | None = None) -> dict:
+        return mod.handle_ui_call({"method": method, "params": params or {}}, self.data_dir)
+
+    def test_manifest_contract_and_offline_vendor_bundle(self) -> None:
+        manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["id"], "data-charts")
+        self.assertEqual(manifest["apiVersion"], "codync/plugin/v1")
+        self.assertEqual([t["name"] for t in manifest["tools"]], ["chart_list", "chart_save_spec", "chart_from_csv"])
+        self.assertEqual(manifest["slots"][0]["slot"], "main-nav")
+        self.assertEqual(manifest["slots"][0]["title"], "数据图表")
+
+        vendor_dir = PLUGIN_DIR / "ui" / "vendor"
+        echarts_js = vendor_dir / "echarts.min.js"
+        license_txt = vendor_dir / "LICENSE-echarts.txt"
+        vendor_info = json.loads((vendor_dir / "VENDOR_INFO.json").read_text(encoding="utf-8"))
+        self.assertTrue(echarts_js.is_file())
+        self.assertTrue(license_txt.is_file())
+        raw_js = echarts_js.read_bytes()
+        self.assertLessEqual(len(raw_js), 1_572_864)
+        self.assertEqual(hashlib.sha256(raw_js).hexdigest(), vendor_info["sha256"])
+        self.assertEqual(len(raw_js), vendor_info["bytes"])
+        self.assertEqual(vendor_info["license"], "Apache-2.0")
+
+        # Vendor must not reference external CDNs
+        js_text = raw_js.decode("utf-8")
+        self.assertIsNone(re.search(r"https?://(cdn|unpkg|jsdelivr|cdnjs|esm\.sh|fonts\.|echarts\.apache\.org)", js_text))
+
+        # Self-written UI and Python files must have zero external URLs (only SVG_XMLNS allowed in plugin.py)
+        for p in [
+            PLUGIN_DIR / "ui" / "index.html",
+            PLUGIN_DIR / "ui" / "styles.css",
+            PLUGIN_DIR / "ui" / "charts.js",
+            PLUGIN_DIR / "ui" / "app.js",
+        ]:
+            txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("http://", txt, f"http:// found in {p}")
+            self.assertNotIn("https://", txt, f"https:// found in {p}")
+            self.assertNotIn("download=", txt.lower(), f"<a download> forbidden in {p}")
+
+        py_txt = PLUGIN_PY.read_text(encoding="utf-8")
+        found_urls = set(re.findall(r"https?://[^\s\"'<>)]+", py_txt))
+        self.assertTrue(found_urls <= {mod.SVG_XMLNS}, f"unexpected URLs in plugin.py: {found_urls}")
+
+    def test_workspace_root_symlink_and_toctou_nofollow_anchoring(self) -> None:
+        outside_ws = self.root / "outside-ws"
+        outside_ws.mkdir()
+
+        sym_ws = self.root / "sym-ws"
+        os.symlink(outside_ws, sym_ws)
+        for bad_root in (str(sym_ws), str(sym_ws) + "/", str(sym_ws) + "/."):
+            with self.assertRaises(mod.ValidationError):
+                mod.validate_workspace_root(bad_root)
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {"title": "Escape", "chart_type": "bar"},
+                    {"botId": "b1", "groupId": "g-sym", "isGroup": True, "workspaceRoot": bad_root},
+                )
+        self.assertFalse((outside_ws / ".codync").exists())
+
+        # macOS-like symlinked parent directory (/var -> /private/var) still works
+        real_parent = self.root / "private_var"
+        real_parent.mkdir()
+        sys_parent_link = self.root / "var_alias"
+        os.symlink(real_parent, sys_parent_link)
+        nested_real = real_parent / "proj"
+        nested_real.mkdir()
+        via_alias = str(sys_parent_link / "proj") + "/"
+        res = self.invoke_tool(
+            "chart_save_spec",
+            {"id": "c1", "title": "Alias Parent OK", "chart_type": "bar", "data_rows": [{"k": "A", "v": 10}]},
+            {"botId": "b1", "groupId": "g-alias", "isGroup": True, "workspaceRoot": via_alias},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["storage"], "workspace")
+
+        with self.assertRaises(mod.ValidationError):
+            mod._open_pinned_root_fd(sym_ws)
+        with self.assertRaises(mod.ValidationError):
+            mod._open_pinned_root_fd(sys_parent_link / "proj")
+
+        # Simulated TOCTOU swap after validate_workspace_root
+        toctou_outside = self.root / "toctou-outside"
+        toctou_outside.mkdir()
+        race_ws = self.root / "race-ws"
+        race_ws.mkdir()
+        orig_validate = mod.validate_workspace_root
+
+        def validate_then_swap(raw_ws):
+            resolved = orig_validate(raw_ws)
+            if resolved == race_ws.resolve():
+                race_ws.rmdir()
+                os.symlink(toctou_outside, race_ws)
+            return resolved
+
+        mod.validate_workspace_root = validate_then_swap
+        try:
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {"id": "c-race", "title": "Race", "chart_type": "bar"},
+                    {"botId": "b1", "groupId": "g-race", "isGroup": True, "workspaceRoot": str(race_ws)},
+                )
+        finally:
+            mod.validate_workspace_root = orig_validate
+        self.assertFalse((toctou_outside / ".codync").exists())
+
+    def test_parent_dir_and_lock_and_source_symlinks_rejected(self) -> None:
+        # Read-only chart_list must not create .codync
+        listed = self.invoke_tool("chart_list", {})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["charts"], [])
+        self.assertFalse((self.ws / ".codync").exists())
+
+        # Symlinked source CSV must be rejected
+        secret = self.root / "secret.csv"
+        secret.write_text("a,b\nx,1\n", encoding="utf-8")
+        os.symlink(secret, self.ws / "leak.csv")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("chart_from_csv", {"relative_path": "leak.csv", "x_field": "a"})
+
+        # Symlinked .codync directory rejected
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir()
+        os.symlink(outside_dir, self.ws / ".codync")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("chart_list", {})
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("chart_save_spec", {"id": "c1", "title": "Nope", "chart_type": "bar"})
+
+        # Real .codync, symlinked charts dir rejected
+        (self.ws / ".codync").unlink()
+        (self.ws / ".codync").mkdir()
+        os.symlink(outside_dir, self.ws / ".codync" / "charts")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("chart_save_spec", {"id": "c1", "title": "Nope", "chart_type": "bar"})
+
+    def test_csv_tsv_json_aggregation_and_chart_from_csv_lifecycle(self) -> None:
+        (self.ws / "data").mkdir()
+        (self.ws / "data" / "sales.csv").write_text(
+            "区域,品类,销售额,订单数\n"
+            "华东,SaaS,1000,10\n"
+            "华东,API,500,5\n"
+            "华南,SaaS,800,8\n"
+            "华北,API,300,3\n",
+            encoding="utf-8",
+        )
+        res = self.invoke_tool(
+            "chart_from_csv",
+            {
+                "relative_path": "data/sales.csv",
+                "id": "sales-by-region",
+                "title": "各区域销售额",
+                "chart_type": "bar",
+                "x_field": "区域",
+                "y_fields": ["销售额", "订单数"],
+                "agg": "sum",
+                "sort": "desc",
+                "top_n": 10,
+            },
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["storage"], "workspace")
+        self.assertEqual(res["relativePath"], ".codync/charts/sales-by-region.chart.json")
+        self.assertEqual(res["rowCount"], 3)
+        self.assertEqual(res["chart"]["dataRows"][0]["区域"], "华东")
+        self.assertEqual(res["chart"]["dataRows"][0]["销售额"], 1500.0)
+        self.assertEqual(res["chart"]["dataRows"][0]["订单数"], 15.0)
+        self.assertTrue((self.ws / ".codync" / "charts" / "sales-by-region.chart.json").is_file())
+
+        # TSV with series_field & avg
+        (self.ws / "data" / "metrics.tsv").write_text("day\tchannel\tlatency\nD1\tweb\t120\nD1\tweb\t140\nD1\tios\t90\n", encoding="utf-8")
+        tsv_res = self.invoke_tool(
+            "chart_from_csv",
+            {
+                "relative_path": "data/metrics.tsv",
+                "id": "latency-tsv",
+                "x_field": "day",
+                "series_field": "channel",
+                "y_fields": ["latency"],
+                "agg": "avg",
+            },
+        )
+        self.assertEqual(tsv_res["rowCount"], 2)
+
+        # JSON dataset
+        (self.ws / "data" / "kpi.json").write_text(
+            json.dumps({"rows": [{"team": "Core", "score": 95}, {"team": "Core", "score": 85}, {"team": "UI", "score": 96}]}),
+            encoding="utf-8",
+        )
+        json_res = self.invoke_tool(
+            "chart_from_csv",
+            {"relative_path": "data/kpi.json", "id": "team-score", "x_field": "team", "y_fields": ["score"], "agg": "avg"},
+        )
+        self.assertEqual(json_res["chart"]["dataRows"][0]["team"], "UI")
+        self.assertEqual(json_res["chart"]["dataRows"][0]["score"], 96.0)
+
+        listed = self.invoke_tool("chart_list", {})
+        self.assertEqual(len(listed["charts"]), 3)
+
+    def test_spec_security_blocks_xss_formatter_and_traversal(self) -> None:
+        bad_payloads = [
+            {"title": "<script>alert(1)</script>", "chart_type": "bar"},
+            {"title": "OK", "chart_type": "bar", "data_rows": [{"x": "javascript:alert(1)", "y": 1}]},
+            {"title": "OK", "chart_type": "bar", "echarts_theme_hints": {"formatter": "function(x){return x}"}},
+            {"title": "OK", "chart_type": "bar", "data_rows": [{"x": "a", "fn": "() => { return 1; }"}]},
+            {"title": "OK", "chart_type": "bar", "source_file": "../../etc/passwd"},
+            {"title": "OK", "chart_type": "bar", "source_file": ".env"},
+            {"title": "OK", "chart_type": "bar", "data_rows": [{"x": "a"} for _ in range(5001)]},
+        ]
+        for payload in bad_payloads:
+            with self.assertRaises(mod.ValidationError):
+                self.invoke_tool("chart_save_spec", payload)
+
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("chart_from_csv", {"relative_path": ".git/config", "x_field": "a"})
+
+    def test_ui_call_export_html_and_save_png_magic_validation(self) -> None:
+        # Unindexed group -> savePng returns workspace_not_indexed_by_tool
+        png_b64 = base64.b64encode(SAMPLE_PNG_BYTES).decode("ascii")
+        unindexed = self.invoke_ui(
+            "chart.savePng",
+            {"groupId": "unindexed-grp", "chartId": "demo", "dataUrl": f"data:image/png;base64,{png_b64}"},
+        )
+        self.assertFalse(unindexed["ok"])
+        self.assertEqual(unindexed["reason"], "workspace_not_indexed_by_tool")
+
+        # Index group via MCP tool, then exportHtml and savePng
+        self.invoke_tool(
+            "chart_save_spec",
+            {
+                "id": "rev-chart",
+                "title": "季度收入 <Q4>",
+                "chart_type": "bar",
+                "columns": ["季度", "收入"],
+                "x_field": "季度",
+                "y_fields": ["收入"],
+                "data_rows": [{"季度": "Q3", "收入": 120}, {"季度": "Q4", "收入": 180}],
+                "kpi_cards": [{"label": "Q4 收入", "value": 180, "unit": "万"}],
+            },
+        )
+        # Malicious SVG must be sanitized away to fallback SVG
+        html_res = self.invoke_ui(
+            "chart.exportHtml",
+            {
+                "groupId": "grp-charts",
+                "id": "rev-chart",
+                "svg": '<svg onload="alert(1)"><script>bad()</script></svg>',
+            },
+        )
+        self.assertTrue(html_res["ok"])
+        self.assertIn("季度收入 &lt;Q4&gt;", html_res["html"])
+        self.assertNotIn("<script", html_res["html"].lower())
+        self.assertNotIn("onload=", html_res["html"].lower())
+        self.assertIn(mod.SVG_XMLNS, html_res["html"])
+
+        # Valid PNG save
+        png_res = self.invoke_ui(
+            "chart.savePng",
+            {"groupId": "grp-charts", "chartId": "rev-chart", "dataUrl": f"data:image/png;base64,{png_b64}"},
+        )
+        self.assertTrue(png_res["ok"])
+        self.assertEqual(png_res["relativePath"], ".codync/charts/rev-chart.png")
+        self.assertEqual((self.ws / ".codync" / "charts" / "rev-chart.png").read_bytes(), SAMPLE_PNG_BYTES)
+
+        # Invalid magic header rejected
+        bad_b64 = base64.b64encode(b"NOTAPNGDATA").decode("ascii")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_ui(
+                "chart.savePng",
+                {"groupId": "grp-charts", "chartId": "rev-chart", "dataUrl": f"data:image/png;base64,{bad_b64}"},
+            )
+
+        # Delete via ui/call
+        del_res = self.invoke_ui("chart.delete", {"groupId": "grp-charts", "id": "rev-chart"})
+        self.assertTrue(del_res["ok"])
+        self.assertEqual(self.invoke_ui("chart.list", {"groupId": "grp-charts"})["charts"], [])
+
+    def test_unbound_kv_fallback_and_concurrent_writes(self) -> None:
+        solo_ctx = {"botId": "solo-1", "groupId": None, "isGroup": False, "workspaceRoot": None}
+        errors: list[Exception] = []
+
+        def worker(i: int) -> None:
+            try:
+                self.invoke_tool(
+                    "chart_save_spec",
+                    {"id": f"c-{i}", "title": f"Chart {i}", "chart_type": "line", "data_rows": [{"x": "A", "y": i}]},
+                    solo_ctx,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+        listed = self.invoke_tool("chart_list", {}, solo_ctx)
+        self.assertEqual(listed["storage"], "kv")
+        self.assertEqual(len(listed["charts"]), 10)
+
+    def test_jsonrpc_subprocess_and_sigterm_clean_exit(self) -> None:
+        env = dict(os.environ)
+        env["CODYNC_PLUGIN_DATA_DIR"] = str(self.data_dir)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            [str(RUN_SH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert proc.stdin and proc.stdout
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"pluginId": "data-charts"}}) + "\n")
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ui/call", "params": {"method": "health.ping", "params": {}}}) + "\n")
+            proc.stdin.flush()
+            r1 = json.loads(proc.stdout.readline())
+            r2 = json.loads(proc.stdout.readline())
+            self.assertTrue(r1["result"]["ok"])
+            self.assertTrue(r2["result"]["ok"])
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

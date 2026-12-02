@@ -1,0 +1,200 @@
+{
+  "id": "data-charts",
+  "name": "Data Charts",
+  "version": "0.1.0",
+  "apiVersion": "codync/plugin/v1",
+  "description": "Offline interactive data charts & KPI dashboard with workspace CSV/TSV/JSON exploration, declarative chart specs, and SVG/HTML/PNG exports.",
+  "entry": "bin/run.sh",
+  "scopes": [
+    "bots:read",
+    "workspace:read",
+    "workspace:write",
+    "plugin:rpc",
+    "chat:send",
+    "plugin:storage:read",
+    "plugin:storage:write"
+  ],
+  "tools": [
+    {
+      "name": "chart_list",
+      "description": "List saved charts from the shared workspace (.codync/charts/*.chart.json) or plugin KV fallback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chart_save_spec",
+      "description": "Validate and persist a declarative chart spec (schemaVersion 1) into .codync/charts/<id>.chart.json or plugin KV fallback.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional stable chart ID (e.g., revenue-by-region). Generated automatically when omitted."
+          },
+          "title": {
+            "type": "string",
+            "description": "Chart title."
+          },
+          "chart_type": {
+            "type": "string",
+            "enum": ["bar", "line", "area", "pie", "scatter", "kpi"],
+            "description": "Chart visualization type."
+          },
+          "subtitle": {
+            "type": "string",
+            "description": "Optional subtitle."
+          },
+          "data_rows": {
+            "type": "array",
+            "items": { "type": "object" },
+            "description": "Declarative row records (<= 5000 rows)."
+          },
+          "columns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional ordered column names (<= 64 columns)."
+          },
+          "x_field": {
+            "type": "string",
+            "description": "Dimension / X-axis field name."
+          },
+          "y_fields": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Metric / Y-axis field names."
+          },
+          "series_field": {
+            "type": "string",
+            "description": "Optional grouping series field."
+          },
+          "agg": {
+            "type": "string",
+            "enum": ["sum", "avg", "count", "min", "max"],
+            "description": "Aggregation mode."
+          },
+          "kpi_cards": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": { "type": "string" },
+                "value": { "type": ["number", "string"] },
+                "unit": { "type": "string" },
+                "delta": { "type": "string" }
+              },
+              "required": ["label", "value"],
+              "additionalProperties": false
+            },
+            "description": "Optional explicit KPI summary cards."
+          },
+          "source_file": {
+            "type": "string",
+            "description": "Optional safe workspace-relative source data path."
+          },
+          "echarts_theme_hints": {
+            "type": "object",
+            "description": "Optional declarative theme hints (palette, showLabel, smooth, stack, sort, topN)."
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Optional display name or bot ID of the updater."
+          }
+        },
+        "required": ["title", "chart_type"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "chart_from_csv",
+      "description": "Read a workspace CSV/TSV/JSON dataset (<= 5 MiB), perform safe server-side grouping/aggregation, compute KPIs, and save a normalized chart spec.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          },
+          "relative_path": {
+            "type": "string",
+            "description": "Safe workspace-relative path to a .csv, .tsv, or .json dataset."
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional stable chart ID. Derived from title or filename when omitted."
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional chart title."
+          },
+          "chart_type": {
+            "type": "string",
+            "enum": ["bar", "line", "area", "pie", "scatter", "kpi"],
+            "description": "Visualization type. Defaults to bar."
+          },
+          "x_field": {
+            "type": "string",
+            "description": "Grouping / X-axis column name."
+          },
+          "y_fields": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Numeric Y-axis column names (optional when agg is count)."
+          },
+          "series_field": {
+            "type": "string",
+            "description": "Optional secondary series grouping field."
+          },
+          "agg": {
+            "type": "string",
+            "enum": ["sum", "avg", "count", "min", "max"],
+            "description": "Aggregation function. Defaults to sum (or count if no y_fields)."
+          },
+          "sort": {
+            "type": "string",
+            "enum": ["none", "asc", "desc"],
+            "description": "Sort direction by primary Y metric. Defaults to desc."
+          },
+          "top_n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Keep top N grouped rows (default/max 200)."
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Optional display name or bot ID of the updater."
+          }
+        },
+        "required": ["relative_path", "x_field"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "slots": [
+    {
+      "slot": "main-nav",
+      "title": "数据图表",
+      "icon": "chart.bar.xaxis",
+      "entry": "index.html"
+    }
+  ],
+  "ui": {
+    "dir": "ui",
+    "entry": "index.html",
+    "slots": [
+      "main-nav"
+    ]
+  }
+}
