@@ -547,12 +547,14 @@ fn valid_members_allows_remote_addresses_and_rejects_cloud_and_groups() {
             "reviewer@desk".into(),
             "Reviewer@Desk".into(),
             "tester@server.work".into(),
+            // Bare `@cloud` parses as Address but is not a remote member (`is_remote_address`).
             "assistant@cloud".into(),
+            "assistant@cloud.work".into(),
             "missing-local".into(),
         ],
     )
     .unwrap();
-    assert_eq!(kept, ["local", "reviewer@desk", "tester@server.work", "assistant@cloud"]);
+    assert_eq!(kept, ["local", "reviewer@desk", "tester@server.work", "assistant@cloud.work"]);
 
     let err = valid_members(&store, "new-group", &["other-group".into()]).unwrap_err().to_string();
     assert!(err.contains("group can't be a member"), "{err}");
