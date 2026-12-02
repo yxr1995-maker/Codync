@@ -345,6 +345,7 @@ pub(super) async fn reclaim(
     }
 
     // Step 2: Old turn has exited Busy; safely transition task state without double-spawning.
+    super::rotate::release(hub, thread);
     {
         let mut state = hub.work.liveness.locked();
         state.reclaiming.remove(thread);

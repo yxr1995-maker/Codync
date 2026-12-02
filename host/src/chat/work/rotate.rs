@@ -7,10 +7,24 @@ use crate::LockExt;
 use crate::hub::Hub;
 use crate::store::{BotConfig, Store};
 use crate::usage;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const COOLDOWN: Duration = Duration::from_hours(1);
+fn default_cooldown_ms() -> i64 {
+    60 * 60 * 1000
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default = "default_cooldown_ms")]
+    cooldown_ms: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -24,54 +38,78 @@ pub enum Phase {
 pub struct Lease {
     pub holder: String,
     pub until: Instant,
+    cooldown: Duration,
 }
 
 #[derive(Default)]
 pub struct State {
-    leases: HashMap<String, Lease>,
-    cooled: HashMap<String, Instant>,
+    leases: HashMap<(String, String), Lease>,
+    cooled: HashMap<(String, String), Instant>,
 }
+
+type Key = (String, String);
 
 fn key(bot: &str) -> String {
     format!("rotate.{bot}")
 }
 
-fn enabled(store: &Store, bot: &str) -> bool {
-    store.kv_get(&key(bot)).as_deref() == Some("1")
+fn config(store: &Store, bot: &str) -> Option<Config> {
+    let config: Config = serde_json::from_str(&store.kv_get(&key(bot))?).ok()?;
+    (config.enabled && !config.profiles.is_empty()).then_some(config)
 }
 
-fn phase(state: &State, profile: &str, now: Instant, disabled: bool) -> Phase {
+fn cooldown(config: &Config) -> Duration {
+    Duration::from_millis(u64::try_from(config.cooldown_ms.max(0)).unwrap_or(0))
+}
+
+fn key_of(backend: &str, profile: &str) -> Key {
+    (backend.to_owned(), profile.to_owned())
+}
+
+fn phase(state: &State, backend: &str, profile: &str, now: Instant, disabled: bool) -> Phase {
+    let key = key_of(backend, profile);
     if disabled {
         Phase::Disabled
-    } else if state.leases.get(profile).is_some_and(|lease| lease.until > now) {
+    } else if state.leases.get(&key).is_some_and(|lease| lease.until > now) {
         Phase::Leased
-    } else if state.cooled.get(profile).is_some_and(|until| *until > now) {
+    } else if state.cooled.get(&key).is_some_and(|until| *until > now) {
         Phase::Cooling
     } else {
         Phase::Idle
     }
 }
 
+fn saved(store: &Store, backend: &str, profile: &str) -> bool {
+    if profile.is_empty() {
+        return true;
+    }
+    let agent = codync_agent::backends::agent_id(backend);
+    crate::agent::login_profiles::find(store, profile).is_ok_and(|saved| saved.account.agent == agent)
+}
+
 /// The first profile of `bot` this thread may use. `None` leaves the bot's own setup alone.
 pub fn pick(hub: &Hub, bot: &BotConfig, thread: &str, now: Instant) -> Option<String> {
-    if !enabled(&hub.store, &bot.id) {
-        return None;
-    }
+    let config = config(&hub.store, &bot.id)?;
+    let cooldown = cooldown(&config);
+    let backend = bot.backend.clone();
     let mut state = hub.work.rotate.locked();
-    let candidates =
-        bot.fallbacks.iter().filter_map(|fallback| fallback.login_profile.clone()).chain(bot.login_profile.clone());
-    for profile in candidates {
-        if phase(&state, &profile, now, false) != Phase::Idle {
+    let mut seen = std::collections::HashSet::new();
+    for profile in config.profiles {
+        if !seen.insert(profile.clone()) || !saved(&hub.store, &backend, &profile) {
+            continue;
+        }
+        if phase(&state, &backend, &profile, now, false) != Phase::Idle {
             continue;
         }
         let mut on = bot.clone();
-        on.login_profile = Some(profile.clone());
+        on.login_profile = Some(profile.clone()).filter(|profile| !profile.is_empty());
         if usage::spent(hub, &on).is_some() {
-            state.cooled.insert(profile, now + COOLDOWN);
+            state.cooled.insert(key_of(&backend, &profile), now + cooldown);
             continue;
         }
-        state.cooled.remove(&profile);
-        state.leases.insert(profile.clone(), Lease { holder: thread.to_owned(), until: now + COOLDOWN });
+        let key = key_of(&backend, &profile);
+        state.cooled.remove(&key);
+        state.leases.insert(key, Lease { holder: thread.to_owned(), until: now + cooldown, cooldown });
         return Some(profile);
     }
     None
@@ -80,63 +118,73 @@ pub fn pick(hub: &Hub, bot: &BotConfig, thread: &str, now: Instant) -> Option<St
 /// Frees the lease a thread held, so another thread can take the profile.
 pub fn release(hub: &Hub, thread: &str) {
     let mut state = hub.work.rotate.locked();
-    let done: Vec<String> =
-        state.leases.iter().filter(|(_, lease)| lease.holder == thread).map(|(profile, _)| profile.clone()).collect();
-    for profile in done {
-        state.leases.remove(&profile);
-        state.cooled.insert(profile, Instant::now() + COOLDOWN);
+    let done: Vec<Key> =
+        state.leases.iter().filter(|(_, lease)| lease.holder == thread).map(|(key, _)| key.clone()).collect();
+    for key in done {
+        if let Some(lease) = state.leases.remove(&key) {
+            state.cooled.insert(key, Instant::now() + lease.cooldown);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::login_profiles::Kind;
     use crate::chat::calls::context::tests::{bot, hub};
-    use crate::store::Fallback;
+    use serde_json::json;
 
-    fn configured() -> BotConfig {
-        BotConfig {
-            fallbacks: vec![
-                Fallback { backend: "claude".into(), login_profile: Some("work".into()), ..Fallback::default() },
-                Fallback { backend: "claude".into(), login_profile: Some("side".into()), ..Fallback::default() },
-            ],
-            ..bot("b", "Bot", "/tmp")
-        }
+    async fn configured(hub: &Hub) -> (BotConfig, String, String) {
+        let one = crate::agent::login_profiles::add(&hub.store, "claude", Kind::ApiKey).await.unwrap();
+        let two = crate::agent::login_profiles::add(&hub.store, "claude", Kind::ApiKey).await.unwrap();
+        let one = one["id"].as_str().unwrap().to_owned();
+        let two = two["id"].as_str().unwrap().to_owned();
+        hub.store
+            .kv_set(
+                "rotate.b",
+                &json!({"enabled": true, "profiles": ["ghost", "", one, two], "cooldownMs": 60000}).to_string(),
+            )
+            .unwrap();
+        (bot("b", "Bot", "/tmp"), one, two)
     }
 
     #[test]
     fn disabled_pick_is_none() {
         let hub = hub();
-        assert_eq!(pick(&hub, &configured(), "t1", Instant::now()), None);
+        assert_eq!(pick(&hub, &bot("b", "Bot", "/tmp"), "t1", Instant::now()), None);
     }
 
-    #[test]
-    fn two_threads_do_not_share_a_profile() {
+    #[tokio::test]
+    async fn two_threads_do_not_share_a_profile() {
         let hub = hub();
-        hub.store.kv_set("rotate.b", "1").unwrap();
-        let cfg = configured();
+        let (cfg, _, _) = configured(&hub).await;
         let now = Instant::now();
         let first = pick(&hub, &cfg, "t1", now).unwrap();
         let second = pick(&hub, &cfg, "t2", now).unwrap();
         assert_ne!(first, second);
-        assert_eq!(pick(&hub, &cfg, "t3", now), None);
+        let third = pick(&hub, &cfg, "t3", now).unwrap();
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        assert_eq!(pick(&hub, &cfg, "t4", now), None);
         release(&hub, "t1");
-        assert_eq!(phase(&hub.work.rotate.locked(), &first, now, false), Phase::Cooling);
-        assert_eq!(pick(&hub, &cfg, "t3", now + COOLDOWN).unwrap_or_default(), second);
+        assert_eq!(phase(&hub.work.rotate.locked(), "claude", &first, now, false), Phase::Cooling);
+        assert_eq!(pick(&hub, &cfg, "t4", now + Duration::from_mins(2)).unwrap_or_default(), first);
     }
 
-    #[test]
-    fn lease_cooldown_and_release_on_finish_stop_reclaim() {
+    #[tokio::test]
+    async fn lease_cooldown_and_release_on_finish_stop_reclaim() {
         let hub = hub();
-        hub.store.kv_set("rotate.b", "1").unwrap();
-        let cfg = configured();
+        let (cfg, one, _) = configured(&hub).await;
+        hub.store
+            .kv_set("rotate.b", &json!({"enabled": true, "profiles": ["", one], "cooldownMs": 60000}).to_string())
+            .unwrap();
         let now = Instant::now();
         let first = pick(&hub, &cfg, "t1", now).unwrap();
         assert!(pick(&hub, &cfg, "t2", now).unwrap() != first, "a second thread gets another profile");
         release(&hub, "t1");
-        assert_eq!(phase(&hub.work.rotate.locked(), &first, now, false), Phase::Cooling);
+        assert_eq!(phase(&hub.work.rotate.locked(), "claude", &first, now, false), Phase::Cooling);
         assert!(pick(&hub, &cfg, "t3", now).is_none(), "the released profile cools down");
         hub.store.kv_delete("rotate.b").unwrap();
-        assert_eq!(pick(&hub, &cfg, "t4", now + COOLDOWN), None, "unconfigured rotation is a no-op");
+        assert_eq!(pick(&hub, &cfg, "t4", now + Duration::from_mins(2)), None, "unconfigured rotation is a no-op");
     }
 }

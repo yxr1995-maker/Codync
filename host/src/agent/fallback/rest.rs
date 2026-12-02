@@ -59,8 +59,9 @@ pub fn record(store: &Store, login: &str, reason: Reason, now: i64, resets_at: O
         Reason::SignedOut if codync_agent::backends::harness(login::backend_of(login)).is_some() => SIGNED_OUT,
         Reason::SignedOut => SIGNED_OUT_ELSEWHERE,
         Reason::NotStarting => NOT_STARTING,
-        Reason::RateLimited | Reason::Overloaded => BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)],
-        Reason::EmptyReply => 0,
+        Reason::RateLimited | Reason::Overloaded | Reason::EmptyReply => {
+            BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)]
+        }
     };
     let rest = Rest { until: now + wait, reason, failures };
     let saved = serde_json::to_string(&rest).map_err(anyhow::Error::from).and_then(|v| store.kv_set(&key(login), &v));

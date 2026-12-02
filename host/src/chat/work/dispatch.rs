@@ -547,7 +547,7 @@ fn thread_bot(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
     if task.setup.login_profile.is_none()
         && let Some(profile) = super::rotate::pick(hub, &thread, &thread.id, std::time::Instant::now())
     {
-        thread.login_profile = Some(profile);
+        thread.login_profile = Some(profile).filter(|profile| !profile.is_empty());
         let mut seen = std::collections::HashSet::from([fallback::login::of(&thread)]);
         thread.fallbacks.retain(|fallback| seen.insert(fallback::step_login_for(fallback)));
     }
