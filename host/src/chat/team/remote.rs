@@ -22,7 +22,7 @@ use codync_network::{Address, Letter, Message, Node, Sent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 /// Requests this computer's bots sent to other computers or to a session's mailbox here, by
 /// letter id, until their outcome comes back.
@@ -62,21 +62,6 @@ struct Waiter {
 /// How long a request to an agent that isn't a Codync bot waits for its answer.
 const SESSION_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// What a remote group member answered (or why it didn't).
-pub(crate) enum GroupOutcome {
-    Completed(String),
-    Failed(String),
-    Cancelled(String),
-}
-
-/// Handle for a dispatched remote group turn.
-pub(crate) struct GroupDispatch {
-    pub request_id: String,
-    pub queued: bool,
-    pub computer: String,
-    pub reply: oneshot::Receiver<GroupOutcome>,
-}
-
 /// Where an answer goes.
 enum ReplyTo {
     /// One of this computer's bots, with its exchange notice.
@@ -91,8 +76,6 @@ enum ReplyTo {
     /// The asker's replies, by the letter's id: the cloud assistant's, or an agent's on this
     /// computer that isn't a bot (`assistant::Asker`).
     Replies,
-    /// A group room turn waiting for a cross-machine member's answer.
-    Group(oneshot::Sender<GroupOutcome>),
 }
 
 impl Waiting {
@@ -927,56 +910,6 @@ fn send_back(hub: &Arc<Hub>, to: &Return, mut body: String, status: RequestStatu
             crate::analytics::network_failed(&hub, NetworkStage::Reply);
         }
     });
-}
-
-/// Dispatches a group chat prompt to a cross-machine member and returns a receiver for its answer.
-pub(crate) async fn ask_group(
-    hub: &Arc<Hub>,
-    group: &BotConfig,
-    member: &str,
-    prompt: &str,
-    hops: u8,
-) -> Result<GroupDispatch> {
-    let target = match hub.network.recipient(member)? {
-        crate::network::Recipient::There(target) => target,
-        crate::network::Recipient::Here(_) => anyhow::bail!("{member} is on this computer, not a remote peer"),
-    };
-    let node = hub.network.slot(Some(&target.network))?.node;
-    let base = format!("group-{}", crate::network::handle(&group.name));
-    let from = crate::network::numbered(&base, 100, |h| hub.network.bot_for(h).is_none());
-    hub.network.send_as(&from)?;
-    let body = truncate(prompt, codync_network::MAX_BODY);
-    let letter = Letter::new(from, target.address.clone(), body).hops(hops);
-    let (id, computer) = (letter.id.clone(), target.address.computer.clone());
-    let peer = peer_name(hub, &target.network, &target.address);
-    expire(hub);
-    let (tx, rx) = oneshot::channel();
-    hub.waiting.insert(
-        id.clone(),
-        Waiter {
-            to: ReplyTo::Group(tx),
-            quote: truncate(prompt, REQUEST_QUOTE_BYTES),
-            peer,
-            session: None,
-            hops,
-            until: wait_until(hub, &target),
-        },
-    );
-    let queued = match node.send(letter).await {
-        Ok(Sent::Delivered) => false,
-        Ok(Sent::Queued) => true,
-        Err(error) => {
-            hub.waiting.take(&id);
-            crate::analytics::network_failed(hub, NetworkStage::Send);
-            return Err(error);
-        }
-    };
-    Ok(GroupDispatch { request_id: id, queued, computer, reply: rx })
-}
-
-/// Drops a pending remote group waiter when the room turn is stopped.
-pub(crate) fn cancel_group_waiter(hub: &Hub, request_id: &str) {
-    hub.waiting.take(request_id);
 }
 
 /// The outcome of a request this computer's bot sent: its notice ends and the sender gets a reply turn, also when

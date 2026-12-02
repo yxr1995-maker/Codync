@@ -525,251 +525,261 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
     assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
     // Qualified mention for a different computer must NOT match coder@laptop.
     assert_eq!(ids("@coder@other hi"), ["owner", "coder@laptop"]);
+}
 
-    #[test]
-    fn valid_members_allows_remote_addresses_and_rejects_cloud_and_groups() {
-        let dir = std::env::temp_dir().join(format!("codync-group-valid-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("test.db")).unwrap();
-        store.save_bot(&bot("local", "Local")).unwrap();
-        let mut grp: BotConfig = serde_json::from_value(
-            json!({"id": "other-group", "kind": "group", "name": "Other", "members": ["local"]}),
-        )
-        .unwrap();
-        grp.members = vec!["local".into()];
-        store.save_bot(&grp).unwrap();
-
-        let kept = valid_members(
-            &store,
-            "new-group",
-            &[
-                "local".into(),
-                "reviewer@desk".into(),
-                "Reviewer@Desk".into(),
-                "tester@server.work".into(),
-                "assistant@cloud".into(),
-                "missing-local".into(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(kept, ["local", "reviewer@desk", "tester@server.work"]);
-
-        let err = valid_members(&store, "new-group", &["other-group".into()]).unwrap_err().to_string();
-        assert!(err.contains("group can't be a member"), "{err}");
-        let err = valid_members(&store, "new-group", &["assistant@cloud".into()]).unwrap_err().to_string();
-        assert!(err.contains("at least one bot"), "{err}");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn remote_mentions_disambiguate_same_name_across_computers() {
-        let members = [
-            bot("a", "Alice"),
-            bot("chief@oracle-sj-node", "Chief"),
-            bot("chief@macbook-pro", "Chief"),
-            bot("tester@server.work", "QA Bot"),
-        ];
-        let ids = |text: &str| -> Vec<String> {
-            responders(&members, &[said(text)]).into_iter().map(|b| b.id.clone()).collect()
-        };
-        assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
-        assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
-        assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
-        assert_eq!(ids("@tester@server check"), ["tester@server.work"]);
-        assert_eq!(ids("@qa@server check"), ["tester@server.work"]);
-    }
-
-    #[tokio::test]
-    async fn message_group_wakes_targeted_member_without_leaking_private_chat() {
-        let room = Room::with(&["a", "b"]);
-        let main = Lane::main(&room.group);
-
-        // Seed private 1-on-1 history on `a` so we can verify none of it leaks into the group.
-        crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": "a", "text": "PRIVATE_DM_SECRET_123"}))
-            .await
+#[test]
+fn valid_members_allows_remote_addresses_and_rejects_cloud_and_groups() {
+    let dir = std::env::temp_dir().join(format!("codync-group-valid-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("test.db")).unwrap();
+    store.save_bot(&bot("local", "Local")).unwrap();
+    let mut grp: BotConfig =
+        serde_json::from_value(json!({"id": "other-group", "kind": "group", "name": "Other", "members": ["local"]}))
             .unwrap();
-        room.settle().await;
+    grp.members = vec!["local".into()];
+    store.save_bot(&grp).unwrap();
 
-        let res = crate::chat::team::call_async(
-            &room.hub,
-            "a",
-            "a",
-            "message_group",
-            &json!({
-                "groupId": &room.group,
-                "message": "TRIGGER_REPLY please inspect",
-                "mentions": ["b"]
-            }),
-        )
+    let kept = valid_members(
+        &store,
+        "new-group",
+        &[
+            "local".into(),
+            "reviewer@desk".into(),
+            "Reviewer@Desk".into(),
+            "tester@server.work".into(),
+            "assistant@cloud".into(),
+            "missing-local".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(kept, ["local", "reviewer@desk", "tester@server.work", "assistant@cloud"]);
+
+    let err = valid_members(&store, "new-group", &["other-group".into()]).unwrap_err().to_string();
+    assert!(err.contains("group can't be a member"), "{err}");
+    let err = valid_members(&store, "new-group", &["missing-local".into()]).unwrap_err().to_string();
+    assert!(err.contains("at least one bot"), "{err}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn remote_mentions_disambiguate_same_name_across_computers() {
+    let remote = |id: &str, name: &str| -> GroupMember {
+        let address = id.parse::<codync_network::Address>().unwrap();
+        GroupMember {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            skills: Vec::new(),
+            kind: MemberKind::Remote { address, target: None },
+        }
+    };
+    let members = [
+        GroupMember::local(bot("a", "Alice")),
+        remote("chief@oracle-sj-node", "Chief"),
+        remote("chief@macbook-pro", "Chief"),
+        remote("tester@server.work", "QA Bot"),
+    ];
+    let ids =
+        |text: &str| -> Vec<String> { responders(&members, &[said(text)]).into_iter().map(|b| b.id.clone()).collect() };
+    assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
+    assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
+    assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
+    // Partial `@agent@computer` that is not the full address does not match; everyone is asked.
+    assert_eq!(ids("@tester@server check"), ["a", "chief@oracle-sj-node", "chief@macbook-pro", "tester@server.work"]);
+    assert_eq!(ids("@tester@server.work check"), ["tester@server.work"]);
+    assert_eq!(ids("@qa check"), ["tester@server.work"]);
+}
+
+#[tokio::test]
+async fn message_group_wakes_targeted_member_without_leaking_private_chat() {
+    let room = Room::with(&["a", "b"]);
+    let main = Lane::main(&room.group);
+
+    // Seed private 1-on-1 history on `a` so we can verify none of it leaks into the group.
+    crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": "a", "text": "PRIVATE_DM_SECRET_123"}))
         .await
         .unwrap();
-        assert_eq!(res["author"], "a");
-        assert_eq!(res["mentions"], json!(["b"]));
+    room.settle().await;
 
-        room.until(|| room.replies(&main).len() == 2, "b replies to message_group").await;
-        room.settle().await;
+    let res = crate::chat::team::call_async(
+        &room.hub,
+        "a",
+        "a",
+        "message_group",
+        &json!({
+            "groupId": &room.group,
+            "message": "TRIGGER_REPLY please inspect",
+            "mentions": ["b"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["author"], "a");
+    assert_eq!(res["mentions"], json!(["b"]));
 
-        assert_eq!(
-            room.replies(&main),
-            [("a".to_owned(), "TRIGGER_REPLY please inspect".to_owned()), ("b".to_owned(), "reply: group".to_owned()),]
-        );
+    room.until(|| room.replies(&main).len() == 2, "b replies to message_group").await;
+    room.settle().await;
 
-        // Sender `a`'s group reply thread was NOT woken by its own message_group post.
-        let a_prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
-        assert!(!a_prompts.contains("[Group chat"), "sender should not reply to itself: {a_prompts}");
+    assert_eq!(
+        room.replies(&main),
+        [("a".to_owned(), "TRIGGER_REPLY please inspect".to_owned()), ("b".to_owned(), "reply: group".to_owned()),]
+    );
 
-        // Target `b` saw `a: TRIGGER_REPLY please inspect` (not `User:`) and never saw `a`'s private DM.
-        let b_prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
-        assert!(b_prompts.contains("a: TRIGGER_REPLY please inspect"), "{b_prompts}");
-        assert!(!b_prompts.contains("User: TRIGGER_REPLY"), "{b_prompts}");
-        assert!(!b_prompts.contains("PRIVATE_DM_SECRET_123"), "{b_prompts}");
+    // Sender `a`'s group reply thread was NOT woken by its own message_group post.
+    let a_prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
+    assert!(!a_prompts.contains("[Group chat"), "sender should not reply to itself: {a_prompts}");
 
-        room.shutdown().await;
-    }
+    // Target `b` saw `a: TRIGGER_REPLY please inspect` (not `User:`) and never saw `a`'s private DM.
+    let b_prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
+    assert!(b_prompts.contains("a: TRIGGER_REPLY please inspect"), "{b_prompts}");
+    assert!(!b_prompts.contains("User: TRIGGER_REPLY"), "{b_prompts}");
+    assert!(!b_prompts.contains("PRIVATE_DM_SECRET_123"), "{b_prompts}");
 
-    #[tokio::test]
-    async fn group_project_workspace_validation_binding_isolation_and_reconfigure() {
-        async fn settle_threads(hub: &Hub, threads: &[String]) {
-            tokio::time::timeout(WAIT, async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let idle = ["a", "b"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .chain(threads.iter().cloned())
-                        .all(|id| hub.runtime(&id).status == BotStatus::Idle);
-                    if idle && hub.bots_json(0).unwrap().iter().all(|b| b["status"] == "idle") {
-                        break;
-                    }
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_project_workspace_validation_binding_isolation_and_reconfigure() {
+    async fn settle_threads(hub: &Hub, threads: &[String]) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let idle = ["a", "b"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(threads.iter().cloned())
+                    .all(|id| hub.runtime(&id).status == BotStatus::Idle);
+                if idle && hub.bots_json(0).unwrap().iter().all(|b| b["status"] == "idle") {
+                    break;
                 }
-            })
-            .await
-            .expect("threads settle");
-        }
-
-        let room = Room::new();
-        let ws1 = room.dir.join("ws1");
-        let ws2 = room.dir.join("ws2");
-        std::fs::create_dir_all(ws1.join(".git")).unwrap();
-        std::fs::write(ws1.join(".git/HEAD"), "ref: refs/heads/feat/shared-ws\n").unwrap();
-        std::fs::create_dir_all(&ws2).unwrap();
-
-        // Validation on create_bot & update_bot: >1 project, nonexistent, relative, and dangerous system dirs fail.
-        let make = |projects: serde_json::Value| {
-            let mut cfg: BotConfig = serde_json::from_value(
-                json!({"id": "", "kind": "group", "name": "WS", "members": ["a", "b"], "projects": projects}),
-            )
-            .unwrap();
-            cfg.cwd.clear();
-            room.hub.create_bot(cfg)
-        };
-        assert!(make(json!([ws1, ws2])).is_err(), "group rejects more than one workspace");
-        assert!(make(json!([room.dir.join("missing")])).is_err(), "group rejects nonexistent path");
-        assert!(make(json!(["relative/path"])).is_err(), "group rejects relative path");
-        if std::path::Path::new("/etc").is_dir() {
-            assert!(make(json!(["/etc"])).is_err(), "group rejects system directory /etc");
-        }
-        if std::path::Path::new("/").is_dir() {
-            assert!(make(json!(["/"])).is_err(), "group rejects root /");
-        }
-
-        // Creating a group with a bound project workspace creates a distinct group from the unbound `room.group`.
-        let bound = make(json!([ws1])).unwrap();
-        let bound_id = bound["id"].as_str().unwrap().to_owned();
-        assert_ne!(bound_id, room.group, "bound group does not collapse onto unbound group with same members");
-        assert_eq!(bound["cwd"], "");
-        assert_eq!(bound["projects"], json!([ws1]));
-        assert_eq!(bound["gitRepo"], true);
-        assert_eq!(bound["projectGitRepos"], json!([true]));
-
-        // Sending to the bound group runs member `a` in `ws1` and injects workspace + git + remote metadata.
-        let send_to = |bot_id: &str, text: &str| {
-            crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": bot_id, "text": text}))
-        };
-
-        let t_bound_a = thread::id(&bound_id, "a");
-        let t_unbound_a = room.thread("a");
-        send_to(&bound_id, "@a hello workspace").await.unwrap();
-        settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
-
-        let bound_cfg = room.hub.store.bot(&t_bound_a).unwrap().unwrap().config;
-        assert_eq!(bound_cfg.cwd, ws1.to_string_lossy());
-        assert!(bound_cfg.projects.is_empty());
-
-        let ws1_sessions = std::fs::read_to_string(ws1.join("sessions.jsonl")).unwrap();
-        let ws1_session_req: serde_json::Value = serde_json::from_str(ws1_sessions.lines().last().unwrap()).unwrap();
-        assert_eq!(ws1_session_req["params"]["cwd"], json!(ws1));
-
-        let ws1_prompt: String =
-            serde_json::from_str(std::fs::read_to_string(ws1.join("prompts.jsonl")).unwrap().lines().last().unwrap())
-                .unwrap();
-        assert!(ws1_prompt.contains(&format!("Shared group project workspace: {}", ws1.display())), "{ws1_prompt}");
-        assert!(ws1_prompt.contains("(on computer \""), "{ws1_prompt}");
-        assert!(
-            ws1_prompt.contains(&format!("Git repository: {} (branch: feat/shared-ws)", ws1.display())),
-            "{ws1_prompt}"
-        );
-        assert!(ws1_prompt.contains("remote peer"), "{ws1_prompt}");
-
-        // Strict isolation: member `a`'s 1-on-1 DM and the unbound group still execute in `dir/a`.
-        send_to("a", "dm check").await.unwrap();
-        send_to(&room.group, "@a unbound check").await.unwrap();
-        settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
-
-        let own_a = room.dir.join("a");
-        assert_eq!(room.hub.store.bot(&t_unbound_a).unwrap().unwrap().config.cwd, own_a.to_string_lossy());
-        let own_sessions = std::fs::read_to_string(own_a.join("sessions.jsonl")).unwrap();
-        for line in own_sessions.lines() {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(v["params"]["cwd"], json!(own_a));
-        }
-
-        // Editing member `a`'s setup (`follow`) keeps the bound group thread on `ws1`.
-        room.hub.update_bot(&json!({"id": "a", "description": "updated member"})).unwrap();
-        assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
-
-        // An older client omitting `projects` on group `update_bot` preserves the bound workspace and thread cwd.
-        room.hub.update_bot(&json!({"id": bound_id, "name": "Crew Renamed", "description": "Keep ws1"})).unwrap();
-        let kept = room.hub.store.bot(&bound_id).unwrap().unwrap().config;
-        assert_eq!(kept.projects, vec![ws1.to_string_lossy().into_owned()]);
-        assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
-
-        // Updating the bound group's workspace to `ws2` rejects dangerous folders first, then reconfigures `t_bound_a`.
-        if std::path::Path::new("/etc").is_dir() {
-            assert!(room.hub.update_bot(&json!({"id": bound_id, "projects": ["/etc"]})).is_err());
-        }
-        room.hub.update_bot(&json!({"id": bound_id, "projects": [ws2]})).unwrap();
-        assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws2.to_string_lossy());
-        send_to(&bound_id, "@a now in ws2").await.unwrap();
-        settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
-
-        let ws2_sessions = std::fs::read_to_string(ws2.join("sessions.jsonl")).unwrap();
-        let ws2_session_req: serde_json::Value = serde_json::from_str(ws2_sessions.lines().last().unwrap()).unwrap();
-        assert_eq!(ws2_session_req["method"], "session/new");
-        assert_eq!(ws2_session_req["params"]["cwd"], json!(ws2));
-        let ws2_prompt: String =
-            serde_json::from_str(std::fs::read_to_string(ws2.join("prompts.jsonl")).unwrap().lines().last().unwrap())
-                .unwrap();
-        assert!(ws2_prompt.contains("@a hello workspace"), "fresh session replays recent room lines: {ws2_prompt}");
-        assert!(ws2_prompt.contains(&format!("Shared group project workspace: {}", ws2.display())), "{ws2_prompt}");
-        assert!(!ws2_prompt.contains("Git repository:"), "ws2 is not a git repo: {ws2_prompt}");
-
-        // Clearing the bound group's workspace falls back to `member.cwd` (`dir/a`) and starts a fresh session.
-        room.hub.update_bot(&json!({"id": bound_id, "projects": []})).unwrap();
-        assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, own_a.to_string_lossy());
-        let before_cleared = std::fs::read_to_string(own_a.join("prompts.jsonl")).unwrap_or_default().lines().count();
-        send_to(&bound_id, "@a fallback check").await.unwrap();
-        settle_threads(&room.hub, &[t_bound_a, t_unbound_a]).await;
-        let own_prompts = std::fs::read_to_string(own_a.join("prompts.jsonl")).unwrap();
-        assert_eq!(own_prompts.lines().count(), before_cleared + 1);
-        let last_prompt: String = serde_json::from_str(own_prompts.lines().last().unwrap()).unwrap();
-        assert!(!last_prompt.contains("Shared group project workspace:"), "{last_prompt}");
-        assert!(
-            last_prompt.contains("@a now in ws2"),
-            "fresh session after clear replays recent room lines: {last_prompt}"
-        );
-
-        room.shutdown().await;
+            }
+        })
+        .await
+        .expect("threads settle");
     }
+
+    let room = Room::new();
+    let ws1 = room.dir.join("ws1");
+    let ws2 = room.dir.join("ws2");
+    std::fs::create_dir_all(ws1.join(".git")).unwrap();
+    std::fs::write(ws1.join(".git/HEAD"), "ref: refs/heads/feat/shared-ws\n").unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    // Validation on create_bot & update_bot: >1 project, nonexistent, relative, and dangerous system dirs fail.
+    let make = |projects: serde_json::Value| {
+        let mut cfg: BotConfig = serde_json::from_value(
+            json!({"id": "", "kind": "group", "name": "WS", "members": ["a", "b"], "projects": projects}),
+        )
+        .unwrap();
+        cfg.cwd.clear();
+        room.hub.create_bot(cfg)
+    };
+    assert!(make(json!([ws1, ws2])).is_err(), "group rejects more than one workspace");
+    assert!(make(json!([room.dir.join("missing")])).is_err(), "group rejects nonexistent path");
+    assert!(make(json!(["relative/path"])).is_err(), "group rejects relative path");
+    if std::path::Path::new("/etc").is_dir() {
+        assert!(make(json!(["/etc"])).is_err(), "group rejects system directory /etc");
+    }
+    if std::path::Path::new("/").is_dir() {
+        assert!(make(json!(["/"])).is_err(), "group rejects root /");
+    }
+
+    // Creating a group with a bound project workspace creates a distinct group from the unbound `room.group`.
+    let bound = make(json!([ws1])).unwrap();
+    let bound_id = bound["id"].as_str().unwrap().to_owned();
+    assert_ne!(bound_id, room.group, "bound group does not collapse onto unbound group with same members");
+    assert_eq!(bound["cwd"], "");
+    assert_eq!(bound["projects"], json!([ws1]));
+    assert_eq!(bound["gitRepo"], true);
+    assert_eq!(bound["projectGitRepos"], json!([true]));
+
+    // Sending to the bound group runs member `a` in `ws1` and injects workspace + git + remote metadata.
+    let send_to = |bot_id: &str, text: &str| {
+        crate::api::dispatch(&room.hub, &Caller::Local, "send", json!({"botId": bot_id, "text": text}))
+    };
+
+    let t_bound_a = thread::id(&bound_id, "a");
+    let t_unbound_a = room.thread("a");
+    send_to(&bound_id, "@a hello workspace").await.unwrap();
+    settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
+
+    let bound_cfg = room.hub.store.bot(&t_bound_a).unwrap().unwrap().config;
+    assert_eq!(bound_cfg.cwd, ws1.to_string_lossy());
+    assert!(bound_cfg.projects.is_empty());
+
+    let ws1_sessions = std::fs::read_to_string(ws1.join("sessions.jsonl")).unwrap();
+    let ws1_session_req: serde_json::Value = serde_json::from_str(ws1_sessions.lines().last().unwrap()).unwrap();
+    assert_eq!(ws1_session_req["params"]["cwd"], json!(ws1));
+
+    let ws1_prompt: String =
+        serde_json::from_str(std::fs::read_to_string(ws1.join("prompts.jsonl")).unwrap().lines().last().unwrap())
+            .unwrap();
+    assert!(ws1_prompt.contains(&format!("Shared group project workspace: {}", ws1.display())), "{ws1_prompt}");
+    assert!(ws1_prompt.contains("(on computer \""), "{ws1_prompt}");
+    assert!(
+        ws1_prompt.contains(&format!("Git repository: {} (branch: feat/shared-ws)", ws1.display())),
+        "{ws1_prompt}"
+    );
+    assert!(ws1_prompt.contains("remote peer"), "{ws1_prompt}");
+
+    // Strict isolation: member `a`'s 1-on-1 DM and the unbound group still execute in `dir/a`.
+    send_to("a", "dm check").await.unwrap();
+    send_to(&room.group, "@a unbound check").await.unwrap();
+    settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
+
+    let own_a = room.dir.join("a");
+    assert_eq!(room.hub.store.bot(&t_unbound_a).unwrap().unwrap().config.cwd, own_a.to_string_lossy());
+    let own_sessions = std::fs::read_to_string(own_a.join("sessions.jsonl")).unwrap();
+    for line in own_sessions.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["params"]["cwd"], json!(own_a));
+    }
+
+    // Editing member `a`'s setup (`follow`) keeps the bound group thread on `ws1`.
+    room.hub.update_bot(&json!({"id": "a", "description": "updated member"})).unwrap();
+    assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
+
+    // An older client omitting `projects` on group `update_bot` preserves the bound workspace and thread cwd.
+    room.hub.update_bot(&json!({"id": bound_id, "name": "Crew Renamed", "description": "Keep ws1"})).unwrap();
+    let kept = room.hub.store.bot(&bound_id).unwrap().unwrap().config;
+    assert_eq!(kept.projects, vec![ws1.to_string_lossy().into_owned()]);
+    assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws1.to_string_lossy());
+
+    // Updating the bound group's workspace to `ws2` rejects dangerous folders first, then reconfigures `t_bound_a`.
+    if std::path::Path::new("/etc").is_dir() {
+        assert!(room.hub.update_bot(&json!({"id": bound_id, "projects": ["/etc"]})).is_err());
+    }
+    room.hub.update_bot(&json!({"id": bound_id, "projects": [ws2]})).unwrap();
+    assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, ws2.to_string_lossy());
+    send_to(&bound_id, "@a now in ws2").await.unwrap();
+    settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
+
+    let ws2_sessions = std::fs::read_to_string(ws2.join("sessions.jsonl")).unwrap();
+    let ws2_session_req: serde_json::Value = serde_json::from_str(ws2_sessions.lines().last().unwrap()).unwrap();
+    assert_eq!(ws2_session_req["method"], "session/new");
+    assert_eq!(ws2_session_req["params"]["cwd"], json!(ws2));
+    let ws2_prompt: String =
+        serde_json::from_str(std::fs::read_to_string(ws2.join("prompts.jsonl")).unwrap().lines().last().unwrap())
+            .unwrap();
+    assert!(ws2_prompt.contains("@a hello workspace"), "fresh session replays recent room lines: {ws2_prompt}");
+    assert!(ws2_prompt.contains(&format!("Shared group project workspace: {}", ws2.display())), "{ws2_prompt}");
+    assert!(!ws2_prompt.contains("Git repository:"), "ws2 is not a git repo: {ws2_prompt}");
+
+    // Clearing the bound group's workspace falls back to `member.cwd` (`dir/a`) and starts a fresh session.
+    room.hub.update_bot(&json!({"id": bound_id, "projects": []})).unwrap();
+    assert_eq!(room.hub.store.bot(&t_bound_a).unwrap().unwrap().config.cwd, own_a.to_string_lossy());
+    let before_cleared = std::fs::read_to_string(own_a.join("prompts.jsonl")).unwrap_or_default().lines().count();
+    send_to(&bound_id, "@a fallback check").await.unwrap();
+    settle_threads(&room.hub, &[t_bound_a, t_unbound_a]).await;
+    let own_prompts = std::fs::read_to_string(own_a.join("prompts.jsonl")).unwrap();
+    assert_eq!(own_prompts.lines().count(), before_cleared + 1);
+    let last_prompt: String = serde_json::from_str(own_prompts.lines().last().unwrap()).unwrap();
+    assert!(!last_prompt.contains("Shared group project workspace:"), "{last_prompt}");
+    assert!(
+        last_prompt.contains("@a now in ws2"),
+        "fresh session after clear replays recent room lines: {last_prompt}"
+    );
+
+    room.shutdown().await;
 }

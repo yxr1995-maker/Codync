@@ -126,6 +126,9 @@ impl Hub {
             crate::chat::group::thread::forget(self, &id, gone);
         }
         if cfg.is_group() {
+            if cfg.projects != before.projects {
+                crate::chat::group::thread::group_changed(self, &cfg);
+            }
             let removed: Vec<String> = before.members.iter().filter(|m| !cfg.members.contains(m)).cloned().collect();
             if cfg.projects != before.projects || cfg.remote_workspace_access != before.remote_workspace_access {
                 let access = cfg.effective_remote_workspace_access();

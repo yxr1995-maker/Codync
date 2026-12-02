@@ -315,7 +315,7 @@ fn resolve_mentions(hub: &Hub, source: &BotConfig, group: &BotConfig, raw_mentio
             continue;
         }
 
-        let mut matched: Vec<&BotConfig> = members
+        let mut matched: Vec<&crate::chat::group::GroupMember> = members
             .iter()
             .filter(|m| {
                 if crate::network::is_remote_address(&m.id) { m.id.eq_ignore_ascii_case(token) } else { m.id == token }
@@ -353,7 +353,8 @@ fn resolve_mentions(hub: &Hub, source: &BotConfig, group: &BotConfig, raw_mentio
             bail!("unknown or non-member mention {raw:?} in group {}", group.id);
         }
 
-        let non_self: Vec<&BotConfig> = matched.iter().copied().filter(|m| m.id != source.id).collect();
+        let non_self: Vec<&crate::chat::group::GroupMember> =
+            matched.iter().copied().filter(|m| m.id != source.id).collect();
         if non_self.is_empty() {
             bail!("a bot cannot mention itself in message_group");
         }

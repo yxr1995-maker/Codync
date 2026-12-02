@@ -14,9 +14,6 @@ use tokio::sync::watch;
 
 /// Late room turns per message of the user's, so members handing work back and forth late can't go on forever.
 pub(super) const MAX_LATE_TURNS: u32 = 3;
-/// Grace window when a remote peer is away (`Sent::Queued`) before moving on and waiting in the background.
-const QUEUED_WAIT: Duration = Duration::from_secs(5);
-
 /// A room turn to run.
 pub(super) struct Turn {
     pub epoch: u64,
@@ -168,21 +165,6 @@ impl Rooms {
         true
     }
 
-    pub(super) fn subscribe_epoch(&self, group: &str) -> watch::Receiver<u64> {
-        let mut rooms = self.rooms.locked();
-        rooms.entry(group.to_owned()).or_default().epoch_tx.subscribe()
-    }
-
-    pub(super) fn subscribe_user_epoch(&self, group: &str) -> watch::Receiver<u64> {
-        let mut rooms = self.rooms.locked();
-        rooms.entry(group.to_owned()).or_default().user_epoch_tx.subscribe()
-    }
-
-    pub(super) fn subscribe_stop(&self, group: &str) -> watch::Receiver<u64> {
-        let mut rooms = self.rooms.locked();
-        rooms.entry(group.to_owned()).or_default().stop_tx.subscribe()
-    }
-
     pub(super) fn set_remote(&self, group: &str, epoch: u64, member: &str, activity: &str) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(group.to_owned()).or_default();
@@ -215,10 +197,6 @@ impl Rooms {
 
     pub(super) fn member_timeout(&self) -> Duration {
         *self.member_timeout.locked()
-    }
-
-    pub(super) fn queued_wait(&self) -> Duration {
-        self.member_timeout().min(QUEUED_WAIT)
     }
 
     #[cfg(test)]
