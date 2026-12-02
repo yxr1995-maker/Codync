@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { hidingCalls } from '@shared/calls'
-import { isWorking, quoteOf, type Entry } from '@shared/models'
+import { isGroup, isWorking, quoteOf, type Entry } from '@shared/models'
 import { IconButton } from '../../components/Controls'
 import { usePresence } from '../../components/Overlay'
 import { HStack } from '../../components/Stack'
@@ -25,7 +25,7 @@ export function QueuedMessages({ botId }: { botId: string }) {
   const rows = useLeaving(waiting)
   const list = useRevealSent(waiting.at(-1), store.lastSentNonce)
   const tray = usePresence(waiting.length > 0, EXIT_MS)
-  const actions = canSteer(store.hostVersion?.version)
+  const actions = canSteer(store.hostVersion?.version, !!bot && isGroup(bot))
   if (!tray.mounted) return null
   return (
     <div className={`queued-tray ${tray.shown ? 'shown' : ''}`} inert={waiting.length === 0}>

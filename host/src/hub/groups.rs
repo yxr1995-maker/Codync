@@ -32,6 +32,13 @@ impl Hub {
                 ..Runtime::default()
             };
         }
+        if self.groups.is_running(&group.id) {
+            return Runtime {
+                status: BotStatus::Working,
+                lane: Some(crate::store::Lane::main(&group.id)),
+                ..Runtime::default()
+            };
+        }
         Runtime::default()
     }
 

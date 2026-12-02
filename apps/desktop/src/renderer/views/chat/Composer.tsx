@@ -21,7 +21,7 @@ import { useComposerFiles } from './use-composer-files'
 import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
 import { DictationEngineMenu } from './DictationEngineMenu'
-import { mentionSuggestions, returnMentions, withMention } from './mentions'
+import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions'
 import { builtInCommand, returnRuns, slashCommands, slashQuery, type SlashCommand } from './slash-commands'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
@@ -171,7 +171,15 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       attach.clear()
       field.current?.focus()
     }
-    if (!thread) store.send(draft, botId, { files, pasted: pasted.current, replyTo: reply ?? (about && artifactQuote(about)) })
+    if (!thread) {
+      const targeting = bot && isGroup(bot) ? extractMentions(draft, members) : undefined
+      store.send(draft, botId, {
+        files,
+        pasted: pasted.current,
+        replyTo: reply ?? (about && artifactQuote(about)),
+        ...(targeting?.mentions.length ? targeting : {}),
+      })
+    }
     const waits = thread?.send(draft, files)
     if (!waits) return sent()
     setStarting(true)

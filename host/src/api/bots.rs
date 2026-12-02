@@ -487,6 +487,60 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             if let Some(reply) = reply {
                 data["replyTo"] = reply;
             }
+            if row.config.is_group() {
+                let directed = b["directed"].as_bool().unwrap_or(false);
+                let has_mentions = b.get("mentions").is_some_and(|v| !v.is_null());
+                let mut mentions: Vec<String> = Vec::new();
+                let mut has_unknown = false;
+                if has_mentions {
+                    let raw = b["mentions"].as_array().ok_or_else(|| anyhow!("mentions must be an array"))?;
+                    for item in raw {
+                        let Some(target) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            has_unknown = true;
+                            continue;
+                        };
+                        if target.eq_ignore_ascii_case("all") {
+                            if !mentions.iter().any(|m| m.eq_ignore_ascii_case("all")) {
+                                mentions.push("all".to_owned());
+                            }
+                            continue;
+                        }
+                        if target.eq_ignore_ascii_case("everyone") {
+                            if !mentions.iter().any(|m| m.eq_ignore_ascii_case("everyone")) {
+                                mentions.push("everyone".to_owned());
+                            }
+                            continue;
+                        }
+                        let matched = row.config.members.iter().find(|m| {
+                            if crate::network::is_remote_address(m) {
+                                m.eq_ignore_ascii_case(target)
+                            } else {
+                                m.as_str() == target
+                            }
+                        });
+                        if let Some(canonical) = matched {
+                            let is_remote = crate::network::is_remote_address(canonical);
+                            let dup = mentions
+                                .iter()
+                                .any(|m| if is_remote { m.eq_ignore_ascii_case(canonical) } else { m == canonical });
+                            if !dup {
+                                mentions.push(canonical.clone());
+                            }
+                        } else {
+                            has_unknown = true;
+                        }
+                    }
+                }
+                if directed && (mentions.is_empty() || has_unknown) {
+                    bail!("unknown mention target");
+                }
+                if !mentions.is_empty() {
+                    data["mentions"] = json!(mentions);
+                }
+                if directed {
+                    data["directed"] = true.into();
+                }
+            }
             // Said on a voice call (on-device or speech to text): the apps show it in the call's conversation.
             if let Some(call) = b["call"].as_str() {
                 data["call"] = crate::chat::calls::checked(call)?.into();
@@ -544,6 +598,24 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         // A message of the user's waiting for its turn: handled now (`steer`) or taken back (`unqueue`).
         "steer" | "unqueue" => {
             let (bot, entry_id) = (str_arg(&b, "botId")?, str_arg(&b, "entryId")?.to_owned());
+            if let Some(row) = hub.store.bot(bot)?.filter(|r| !r.deleted && r.config.is_group()) {
+                if b.get("taskId").is_some_and(|v| !v.is_null()) {
+                    bail!("unknown task");
+                }
+                let queued = hub
+                    .store
+                    .entry(&entry_id)
+                    .filter(|e| e.bot_id == bot && e.kind == EntryKind::User.as_str() && e.data["status"] == "queued");
+                if queued.is_none() {
+                    bail!("that message isn't waiting any more");
+                }
+                if method == "steer" {
+                    crate::chat::group::steer(hub, &row.config, &entry_id)?;
+                } else {
+                    crate::chat::group::unqueue(hub, &row.config, &entry_id)?;
+                }
+                return Ok(ControlFlow::Break(json!({})));
+            }
             // `taskId`: the message waits in the thread of one of the bot's own tasks. The caller names the task,
             // never its thread.
             let thread = b["taskId"].as_str().map(|task| work::thread_of(hub, bot, task)).transpose()?;

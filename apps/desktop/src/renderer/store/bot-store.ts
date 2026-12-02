@@ -44,6 +44,9 @@ export interface SendOptions {
   replyTo?: ReplyQuote | null
   /** The voice call it was said in. */
   call?: string | null
+  /** Explicit group member targets selected/mentioned in the message. */
+  mentions?: string[]
+  directed?: boolean
 }
 
 /** A thread, as the computer is asked about it: the bot and its task, never the thread's own id. */
@@ -81,7 +84,7 @@ export class BotStore extends BotSync {
     this.changed()
   }
 
-  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null }: SendOptions = {}) {
+  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}) {
     const trimmed = text.trim()
     if ((!trimmed && !files.length) || this.retired) return
     this.lastSentNonce = nonce
@@ -103,7 +106,7 @@ export class BotStore extends BotSync {
         const e = await this.withLink(async (client) => {
           const pending = this.outgoingFiles.get(nonce)
           const ids = pending ? await uploadFiles(client, botId, pending) : null
-          return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call)
+          return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call, { mentions, directed })
         }, true)
         this.outgoingFiles.delete(nonce)
         this.upsert(e)

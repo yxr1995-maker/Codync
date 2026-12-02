@@ -785,3 +785,304 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
 
     room.shutdown().await;
 }
+
+#[tokio::test]
+async fn group_queues_user_message_while_room_running_and_drains_after_turn() {
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+    let group_cfg = room.hub.store.bot(&room.group).unwrap().unwrap().config;
+
+    let first = room.send("@a BLOCK first", None).await;
+    assert_eq!(first.data["status"], "sent");
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a starts first turn").await;
+    assert_eq!(room.hub.group_runtime(&group_cfg).status, BotStatus::Working);
+
+    let second = room.send("@b second", None).await;
+    assert_eq!(second.data["status"], "queued", "message sent while room running must queue");
+
+    // Between member turns (or even if no member thread were busy), group_runtime stays Working while running.
+    assert!(room.hub.groups.is_running(&room.group));
+    assert_eq!(room.hub.group_runtime(&group_cfg).status, BotStatus::Working);
+
+    // Release `a` so first turn finishes, and allow `b` not to block on the historical `BLOCK` line when `second` drains.
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    room.until(|| room.replies(&main).len() == 2, "a replies then queued b turn drains and replies").await;
+    room.settle().await;
+
+    let updated_second = room.hub.store.entry(&second.id).unwrap();
+    assert_eq!(updated_second.data["status"], "sent");
+    assert_eq!(
+        room.replies(&main),
+        [("a".to_owned(), "reply: group".to_owned()), ("b".to_owned(), "reply: group".to_owned())]
+    );
+    assert_eq!(room.hub.group_runtime(&group_cfg).status, BotStatus::Idle);
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_steer_interrupts_active_turn_cancels_local_members_and_runs_steered_message() {
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+
+    let first = room.send("@a BLOCK hold", None).await;
+    assert_eq!(first.data["status"], "sent");
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a is blocked in turn 1").await;
+
+    // Allow `b` to answer the steered message without blocking on the historical `BLOCK` line.
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    let queued = room.send("@b urgent steer", None).await;
+    assert_eq!(queued.data["status"], "queued");
+
+    let res =
+        crate::api::dispatch(&room.hub, &Caller::Local, "steer", json!({"botId": room.group, "entryId": queued.id}))
+            .await
+            .unwrap();
+    assert_eq!(res, json!({}));
+
+    let steered = room.hub.store.entry(&queued.id).unwrap();
+    assert_eq!(steered.data["status"], "sent");
+
+    room.until(|| room.replies(&main).iter().any(|(who, _)| who == "b"), "b answers steered message").await;
+    room.settle().await;
+
+    let replies = room.replies(&main);
+    assert_eq!(replies, [("b".to_owned(), "reply: group".to_owned())], "a was cancelled by Cmd::CancelGroup");
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_unqueue_marks_cancelled_removed_and_cleans_uploads() {
+    use base64::Engine as _;
+
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+    let group_cfg = room.hub.store.bot(&room.group).unwrap().unwrap().config;
+
+    room.send("@a BLOCK hold", None).await;
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a is running").await;
+
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let payload = base64::engine::general_purpose::STANDARD.encode(b"secret attachment");
+    crate::api::dispatch(
+        &room.hub,
+        &Caller::Local,
+        "upload",
+        json!({
+            "botId": room.group,
+            "uploadId": upload_id,
+            "name": "note.txt",
+            "data": payload,
+            "offset": 0,
+            "done": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let upload_dir = crate::chat::uploads::root(&group_cfg).join(upload_id.to_ascii_lowercase());
+    assert!(upload_dir.join("note.txt").exists(), "upload must exist on disk before unqueue");
+
+    let queued = crate::api::dispatch(
+        &room.hub,
+        &Caller::Local,
+        "send",
+        json!({"botId": room.group, "text": "@b never run this", "attachments": [upload_id]}),
+    )
+    .await
+    .unwrap();
+    let queued_id = queued["entry"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(queued["entry"]["data"]["status"], "queued");
+
+    let unqueue_res =
+        crate::api::dispatch(&room.hub, &Caller::Local, "unqueue", json!({"botId": room.group, "entryId": queued_id}))
+            .await
+            .unwrap();
+    assert_eq!(unqueue_res, json!({}));
+
+    let entry = room.hub.store.entry(&queued_id).unwrap();
+    assert_eq!(entry.data["status"], "cancelled");
+    assert_eq!(entry.data["removed"], true);
+    assert!(!upload_dir.exists(), "attachment directory must be deleted from disk on unqueue");
+
+    for method in ["unqueue", "steer"] {
+        let err =
+            crate::api::dispatch(&room.hub, &Caller::Local, method, json!({"botId": room.group, "entryId": queued_id}))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("that message isn't waiting any more"), "{method}: {err}");
+    }
+
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    room.until(|| room.replies(&main).len() == 1, "a finishes its turn").await;
+    room.settle().await;
+    assert!(!room.asked("b"), "unqueued message must not run after turn ends");
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_stop_cancels_queued_user_messages() {
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+
+    room.send("@a BLOCK hold", None).await;
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a is running").await;
+
+    let queued = room.send("@b should be cancelled by stop", None).await;
+    assert_eq!(queued.data["status"], "queued");
+
+    crate::api::dispatch(&room.hub, &Caller::Local, "stop", json!({"botId": room.group})).await.unwrap();
+    room.settle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let stopped = room.hub.store.entry(&queued.id).unwrap();
+    assert_eq!(stopped.data["status"], "cancelled");
+    assert!(stopped.data["removed"].is_null(), "stop cancels without marking removed");
+    assert!(!room.asked("b"), "queued message must not execute after stop");
+    assert_eq!(room.replies(&main), Vec::<(String, String)>::new());
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
+    let room = Room::new();
+    let main = Lane::main(&room.group);
+
+    // Local API send with explicit `mentions` + `directed: true`: even if text mentions `@a`, only `b` wakes.
+    let res = crate::api::dispatch(
+        &room.hub,
+        &Caller::Local,
+        "send",
+        json!({
+            "botId": room.group,
+            "text": "@a actually routed to b",
+            "mentions": ["b"],
+            "directed": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["entry"]["data"]["mentions"], json!(["b"]));
+    assert_eq!(res["entry"]["data"]["directed"], json!(true));
+
+    room.until(|| room.replies(&main).len() == 1, "only directed member b replies").await;
+    room.settle().await;
+    assert_eq!(room.replies(&main), [("b".to_owned(), "reply: group".to_owned())]);
+    assert!(!room.asked("a"), "directed mention must not bleed to @a in text");
+
+    // Invalid mention target with `directed: true` fails loudly instead of silently broadcasting.
+    let err = crate::api::dispatch(
+        &room.hub,
+        &Caller::Local,
+        "send",
+        json!({
+            "botId": room.group,
+            "text": "@ghost hello",
+            "mentions": ["ghost@nowhere"],
+            "directed": true,
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown mention target"), "{err}");
+
+    // Remote disambiguation with `mentions: ["chief@macbook-pro"], directed: true` via API + responders.
+    let remote_group = room
+        .hub
+        .create_bot(
+            serde_json::from_value(json!({
+                "id": "",
+                "kind": "group",
+                "name": "Remote Crew",
+                "members": ["a", "chief@oracle-sj-node", "chief@macbook-pro"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let remote_group_id = remote_group["id"].as_str().unwrap().to_owned();
+    // Save (do not spawn remote dial) or verify responders directly with the saved entry from POST send:
+    let cfg = room.hub.store.bot(&remote_group_id).unwrap().unwrap().config;
+    let directed_entry = Entry {
+        id: "e-directed".into(),
+        seq: 1,
+        bot_id: remote_group_id.clone(),
+        rev: 1,
+        kind: "user".into(),
+        turn: 1,
+        data: json!({
+            "text": "@chief check",
+            "mentions": ["chief@macbook-pro"],
+            "directed": true,
+        }),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let remote = |id: &str, name: &str| -> GroupMember {
+        let address = id.parse::<codync_network::Address>().unwrap();
+        GroupMember {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            skills: Vec::new(),
+            kind: MemberKind::Remote { address, target: None },
+        }
+    };
+    let group_members = [
+        GroupMember::local(bot("a", "Alice")),
+        remote("chief@oracle-sj-node", "Chief"),
+        remote("chief@macbook-pro", "Chief"),
+    ];
+    let picked: Vec<String> = responders(&group_members, &[directed_entry]).into_iter().map(|m| m.id.clone()).collect();
+    assert_eq!(picked, ["chief@macbook-pro"], "must not wake chief@oracle-sj-node");
+    assert_eq!(cfg.members.len(), 3);
+
+    room.shutdown().await;
+}
+
+#[test]
+fn group_cited_honors_structured_mentions_in_later_rounds() {
+    let members = [
+        GroupMember::local(bot("a", "Alice")),
+        GroupMember::local(bot("b", "Bob")),
+        GroupMember::local(bot("c", "Cara")),
+    ];
+    let asked = HashMap::new();
+
+    // Agent entry with structured `mentions: ["b"]` and no `@` in text still wakes `b`.
+    let agent_structured = Entry {
+        id: "e2".into(),
+        seq: 2,
+        bot_id: "g".into(),
+        rev: 1,
+        kind: "agent".into(),
+        turn: 1,
+        data: json!({"author": "a", "text": "handing off to you", "mentions": ["b"]}),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let picked: Vec<String> =
+        cited(&members, &[said("hi"), agent_structured], &asked).into_iter().map(|m| m.id.clone()).collect();
+    assert_eq!(picked, ["b"]);
+
+    // When `directed: true` and `mentions` is non-empty, stray `@cara` in prose does not wake `c`.
+    let agent_directed = Entry {
+        id: "e3".into(),
+        seq: 3,
+        bot_id: "g".into(),
+        rev: 1,
+        kind: "agent".into(),
+        turn: 1,
+        data: json!({
+            "author": "a",
+            "text": "unlike @cara said, over to Bob",
+            "mentions": ["b"],
+            "directed": true,
+        }),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let picked_directed: Vec<String> =
+        cited(&members, &[said("hi"), agent_directed], &asked).into_iter().map(|m| m.id.clone()).collect();
+    assert_eq!(picked_directed, ["b"]);
+}

@@ -30,4 +30,6 @@ test('only a host that steers gets the queue’s buttons', () => {
   assert.equal(canSteer('2.38.0'), false)
   assert.equal(canSteer('2.39.0'), true)
   assert.equal(canSteer('2.40.2'), true)
+  assert.equal(canSteer('2.55.9', true), false)
+  assert.equal(canSteer('2.56.0', true), true)
 })

@@ -49,3 +49,54 @@ export function withMention(draft: string, member: Bot, members: Bot[] = []): st
 export function returnMentions(_picked: Bot, draft: string): boolean {
   return !/(^|\s)@(all|everyone)\s*$/i.test(draft)
 }
+
+function handles(name: string): string[] {
+  const lower = name.trim().toLowerCase()
+  const out = [lower, lower.replace(/\s+/g, '')]
+  const first = lower.split(/\s+/)[0]
+  if (first) out.push(first)
+  return [...new Set(out.filter(Boolean))]
+}
+
+function mentionsHandle(text: string, handle: string, bareOnly = false): boolean {
+  if (!handle) return false
+  const lower = text.toLowerCase()
+  const needle = `@${handle.toLowerCase()}`
+  const hasAt = handle.includes('@')
+  let from = 0
+  while (from <= lower.length - needle.length) {
+    const i = lower.indexOf(needle, from)
+    if (i < 0) return false
+    const prev = i > 0 ? lower[i - 1]! : ''
+    const next = lower[i + needle.length] ?? ''
+    const boundaryBefore = i === 0 || !/[a-z0-9_.]/i.test(prev)
+    const boundaryAfter = next === '' || (hasAt ? !/[a-z0-9_.]/i.test(next) : !/[a-z0-9_@]/i.test(next))
+    if (boundaryBefore && boundaryAfter && (!bareOnly || !hasAt)) return true
+    from = i + needle.length
+  }
+  return false
+}
+
+/**
+ * Extracts explicit group member mentions from a message draft so the host can route strictly (`directed: true`),
+ * leaving `@all` / `@everyone` and plain messages undirected.
+ */
+export function extractMentions(text: string, members: Bot[]): { mentions: string[]; directed: boolean } {
+  if (!text.trim() || members.length === 0) return { mentions: [], directed: false }
+  if (mentionsHandle(text, 'all') || mentionsHandle(text, 'everyone')) {
+    return { mentions: [], directed: false }
+  }
+  const mentions: string[] = []
+  for (const member of members) {
+    const remote = parseRemoteAddress(member.id)
+    const matched = remote
+      ? mentionsHandle(text, member.id)
+        || mentionsHandle(text, remote.agent, true)
+        || handles(member.name).some((h) => mentionsHandle(text, h, true))
+      : handles(member.name).some((h) => mentionsHandle(text, h))
+    if (matched && !mentions.includes(member.id)) {
+      mentions.push(member.id)
+    }
+  }
+  return mentions.length > 0 ? { mentions, directed: true } : { mentions: [], directed: false }
+}

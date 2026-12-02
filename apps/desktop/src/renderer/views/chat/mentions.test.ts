@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { normalizeBot } from '../../../shared/models.ts'
-import { mentionSuggestions, returnMentions, withMention } from './mentions.ts'
+import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions.ts'
 
 const member = (name: string) => normalizeBot({ id: name, name })
 const suggested = (draft: string, ...names: string[]) => mentionSuggestions(draft, names.map(member)).map((m) => m.name)
@@ -58,4 +58,32 @@ test('Return picks a member, but sends a whole @all or @everyone', () => {
   assert.equal(returnMentions(allen, '@al'), true)
   assert.equal(returnMentions(allen, '@allen'), true)
   for (const draft of ['@all', 'thanks @ALL', '@everyone', '@all ']) assert.equal(returnMentions(allen, draft), false, draft)
+})
+
+test('extractMentions distinguishes directed member mentions from @all and plain text', () => {
+  const macChief = normalizeBot({ id: 'chief@macbook-pro', name: 'Chief', cwd: 'macbook-pro' })
+  const oracleChief = normalizeBot({ id: 'chief@oracle-sj-node', name: 'Chief', cwd: 'oracle-sj-node' })
+  const ada = normalizeBot({ id: 'ada-id', name: 'Ada' })
+  const members = [macChief, oracleChief, ada]
+
+  assert.deepEqual(extractMentions('@chief@macbook-pro please check', members), {
+    mentions: ['chief@macbook-pro'],
+    directed: true,
+  })
+  assert.deepEqual(extractMentions('ask @Ada to review', members), {
+    mentions: ['ada-id'],
+    directed: true,
+  })
+  assert.deepEqual(extractMentions('@all please review', members), {
+    mentions: [],
+    directed: false,
+  })
+  assert.deepEqual(extractMentions('hi @everyone and @Ada', members), {
+    mentions: [],
+    directed: false,
+  })
+  assert.deepEqual(extractMentions('ordinary message without mentions', members), {
+    mentions: [],
+    directed: false,
+  })
 })
