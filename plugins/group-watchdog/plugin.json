@@ -1,0 +1,25 @@
+{
+  "id": "group-watchdog",
+  "name": "Group Watchdog",
+  "version": "0.1.0",
+  "apiVersion": "codync/plugin/v1",
+  "entry": "bin/run.sh",
+  "description": "L2 semantic anti-spam watchdog for group chats: Tier-1 heuristics plus optional readonly oneshot fuse.",
+  "scopes": [
+    "chat:read:group",
+    "chat:oneshot:readonly",
+    "analytics:write"
+  ],
+  "hooks": [
+    {
+      "event": "on_group_turn",
+      "mode": "fuse",
+      "timeoutMs": 1500
+    },
+    {
+      "event": "after_reply",
+      "mode": "readonly",
+      "timeoutMs": 1500
+    }
+  ]
+}

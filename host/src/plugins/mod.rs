@@ -16,6 +16,7 @@ pub use ui::{UiAsset, UiAssetError};
 
 use crate::LockExt as _;
 use crate::analytics::{self, PluginLifecycleAction};
+use crate::chat::oneshot::{self, Tools};
 use crate::hub::Hub;
 use crate::store::{PluginKvRecord, Store};
 use anyhow::{Context, Result, ensure};
@@ -31,8 +32,26 @@ use tokio::sync::broadcast;
 
 use self::bridge::BridgeRegistry;
 use self::manifest::{API_VERSION, VerifiedManifest, load_and_verify, validate_plugin_id};
-use self::rpc::RpcClient;
+use self::rpc::{HostRequestHandler, RpcClient};
 use self::supervisor::{MAX_CONSECUTIVE_CRASHES, RunningHandle};
+
+/// Plugin→host readonly oneshot (Tier-2 watchdog). Host hard-locks tools off / empty MCP / no session persist.
+pub const SCOPE_CHAT_ONESHOT_READONLY: &str = "chat:oneshot:readonly";
+/// Documented L2 read scope for group-watchdog manifests (enforced by subscription, not RPC).
+pub const SCOPE_CHAT_READ_GROUP: &str = "chat:read:group";
+/// Documented analytics write scope for group-watchdog manifests (host emits `WatchdogFlagged` itself).
+pub const SCOPE_ANALYTICS_WRITE: &str = "analytics:write";
+/// Documented L2 scopes for `group-watchdog` (oneshot is enforced at the host RPC boundary).
+pub const GROUP_WATCHDOG_SCOPES: &[&str] = &[SCOPE_CHAT_READ_GROUP, SCOPE_CHAT_ONESHOT_READONLY, SCOPE_ANALYTICS_WRITE];
+pub const HOST_METHOD_CHAT_ONESHOT: &str = "host/chat.oneshot";
+const ONESHOT_DEFAULT_TIMEOUT_MS: u64 = 1_500;
+const ONESHOT_MAX_TIMEOUT_MS: u64 = 3_000;
+
+/// Keeps the documented L2 scope table reachable from non-test code (manifest contract).
+#[inline]
+pub fn group_watchdog_scopes() -> &'static [&'static str] {
+    GROUP_WATCHDOG_SCOPES
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -637,6 +656,78 @@ impl PluginManager {
         Ok(snap)
     }
 
+    /// Builds the plugin→host JSON-RPC handler (currently `host/chat.oneshot` only).
+    fn host_request_handler(self: &Arc<Self>, entry: &Arc<PluginEntry>) -> HostRequestHandler {
+        let mgr = Arc::clone(self);
+        let entry = Arc::clone(entry);
+        Arc::new(move |method: String, params: Value| {
+            let mgr = Arc::clone(&mgr);
+            let entry = Arc::clone(&entry);
+            Box::pin(async move {
+                if method != HOST_METHOD_CHAT_ONESHOT {
+                    return Err((-32601, format!("Method not found: {method}")));
+                }
+                mgr.handle_chat_oneshot(&entry, params).await
+            })
+        })
+    }
+
+    async fn handle_chat_oneshot(
+        self: &Arc<Self>,
+        entry: &PluginEntry,
+        params: Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let scopes = {
+            let rt = entry.runtime.locked();
+            rt.verified.as_ref().map(|v| v.manifest.scopes.clone()).unwrap_or_default()
+        };
+        if !scopes.iter().any(|s| s == SCOPE_CHAT_ONESHOT_READONLY) {
+            return Err((
+                -32001,
+                format!(
+                    "missing scope `{SCOPE_CHAT_ONESHOT_READONLY}` (group-watchdog contract: {})",
+                    group_watchdog_scopes().join(", ")
+                ),
+            ));
+        }
+        let hub = self
+            .hub_ref
+            .locked()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| (-32002, "host unavailable".to_owned()))?;
+
+        let bot_id = params
+            .get("botId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (-32602, "botId required".to_owned()))?;
+        let system = params.get("system").and_then(Value::as_str).unwrap_or("");
+        let user = params.get("user").and_then(Value::as_str).ok_or_else(|| (-32602, "user required".to_owned()))?;
+        let timeout_ms = params
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(ONESHOT_DEFAULT_TIMEOUT_MS)
+            .clamp(1, ONESHOT_MAX_TIMEOUT_MS);
+
+        let cfg = hub
+            .store
+            .bot(bot_id)
+            .map_err(|e| (-32003, format!("{e:#}")))?
+            .filter(|row| !row.deleted)
+            .map(|row| row.config)
+            .ok_or_else(|| (-32602, format!("unknown bot `{bot_id}`")))?;
+
+        // Hard lock: Tools::Off + oneshot's mcpServers:[] / persistSession:false. Never leak hub token.
+        let fut = oneshot::one_shot_with(&hub, &cfg, system, user, Tools::Off);
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+            Ok(Ok(text)) => Ok(json!({"text": text})),
+            Ok(Err(err)) => Err((-32004, format!("{err:#}"))),
+            Err(_) => Err((-32005, format!("oneshot timed out after {timeout_ms}ms"))),
+        }
+    }
+
     async fn start_entry_locked(self: &Arc<Self>, hub: &Arc<Hub>, entry: &Arc<PluginEntry>) {
         while !self.shutting_down.load(Ordering::SeqCst) {
             let record = match hub.store.plugins_state() {
@@ -672,8 +763,9 @@ impl PluginManager {
             let generation = entry.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let mgr_weak = Arc::downgrade(self);
             let plugin_id = entry.id.clone();
+            let host_handler = self.host_request_handler(entry);
 
-            match supervisor::spawn_and_initialize(&verified, generation, move |exit_gen, code| {
+            match supervisor::spawn_and_initialize(&verified, generation, Some(host_handler), move |exit_gen, code| {
                 if let Some(mgr) = mgr_weak.upgrade() {
                     tokio::spawn(async move {
                         mgr.handle_unexpected_exit(plugin_id, exit_gen, code).await;
@@ -896,5 +988,13 @@ mod tests {
         assert!(matches!(mgr.authenticate_bridge(&issued.token, SCOPE_BOTS_READ), Err(BridgeError::Unauthorized(_))));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_watchdog_scope_constants_cover_l2_contract() {
+        assert!(GROUP_WATCHDOG_SCOPES.contains(&SCOPE_CHAT_READ_GROUP));
+        assert!(GROUP_WATCHDOG_SCOPES.contains(&SCOPE_CHAT_ONESHOT_READONLY));
+        assert!(GROUP_WATCHDOG_SCOPES.contains(&SCOPE_ANALYTICS_WRITE));
+        assert_eq!(HOST_METHOD_CHAT_ONESHOT, "host/chat.oneshot");
     }
 }

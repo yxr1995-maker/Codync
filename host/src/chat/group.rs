@@ -2,7 +2,7 @@
 //!
 //! A group is a roster row (`BotKind::Group`) with a member list and its own
 //! transcript, but no agent. When the user writes, the group runs a *room turn*:
-//! up to [`MAX_ROUNDS`] rounds in which the members answer one at a time, each in
+//! up to [`MAX_SAFETY_CEILING`] rounds in which the members answer one at a time, each in
 //! its reply thread for the group ([`thread`]), away from its own chat, told
 //! what was said since it last spoke. In the first round everyone answers unless
 //! the user @-mentions someone; later rounds only ask the members another member
@@ -11,11 +11,14 @@
 //! message in the same lane (or Stop) moves the lane's epoch, which ends a running
 //! room turn before its next speaker. A member's answer the room turn stopped
 //! waiting for (overdue) gets a late room turn for who it @-mentions ([`rooms`]).
+//! An L2 `on_group_turn` Fuse trips the room (Notice + analytics) until the user
+//! writes again or Stop; Fail-open keeps collaboration under the absolute ceiling.
 
 mod rooms;
 pub mod thread;
 
 use crate::agent::bot::{Cmd, NoticeStyle};
+use crate::analytics::{self, Event};
 use crate::hub::Hub;
 use crate::remote::push::{self, AlertKind};
 use crate::store::{BotConfig, BotKind, Entry, EntryKind, Lane, RemoteWorkspaceAccess, Store};
@@ -23,21 +26,26 @@ use anyhow::{Result, anyhow, bail};
 pub use rooms::Rooms;
 use rooms::Turn;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-const MAX_ROUNDS: usize = 3;
+/// Absolute safety ceiling on room rounds / replies per user trigger (host hard floor when L2
+/// watchdog is absent, disabled, timed out, or Degraded — never the abandoned 12-turn hard fuse).
+pub(crate) const MAX_SAFETY_CEILING: usize = 50;
 /// A member's turn that runs longer counts as a pass (a test shortens it: `Rooms::set_member_timeout`).
 const MEMBER_TIMEOUT: Duration = Duration::from_mins(10);
-/// Replies per room turn, across all rounds.
-const MAX_REPLIES: usize = 10;
 /// Room lines a member is shown per turn.
 const HISTORY_LINES: i64 = 24;
 /// A bot's line in another member's prompt is clipped (the user's never is).
 const LINE_CHARS: usize = 2000;
+/// Truncation for desensitized hook meta (recent utterances / user goal).
+const HOOK_META_CHARS: usize = 280;
+const HOOK_META_RECENT: usize = 12;
 const PASS: &str = "(pass)";
+const WATCHDOG_PAUSE_NOTICE: &str = "⚠️ [Watchdog] 群聊检测到无意义循环或协作停滞，已自动暂停。发送新消息即可恢复。";
 
 /// `Letter::meta` key carrying remote group turn and workspace sync metadata.
 pub const GROUP_META_KEY: &str = "codyncGroup";
@@ -249,7 +257,10 @@ fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMembe
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
     let mut replies = 0;
     let mut last_reply: Option<(String, String, String)> = None;
-    'rounds: for round in 0..MAX_ROUNDS {
+    'rounds: for round in 0..MAX_SAFETY_CEILING {
+        if hub.groups.is_tripped(group_id) {
+            return Ok(());
+        }
         let group = group(hub, group_id)?;
         let members = members(hub, &group);
         let since_user = match turn.since {
@@ -263,11 +274,11 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             .cloned()
             .collect::<Vec<_>>()
         {
-            if !hub.groups.current(lane, turn.epoch) {
+            if !hub.groups.current(lane, turn.epoch) || hub.groups.is_tripped(group_id) {
                 return Ok(());
             }
-            // A full room turn still reports its last reply.
-            if replies >= MAX_REPLIES {
+            // Absolute host ceiling: collaboration continues under Fail-open until this hard floor.
+            if replies >= MAX_SAFETY_CEILING {
                 break 'rounds;
             }
             let mut local_meta: Option<(String, String)> = None;
@@ -298,18 +309,19 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                         backend: Some(cfg.backend.clone()),
                         message_len: None,
                         reply_len: None,
-                        meta: serde_json::json!({
-                            "round": round,
-                            "fresh": fresh,
-                            "memberCount": members.len(),
-                            "replies": replies,
-                        }),
+                        meta: group_turn_hook_meta(group_id, round, replies, fresh, &members, &since_user),
                     };
                     match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await
                     {
                         crate::plugins::HookVerdict::Fuse { reason } => {
-                            tracing::info!(group = group_id, member = %member.id, reason = %reason, "group member turn skipped by plugin hook");
-                            continue;
+                            tracing::info!(
+                                group = group_id,
+                                member = %member.id,
+                                reason = %reason,
+                                "group turn fused by plugin hook"
+                            );
+                            trip_room(hub, group_id, lane, Some(turn.epoch), &reason);
+                            return Ok(());
                         }
                         other => {
                             crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other);
@@ -396,9 +408,10 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                             backend: Some(backend),
                             message_len: None,
                             reply_len: Some(text.len()),
-                            meta: serde_json::json!({
+                            meta: json!({
                                 "round": round,
                                 "replies": replies,
+                                "groupId": group_id,
                             }),
                         };
                         tokio::spawn(async move {
@@ -431,8 +444,83 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     Ok(())
 }
 
+/// Desensitized `on_group_turn` meta: truncated recent utterances + user goal for L2 watchdogs.
+fn group_turn_hook_meta(
+    group_id: &str,
+    round: usize,
+    replies: usize,
+    fresh: bool,
+    members: &[GroupMember],
+    since_user: &[Entry],
+) -> Value {
+    let truncate = |text: &str| -> String { text.chars().take(HOOK_META_CHARS).collect() };
+    let recent: Vec<Value> = since_user
+        .iter()
+        .rev()
+        .filter(|e| e.kind == EntryKind::User.as_str() || e.kind == EntryKind::Agent.as_str())
+        .take(HOOK_META_RECENT)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter_map(|e| {
+            let text = e.data.get("text").and_then(Value::as_str)?;
+            let speaker = if e.kind == EntryKind::User.as_str() {
+                "user".to_owned()
+            } else {
+                e.data.get("author").and_then(Value::as_str).unwrap_or("agent").to_owned()
+            };
+            let mentions = e.data.get("mentions").cloned().unwrap_or_else(|| json!([]));
+            Some(json!({
+                "speaker": speaker,
+                "text": truncate(text),
+                "mentions": mentions,
+            }))
+        })
+        .collect();
+    let user_goal = since_user
+        .iter()
+        .find(|e| e.kind == EntryKind::User.as_str())
+        .and_then(|e| e.data.get("text").and_then(Value::as_str))
+        .map(truncate);
+    json!({
+        "round": round,
+        "fresh": fresh,
+        "memberCount": members.len(),
+        "replies": replies,
+        "groupId": group_id,
+        "recent": recent,
+        "userGoal": user_goal,
+    })
+}
+
+/// Fuse from an L2 `on_group_turn` plugin: trip the room, cancel in-flight member turns, emit Notice + analytics.
+fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>, reason: &str) {
+    let Some(_cancelled) = hub.groups.trip(group_id, expected_epoch) else {
+        return;
+    };
+    if let Ok(Some(row)) = hub.store.bot(group_id) {
+        notify_group_runtime(hub, &row.config);
+        for member in &row.config.members {
+            if !crate::network::is_remote_address(member) {
+                let _ = hub.send_cmd(&thread::id(group_id, member), Cmd::CancelGroup { chat: group_id.to_owned() });
+            }
+        }
+    }
+    if hub.groups.is_tripped(group_id) {
+        let data = json!({
+            "text": WATCHDOG_PAUSE_NOTICE,
+            "style": NoticeStyle::Info,
+            "watchdog": true,
+            "reason": reason,
+        });
+        hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+        let properties = json!({"groupId": group_id, "reason": reason});
+        analytics::capture(hub, Event::WatchdogFlagged, properties.as_object().cloned().unwrap_or_default());
+    }
+}
+
 /// An overdue member's answer, which the room turn stopped waiting for: who it @-mentions gets a late room turn
-/// ([`Rooms::late`]). The group's Stop, which drops the member's turn, ends this wait.
+/// ([`Rooms::late`]). The group's Stop or watchdog trip ends this wait.
 async fn answered_late(
     hub: Arc<Hub>,
     lane: Lane,
@@ -440,6 +528,9 @@ async fn answered_late(
     answer: oneshot::Receiver<Result<Option<String>>>,
 ) {
     let Ok(Ok(Some(text))) = answer.await else { return };
+    if hub.groups.is_tripped(&lane.chat) {
+        return;
+    }
     let Ok(group) = group(&hub, &lane.chat) else { return };
     let named = named_by(&members(&hub, &group), &member_id, &text).next().is_some();
     // ponytail: the answer is placed by its `seq`, taken when it began streaming; a teammate that spoke while it
@@ -600,19 +691,19 @@ fn responders<'a>(members: &'a [GroupMember], messages: &[Entry]) -> Vec<&'a Gro
 }
 
 fn mentions_everyone_in_data(entry: &Entry) -> bool {
-    entry.data.get("mentions").and_then(serde_json::Value::as_array).is_some_and(|arr| {
+    entry.data.get("mentions").and_then(Value::as_array).is_some_and(|arr| {
         arr.iter()
-            .filter_map(serde_json::Value::as_str)
+            .filter_map(Value::as_str)
             .any(|target| target.eq_ignore_ascii_case("all") || target.eq_ignore_ascii_case("everyone"))
     })
 }
 
 fn mentioned_in_data(entry: &Entry, member: &GroupMember) -> bool {
-    let Some(arr) = entry.data.get("mentions").and_then(serde_json::Value::as_array) else {
+    let Some(arr) = entry.data.get("mentions").and_then(Value::as_array) else {
         return false;
     };
     let remote = matches!(member.kind, MemberKind::Remote { .. });
-    arr.iter().filter_map(serde_json::Value::as_str).any(|target| {
+    arr.iter().filter_map(Value::as_str).any(|target| {
         target.eq_ignore_ascii_case("all")
             || target.eq_ignore_ascii_case("everyone")
             || if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }

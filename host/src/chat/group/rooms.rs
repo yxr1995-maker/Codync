@@ -40,6 +40,8 @@ struct Room {
     pending: Option<i64>,
     /// Late room turns since the user's last message.
     late_turns: u32,
+    /// L2 watchdog (`on_group_turn` Fuse) paused automatic replies until the user writes or Stop.
+    tripped: bool,
     /// Remote member currently being awaited in the foreground.
     remote: Option<RemoteActive>,
     epoch_tx: watch::Sender<u64>,
@@ -52,7 +54,17 @@ impl Default for Room {
         let (epoch_tx, _) = watch::channel(0);
         let (user_epoch_tx, _) = watch::channel(0);
         let (stop_tx, _) = watch::channel(0);
-        Self { epoch: 0, running: None, pending: None, late_turns: 0, remote: None, epoch_tx, user_epoch_tx, stop_tx }
+        Self {
+            epoch: 0,
+            running: None,
+            pending: None,
+            late_turns: 0,
+            tripped: false,
+            remote: None,
+            epoch_tx,
+            user_epoch_tx,
+            stop_tx,
+        }
     }
 }
 
@@ -67,6 +79,10 @@ impl Room {
 
     /// The late room turn for the pending late answers, while the allowance lasts.
     fn follow_up(&mut self) -> Option<Turn> {
+        if self.tripped {
+            self.pending = None;
+            return None;
+        }
         let late = self.pending.take()?;
         if self.late_turns >= MAX_LATE_TURNS {
             return None;
@@ -103,6 +119,7 @@ impl Rooms {
         let room = rooms.entry(lane.chat.clone()).or_default();
         room.pending = None;
         room.late_turns = 0;
+        room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
         room.begin(None, None)
@@ -114,6 +131,7 @@ impl Rooms {
         let room = rooms.entry(lane.chat.clone()).or_default();
         room.pending = None;
         room.late_turns = 0;
+        room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
         room.begin(None, Some(seq))
@@ -124,6 +142,9 @@ impl Rooms {
     pub(super) fn late(&self, lane: &Lane, seq: i64) -> Option<Turn> {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
+        if room.tripped {
+            return None;
+        }
         room.pending = Some(room.pending.map_or(seq, |p| p.min(seq)));
         if room.running.is_some() {
             return None;
@@ -147,11 +168,35 @@ impl Rooms {
         self.rooms.locked().get(&lane.chat).is_some_and(|room| room.epoch == epoch)
     }
 
-    /// Stop in `group`: ends its room turn, and late answers start none until the user writes again. `false`
-    /// when no room turn ever ran there.
+    /// Stop in `group`: ends its room turn, clears a watchdog trip, and late answers start none until the user
+    /// writes again. `false` when no room turn ever ran there.
     pub(super) fn stop(&self, group: &str) -> bool {
         let mut rooms = self.rooms.locked();
         let Some(room) = rooms.get_mut(group) else { return false };
+        room.epoch += 1;
+        room.running = None;
+        room.remote = None;
+        room.pending = None;
+        room.late_turns = MAX_LATE_TURNS;
+        room.tripped = false;
+        let _ = room.epoch_tx.send(room.epoch);
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
+        let next_stop = *room.stop_tx.borrow() + 1;
+        let _ = room.stop_tx.send(next_stop);
+        true
+    }
+
+    /// L2 `on_group_turn` Fuse: pause further automatic replies until the user writes or Stop.
+    /// Returns the cancelled epoch, or `None` when already superseded / tripped.
+    pub(super) fn trip(&self, group: &str, expected_epoch: Option<u64>) -> Option<u64> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.get_mut(group)?;
+        if room.tripped || expected_epoch.is_some_and(|epoch| room.epoch != epoch) {
+            return None;
+        }
+        let cancelled_epoch = room.epoch;
+        room.tripped = true;
         room.epoch += 1;
         room.running = None;
         room.remote = None;
@@ -162,7 +207,11 @@ impl Rooms {
         let _ = room.user_epoch_tx.send(next_user);
         let next_stop = *room.stop_tx.borrow() + 1;
         let _ = room.stop_tx.send(next_stop);
-        true
+        Some(cancelled_epoch)
+    }
+
+    pub fn is_tripped(&self, group: &str) -> bool {
+        self.rooms.locked().get(group).is_some_and(|room| room.tripped)
     }
 
     pub(super) fn set_remote(&self, group: &str, epoch: u64, member: &str, activity: &str) {
@@ -237,5 +286,22 @@ mod tests {
         assert!(rooms.stop("g"));
         assert!(rooms.late(&main, 13).is_none(), "none after Stop");
         assert!(!rooms.stop("other"), "no room turn ran there");
+    }
+
+    #[test]
+    fn trip_pauses_late_until_user_or_stop() {
+        let rooms = Rooms::default();
+        let main = Lane::main("g");
+        let first = rooms.start(&main);
+        assert!(rooms.trip("g", Some(first.epoch)).is_some());
+        assert!(rooms.is_tripped("g"));
+        assert!(rooms.late(&main, 9).is_none(), "tripped rooms start no late turns");
+        assert!(rooms.trip("g", Some(first.epoch)).is_none(), "already tripped");
+        let resumed = rooms.start(&main);
+        assert!(!rooms.is_tripped("g"));
+        assert!(rooms.current(&main, resumed.epoch));
+        assert!(rooms.trip("g", Some(resumed.epoch)).is_some());
+        assert!(rooms.stop("g"));
+        assert!(!rooms.is_tripped("g"), "Stop clears the trip");
     }
 }

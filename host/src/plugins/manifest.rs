@@ -34,6 +34,9 @@ pub struct PluginHookSpec {
     pub event: String,
     #[serde(default = "default_hook_timeout_ms")]
     pub timeout_ms: u64,
+    /// Advisory dispatch mode (`fuse` / `readonly`); ignored by the host runtime (verdict still drives Fuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 impl PluginHookSpec {

@@ -1,9 +1,14 @@
 //! Newline-delimited JSON-RPC 2.0 client over plugin child `stdin` / `stdout` with bounded `stderr` logging.
+//!
+//! Host→plugin requests (hooks, ping, shutdown) and plugin→host requests (e.g. `host/chat.oneshot`) share the
+//! same framing; responses demux by numeric `id`.
 
 use crate::LockExt as _;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +19,10 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 4096;
 const WRITER_QUEUE_CAP: usize = 128;
+
+/// Plugin→host JSON-RPC handler. Returns `Ok(result)` or `Err((code, message))`.
+pub type HostRequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, (i64, String)>> + Send>>;
+pub type HostRequestHandler = Arc<dyn Fn(String, Value) -> HostRequestFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RpcClient {
@@ -29,6 +38,7 @@ struct RpcInner {
     inflight_done: Notify,
     closed: AtomicBool,
     closed_tx: watch::Sender<bool>,
+    host_handler: Option<HostRequestHandler>,
 }
 
 struct InflightGuard<'a>(&'a RpcInner);
@@ -42,8 +52,14 @@ impl Drop for InflightGuard<'_> {
 }
 
 impl RpcClient {
-    /// Spawns background writer, `stdout` response demuxer, and `stderr` logger tasks.
-    pub fn spawn(plugin_id: String, stdin: ChildStdin, stdout: ChildStdout, stderr: ChildStderr) -> Self {
+    /// Spawns background writer, `stdout` demuxer (responses + optional host requests), and `stderr` logger.
+    pub fn spawn(
+        plugin_id: String,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        host_handler: Option<HostRequestHandler>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(WRITER_QUEUE_CAP);
         let (closed_tx, _) = watch::channel(false);
         let inner = Arc::new(RpcInner {
@@ -55,6 +71,7 @@ impl RpcClient {
             inflight_done: Notify::new(),
             closed: AtomicBool::new(false),
             closed_tx,
+            host_handler,
         });
 
         tokio::spawn(writer_task(Arc::clone(&inner), stdin, rx));
@@ -170,10 +187,24 @@ async fn stdout_task(inner: Arc<RpcInner>, stdout: ChildStdout) {
                     tracing::warn!(plugin = %inner.plugin_id, "ignored malformed json-rpc frame on stdout");
                     continue;
                 };
+                // Plugin→host request: has `method` (+ optional `id`).
+                if let Some(method) = value.get("method").and_then(Value::as_str) {
+                    let req_id = value.get("id").cloned();
+                    let params = value.get("params").cloned().unwrap_or(Value::Null);
+                    if inner.host_handler.is_none() {
+                        if let Some(ref id) = req_id {
+                            enqueue_host_error(&inner, id, -32601, &format!("Method not found: {method}"));
+                        }
+                        continue;
+                    }
+                    dispatch_host_request(Arc::clone(&inner), method.to_owned(), params, req_id);
+                    continue;
+                }
                 let Some(id) = value.get("id").and_then(Value::as_u64) else {
                     continue;
                 };
                 let Some(tx) = inner.pending.locked().remove(&id) else {
+                    tracing::debug!(plugin = %inner.plugin_id, id, "ignored unmatched rpc response");
                     continue;
                 };
                 let reply = if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
@@ -195,6 +226,56 @@ async fn stdout_task(inner: Arc<RpcInner>, stdout: ChildStdout) {
             }
         }
     }
+}
+
+fn dispatch_host_request(inner: Arc<RpcInner>, method: String, params: Value, req_id: Option<Value>) {
+    let Some(handler) = inner.host_handler.clone() else {
+        if let Some(ref id) = req_id {
+            enqueue_host_error(&inner, id, -32601, &format!("Method not found: {method}"));
+        }
+        return;
+    };
+    tokio::spawn(async move {
+        let outcome = handler(method.clone(), params).await;
+        let Some(id) = req_id else {
+            return;
+        };
+        let payload = match outcome {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": code, "message": message},
+            }),
+        };
+        let mut line = match serde_json::to_string(&payload) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(plugin = %inner.plugin_id, %err, "failed serializing host rpc response");
+                return;
+            }
+        };
+        line.push('\n');
+        if inner.tx.send(line).await.is_err() {
+            tracing::debug!(plugin = %inner.plugin_id, "plugin rpc stdin closed while answering host request");
+        }
+    });
+}
+
+fn enqueue_host_error(inner: &RpcInner, id: &Value, code: i64, message: &str) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    });
+    let Ok(mut line) = serde_json::to_string(&payload) else {
+        return;
+    };
+    line.push('\n');
+    let tx = inner.tx.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(line).await;
+    });
 }
 
 async fn stderr_task(plugin_id: String, stderr: ChildStderr) {

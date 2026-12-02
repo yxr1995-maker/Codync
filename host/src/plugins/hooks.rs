@@ -44,7 +44,8 @@ pub const EVENT_AFTER_REPLY: &str = "after_reply";
 /// Maximum number of plugin `hook/invoke` RPC calls executed concurrently per hook dispatch (`W-3`).
 pub const MAX_HOOK_CONCURRENCY: usize = 8;
 
-/// Sanitized hook context: strictly metadata, never prompts, messages, paths, or credentials.
+/// Sanitized hook context: never raw credentials/paths. `on_group_turn` may carry truncated recent
+/// utterance summaries (`speaker` / `mentions` / clipped `text`) and a clipped user-goal in `meta`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookContext {

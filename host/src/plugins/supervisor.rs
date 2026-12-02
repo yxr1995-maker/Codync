@@ -1,7 +1,7 @@
 //! Process supervision, process-group (`Draining`) teardown, crash watchdog, and 3-crash circuit breaker.
 
 use super::manifest::{API_VERSION, VerifiedManifest};
-use super::rpc::RpcClient;
+use super::rpc::{HostRequestHandler, RpcClient};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -101,6 +101,7 @@ fn ensure_data_dir(verified: &VerifiedManifest) -> Result<PathBuf> {
 pub async fn spawn_and_initialize<F>(
     verified: &VerifiedManifest,
     generation: u64,
+    host_handler: Option<HostRequestHandler>,
     on_unexpected_exit: F,
 ) -> Result<RunningHandle>
 where
@@ -128,7 +129,7 @@ where
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing child stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing child stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| anyhow!("missing child stderr"))?;
-    let rpc = RpcClient::spawn(verified.manifest.id.clone(), stdin, stdout, stderr);
+    let rpc = RpcClient::spawn(verified.manifest.id.clone(), stdin, stdout, stderr, host_handler);
 
     let expected_stop = Arc::new(AtomicBool::new(false));
     let expected_clone = Arc::clone(&expected_stop);

@@ -155,7 +155,7 @@ impl Room {
         )
         .await
         .unwrap();
-        serde_json::from_value::<serde_json::Value>(sent["entry"].clone())
+        serde_json::from_value::<Value>(sent["entry"].clone())
             .ok()
             .and_then(|e| self.hub.store.entry(e["id"].as_str()?))
             .unwrap()
@@ -291,7 +291,7 @@ async fn replies_quote_the_message_they_answer() {
         "the room line carries the quote: {}",
         prompts("a")
     );
-    let send = |b: serde_json::Value| crate::api::dispatch(&room.hub, &Caller::Local, "send", b);
+    let send = |b: Value| crate::api::dispatch(&room.hub, &Caller::Local, "send", b);
     assert!(send(json!({"botId": "a", "text": "x", "replyTo": answer.id})).await.is_err(), "another chat's message");
 
     // Sending read the chat; only the answer to the reply is new.
@@ -667,7 +667,7 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     std::fs::create_dir_all(&ws2).unwrap();
 
     // Validation on create_bot & update_bot: >1 project, nonexistent, relative, and dangerous system dirs fail.
-    let make = |projects: serde_json::Value| {
+    let make = |projects: Value| {
         let mut cfg: BotConfig = serde_json::from_value(
             json!({"id": "", "kind": "group", "name": "WS", "members": ["a", "b"], "projects": projects}),
         )
@@ -709,7 +709,7 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     assert!(bound_cfg.projects.is_empty());
 
     let ws1_sessions = std::fs::read_to_string(ws1.join("sessions.jsonl")).unwrap();
-    let ws1_session_req: serde_json::Value = serde_json::from_str(ws1_sessions.lines().last().unwrap()).unwrap();
+    let ws1_session_req: Value = serde_json::from_str(ws1_sessions.lines().last().unwrap()).unwrap();
     assert_eq!(ws1_session_req["params"]["cwd"], json!(ws1));
 
     let ws1_prompt: String =
@@ -732,7 +732,7 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     assert_eq!(room.hub.store.bot(&t_unbound_a).unwrap().unwrap().config.cwd, own_a.to_string_lossy());
     let own_sessions = std::fs::read_to_string(own_a.join("sessions.jsonl")).unwrap();
     for line in own_sessions.lines() {
-        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let v: Value = serde_json::from_str(line).unwrap();
         assert_eq!(v["params"]["cwd"], json!(own_a));
     }
 
@@ -756,7 +756,7 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
     settle_threads(&room.hub, &[t_bound_a.clone(), t_unbound_a.clone()]).await;
 
     let ws2_sessions = std::fs::read_to_string(ws2.join("sessions.jsonl")).unwrap();
-    let ws2_session_req: serde_json::Value = serde_json::from_str(ws2_sessions.lines().last().unwrap()).unwrap();
+    let ws2_session_req: Value = serde_json::from_str(ws2_sessions.lines().last().unwrap()).unwrap();
     assert_eq!(ws2_session_req["method"], "session/new");
     assert_eq!(ws2_session_req["params"]["cwd"], json!(ws2));
     let ws2_prompt: String =
