@@ -132,6 +132,7 @@ fn remote_urls_use_parsed_hosts_and_every_move_invalidates_old_auth() {
 
 #[test]
 fn a_new_credential_header_switches_off_oauth_but_ordinary_headers_do_not() {
+    crate::market::clear_header_auth_disabled();
     let (_, mut c) = fixture();
     c.headers.remove("X-Api-Key");
     assert!(c.oauth.is_some());

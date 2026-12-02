@@ -3,6 +3,7 @@
 use crate::LockExt;
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -119,6 +120,7 @@ impl Endpoint {
 struct Target {
     url: String,
     headers: reqwest::header::HeaderMap,
+    oauth: bool,
     /// On a cloud computer: the keeper's grant the URL is under.
     base: Option<String>,
     /// The user edited the connection since this proxy first used it (`Edited::Adopt` only).
@@ -129,6 +131,19 @@ struct Target {
 /// (`Cmd::RefreshTools`), with a proxy on the new settings.
 const SETTINGS_CHANGED: &str =
     "The connector connection settings changed. Its tools reconnect with the new settings from the next turn.";
+
+const HEADER_401: &str =
+    "Remote connector returned 401 Unauthorized; check or update its header credentials in Extensions.";
+
+fn no_redirect_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("TLS setup failed: install the ca-certificates package")
+    });
+    &CLIENT
+}
 
 /// What a request does when the user edited the connector's connection since this proxy first used it.
 #[derive(Clone, Copy, PartialEq)]
@@ -177,20 +192,21 @@ impl Remote {
             );
         }
         let base = target["base"].as_str().map(str::to_owned);
-        Ok(Target { url: target["url"].as_str().unwrap_or_default().to_owned(), headers, base, moved })
+        let oauth = target["oauth"].as_bool() == Some(true);
+        Ok(Target { url: target["url"].as_str().unwrap_or_default().to_owned(), headers, oauth, base, moved })
     }
 
     /// Sends one message over streamable HTTP; returns what the server answered (JSON, or
     /// the events of an SSE stream). None: the server doesn't speak streamable HTTP.
     async fn forward(&self, msg: &Value, session: &mut Option<String>) -> Result<Option<Vec<Value>>> {
         for stale in [false, true] {
-            let Target { url, headers, moved, .. } = self.target(stale, Edited::Adopt).await?;
+            let Target { url, headers, oauth, moved, .. } = self.target(stale, Edited::Adopt).await?;
             if moved {
                 // ponytail: the new server never saw this agent's `initialize`, so one that needs a session refuses
                 // (below) for the rest of the turn; replay the agent's own one here if that proves too blunt.
                 *session = None;
             }
-            let mut req = crate::http()
+            let mut req = no_redirect_http()
                 .post(&url)
                 .headers(headers)
                 .header("accept", "application/json, text/event-stream")
@@ -201,7 +217,10 @@ impl Remote {
             }
             let res = req.send().await.map_err(|e| anyhow::anyhow!("can't reach {url}: {e}"))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                anyhow::bail!(HEADER_401);
             }
             if res.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() && !stale {
                 // The server forgot our session; start over without it.
@@ -247,8 +266,8 @@ impl Remote {
     /// (sent to `tx`); returns the URL messages are posted to and the task reading the stream.
     async fn open_legacy(&self, tx: mpsc::UnboundedSender<Value>) -> Result<(Endpoint, tokio::task::JoinHandle<()>)> {
         for stale in [false, true] {
-            let Target { url, headers, base, .. } = self.target(stale, Edited::Adopt).await?;
-            let res = crate::http()
+            let Target { url, headers, oauth, base, .. } = self.target(stale, Edited::Adopt).await?;
+            let res = no_redirect_http()
                 .get(&url)
                 .headers(headers)
                 .header("accept", "text/event-stream")
@@ -256,7 +275,10 @@ impl Remote {
                 .await
                 .map_err(|e| anyhow::anyhow!("can't reach {url}: {e}"))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                anyhow::bail!(HEADER_401);
             }
             if !res.status().is_success() || !is_sse(&res) {
                 anyhow::bail!("{url} speaks neither streamable HTTP nor SSE ({})", res.status());
@@ -292,9 +314,9 @@ impl Remote {
     /// a server that answers in the body is heard too.
     async fn post_legacy(&self, endpoint: &Endpoint, msg: &Value) -> Result<Vec<Value>> {
         for stale in [false, true] {
-            let Target { headers, base, .. } = self.target(stale, Edited::Refuse).await?;
+            let Target { headers, oauth, base, .. } = self.target(stale, Edited::Refuse).await?;
             let endpoint = endpoint.url(base.as_deref())?;
-            let res = crate::http()
+            let res = no_redirect_http()
                 .post(&endpoint)
                 .headers(headers)
                 .json(msg)
@@ -303,7 +325,10 @@ impl Remote {
                 .await
                 .map_err(|e| anyhow::anyhow!("can't reach {endpoint}: {e}"))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                anyhow::bail!(HEADER_401);
             }
             if !res.status().is_success() {
                 anyhow::bail!("{endpoint} answered {}", res.status());
@@ -376,6 +401,14 @@ mod update_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_auth_401_has_a_clear_message() {
+        assert_eq!(
+            HEADER_401,
+            "Remote connector returned 401 Unauthorized; check or update its header credentials in Extensions."
+        );
+    }
 
     #[test]
     fn legacy_endpoints_follow_each_grant() {

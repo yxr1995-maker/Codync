@@ -378,8 +378,10 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
                         c.headers.insert(field, value.to_owned());
                         // A secure secret submission is an explicit user choice of header auth,
                         // even when the header has a service-specific name.
-                        c.oauth = None;
-                        c.new_auth_revision();
+                        if super::header_auth_enabled(Some(&hub.store)) {
+                            c.oauth = None;
+                            c.new_auth_revision();
+                        }
                     }
                     _ => bail!("Credential destination does not match this connector"),
                 }

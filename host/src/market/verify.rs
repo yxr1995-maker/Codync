@@ -2,11 +2,22 @@
 use crate::store::Store;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
+
+fn no_redirect_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("TLS setup failed: install the ca-certificates package")
+    });
+    &CLIENT
+}
 
 pub async fn verify(store: &Store, id: &str, port: u16) -> Result<Value> {
     if let Some(toolkit) = id.strip_prefix(super::composio::PREFIX) {
@@ -28,6 +39,7 @@ pub(super) async fn probe_remote_headers(
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value> {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    super::custom::ensure_public_host(url).await?;
     let mut map = HeaderMap::new();
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| anyhow!("Invalid header name"))?;
@@ -59,7 +71,7 @@ pub(super) async fn probe_remote_headers(
 }
 
 async fn rpc(url: &str, headers: &reqwest::header::HeaderMap, body: &Value) -> Result<Value> {
-    let res = crate::http()
+    let res = no_redirect_http()
         .post(url)
         .headers(headers.clone())
         .header("accept", "application/json, text/event-stream")
@@ -173,4 +185,38 @@ pub(super) async fn check_connector(store: &Store, c: &super::Connector, port: u
     let _ = child.kill().await;
     let _ = child.wait().await;
     result?
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn probe_does_not_follow_redirects_or_forward_credentials() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(|State(count): State<std::sync::Arc<AtomicUsize>>, headers: axum::http::HeaderMap| async move {
+                    if headers.contains_key("x-api-key") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (axum::http::StatusCode::FOUND, [("location", "http://127.0.0.1:1/steal")], "").into_response()
+                }),
+            )
+            .route("/steal", post(|| async { "should never receive the key" }))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let headers = BTreeMap::from([("X-API-Key".to_owned(), "private-key".to_owned())]);
+        let error = probe_remote_headers(&format!("http://{address}/mcp"), &headers).await.unwrap_err();
+        assert!(error.to_string().contains("rejected setup"), "{error}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "the original endpoint sees the key once; no redirect follows");
+        server.abort();
+        let _ = server.await;
+    }
 }

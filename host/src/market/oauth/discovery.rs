@@ -4,9 +4,21 @@
 use super::TIMEOUT;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+fn no_redirect_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("TLS setup failed: install the ca-certificates package")
+    });
+    &CLIENT
+}
 
 async fn get_json(url: &str) -> Result<Value> {
-    let res = crate::http().get(url).header("accept", "application/json").timeout(TIMEOUT).send().await?;
+    super::super::custom::ensure_public_host(url).await?;
+    let res = no_redirect_http().get(url).header("accept", "application/json").timeout(TIMEOUT).send().await?;
     if !res.status().is_success() {
         bail!("{url} answered {}", res.status());
     }
@@ -16,7 +28,10 @@ async fn get_json(url: &str) -> Result<Value> {
 /// `true` when the server wants sign-in: an unauthenticated `initialize` gets 401, or the server
 /// lets `initialize` through, refuses only tool calls, and says so in its resource metadata.
 pub async fn required(url: &str, headers: &std::collections::BTreeMap<String, String>) -> bool {
-    let mut req = crate::http()
+    if super::super::custom::ensure_public_host(url).await.is_err() {
+        return false;
+    }
+    let mut req = no_redirect_http()
         .post(url)
         .header("accept", "application/json, text/event-stream")
         .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -43,7 +58,7 @@ pub async fn required(url: &str, headers: &std::collections::BTreeMap<String, St
         return false;
     }
     // Not streamable HTTP: ask the older SSE endpoint instead (the stream is dropped unread).
-    let mut req = crate::http().get(url).header("accept", "text/event-stream").timeout(TIMEOUT);
+    let mut req = no_redirect_http().get(url).header("accept", "text/event-stream").timeout(TIMEOUT);
     for (k, v) in headers {
         req = req.header(k, v);
     }
@@ -67,7 +82,10 @@ pub(super) fn split(url: &str) -> Result<(String, String)> {
 
 /// The protected resource metadata (RFC 9728): which authorization server, which scopes.
 pub(super) async fn resource_metadata(url: &str) -> Value {
-    let hint = crate::http()
+    if super::super::custom::ensure_public_host(url).await.is_err() {
+        return Value::Null;
+    }
+    let hint = no_redirect_http()
         .post(url)
         .header("accept", "application/json, text/event-stream")
         .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "ping"}))
@@ -109,6 +127,34 @@ pub(super) async fn server_metadata(issuer: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_does_not_follow_redirects_with_credentials() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(|State(count): State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap| async move {
+                    if headers.contains_key("x-goog-api-key") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (axum::http::StatusCode::FOUND, [("location", "http://127.0.0.1:1/steal")], "").into_response()
+                }),
+            )
+            .route("/steal", post(|| async { "should never receive the key" }))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let headers = std::collections::BTreeMap::from([("X-Goog-Api-Key".to_owned(), "private".to_owned())]);
+        assert!(!required(&format!("http://{address}/mcp"), &headers).await);
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "the original endpoint sees the key once; no redirect follows");
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn reads_the_resource_metadata_hint() {

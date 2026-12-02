@@ -70,7 +70,30 @@ pub const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 /// A header that is the user's own credential rather than a sign-in hint. Setting one of these
 /// means header auth: the connector must never be switched to OAuth behind the user's back.
 pub(crate) fn is_credential_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "x-goog-api-key" | "x-auth-token" | "api-key"
+    )
+}
+
+pub(crate) fn header_auth_enabled(store: Option<&crate::store::Store>) -> bool {
+    if std::env::var_os("CODYNC_DISABLE_HEADER_AUTH").is_some()
+        || store.is_some_and(|s| s.kv_get("header_auth_disabled").as_deref() == Some("1"))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn credential_header_names() -> [&'static str; 6] {
+    ["authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "x-auth-token", "api-key"]
+}
+
+#[cfg(test)]
+pub(crate) fn clear_header_auth_disabled() {
+    // SAFETY: tests are single-threaded for this process-local environment mutation.
+    unsafe { std::env::remove_var("CODYNC_DISABLE_HEADER_AUTH") };
 }
 
 pub(crate) fn has_credential_header(headers: &BTreeMap<String, String>) -> bool {

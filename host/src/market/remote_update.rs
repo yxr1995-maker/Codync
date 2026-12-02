@@ -157,6 +157,7 @@ fn prepare(before: &Connector, b: &Value) -> Result<Connector> {
         Some(_) => bail!("`authMode` is header, oauth or none"),
         None if b.get("authMode").is_none()
             && !super::has_credential_header(&before.headers)
+            && super::header_auth_enabled(None)
             && explicitly_sets_credential_header(b) =>
         {
             // A credential header supplied by a non-header-auth connector is an explicit
