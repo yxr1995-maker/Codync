@@ -56,7 +56,9 @@
 .artifact-layer {
   position: absolute;
   inset: 0;
-  z-index: 7;
+  /* Above the right workbench: an artifact and the panel are mutually exclusive, and the workbench's exit must not
+     paint over the artifact that replaced it. */
+  z-index: 8;
   background: var(--background);
 }
 .artifact-body {

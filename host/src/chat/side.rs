@@ -14,7 +14,7 @@ use crate::LockExt;
 use crate::agent::bot::NoticeStyle;
 use crate::hub::Hub;
 use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +68,23 @@ fn is_current_inflight(hub_key: usize, bot_id: &str, run_id: u64) -> bool {
         .get(&hub_key)
         .and_then(|hub_jobs| hub_jobs.get(bot_id))
         .is_some_and(|job| job.run_id == run_id)
+
+/// Messages, and chars in each, a read-only side question gets from the app's snapshot.
+const READ_ONLY_LINES: usize = SNAPSHOT_LINES as usize;
+const READ_ONLY_CHARS: usize = 1_200;
+/// Earlier side questions a follow-up carries.
+const READ_ONLY_HISTORY: usize = 8;
+
+/// One main-conversation message a side question is asked from, as the app read it.
+pub struct ContextLine {
+    pub who: String,
+    pub text: String,
+}
+
+/// One answered side question earlier in the same side conversation.
+pub struct HistoryTurn {
+    pub question: String,
+    pub answer: String,
 }
 
 /// The question in a `/side` message, or `None` when the text isn't one. `Some("")` is `/side` alone.
@@ -123,6 +140,111 @@ fn prompt(snapshot: &str, question: &str, quote: Option<&str>) -> String {
         format!("The question replies to this message:\n{}\n\n", codync_agent::acp::truncate(q, LINE_CHARS))
     });
     format!("Conversation so far, oldest first:\n\n{conversation}\n\n{quote}Question: {question}")
+}
+
+/// A snapshot the app sent, oldest first: deliberate messages only, clipped so a paste-in doesn't crowd out the
+/// question. Empty when every line was blank.
+fn context_text(context: &[ContextLine]) -> String {
+    context
+        .iter()
+        .rev()
+        .take(READ_ONLY_LINES)
+        .rev()
+        .filter_map(|line| {
+            let text = line.text.trim();
+            (!text.is_empty()).then(|| {
+                let who = line.who.trim();
+                let who = if who.is_empty() { "Bot" } else { who };
+                format!("{who}: {}", codync_agent::acp::truncate(text, READ_ONLY_CHARS))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The prompt for a question beside the chat: the main conversation's snapshot, then the earlier side questions so
+/// a follow-up can say "that one" and still be understood.
+fn side_chat_prompt(snapshot: &str, question: &str, history: &[HistoryTurn]) -> String {
+    let conversation = if snapshot.trim().is_empty() { "No messages yet." } else { snapshot.trim() };
+    let earlier = history
+        .iter()
+        .rev()
+        .take(READ_ONLY_HISTORY)
+        .rev()
+        .filter_map(|turn| {
+            let question = turn.question.trim();
+            let answer = turn.answer.trim();
+            (!question.is_empty() && !answer.is_empty()).then(|| {
+                format!(
+                    "Q: {}\nA: {}",
+                    codync_agent::acp::truncate(question, READ_ONLY_CHARS),
+                    codync_agent::acp::truncate(answer, READ_ONLY_CHARS)
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let earlier = if earlier.is_empty() { "No earlier side questions." } else { earlier.as_str() };
+    format!(
+        "Conversation so far, oldest first:\n\n{conversation}\n\nSide conversation so far, oldest first:\n\n{earlier}\n\nQuestion: {question}"
+    )
+}
+
+/// Answers one question beside the chat without saving anything: no user entry, no notice, no turn. The app keeps
+/// the side conversation and sends the main chat's recent messages as `context`; a follow-up includes the side
+/// questions it already answered in `history`.
+pub async fn ask_read_only(
+    hub: &Arc<Hub>,
+    bot_id: &str,
+    question: &str,
+    context: &[ContextLine],
+    history: &[HistoryTurn],
+) -> Result<String> {
+    let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
+    if row.config.is_group() {
+        bail!("Side questions work in a bot's own chat, not in a group.");
+    }
+    let question = codync_agent::acp::truncate(question.trim(), LINE_CHARS);
+    if question.is_empty() {
+        bail!("Write a question.");
+    }
+    let started = std::time::Instant::now();
+    crate::analytics::panel_side_asked(hub, &row.config.backend);
+    let result = async {
+        let from_app = context_text(context);
+        let snapshot = if from_app.is_empty() { snapshot(&hub.store, bot_id, SNAPSHOT_LINES)? } else { from_app };
+        let tools = crate::chat::oneshot::Tools::Off;
+        crate::chat::oneshot::one_shot_with(
+            hub,
+            &row.config,
+            SYSTEM,
+            &side_chat_prompt(&snapshot, &question, history),
+            tools,
+        )
+        .await
+    }
+    .await;
+    let (outcome, ms) = (outcome_of(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    crate::analytics::panel_side_answered(hub, &row.config.backend, outcome, ms);
+    result
+}
+
+fn outcome_of(result: &Result<String>) -> crate::analytics::SideOutcome {
+    match result {
+        Ok(answer) if !answer.trim().is_empty() => crate::analytics::SideOutcome::Answered,
+        Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
+            crate::analytics::SideOutcome::Unsupported
+        }
+        Err(_) => crate::analytics::SideOutcome::Failed,
+        Ok(_) => crate::analytics::SideOutcome::Failed,
+    }
+}
+
+/// Asks the throwaway agent `question` about the chat's snapshot and returns its answer.
+async fn ask(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) -> Result<String> {
+    let snapshot = snapshot(&hub.store, &cfg.id, SNAPSHOT_LINES)?;
+    let tools = crate::chat::oneshot::Tools::Off;
+    crate::chat::oneshot::one_shot_with(hub, cfg, SYSTEM, &prompt(&snapshot, question, quote), tools).await
 }
 
 /// What the user is told when the bot's harness can't open a session without tools.

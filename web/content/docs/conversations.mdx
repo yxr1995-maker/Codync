@@ -231,6 +231,10 @@ Type `/` at the start of a message to see the bot's commands:
 
 A message that starts with one of the agent's commands goes to the agent exactly as you typed it, so the agent runs it. Any other `/command` goes to the agent unchanged too, so the agent's own commands keep working. In the terminal UI that includes `/servers` while the bot has no dev servers. New session isn't a command; it's in the bot's menu in the list. See [Bots](/docs/bots#sessions).
 
+### Side questions beside the chat
+
+On the desktop, the toolbar's question-mark-and-bubbles button (or **Alt+Cmd/Ctrl+O**) opens **Side question** beside the conversation. It reads the current conversation as a snapshot, keeps its own multiple turns, and never writes to the chat: ask follow-ups in the **Keep asking…** box, and the earlier side answers go with them. **Bring conclusion to chat** puts the newest answer into the main message box for you to edit and send; it never sends it for you. **Clear** starts the side conversation over. A group chat opens the same right-hand workbench, but a side question there explains that you need to ask one bot directly. The panel's width drags like the details inspector, and the conversation keeps at least 340 points.
+
 ## Follow-ups
 
 When something needs another look later (a build that's still running, a reply that hasn't arrived), a bot can set itself a follow-up instead of only saying it will check back. Ask in plain words:

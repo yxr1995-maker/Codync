@@ -2670,5 +2670,14 @@
   "Remote agents cannot access this workspace folder.": "Remote-Agenten können auf diesen Arbeitsbereichsordner nicht zugreifen.",
   "Remote agents can list, read, and search files in this folder.": "Remote-Agenten können Dateien in diesem Ordner auflisten, lesen und durchsuchen.",
   "Remote agents can also create, edit, and delete files in this folder.": "Remote-Agenten können Dateien in diesem Ordner auch erstellen, bearbeiten und löschen.",
-  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Mit Lesen & Schreiben können Remote-Agenten dieser Gruppe Dateien im ausgewählten Ordner ändern und löschen."
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Mit Lesen & Schreiben können Remote-Agenten dieser Gruppe Dateien im ausgewählten Ordner ändern und löschen.",
+  "Based on the current context · Not written to the main chat": "Basierend auf dem aktuellen Kontext · Wird nicht in den Hauptchat geschrieben",
+  "Referenced {count} messages · {name}": "Bezieht sich auf {count} Nachrichten · {name}",
+  "Bring conclusion to chat": "Fazit in den Chat übernehmen",
+  "Keep asking, won't write to the main chat…": "Weiterfragen, ohne in den Hauptchat zu schreiben…",
+  "Clear": "Leeren",
+  "Close side question": "Seitenfrage schließen",
+  "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.": "Seitenfragen funktionieren nur im eigenen Chat eines Bots, nicht in einer Gruppe. Frage den Bot direkt.",
+  "This computer doesn't support side questions yet. Update Codync and try again.": "Dieser Computer unterstützt noch keine Seitenfragen. Aktualisiere Codync und versuche es erneut.",
+  "The side question failed. Try again.": "Die Seitenfrage ist fehlgeschlagen. Versuche es erneut."
 }

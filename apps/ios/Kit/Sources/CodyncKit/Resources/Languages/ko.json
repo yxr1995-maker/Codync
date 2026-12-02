@@ -2670,5 +2670,14 @@
   "Remote agents cannot access this workspace folder.": "원격 에이전트는 이 작업 공간 폴더에 접근할 수 없습니다.",
   "Remote agents can list, read, and search files in this folder.": "원격 에이전트는 이 폴더의 파일을 나열, 읽기, 검색할 수 있습니다.",
   "Remote agents can also create, edit, and delete files in this folder.": "원격 에이전트는 이 폴더의 파일을 생성, 편집, 삭제할 수도 있습니다.",
-  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "읽기 및 쓰기를 선택하면 그룹의 원격 에이전트가 선택한 폴더 내 파일을 수정하고 삭제할 수 있습니다."
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "읽기 및 쓰기를 선택하면 그룹의 원격 에이전트가 선택한 폴더 내 파일을 수정하고 삭제할 수 있습니다.",
+  "Based on the current context · Not written to the main chat": "현재 맥락 기반 · 메인 채팅에는 쓰지 않음",
+  "Referenced {count} messages · {name}": "메시지 {count}개 참조 · {name}",
+  "Bring conclusion to chat": "결론을 메인 채팅으로 가져오기",
+  "Keep asking, won't write to the main chat…": "계속 질문하기, 메인 채팅에는 쓰지 않습니다…",
+  "Clear": "지우기",
+  "Close side question": "곁질문 닫기",
+  "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.": "곁질문은 봇 자체 채팅에서만 작동하며 그룹에서는 사용할 수 없습니다. 봇에게 직접 질문하세요.",
+  "This computer doesn't support side questions yet. Update Codync and try again.": "이 컴퓨터는 아직 곁질문을 지원하지 않습니다. Codync를 업데이트한 후 다시 시도하세요.",
+  "The side question failed. Try again.": "곁질문에 실패했습니다. 다시 시도하세요."
 }

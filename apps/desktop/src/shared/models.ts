@@ -528,6 +528,8 @@ export interface EntryData {
   /** The voice call it was said in (user), answered during (agent), or that it ends (notice): the chat shows those
    * messages only in the call's conversation. */
   call?: string
+  /** A `/side` aside: answered away from the conversation and kept out of its readers by the host. */
+  side?: boolean
   /** user: `voice` when a call's voice wrote it for the user (`send_to_bot`), `host` when the host did (what a
    * thread was told). */
   from?: string

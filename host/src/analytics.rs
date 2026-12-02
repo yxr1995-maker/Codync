@@ -29,7 +29,7 @@ pub use lifecycle::{
 };
 pub use observe::{answered, failed, observe_call, redact_request};
 pub use reported::track;
-pub use side::{SideOutcome, side_answered, side_asked};
+pub use side::{SideOutcome, panel_side_answered, panel_side_asked, side_answered, side_asked};
 pub use turns::{
     Carried, Retired, Steer, TurnEnd, TurnOutcome, TurnSource, agent_command_sent, agent_fell_back, agent_retired,
     agent_switched_by_user, context_compacted, handoff_carried, message_steered, turn_finished,

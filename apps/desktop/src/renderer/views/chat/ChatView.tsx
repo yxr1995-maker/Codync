@@ -30,11 +30,16 @@ import { QueuedMessages } from './QueuedMessages'
 import { WorkCapsule } from './WorkCapsule'
 import { fill } from '@shared/fill'
 import { outsideQueue } from './queued-messages'
-import { ChatSidePanel, useSidePanelWidth } from './ChatSidePanel'
+import { draftWithConclusion, sideContext } from '@shared/side-ask'
+import { useSidePanelWidth } from './ChatSidePanel'
 import { CONVERSATION_MIN } from './side-panel-width'
 import { WindowBarSlots } from '../WindowBar'
 import { DetailsPanel, showPanelView, type DetailsTab } from './DetailsPanel'
 import { PanelBarButtons } from './PanelBarButtons'
+import { RightWorkbenchPane } from './RightWorkbenchPane'
+import { SideAskPanel } from './SideAskPanel'
+import { useSideAsk } from './use-side-ask'
+import { toggleWorkbenchMode, type WorkbenchMode } from './workbench'
 import { TraceView } from './TraceView'
 import { workingSteps } from './trace-turns'
 import { useReading } from './reading'
@@ -69,8 +74,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const [callLine, setCallLine] = useState<string | null>(null)
   const [editingGroup, setEditingGroup] = useState(false)
   const [templateDraft, setTemplateDraft] = useState<BotDraft | null>(null)
-  const [showSettings, setShowSettings] = useState(false)
-  // The docked panel covers the conversation.
+  // The right workbench: details today, side conversation as its own mode.
+  const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode | null>(null)
+  const [composerFocus, setComposerFocus] = useState(0)
   const [panelFilled, setPanelFilled] = useState(false)
   const [calling, setCalling] = useState(false)
   const [callSpeaking, setCallSpeaking] = useState(false)
@@ -84,22 +90,32 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const root = useRef<HTMLDivElement>(null)
   const dock = useRef<HTMLDivElement>(null)
   const [detailsWidth, setDetailsWidth] = usePref(prefs.detailsPanelWidth)
-  // Beside the conversation whenever both fit, the conversation narrowing to make room; otherwise it covers it.
-  const panel = useSidePanelWidth(root, CONVERSATION_MIN, detailsWidth)
+  const [sideAskWidth, setSideAskWidth] = usePref(prefs.sideAskWidth)
+  // Beside the conversation whenever both fit; otherwise the conversation keeps its width and the panel sits over its
+  // trailing edge, never taking the whole window.
+  const panel = useSidePanelWidth(root, CONVERSATION_MIN, workbenchMode === 'side-ask' ? sideAskWidth : detailsWidth)
   // The chat window remounts this per conversation (`key`), so each one opened counts.
   useScreenViewed('chat')
 
   useDockHeight(root, dock)
 
-  const panelOpen = showSettings
-  const covers = !panel.beside
-  // Maximized, or with no room beside it, the panel fills the window; open, it covers the conversation.
-  const filled = panelFilled || covers
-  const covered = panelOpen && filled
+  const panelOpen = workbenchMode !== null
+  const covers = !panel.beside || (workbenchMode === 'details' && panelFilled)
+  const covered = panelOpen && covers
+  const group = !!bot && isGroup(bot)
+  const chatEntries = store.allEntries(botId)
+  const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
+  const sideAsk = useSideAsk(botId, sideContextLines, group)
   // Read only while the conversation shows.
   useReading(store, botId, !covered)
   const bar = useContext(WindowBarSlots)
-  const toggleDetails = useCallback(() => setShowSettings((s) => !s), [])
+  const toggleWorkbench = useCallback((mode: WorkbenchMode) => {
+    setArtifactId(null)
+    setPanelFilled(false)
+    setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
+  }, [])
+  const toggleDetails = useCallback(() => toggleWorkbench('details'), [toggleWorkbench])
+  const toggleSideAsk = useCallback(() => toggleWorkbench('side-ask'), [toggleWorkbench])
   const devServers = devServerSummary(bot?.devServers ?? [])
   // The title's port leads to its row, whichever page the inspector was left on.
   const openFromTitle = useCallback(() => {
@@ -111,20 +127,23 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     () =>
       window.codync.app.onCommand((c) => {
         if (c.kind === 'toggleDetails') toggleDetails()
+        if (c.kind === 'toggleSideAsk') toggleSideAsk()
       }),
-    [toggleDetails],
+    [toggleDetails, toggleSideAsk],
   )
 
   const openTrace = useCallback(() => setShowTrace(true), [])
   const openArtifact = useCallback((id: string) => {
     setArtifactId(id)
+    // The artifact takes the conversation; the workbench closes instead of stacking another right drawer.
+    setWorkbenchMode(null)
     setPanelFilled(false)
-    if (covers) setShowSettings(false)
-  }, [covers])
+  }, [])
 
   const showDetails = useCallback((tab: DetailsTab) => {
     showPanelView(tab)
-    setShowSettings(true)
+    setWorkbenchMode('details')
+    setPanelFilled(false)
   }, [])
 
   const presentRoutine = useCallback((id: string | null) => {
@@ -140,9 +159,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   // The chat beside the panel at the card a task that needs the user waits on (the one its row reads).
   const [reveal, setReveal] = useState<Reveal | null>(null)
   const openCard = useCallback((taskId: string) => {
-    if (covers) setShowSettings(false)
+    if (!panel.beside) setWorkbenchMode(null)
+    setPanelFilled(false)
     setReveal({ taskId })
-  }, [covers])
+  }, [panel.beside])
   const member = editingMember ? store.bots.get(editingMember) : undefined
 
   const shareBot = () => {
@@ -158,19 +178,27 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       openArtifact={openArtifact}
       openCard={openCard}
       share={shareBot}
-      close={() => setShowSettings(false)}
+      close={() => setWorkbenchMode(null)}
     />
   )
 
   return (
     <div className="chat-view" ref={root}>
-      {/* Covered by the maximized panel, it leaves the keyboard's reach too. */}
-      <div className="conversation" inert={covered}>
+      {/* The conversation is never unmounted; a maximized details panel or an artifact takes it out of the keyboard's reach. */}
+      <div className="conversation" inert={!!artifactId || covered}>
         <div className="top-chrome">
           <TopFade />
           {/* The window's bar holds the bot, what runs it, and the panel's toggle with the open panel's own buttons
               before it; nothing while another page covers the conversation. */}
-          {bar.end ? createPortal(<PanelBarButtons open={panelOpen && !!bot && !isGroup(bot)} filled={panelFilled} setFilled={covers ? undefined : setPanelFilled} share={shareBot} toggle={toggleDetails} />, bar.end) : null}
+          {bar.end ? createPortal(<PanelBarButtons
+            open={panelOpen && !!bot}
+            mode={workbenchMode}
+            filled={covers}
+            setFilled={workbenchMode === 'details' && panel.beside ? setPanelFilled : undefined}
+            share={workbenchMode === 'details' && !group ? shareBot : undefined}
+            toggle={toggleDetails}
+            toggleSideAsk={bot ? toggleSideAsk : undefined}
+          />, bar.end) : null}
           {bar.title ? createPortal(<>
           <button className={`title-pill ${calling ? 'hidden-by-call' : ''}`} inert={calling} onClick={openFromTitle} aria-label={tr('{name}, view details').replaceAll('{name}', () => bot?.name ?? tr('Conversation'))} title={tr('View conversation details')}>
             <HStack as="span" gap={7}>
@@ -205,6 +233,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                 cancelReply={cancelReply}
                 onCall={!calling && bot ? () => setCalling(true) : null}
                 onInterrupt={callSpeaking ? () => interruptCall.current?.() : null}
+                focusRequest={composerFocus}
               />
             </>
           )}
@@ -216,15 +245,30 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         ) : null}
         {artifactId ? <ArtifactView botId={botId} artifactId={artifactId} close={() => setArtifactId(null)} /> : null}
       </div>
-      <ChatSidePanel
+      <RightWorkbenchPane
         open={panelOpen}
-        filled={filled}
+        filled={covers}
         width={panel.width}
         max={panel.max}
-        onResize={(w) => setDetailsWidth(panel.fit(w))}
+        mode={workbenchMode}
+        onResize={(w) => (workbenchMode === 'side-ask' ? setSideAskWidth : setDetailsWidth)(panel.fit(w))}
       >
-        {details}
-      </ChatSidePanel>
+        {workbenchMode === 'side-ask' ? (
+          <SideAskPanel
+            name={bot?.name ?? ''}
+            contextCount={sideContextLines.length}
+            group={group}
+            session={sideAsk}
+            onClose={() => setWorkbenchMode(null)}
+            onBringBack={() => {
+              if (!sideAsk.conclusion) return
+              store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
+              setComposerFocus((n) => n + 1)
+            }}
+            onClear={sideAsk.clear}
+          />
+        ) : workbenchMode === 'details' ? details : null}
+      </RightWorkbenchPane>
       <Sheet open={botChat !== null} onClose={() => setBotChat(null)} width={620} height={560}>
         {botChat ? <BotConversationView botId={botId} peerId={botChat} /> : null}
       </Sheet>

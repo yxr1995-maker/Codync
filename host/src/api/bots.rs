@@ -548,6 +548,39 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             }
             json!({"entry": crate::chat::messages::post(hub, &row.config, data)?})
         }
+        // One question beside the chat: the app keeps the side conversation and sends the main chat's snapshot;
+        // nothing is written to the chat's entries.
+        "sideAsk" => {
+            let bot = str_arg(&b, "botId")?;
+            let question = b["question"].as_str().unwrap_or_default().trim();
+            if question.is_empty() {
+                bail!("empty question");
+            }
+            let context: Vec<crate::chat::side::ContextLine> = b["context"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|line| {
+                    Some(crate::chat::side::ContextLine {
+                        who: line["who"].as_str()?.to_owned(),
+                        text: line["text"].as_str()?.to_owned(),
+                    })
+                })
+                .collect();
+            let history: Vec<crate::chat::side::HistoryTurn> = b["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|turn| {
+                    Some(crate::chat::side::HistoryTurn {
+                        question: turn["question"].as_str()?.to_owned(),
+                        answer: turn["answer"].as_str()?.to_owned(),
+                    })
+                })
+                .collect();
+            let answer = crate::chat::side::ask_read_only(hub, bot, question, &context, &history).await?;
+            json!({"answer": answer})
+        }
         // A voice call is on (its audio flows): the lead speaks first.
         "callStarted" => {
             let call = b["callId"].as_str().map(crate::chat::calls::checked).transpose()?;

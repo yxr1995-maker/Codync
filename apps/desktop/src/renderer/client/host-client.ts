@@ -17,6 +17,7 @@ import {
 import { parseAlert, type HostAlert } from '@shared/alerts'
 import type { AgentModels } from '@shared/agent-models'
 import type { Artifact, ArtifactChunk, LibraryItem } from '@shared/artifacts'
+import type { SideContextLine, SideHistoryTurn } from '@shared/side-ask'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
 import { fromOldAnswer, fromOldEvent, toHost } from '@shared/old-host'
@@ -353,6 +354,13 @@ export class HostClient {
       ...(call ? { call } : {}),
       ...target,
     })).entry
+  }
+
+  /** One question beside the chat, asked from a snapshot of the main conversation and this side conversation's
+   * answered turns; the host writes no entry. */
+  sideAsk(botId: string, question: string, context: SideContextLine[], history: SideHistoryTurn[]) {
+    // The host may spend a minute opening the agent and up to three more answering; wait as long as it does.
+    return this.call<{ answer: string }>('sideAsk', { botId, question, context, history }, 240_000)
   }
 
   /** Bytes per `upload` call: base64 of it stays well under the channel's 1 MiB message. */

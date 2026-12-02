@@ -53,9 +53,9 @@ export function splitPanel() {
  * tab, so opening it in a pane takes it from the other. The layout is the same for every bot on this device. Docked,
  * the window's bar holds the panel's buttons; as a sheet (`docked` false) they end its first row. A row of a task a
  * thread has opens that thread as a tab of its pane, named by the task, beside the views; it closes like them and goes
- * when its task leaves the box. A group has no panes: its avatar, then its bots. Beside one of the bot's threads
- * (`thread`) the panel leaves that thread's own tab out, its Terminal opens in the thread's folder, and `sideChat`
- * (the bot's chat) is one more view.
+ * when its task leaves the box. A group has no bot views of its own: its avatar, workspace and bots are the content of
+ * the same workbench a bot's panel uses. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
+ * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view.
  */
 export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, docked, thread, sideChat }: {
   botId: string

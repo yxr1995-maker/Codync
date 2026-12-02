@@ -11,9 +11,11 @@ import { fitPanel, fitsBeside, PANEL_MIN } from './side-panel-width'
  * and a transform would leave them where the slide started, over the corner buttons. `filled`: the panel covers
  * the conversation (which keeps its layout under it) until it is restored.
  */
-export function ChatSidePanel({ open, filled, width, max, onResize, children }: {
+export function ChatSidePanel({ open, filled, overlay = false, width, max, onResize, children }: {
   open: boolean
   filled: boolean
+  /** No room to split: the panel covers the conversation's trailing edge without taking layout width. */
+  overlay?: boolean
   width: number
   max: number
   onResize: (width: number) => void
@@ -29,7 +31,7 @@ export function ChatSidePanel({ open, filled, width, max, onResize, children }: 
   const panelWidth = content.width + 1
   return (
     <>
-      <div className="side-panel-slot" style={{ width: open ? panelWidth : 0 }} />
+      <div className="side-panel-slot" style={{ width: open && !overlay ? panelWidth : 0 }} />
       {mounted ? (
         <div className="side-panel" inert={!open} style={{ width: filled ? '100%' : panelWidth, right: shown ? 0 : -panelWidth }}>
           {filled ? null : <ResizeHandle label={tr('Resize panel')} width={content.width} min={PANEL_MIN} max={max} edge="leading" onResize={onResize} />}

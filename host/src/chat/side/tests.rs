@@ -232,6 +232,29 @@ async fn only_the_users_own_slash_side_is_a_command() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The app's right side conversation asks without saving: its snapshot and earlier turns reach the throwaway agent,
+/// and the main chat gains no user entry and no notice.
+#[tokio::test]
+async fn a_read_only_side_question_uses_the_app_snapshot_and_history_without_writing_entries() {
+    let dir = temp();
+    let cwd = dir.join("a");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg = bot(&cwd, "a");
+    let hub = hub(&dir, &cfg);
+    let before = hub.store.history("a", i64::MAX, 100).unwrap();
+    let context = [ContextLine { who: "User".into(), text: "first request".into() }];
+    let history = [HistoryTurn { question: "what changed?".into(), answer: "the build is green".into() }];
+    let answer = ask_read_only(&hub, "a", "TRY_ECHO why?", &context, &history).await.unwrap();
+    assert!(answer.contains("User: first request"), "{answer}");
+    assert!(answer.contains("Q: what changed?\nA: the build is green"), "{answer}");
+    assert!(answer.contains("Question: TRY_ECHO why?"), "{answer}");
+    let after = hub.store.history("a", i64::MAX, 100).unwrap();
+    assert_eq!(after.len(), before.len(), "no entry is written");
+    assert_eq!(after.iter().filter(|e| e.kind == "agent").count(), 0, "no agent turn");
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A side question asked while the bot works, with a message queued behind it, joins the turn running now: the
 /// queue, its turn and the running turn every client reads stay as they were.
 #[tokio::test]

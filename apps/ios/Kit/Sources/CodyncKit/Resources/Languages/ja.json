@@ -2670,5 +2670,14 @@
   "Remote agents cannot access this workspace folder.": "リモートエージェントはこのワークスペースフォルダにアクセスできません。",
   "Remote agents can list, read, and search files in this folder.": "リモートエージェントはこのフォルダ内のファイルを一覧表示、読み取り、検索できます。",
   "Remote agents can also create, edit, and delete files in this folder.": "リモートエージェントはこのフォルダ内のファイルを作成、編集、削除することもできます。",
-  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "「読み取りと書き込み」を有効にすると、グループ内のリモートエージェントが選択フォルダ内のファイルを変更・削除できます。"
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "「読み取りと書き込み」を有効にすると、グループ内のリモートエージェントが選択フォルダ内のファイルを変更・削除できます。",
+  "Based on the current context · Not written to the main chat": "現在のコンテキストに基づく · メインチャットには書き込みません",
+  "Referenced {count} messages · {name}": "{count} 件のメッセージを参照 · {name}",
+  "Bring conclusion to chat": "結論をメインチャットに戻す",
+  "Keep asking, won't write to the main chat…": "追加で質問（メインチャットには書き込まれません）…",
+  "Clear": "クリア",
+  "Close side question": "サイド質問を閉じる",
+  "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.": "サイド質問はボット自身のチャットでのみ使えます。グループでは使えません。ボットに直接質問してください。",
+  "This computer doesn't support side questions yet. Update Codync and try again.": "このコンピュータはまだサイド質問に対応していません。Codync を更新して再試行してください。",
+  "The side question failed. Try again.": "サイド質問に失敗しました。もう一度お試しください。"
 }

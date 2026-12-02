@@ -153,6 +153,8 @@ export type WindowCommand =
   | { kind: 'findStep'; forward: boolean }
   | { kind: 'toggleSidebar' }
   | { kind: 'toggleDetails' }
+  /** Opens or closes the right workbench's side question. */
+  | { kind: 'toggleSideAsk' }
   | { kind: 'refresh' }
   | { kind: 'respondPermission'; ref: string; entryId: string; optionId: string }
   | { kind: 'sendMessage'; ref: string; text: string }

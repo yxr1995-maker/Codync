@@ -110,6 +110,8 @@ export type AnalyticsEvent =
   | { event: 'whats_new_shown' }
   | { event: 'panel_split'; on: boolean }
   | { event: 'panel_maximized'; on: boolean }
+  | { event: 'side_question_asked' }
+  | { event: 'side_question_answered'; outcome: 'answered' | 'unsupported' | 'failed' }
   | { event: 'preview_opened'; from: 'address' | 'dev_server' }
   | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
   | { event: 'desktop_notifications_set'; on: boolean }

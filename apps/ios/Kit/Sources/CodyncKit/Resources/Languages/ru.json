@@ -2670,5 +2670,14 @@
   "Remote agents cannot access this workspace folder.": "Удалённые агенты не имеют доступа к этой папке.",
   "Remote agents can list, read, and search files in this folder.": "Удалённые агенты могут просматривать список, читать и искать файлы в этой папке.",
   "Remote agents can also create, edit, and delete files in this folder.": "Удалённые агенты также могут создавать, изменять и удалять файлы в этой папке.",
-  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Режим «Чтение и запись» позволяет удалённым агентам группы изменять и удалять файлы в выбранной папке."
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Режим «Чтение и запись» позволяет удалённым агентам группы изменять и удалять файлы в выбранной папке.",
+  "Based on the current context · Not written to the main chat": "На основе текущего контекста · Не записывается в основной чат",
+  "Referenced {count} messages · {name}": "Использовано сообщений: {count} · {name}",
+  "Bring conclusion to chat": "Вернуть вывод в чат",
+  "Keep asking, won't write to the main chat…": "Продолжить спрашивать, не записывая в основной чат…",
+  "Clear": "Очистить",
+  "Close side question": "Закрыть боковой вопрос",
+  "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.": "Боковые вопросы работают в чате самого бота, а не в группе. Спросите бота напрямую.",
+  "This computer doesn't support side questions yet. Update Codync and try again.": "Этот компьютер пока не поддерживает боковые вопросы. Обновите Codync и повторите попытку.",
+  "The side question failed. Try again.": "Боковой вопрос не удался. Повторите попытку."
 }

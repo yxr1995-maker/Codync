@@ -2670,5 +2670,14 @@
   "Remote agents cannot access this workspace folder.": "远程智能体无法访问此工作区文件夹。",
   "Remote agents can list, read, and search files in this folder.": "远程智能体可在此文件夹中列目录、读取和搜索文件。",
   "Remote agents can also create, edit, and delete files in this folder.": "远程智能体还可以在此文件夹中创建、编辑和删除文件。",
-  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "读写权限允许该群组中的远程智能体修改和删除所选文件夹中的文件。"
+  "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "读写权限允许该群组中的远程智能体修改和删除所选文件夹中的文件。",
+  "Based on the current context · Not written to the main chat": "基于当前上下文 · 不写入主聊",
+  "Referenced {count} messages · {name}": "已引用 {count} 条消息 · {name}",
+  "Bring conclusion to chat": "将结论带回主聊",
+  "Keep asking, won't write to the main chat…": "继续追问，不会写入主聊…",
+  "Clear": "清空",
+  "Close side question": "关闭旁问",
+  "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.": "群聊暂不支持旁问，请直接在单个 Bot 的会话中提问。",
+  "This computer doesn't support side questions yet. Update Codync and try again.": "这台电脑暂不支持旁问，请更新 Codync 后重试。",
+  "The side question failed. Try again.": "旁问失败了，请再试一次。"
 }

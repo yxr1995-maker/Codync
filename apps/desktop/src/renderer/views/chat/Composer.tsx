@@ -53,7 +53,7 @@ export interface ThreadBox {
  * the same box, writing there: text, dictation and files where the thread takes them, without what only the chat takes
  * (replies, calls, Fast).
  */
-export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt }: {
+export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, focusRequest = 0 }: {
   botId: string
   reply?: ReplyQuote | null
   about?: Artifact | null
@@ -63,15 +63,17 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   onCall?: (() => void) | null
   /** Interrupts the bot while it is speaking in a voice call. */
   onInterrupt?: (() => void) | null
+  /** A rising number asks the box to take the focus (the side conversation brought a conclusion back). */
+  focusRequest?: number
 }) {
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
   return <DestinationComposer key={JSON.stringify([store.contextId, store.computer.id, botId, about?.id, thread?.draftKey])}
-    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} />
+    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} focusRequest={focusRequest} />
 }
 
-function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null
+function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, focusRequest }: {
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; focusRequest: number
 }) {
   const store = useStore()
   const tr = useTr()
@@ -115,6 +117,10 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   useEffect(() => {
     if (reply) field.current?.focus()
   }, [reply])
+  // A conclusion brought back from the side conversation is there to review and send.
+  useEffect(() => {
+    if (focusRequest) field.current?.focus()
+  }, [focusRequest])
   // A thread opened or about to start is there to be written to.
   useEffect(() => {
     if (thread) field.current?.focus({ preventScroll: true })
