@@ -68,6 +68,7 @@ fn is_current_inflight(hub_key: usize, bot_id: &str, run_id: u64) -> bool {
         .get(&hub_key)
         .and_then(|hub_jobs| hub_jobs.get(bot_id))
         .is_some_and(|job| job.run_id == run_id)
+}
 
 /// Messages, and chars in each, a read-only side question gets from the app's snapshot.
 const READ_ONLY_LINES: usize = 24;
@@ -237,13 +238,6 @@ fn outcome_of(result: &Result<String>) -> crate::analytics::SideOutcome {
         }
         Err(_) | Ok(_) => crate::analytics::SideOutcome::Failed,
     }
-}
-
-/// Asks the throwaway agent `question` about the chat's snapshot and returns its answer.
-async fn ask(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) -> Result<String> {
-    let snapshot = snapshot(&hub.store, &cfg.id, SNAPSHOT_LINES)?;
-    let tools = crate::chat::oneshot::Tools::Off;
-    crate::chat::oneshot::one_shot_with(hub, cfg, SYSTEM, &prompt(&snapshot, question, quote), tools).await
 }
 
 /// What the user is told when the bot's harness can't open a session without tools.
