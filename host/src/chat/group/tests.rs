@@ -708,7 +708,7 @@ async fn group_project_workspace_validation_binding_isolation_and_reconfigure() 
 
     let bound_cfg = room.hub.store.bot(&t_bound_a).unwrap().unwrap().config;
     assert_eq!(bound_cfg.cwd, ws1.to_string_lossy());
-    assert!(bound_cfg.projects.is_empty());
+    assert_eq!(bound_cfg.projects, Vec::<String>::new());
 
     let ws1_sessions = std::fs::read_to_string(ws1.join("sessions.jsonl")).unwrap();
     let ws1_session_req: Value = serde_json::from_str(ws1_sessions.lines().last().unwrap()).unwrap();

@@ -259,7 +259,7 @@ mod tests {
         .unwrap();
 
         let verified = load_and_verify(&dir, Some("demo.plugin-1")).unwrap();
-        assert!(verified.manifest.scopes.is_empty());
+        assert_eq!(verified.manifest.scopes, Vec::<String>::new());
         assert_eq!(verified.manifest.hooks[0].timeout_ms, 1500);
         assert_eq!(verified.manifest.hooks[1].timeout_ms, 3000);
         assert_eq!(verified.ui.unwrap().entry_rel, "index.html");

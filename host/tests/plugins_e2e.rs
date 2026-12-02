@@ -351,7 +351,7 @@ async fn reload_refreshes_ui_hash_and_kills_stubborn_process_group_then_uninstal
         .unwrap();
     assert_eq!(uninst.status(), 200);
     let snap_after: Value = uninst.json().await.unwrap();
-    assert!(snap_after["plugins"].as_array().unwrap().is_empty());
+    assert_eq!(snap_after["plugins"].as_array().unwrap().as_slice(), &[] as &[Value]);
     assert!(!host.home.join("plugins/stubborn").exists());
     assert!(!common::alive(&new_pid));
     assert!(!common::alive(&new_child_pid));
