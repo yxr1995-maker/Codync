@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>项目黑板 · Project Blackboard</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <h1 class="brand-title">项目黑板</h1>
+          </div>
+          <label class="select-wrap" aria-label="选择群聊或项目">
+            <select id="group-select" class="select-control"></select>
+          </label>
+          <span id="storage-pill" class="storage-pill" title="黑板状态单一事实来源">
+            <span class="storage-dot" aria-hidden="true"></span>
+            <span id="storage-label">检查存储中…</span>
+          </span>
+          <span id="updated-meta" class="updated-meta"></span>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-export-html" class="btn btn-ghost" type="button" title="生成离线 HTML 摘要">导出摘要</button>
+          <button id="btn-refresh" class="btn btn-ghost" type="button" title="从工作区刷新最新黑板">刷新</button>
+          <button id="btn-new-card" class="btn btn-primary" type="button">+ 新建卡片</button>
+        </div>
+      </header>
+
+      <section class="subbar">
+        <div class="goal-banner" id="goal-banner">
+          <div class="goal-tag">总目标</div>
+          <div id="goal-view" class="goal-view">
+            <span id="goal-text" class="goal-text goal-empty">点击「编辑目标」设定团队当前一阶段总目标…</span>
+            <button id="btn-edit-goal" class="btn btn-subtle btn-xs" type="button">编辑目标</button>
+          </div>
+          <form id="goal-form" class="goal-form hidden">
+            <input
+              id="goal-input"
+              class="input goal-input"
+              type="text"
+              maxlength="2000"
+              placeholder="用一句话写清当前项目核心交付目标…"
+              aria-label="项目总目标"
+            />
+            <button class="btn btn-primary btn-xs" type="submit">保存</button>
+            <button id="btn-cancel-goal" class="btn btn-ghost btn-xs" type="button">取消</button>
+          </form>
+        </div>
+
+        <div class="filter-bar">
+          <input
+            id="filter-search"
+            class="input filter-search"
+            type="search"
+            placeholder="筛选标题 / 摘要 / 阻塞 / 产物…"
+            aria-label="筛选黑板卡片"
+          />
+          <select id="filter-owner" class="select-control select-sm" aria-label="按责任人筛选">
+            <option value="">全部负责人</option>
+          </select>
+          <button id="btn-blocked-only" class="filter-chip" type="button" aria-pressed="false">
+            <span class="chip-amber-dot" aria-hidden="true"></span>
+            <span>仅看阻塞</span>
+            <span id="blocked-count" class="chip-count">0</span>
+          </button>
+        </div>
+      </section>
+
+      <main class="board" id="board" aria-label="四列项目看板">
+        <section class="column" data-column="todo" aria-label="待办 To Do">
+          <header class="column-header">
+            <div class="column-title-wrap">
+              <span class="col-dot col-dot-todo" aria-hidden="true"></span>
+              <h2 class="column-title">待办 To Do</h2>
+            </div>
+            <span class="column-count" data-count-for="todo">0</span>
+          </header>
+          <div class="column-body" data-dropzone="todo"></div>
+        </section>
+
+        <section class="column" data-column="in_progress" aria-label="进行中 In Progress">
+          <header class="column-header">
+            <div class="column-title-wrap">
+              <span class="col-dot col-dot-progress" aria-hidden="true"></span>
+              <h2 class="column-title">进行中 In Progress</h2>
+            </div>
+            <span class="column-count" data-count-for="in_progress">0</span>
+          </header>
+          <div class="column-body" data-dropzone="in_progress"></div>
+        </section>
+
+        <section class="column column-blocked" data-column="blocked_waiting_user" aria-label="等你拍板 Blocked">
+          <header class="column-header">
+            <div class="column-title-wrap">
+              <span class="col-dot col-dot-blocked" aria-hidden="true"></span>
+              <h2 class="column-title">等你拍板 Blocked</h2>
+            </div>
+            <span class="column-count column-count-blocked" data-count-for="blocked_waiting_user">0</span>
+          </header>
+          <div class="column-body" data-dropzone="blocked_waiting_user"></div>
+        </section>
+
+        <section class="column" data-column="done" aria-label="已交付 Done">
+          <header class="column-header">
+            <div class="column-title-wrap">
+              <span class="col-dot col-dot-done" aria-hidden="true"></span>
+              <h2 class="column-title">已交付 Done</h2>
+            </div>
+            <span class="column-count" data-count-for="done">0</span>
+          </header>
+          <div class="column-body" data-dropzone="done"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="card-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="card-modal-title">
+      <div class="modal">
+        <div class="modal-header">
+          <h3 id="card-modal-title" class="modal-title">新建任务卡片</h3>
+          <button id="btn-close-card-modal" class="icon-close" type="button" aria-label="关闭弹窗">×</button>
+        </div>
+        <form id="card-form" class="modal-body">
+          <label class="field">
+            <span class="field-label">卡片标题 *</span>
+            <input id="card-title-input" class="input" type="text" required maxlength="300" placeholder="例如：完成 Core 补丁与 E2E 验收" />
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span class="field-label">所属列</span>
+              <select id="card-column-input" class="select-control">
+                <option value="todo">待办 To Do</option>
+                <option value="in_progress">进行中 In Progress</option>
+                <option value="blocked_waiting_user">等你拍板 Blocked</option>
+                <option value="done">已交付 Done</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">责任 Bot</span>
+              <select id="card-owner-input" class="select-control">
+                <option value="">未指定</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">进展摘要</span>
+            <textarea id="card-summary-input" class="textarea" rows="3" maxlength="4000" placeholder="当前正在做什么，关键上下文或验收进展…"></textarea>
+          </label>
+
+          <label class="field">
+            <span class="field-label">阻塞 / 待你拍板说明（可选）</span>
+            <input id="card-blocker-input" class="input" type="text" placeholder="例如：请确认是否保留旧版兼容开关？" />
+          </label>
+
+          <label class="field">
+            <span class="field-label">产物相对路径（每行或逗号分隔，点击可预览）</span>
+            <textarea id="card-artifacts-input" class="textarea textarea-mono" rows="2" placeholder="docs/report.md"></textarea>
+          </label>
+
+          <div class="modal-footer">
+            <button id="btn-delete-card" class="btn btn-danger hidden" type="button">删除卡片</button>
+            <div class="modal-footer-right">
+              <button id="btn-cancel-card-modal" class="btn btn-ghost" type="button">取消</button>
+              <button class="btn btn-primary" type="submit">保存卡片</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="export-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+      <div class="modal modal-wide">
+        <div class="modal-header">
+          <h3 id="export-modal-title" class="modal-title">离线 HTML 黑板摘要</h3>
+          <button id="btn-close-export-modal" class="icon-close" type="button" aria-label="关闭弹窗">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="export-hint">此摘要为 100% 离线自包含 HTML，可用于本地归档或由 Lead Bot 通过 <code>publish_artifact(notify: false)</code> 静默分享给 iOS 端。</p>
+          <textarea id="export-html-output" class="textarea textarea-mono" rows="12" readonly></textarea>
+          <div class="modal-footer">
+            <div class="modal-footer-right">
+              <button id="btn-copy-export" class="btn btn-primary" type="button">复制 HTML</button>
+              <button id="btn-close-export-footer" class="btn btn-ghost" type="button">关闭</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <script src="board.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

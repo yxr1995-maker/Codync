@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Unit, concurrency, security, and signal-lifecycle tests for project-blackboard."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+PLUGIN_PY = PLUGIN_DIR / "bin" / "plugin.py"
+RUN_SH = PLUGIN_DIR / "bin" / "run.sh"
+
+spec = importlib.util.spec_from_file_location("project_blackboard_plugin", PLUGIN_PY)
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+class ProjectBlackboardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data_dir = self.root / "plugin-data"
+        self.ws = self.root / "group-workspace"
+        self.ws.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def invoke_tool(self, name: str, arguments: dict, context: dict | None = None) -> dict:
+        ctx = context if context is not None else {
+            "botId": "bot-eng",
+            "groupId": "grp-alpha",
+            "isGroup": True,
+            "workspaceRoot": str(self.ws),
+        }
+        return mod.handle_tool_invoke(
+            {"name": name, "arguments": arguments, "context": ctx},
+            self.data_dir,
+        )
+
+    def test_four_mcp_tools_workspace_ssot_lifecycle(self) -> None:
+        empty = self.invoke_tool("board_get", {})
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["storage"], "workspace")
+        self.assertEqual(empty["board"]["groupId"], "grp-alpha")
+        self.assertEqual(empty["board"]["cards"], [])
+
+        goal_res = self.invoke_tool("board_set_goal", {"goal": "交付 L4 项目黑板 MVP"})
+        self.assertEqual(goal_res["board"]["goal"], "交付 L4 项目黑板 MVP")
+        self.assertEqual(goal_res["board"]["updatedBy"], "bot-eng")
+
+        ssot_path = self.ws / ".codync" / "blackboard.json"
+        self.assertTrue(ssot_path.is_file())
+
+        # Create card idempotently with stable id
+        c1 = self.invoke_tool(
+            "board_upsert_card",
+            {
+                "id": "card-01",
+                "title": "实现四列看板",
+                "column": "in_progress",
+                "owner_bot_id": "bot-eng",
+                "owner_name": "工程执行官",
+                "summary": "正在编写 plugin.py 与 UI",
+                "artifacts": ["docs/spec.md", "src/main.rs"],
+            },
+        )
+        self.assertTrue(c1["created"])
+        self.assertEqual(c1["card"]["column"], "in_progress")
+        self.assertEqual(c1["card"]["artifacts"], ["docs/spec.md", "src/main.rs"])
+
+        # Idempotent update preserves column & updates summary
+        c1_upd = self.invoke_tool(
+            "board_upsert_card",
+            {
+                "id": "card-01",
+                "title": "实现四列看板 v2",
+                "summary": "已完成主体逻辑",
+            },
+        )
+        self.assertFalse(c1_upd["created"])
+        self.assertEqual(len(c1_upd["board"]["cards"]), 1)
+        self.assertEqual(c1_upd["card"]["column"], "in_progress")
+        self.assertEqual(c1_upd["card"]["title"], "实现四列看板 v2")
+
+        # Move to blocked_waiting_user with blocker
+        blocked = self.invoke_tool(
+            "board_move_card",
+            {
+                "id": "card-01",
+                "column": "blocked_waiting_user",
+                "blocker": "请确认是否开启自动轮询？",
+            },
+        )
+        self.assertEqual(blocked["card"]["column"], "blocked_waiting_user")
+        self.assertEqual(blocked["card"]["blocker"], "请确认是否开启自动轮询？")
+
+        # Move forward to done -> clears blocker automatically
+        done = self.invoke_tool(
+            "board_move_card",
+            {
+                "id": "card-01",
+                "column": "done",
+                "summary": "已交付并通过全量测试",
+            },
+        )
+        self.assertEqual(done["card"]["column"], "done")
+        self.assertIsNone(done["card"]["blocker"])
+
+        # Verify persisted schema
+        persisted = json.loads(ssot_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["schemaVersion"], 1)
+        self.assertEqual(persisted["goal"], "交付 L4 项目黑板 MVP")
+        self.assertEqual(len(persisted["cards"]), 1)
+        self.assertEqual(persisted["cards"][0]["column"], "done")
+
+    def test_unbound_workspace_fallback_to_kv_dir(self) -> None:
+        ctx = {"botId": "solo-bot", "groupId": None, "isGroup": False, "workspaceRoot": None}
+        res = self.invoke_tool("board_set_goal", {"goal": "无工作区本地黑板"}, context=ctx)
+        self.assertEqual(res["storage"], "kv")
+        self.assertEqual(res["path"], "board.solo-bot")
+        kv_file = self.data_dir / "kv" / "board.solo-bot.json"
+        self.assertTrue(kv_file.is_file())
+        data = json.loads(kv_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["goal"], "无工作区本地黑板")
+
+    def test_schema_and_security_validation_blocks_traversal_and_secrets(self) -> None:
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_upsert_card", {"title": "Bad col", "column": "invalid_col"})
+
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_upsert_card", {"title": "   "})
+
+        with self.assertRaises(mod.NotFoundError):
+            self.invoke_tool("board_move_card", {"id": "missing-card", "column": "done"})
+
+        for bad_group in ["../escape", "a/b", "a\\b", "bad\x00id", ".."]:
+            with self.assertRaises(mod.ValidationError, msg=bad_group):
+                self.invoke_tool("board_get", {"group_id": bad_group})
+
+        for bad_art in [
+            "../secret.txt",
+            "/etc/passwd",
+            "docs\\evil.txt",
+            "C:secret.txt",
+            ".git/config",
+            ".env",
+            ".env.local",
+            ".ssh/id_rsa",
+            "certs/server.pem",
+            "bad\x00path.md",
+        ]:
+            with self.assertRaises(mod.ValidationError, msg=bad_art):
+                self.invoke_tool("board_upsert_card", {"title": "Bad art", "artifacts": [bad_art]})
+
+        # Symlink inside workspace must be rejected
+        escape_target = self.root / "outside.json"
+        escape_target.write_text("{}", encoding="utf-8")
+        codync_dir = self.ws / ".codync"
+        codync_dir.mkdir(exist_ok=True)
+        os.symlink(escape_target, codync_dir / "blackboard.json")
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_get", {})
+
+    def test_concurrent_atomic_writes_never_drop_cards(self) -> None:
+        errors: list[Exception] = []
+        total = 24
+
+        def worker(idx: int) -> None:
+            try:
+                self.invoke_tool(
+                    "board_upsert_card",
+                    {
+                        "id": f"c-{idx:02d}",
+                        "title": f"Concurrent card {idx}",
+                        "column": "todo",
+                    },
+                )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(total)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        board = self.invoke_tool("board_get", {})["board"]
+        ids = {c["id"] for c in board["cards"]}
+        self.assertEqual(len(ids), total)
+
+    def test_ui_call_consistency_and_offline_html_summary_export(self) -> None:
+        self.invoke_tool("board_set_goal", {"goal": "联调目标 <script>alert(1)</script>"})
+        self.invoke_tool(
+            "board_upsert_card",
+            {
+                "id": "card-xss",
+                "title": "标题 & <b>加粗</b>",
+                "column": "blocked_waiting_user",
+                "blocker": "需要拍板",
+                "artifacts": ["docs/summary.md"],
+            },
+        )
+
+        # ui/call reads the same workspace board recorded by tool/invoke
+        ui_board = mod.handle_ui_call({"method": "board.get", "params": {"groupId": "grp-alpha"}}, self.data_dir)
+        self.assertEqual(ui_board["storage"], "workspace")
+        self.assertEqual(len(ui_board["board"]["cards"]), 1)
+
+        exported = mod.handle_ui_call({"method": "board.exportHtml", "params": {"groupId": "grp-alpha"}}, self.data_dir)
+        self.assertTrue(exported["ok"])
+        html_doc = exported["html"]
+        self.assertIn("<!DOCTYPE html>", html_doc)
+        self.assertNotIn("<script>alert(1)</script>", html_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
+        self.assertNotIn("http://", html_doc)
+        self.assertNotIn("https://", html_doc)
+
+        # ui/call moveCard & deleteCard update the workspace SSOT
+        moved = mod.handle_ui_call(
+            {"method": "board.moveCard", "params": {"groupId": "grp-alpha", "id": "card-xss", "column": "in_progress"}},
+            self.data_dir,
+        )
+        self.assertEqual(moved["card"]["column"], "in_progress")
+        deleted = mod.handle_ui_call(
+            {"method": "board.deleteCard", "params": {"groupId": "grp-alpha", "id": "card-xss"}},
+            self.data_dir,
+        )
+        self.assertEqual(deleted["deletedId"], "card-xss")
+        self.assertEqual(len(deleted["board"]["cards"]), 0)
+
+    def test_jsonrpc_subprocess_and_sigterm_clean_exit(self) -> None:
+        env = {"PATH": os.environ.get("PATH", ""), "CODYNC_PLUGIN_DATA_DIR": str(self.data_dir)}
+        proc = subprocess.Popen(
+            [str(RUN_SH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"pluginId": "project-blackboard"}}) + "\n")
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline())
+            self.assertTrue(init_resp["result"]["ok"])
+
+            proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tool/invoke",
+                "params": {
+                    "name": "board_set_goal",
+                    "arguments": {"goal": "RPC Subprocess Goal"},
+                    "context": {"botId": "b1", "groupId": "g1", "isGroup": True, "workspaceRoot": str(self.ws)},
+                },
+            }) + "\n")
+            proc.stdin.flush()
+            tool_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(tool_resp["result"]["board"]["goal"], "RPC Subprocess Goal")
+
+            # Send SIGTERM while stdin is still open and verify clean zero exit
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=3.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class OfflineAndManifestTests(unittest.TestCase):
+    def test_manifest_contract_and_zero_external_urls(self) -> None:
+        manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["id"], "project-blackboard")
+        self.assertEqual(manifest["apiVersion"], "codync/plugin/v1")
+        self.assertEqual(manifest["entry"], "bin/run.sh")
+
+        tool_names = [t["name"] for t in manifest["tools"]]
+        self.assertEqual(
+            tool_names,
+            ["board_get", "board_set_goal", "board_upsert_card", "board_move_card"],
+        )
+
+        scopes = set(manifest["scopes"])
+        for required in (
+            "bots:read",
+            "workspace:read",
+            "workspace:write",
+            "plugin:rpc",
+            "chat:send",
+            "plugin:storage:read",
+            "plugin:storage:write",
+        ):
+            self.assertIn(required, scopes)
+
+        slot_names = [s.get("slot") for s in manifest.get("slots", [])]
+        self.assertIn("main-nav", slot_names)
+
+        for folder in (PLUGIN_DIR / "ui", PLUGIN_DIR / "bin"):
+            for path in folder.rglob("*"):
+                if not path.is_file() or path.suffix in (".pyc",):
+                    continue
+                content = path.read_text(encoding="utf-8")
+                self.assertNotIn("http://", content, f"external http:// found in {path}")
+                self.assertNotIn("https://", content, f"external https:// found in {path}")
+
+    def test_multiprocess_flock_preserves_all_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            data_dir = root / "data"
+            ws.mkdir()
+            data_dir.mkdir()
+
+            worker_code = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import plugin
+ws = sys.argv[2]
+data_dir = Path(sys.argv[3])
+wid = sys.argv[4]
+for j in range(6):
+    plugin.handle_tool_invoke({
+        "name": "board_upsert_card",
+        "arguments": {"id": f"p{wid}-{j}", "title": f"Proc {wid} Card {j}", "column": "todo"},
+        "context": {"botId": f"b-{wid}", "groupId": "grp-mp", "isGroup": True, "workspaceRoot": ws},
+    }, data_dir)
+"""
+            procs = []
+            for p_idx in range(4):
+                procs.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", worker_code, str(PLUGIN_DIR / "bin"), str(ws), str(data_dir), str(p_idx)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                )
+            for proc in procs:
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, msg=f"stderr={err} stdout={out}")
+
+            board = json.loads((ws / ".codync" / "blackboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(board["cards"]), 24)

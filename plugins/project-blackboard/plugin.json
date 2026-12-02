@@ -1,0 +1,160 @@
+{
+  "id": "project-blackboard",
+  "name": "Project Blackboard",
+  "version": "0.1.0",
+  "apiVersion": "codync/plugin/v1",
+  "entry": "bin/run.sh",
+  "description": "Shared 4-column project blackboard (To Do, In Progress, Blocked Waiting User, Done) backed by workspace .codync/blackboard.json SSOT.",
+  "scopes": [
+    "bots:read",
+    "workspace:read",
+    "workspace:write",
+    "plugin:rpc",
+    "chat:send",
+    "plugin:storage:read",
+    "plugin:storage:write"
+  ],
+  "tools": [
+    {
+      "name": "board_get",
+      "description": "Read the shared project blackboard (overall goal and 4-column cards: todo, in_progress, blocked_waiting_user, done) for the current or specified group/bot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "board_set_goal",
+      "description": "Set or update the project blackboard overall goal for the current or specified group/bot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          },
+          "goal": {
+            "type": "string",
+            "description": "One-sentence overall goal for the project."
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Optional display name or bot ID of the updater."
+          }
+        },
+        "required": ["goal"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "board_upsert_card",
+      "description": "Create or idempotently update a card on the shared project blackboard.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional stable card ID for idempotent updates (e.g., card-01). Generated automatically when omitted."
+          },
+          "title": {
+            "type": "string",
+            "description": "Concise card title."
+          },
+          "column": {
+            "type": "string",
+            "enum": ["todo", "in_progress", "blocked_waiting_user", "done"],
+            "description": "Target Kanban column. Defaults to todo on creation."
+          },
+          "owner_bot_id": {
+            "type": "string",
+            "description": "Responsible bot ID."
+          },
+          "owner_name": {
+            "type": "string",
+            "description": "Responsible bot display name."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Short progress or task summary."
+          },
+          "blocker": {
+            "type": ["string", "null"],
+            "description": "What decision or input is blocking progress (especially for blocked_waiting_user)."
+          },
+          "artifacts": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Safe workspace-relative paths to deliverables or reports."
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Optional display name or bot ID of the updater."
+          }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "board_move_card",
+      "description": "Move an existing blackboard card to another column (todo, in_progress, blocked_waiting_user, done).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Optional target group or bot ID. Defaults to the current conversation context."
+          },
+          "id": {
+            "type": "string",
+            "description": "Existing card ID to move."
+          },
+          "column": {
+            "type": "string",
+            "enum": ["todo", "in_progress", "blocked_waiting_user", "done"],
+            "description": "Destination column."
+          },
+          "blocker": {
+            "type": ["string", "null"],
+            "description": "Blocker note when moving into blocked_waiting_user, or null to clear."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Optional updated summary."
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Optional display name or bot ID of the updater."
+          }
+        },
+        "required": ["id", "column"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "slots": [
+    {
+      "slot": "main-nav",
+      "title": "项目黑板",
+      "icon": "list.bullet.clipboard",
+      "entry": "index.html"
+    }
+  ],
+  "ui": {
+    "dir": "ui",
+    "entry": "index.html",
+    "slots": [
+      "main-nav"
+    ]
+  }
+}
