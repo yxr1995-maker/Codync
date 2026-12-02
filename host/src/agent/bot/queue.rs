@@ -12,8 +12,31 @@ use crate::hub::BotStatus;
 use crate::store::{Lane, now_ms};
 use anyhow::{Result, anyhow};
 use codync_network::Access;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Upper bound on external mode-switch / agent-restart work inside `Cmd::Reconfigure` so a hung subprocess never
+/// freezes the bot actor's command loop or heartbeat tick.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn switch_timeout() -> Duration {
+    std::env::var("CODYNC_SWITCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(SWITCH_TIMEOUT, Duration::from_secs)
+}
+
+impl Actor {
+    #[cfg_attr(not(test), allow(clippy::unused_self, reason = "the test build overrides the timeout"))]
+    fn reconfigure_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.switch_timeout_override {
+            return d;
+        }
+        switch_timeout()
+    }
+}
 
 impl Actor {
     pub(super) async fn on_cmd(&mut self, cmd: Cmd, done_tx: &mpsc::UnboundedSender<Done>) -> bool {
@@ -181,8 +204,15 @@ impl Actor {
                 if fast_changed {
                     self.fast_mode_changed();
                 }
-                if mode_changed {
-                    self.mode_changed().await;
+                let timeout = self.reconfigure_timeout();
+                if mode_changed && tokio::time::timeout(timeout, self.mode_changed()).await.is_err() {
+                    tracing::warn!(
+                        bot = %self.cfg.id,
+                        timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        "mode_changed timed out during Reconfigure; killing stalled agent"
+                    );
+                    let _ = tokio::time::timeout(timeout, self.kill_agent()).await;
+                    self.restart_before_turn = true;
                 }
                 if memory_changed {
                     // Claude Code's notes come or go on the memory screen.
@@ -191,8 +221,17 @@ impl Actor {
                 // The running turn finishes first: it may be the bot changing its own model (`update_bot`).
                 if restart && self.turn.is_some() {
                     self.restart_after_turn = true;
-                } else if restart {
-                    self.restart_agent().await;
+                } else if restart && tokio::time::timeout(timeout, self.restart_agent()).await.is_err() {
+                    tracing::warn!(
+                        bot = %self.cfg.id,
+                        timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        "restart_agent timed out during Reconfigure; forcing session reset"
+                    );
+                    for slot in self.run_slots() {
+                        self.set_session(Some(&slot), None);
+                    }
+                    self.forget_session();
+                    self.restart_before_turn = true;
                 }
                 self.settle_chain(&old).await;
             }
@@ -554,6 +593,8 @@ impl Actor {
         // What the chain carried in (a recap, a takeover) was this turn's; the user's handoff waits for the next.
         self.relay.carried = None;
         self.turn = None;
+        self.turn_deadline = None;
+        self.turn_timed_out = false;
         self.reply_hops = None;
         self.end_host_turn(false);
         memory::turns::drop_turn(&self.cfg.id);
@@ -743,5 +784,149 @@ impl Actor {
             Inflight { started: now_ms(), follow_up }
         });
         Inflight::row(&self.cfg.id, turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::bot::{BotHandle, Reacted, Seg, launch};
+    use crate::chat::calls::context::tests::{bot, hub};
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconfigure_timeout_does_not_freeze_actor_loop() {
+        crate::agent::init_runtime();
+        let hub = hub();
+        let mut cfg = bot("b-reconf", "Reconf", "/tmp");
+        cfg.mode = Some("default".into());
+        hub.store.save_bot(&cfg).expect("bot saved");
+
+        let python = "python3";
+        let script = r#"
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"agentInfo":{"name":"Codex","version":"1.0"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]}}}) + "\n")
+        sys.stdout.flush()
+    elif m in ("session/set_mode", "session/set_config_option"):
+        # Intentionally stall forever without answering to simulate a frozen agent process.
+        time.sleep(30)
+"#;
+        let dir = std::env::temp_dir().join(format!("codync-reconf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script_path = dir.join("stalled_acp.py");
+        std::fs::write(&script_path, script).expect("write test agent");
+        let command = format!("{python} -u {}", script_path.display());
+        let mut conn = launch::start_agent(
+            "codex",
+            &command,
+            "/tmp",
+            &[],
+            Duration::from_secs(10),
+            launch::Background::Unreported,
+        )
+        .await
+        .expect("agent started");
+        let new_res =
+            conn.acp.request("session/new", json!({"cwd": "/tmp", "mcpServers": []})).await.expect("session/new");
+        let sid = new_res["sessionId"].as_str().expect("sessionId").to_owned();
+        conn.modes
+            .insert(sid.clone(), codync_agent::modes::Modes::from_session(&new_res, "codex").expect("modes parsed"));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let actor = Actor {
+            hub: hub.clone(),
+            base: cfg.clone(),
+            cfg: cfg.clone(),
+            conn: Some(conn),
+            session_id: Some(sid.clone()),
+            run_sessions: std::collections::HashMap::new(),
+            lane: Lane::main(&cfg.id),
+            turn_session: Some(sid),
+            active_group: None,
+            active_routine: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            routine_completion: None,
+            turn_deadline: None,
+            turn_timed_out: false,
+            session_fresh: false,
+            unfiled: crate::agent::bot::codex_section::Unfiled::default(),
+            profile_resend: std::collections::HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            applied_system: std::collections::HashMap::new(),
+            dreamer: mpsc::unbounded_channel().0,
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            announce: None,
+            first_prompt: None,
+            turn: Some(1),
+            queue: std::collections::VecDeque::new(),
+            steers_in_flight: std::collections::HashMap::new(),
+            held_done: None,
+            joined_failure: None,
+            active_request: None,
+            task_source: work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: Seg::None,
+            tools: std::collections::HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            sent: Vec::new(),
+            reacted: Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: crate::agent::bot::files::FileShares::default(),
+            perms: std::collections::HashMap::new(),
+            asked: std::collections::HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            exit_tail: None,
+            agent_error: None,
+            restart_before_turn: false,
+            restart_after_turn: false,
+            launched_remote_workspace: None,
+            fast_support: codync_agent::config::FastModeSupport::default(),
+            idle_checked: Instant::now(),
+            relay: crate::agent::bot::fallback::Relay::default(),
+            prompt_id: None,
+            switch_timeout_override: Some(Duration::from_millis(200)),
+        };
+        let handle = BotHandle { tx: tx.clone(), task: tokio::spawn(actor.run(rx, None, None)) };
+
+        let mut updated = cfg.clone();
+        updated.mode = Some("auto".into());
+        tx.send(Cmd::Reconfigure(Box::new(updated))).expect("send Reconfigure");
+        // Send a subsequent command immediately; the actor loop must recover past SWITCH_TIMEOUT and process it.
+        tx.send(Cmd::Shutdown).expect("send Shutdown");
+
+        tokio::time::timeout(Duration::from_secs(5), handle.task)
+            .await
+            .expect("actor loop must not freeze on stalled Reconfigure")
+            .expect("actor task joined");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

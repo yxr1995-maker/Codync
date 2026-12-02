@@ -25,6 +25,7 @@ pub mod context_use;
 mod dispatch;
 pub mod external;
 mod fill;
+pub mod liveness;
 pub mod plain;
 mod prompts;
 pub mod pull;
@@ -191,6 +192,8 @@ pub struct Work {
     questions: Mutex<HashMap<String, ask_chat::Waiting>>,
     /// Thread → its pull request's last look (`pull`).
     pulls: pull::Looks,
+    /// Host-level liveness probes and single-flight reclaim state (`liveness`).
+    liveness: Mutex<liveness::State>,
 }
 
 impl Work {
@@ -444,6 +447,9 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
     let Some(bot) = cfg.thread_of.as_deref().filter(|_| cfg.in_box()) else { return false };
     let (owner, thread) = (bot.to_owned(), cfg.id.clone());
     let next = move |hub: &Arc<Hub>| dispatch::run(hub, &owner, Some(&thread));
+    if matches!(outcome, Outcome::Stopped | Outcome::Failed(..)) && liveness::is_reclaiming(hub, &cfg.id) {
+        return false;
+    }
     let left = matches!(outcome, Outcome::LeftRunning { .. } | Outcome::Waiting { .. });
     let mut goes_on = false;
     let ended = tasks::change(hub, bot, |tasks| {

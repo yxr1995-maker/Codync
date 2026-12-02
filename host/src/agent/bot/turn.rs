@@ -317,6 +317,7 @@ impl Actor {
         // thread started: what the user wants forgotten, the bot does in the chat.
         let asked = self.hub.runtime(&self.cfg.id).message.filter(|_| !self.cfg.is_thread());
         memory::turns::begin_turn(&self.cfg, &sid, asked);
+        self.turn_deadline = Some(Instant::now() + super::turn_timeout());
         // Written before this returns, so a Stop right after is sent after the prompt.
         let answer = acp.session(&sid).prompt(prompt).await?;
         self.prompt_id = Some(answer.id());
@@ -417,6 +418,8 @@ impl Actor {
     /// Clears what the last turn left for the one beginning: everything its end reads that no prompt sets.
     pub(super) fn reset_turn_state(&mut self) {
         self.prompt_id = None;
+        self.turn_deadline = None;
+        self.turn_timed_out = false;
         self.turn_memory_revision.clear();
         self.announce = None;
         self.first_prompt = None;
@@ -444,6 +447,7 @@ impl Actor {
         if self.turn.is_none() {
             return false;
         }
+        self.turn_deadline = None;
         self.after_turn(done);
         self.versions.after(&self.hub);
         // The bot's own edits to its memory files, checked and shown in the chat it made them from.

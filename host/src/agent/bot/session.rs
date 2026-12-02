@@ -496,6 +496,8 @@ mod tests {
             routine_deadline: None,
             routine_timed_out: false,
             routine_completion: None,
+            turn_deadline: None,
+            turn_timed_out: false,
             session_fresh: false,
             unfiled: codex_section::Unfiled::default(),
             profile_resend: HashSet::new(),
@@ -550,6 +552,7 @@ mod tests {
             idle_checked: Instant::now(),
             relay: fallback::Relay::default(),
             prompt_id: None,
+            switch_timeout_override: None,
         }
     }
 

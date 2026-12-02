@@ -271,8 +271,15 @@ pub fn dispatch(hub: &Arc<Hub>, bot: &str) {
     run(hub, bot, None);
 }
 
+/// Maximum chained `plan.again` re-dispatch passes in one synchronous burst.
+const MAX_DISPATCH_DEPTH: u8 = 4;
+
 /// [`dispatch`], from the end of `over`'s turn (the bot's own, or one of its threads').
 pub(super) fn run(hub: &Arc<Hub>, bot: &str, over: Option<&str>) {
+    run_depth(hub, bot, over, 0);
+}
+
+fn run_depth(hub: &Arc<Hub>, bot: &str, over: Option<&str>, depth: u8) {
     let Some(cfg) = hub.store.bot(bot).ok().flatten().filter(|r| !r.deleted).map(|r| r.config) else { return };
     let plan = match tasks::change(hub, bot, |tasks| plan(hub, &cfg, tasks, over)) {
         Ok(plan) => plan,
@@ -311,7 +318,10 @@ pub(super) fn run(hub: &Arc<Hub>, bot: &str, over: Option<&str>) {
         worktree::settle_then(hub, &bot.clone(), &task, left, move |hub| dispatch(hub, &bot));
     }
     if plan.again {
-        return run(hub, bot, over);
+        if depth + 1 < MAX_DISPATCH_DEPTH {
+            return run_depth(hub, bot, over, depth + 1);
+        }
+        tracing::warn!(bot, depth = depth + 1, "dispatch reached max recursion depth; deferring to sweep");
     }
     hub.emit_bot(bot);
     // What follows the bot from outside its chat counts it working while its box holds work.
@@ -938,5 +948,47 @@ mod tests {
         assert_eq!(json!(Wait::Behind { ahead: 2 }), json!({"kind": "behind", "ahead": 2}));
         assert_eq!(json!(Wait::After), json!({"kind": "after"}));
         assert_eq!(json!(Wait::Usage), json!({"kind": "usage"}));
+    }
+    #[test]
+    fn dispatch_again_stops_at_max_depth() {
+        let hub = hub();
+        let cfg = BotConfig { max_threads: Some(1), ..bot("b-depth", "Depth", "/tmp") };
+        hub.store.save_bot(&cfg).expect("saved");
+        let missing_dir = std::env::temp_dir().join(format!("codync-missing-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&missing_dir).expect("mkdir");
+        let routine = json!({
+            "name": "MissingDir",
+            "instruction": "x",
+            "folder": missing_dir.to_str().unwrap(),
+            "triggers": [{"type": "interval", "seconds": 1800}]
+        });
+        let routine_id = hub.routines.save(&hub, "b-depth", &routine).expect("saved")["routine"]["id"]
+            .as_str()
+            .expect("routine id")
+            .to_owned();
+        let box_: Vec<Task> = (0..6)
+            .map(|n| {
+                let run_id = hub
+                    .routines
+                    .enqueue(&hub.store, "b-depth", &routine_id, json!({}), Some(format!("d{n}")), false)
+                    .expect("queued")["run"]["id"]
+                    .as_str()
+                    .expect("run id")
+                    .to_owned();
+                Task {
+                    source: Source::Routine { id: routine_id.clone(), run: run_id },
+                    order: n,
+                    ..Task::waiting("MissingDir", "", None, None, 0)
+                }
+            })
+            .collect();
+        hub.store
+            .kv_set(&format!("{}b-depth", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        std::fs::remove_dir_all(&missing_dir).expect("rmdir");
+        run(&hub, "b-depth", None);
+        // With MAX_DISPATCH_DEPTH = 4, only 4 passes run (4 tasks removed by Begin::Gone, 2 remain).
+        let remaining = tasks::load(&hub.store, "b-depth");
+        assert_eq!(remaining.len(), 2, "must stop at MAX_DISPATCH_DEPTH=4 passes instead of recursing forever");
     }
 }

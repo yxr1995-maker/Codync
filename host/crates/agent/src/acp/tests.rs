@@ -366,3 +366,20 @@ async fn an_agent_behind_a_socks_proxy_reaches_its_loopback_helper_direct() {
     acp.kill().await;
     assert_eq!(session.unwrap()["sessionId"], "s1");
 }
+
+#[tokio::test]
+async fn writer_write_times_out_when_pipe_stalled() {
+    use tokio::io::duplex;
+
+    let (client, _server) = duplex(16);
+    let writer = Writer(tokio::sync::Mutex::new(Some(Sink::Test(client))));
+    // Fill the small duplex buffer so the next write blocks with no reader draining it.
+    let fill = json!({"method": "fill", "params": {"pad": "x".repeat(64)}});
+    let err =
+        writer.write_with_timeout(fill, Duration::from_millis(50)).await.expect_err("stalled pipe write must time out");
+    let io_err = err.downcast_ref::<std::io::Error>().expect("std::io::Error TimedOut");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+    // Subsequent write sees closed sink (`Exited`), not hanging on half-written frame.
+    let after = writer.write_with_timeout(json!({"method": "next"}), Duration::from_millis(50)).await;
+    assert!(after.is_err(), "sink should be closed after write timeout");
+}

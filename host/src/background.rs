@@ -23,6 +23,7 @@ pub fn start(hub: &Arc<Hub>) -> JoinSet<()> {
     tokio::spawn(market::automatic_loop(hub.clone()));
     tokio::spawn(voice::refresh_loop(hub.clone()));
     tokio::spawn(crate::chat::calls::sweep_loop(hub.clone()));
+    crate::chat::work::liveness::start(hub);
     tokio::spawn(crate::chat::team::expire_loop(hub.clone()));
     tokio::spawn(crate::dev_servers::scan_loop(hub.clone()));
     let mut agent_checks = JoinSet::new();
@@ -51,5 +52,5 @@ pub fn start(hub: &Arc<Hub>) -> JoinSet<()> {
 // shows up in practice.
 pub async fn stop_agent_checks(mut tasks: JoinSet<()>) {
     // A slow shutdown must not hold up the exit.
-    let _ = tokio::time::timeout(Duration::from_secs(1), tasks.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), tasks.shutdown()).await;
 }

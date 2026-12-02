@@ -498,6 +498,7 @@ async fn main() -> Result<()> {
         }
         Sub::Stop => {
             tokio::task::spawn_blocking(service::stop).await??;
+            let _ = tokio::time::timeout(Duration::from_secs(5), agent::shim::stop_all()).await;
             println!("Codync host stopped.");
             Ok(())
         }

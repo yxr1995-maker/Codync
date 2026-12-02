@@ -4,6 +4,7 @@
 use super::process_unix::{Tree, end_groups, in_session};
 #[cfg(unix)]
 pub use super::process_unix::{list_processes, session};
+use crate::LockExt;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -104,9 +105,63 @@ pub fn under_program<'a>(tree: &'a [JobProcess], program: &'a str) -> impl Fn(&J
 /// Sets `command` up so [`Process::new`] can own everything it starts: a session of its own on Unix, which what it
 /// starts stays in even in a process group of its own (Codex's MCP servers), suspended until its job holds it on
 /// Windows.
-pub fn own_tree(command: &mut tokio::process::Command) {
+struct ChildRegistry(std::sync::Mutex<Vec<u32>>);
+
+impl ChildRegistry {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    fn register(&self, pid: u32) {
+        let mut guard = self.0.locked();
+        if !guard.contains(&pid) {
+            guard.push(pid);
+        }
+    }
+
+    fn unregister(&self, pid: u32) {
+        let mut guard = self.0.locked();
+        guard.retain(|&p| p != pid);
+    }
+
+    fn kill_sync(&self) {
+        let guard = self.0.locked();
+        #[cfg(unix)]
+        for &pid in &*guard {
+            if let Ok(pid) = libc::pid_t::try_from(pid) {
+                // SAFETY: `pid` was registered while the child was unreaped in its own session/group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = &*guard;
+    }
+}
+
+static LIVE_CHILDREN: ChildRegistry = ChildRegistry::new();
+
+fn register_leader(pid: u32) {
+    LIVE_CHILDREN.register(pid);
+}
+
+fn unregister_leader(pid: u32) {
+    LIVE_CHILDREN.unregister(pid);
+}
+
+/// Synchronously terminates every active recorded child process tree without blocking on contested locks.
+/// Used by the watchdog just before `std::process::abort()` so child trees never survive as orphans.
+pub fn kill_recorded_sync() {
+    LIVE_CHILDREN.kill_sync();
+}
+
+/// Sets `command` up in a detached session of its own without binding child lifetime to parent exit
+/// (used for `agent::shim` processes that outlive a clean host restart).
+pub fn own_detached_tree(command: &mut tokio::process::Command) {
     #[cfg(unix)]
-    // SAFETY: the hook runs in the forked child before exec and only calls setsid, which is async-signal-safe.
+    // SAFETY: the hook runs in the forked child before exec and calls only async-signal-safe `setsid`.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -119,17 +174,64 @@ pub fn own_tree(command: &mut tokio::process::Command) {
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
 }
 
+/// Sets `command` up so [`Process::new`] can own everything it starts: a session of its own on Unix, which what it
+/// starts stays in even in a process group of its own (Codex's MCP servers), suspended until its job holds it on
+/// Windows.
+pub fn own_tree(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        // SAFETY: getpid is always safe and captures the host pid prior to fork.
+        let parent_pid = unsafe { libc::getpid() };
+        #[cfg(target_os = "linux")]
+        let pdeathsig = std::env::var_os("CODYNC_PDEATHSIG").as_deref() != Some(std::ffi::OsStr::new("0"));
+        // SAFETY: the hook runs in the forked child before exec and calls only async-signal-safe syscalls.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                if pdeathsig {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(libc::SIGKILL);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+}
+
 pub struct Process {
     // Drop the tree before Child can reap the leader and make its PID reusable.
     tree: Tree,
     child: Child,
     stopping: bool,
+    leader_pid: Option<u32>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(pid) = self.leader_pid.take() {
+            unregister_leader(pid);
+        }
+    }
 }
 
 impl Process {
     pub fn new(child: Child) -> Result<Self> {
         let tree = Tree::new(&child)?;
-        let owned = Self { tree, child, stopping: false };
+        let leader_pid = child.id();
+        if let Some(pid) = leader_pid {
+            register_leader(pid);
+        }
+        let owned = Self { tree, child, stopping: false, leader_pid };
         #[cfg(windows)]
         super::process_windows::resume(&owned.child)?;
         Ok(owned)
@@ -342,6 +444,9 @@ impl Process {
         if let Err(error) = self.tree.terminate() {
             tracing::warn!(%error, "couldn't terminate a program's descendants");
         }
+        if let Some(pid) = self.leader_pid.take() {
+            unregister_leader(pid);
+        }
         let result = tokio::time::timeout(REAP_TIMEOUT, self.child.kill()).await;
         match result {
             Ok(Ok(())) => {}
@@ -409,6 +514,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LockExt;
 
     #[test]
     fn a_tree_ends_from_its_leaves_up() {
@@ -452,5 +558,30 @@ mod tests {
         process.stop_within(Duration::from_secs(5)).await;
         assert!(done.exists(), "the server was killed before its grace ran out");
         let _ = std::fs::remove_file(done);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_child_registry_kills_process() {
+        let registry = ChildRegistry::new();
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30").stdin(std::process::Stdio::null());
+        own_tree(&mut command);
+        let process = Process::new(command.spawn().expect("sleep runs")).expect("owns its tree");
+        let pid = process.leader_pid.expect("leader pid registered");
+        assert!(LIVE_CHILDREN.0.locked().contains(&pid));
+
+        // Exercise an isolated registry so parallel tests' processes in LIVE_CHILDREN are untouched.
+        registry.register(pid);
+        registry.kill_sync();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !process.exited().unwrap_or(false) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(process.exited().unwrap_or(false), "child should be killed by registry.kill_sync");
+        registry.unregister(pid);
+        assert!(!registry.0.locked().contains(&pid));
+        drop(process);
+        assert!(!LIVE_CHILDREN.0.locked().contains(&pid));
     }
 }

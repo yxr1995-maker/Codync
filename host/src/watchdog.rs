@@ -125,12 +125,20 @@ fn watch(data: &Path, stall: Duration) {
 }
 
 /// Leaves the mark the next start reports, and aborts.
+fn kill_trees_before_abort() {
+    if std::env::var_os("CODYNC_WATCHDOG_KILL_TREE").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        codync_agent::process::kill_recorded_sync();
+    }
+}
+
+/// Leaves the mark the next start reports, and aborts.
 fn restart(data: &Path, now: i64, stalled_ms: i64) -> ! {
     tracing::error!(stalled_ms, "the host stopped answering: restarting it");
     if let Err(error) = std::fs::write(data.join(MARK), now.to_string()) {
         // Restarted all the same: the next start just won't report it, nor hold back a second stall soon after.
         tracing::error!(error = format!("{error:#}"), "couldn't leave the watchdog's mark");
     }
+    kill_trees_before_abort();
     std::process::abort();
 }
 

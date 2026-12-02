@@ -66,6 +66,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// Hard upper bound for a single agent turn when no activity/liveness stop already recovered it.
+const TURN_TIMEOUT: Duration = Duration::from_hours(2);
+
+fn turn_timeout() -> Duration {
+    std::env::var("CODYNC_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TURN_TIMEOUT, Duration::from_secs)
+}
+
 /// How a notice renders in the chat (wire values: `info` / `error`).
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +122,8 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         routine_deadline: None,
         routine_timed_out: false,
         routine_completion: None,
+        turn_deadline: None,
+        turn_timed_out: false,
         session_fresh: false,
         unfiled: codex_section::Unfiled::default(),
         profile_resend: HashSet::new(),
@@ -165,6 +178,8 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         idle_checked: Instant::now(),
         relay: fallback::Relay::default(),
         prompt_id: None,
+        #[cfg(test)]
+        switch_timeout_override: None,
     };
     let task = tokio::spawn(actor.run(rx, interrupted, kept));
     BotHandle { tx, task }
@@ -307,6 +322,8 @@ struct Actor {
     routine_deadline: Option<Instant>,
     routine_timed_out: bool,
     routine_completion: Option<RoutineCompletion>,
+    turn_deadline: Option<Instant>,
+    turn_timed_out: bool,
     /// True until the first prompt of a new ACP session has been sent.
     session_fresh: bool,
     /// The new Codex sessions that aren't in Codex's Codync section yet.
@@ -416,6 +433,8 @@ struct Actor {
     relay: fallback::Relay,
     /// The running turn's `session/prompt`, which a later host can wait on in its place (`adopt`).
     prompt_id: Option<i64>,
+    #[cfg(test)]
+    switch_timeout_override: Option<Duration>,
 }
 
 struct RoutineCompletion {
@@ -511,6 +530,14 @@ impl Actor {
                     if (self.active_routine.is_some() || self.active_workflow.is_some()) && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
                         self.routine_timed_out = true;
                         self.stop_requested = true;
+                        self.kill_agent().await;
+                    }
+                    if self.turn.is_some()
+                        && self.turn_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                        && !self.turn_timed_out
+                    {
+                        tracing::warn!(bot = %self.cfg.id, turn = ?self.turn, "turn exceeded max deadline; stopping agent");
+                        self.turn_timed_out = true;
                         self.kill_agent().await;
                     }
                     // The agent ignored the cancel: stop its process so the bot is free again.
