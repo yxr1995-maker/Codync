@@ -210,6 +210,10 @@ pub enum Reported {
     PreviewOpened {
         from: PreviewFrom,
     },
+    /// The group details' embedded board: opened, saved, or quoted into the chat draft.
+    GroupKanban {
+        action: KanbanAction,
+    },
     /// Group by computer or Sort by status switched on a desktop list.
     ListLayoutChanged {
         list: ListName,
@@ -399,6 +403,17 @@ pub enum Screen {
 pub enum PreviewFrom {
     Address,
     DevServer,
+    #[serde(other)]
+    Other,
+}
+
+/// What the group board was used for; never its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KanbanAction {
+    Open,
+    Save,
+    Quote,
     #[serde(other)]
     Other,
 }
@@ -810,6 +825,7 @@ mod tests {
             (json!({"event": "panel_split", "app": "desktop", "on": true}), Event::PanelSplit),
             (json!({"event": "panel_maximized", "app": "desktop", "on": false}), Event::PanelMaximized),
             (json!({"event": "preview_opened", "app": "desktop", "from": "dev_server"}), Event::PreviewOpened),
+            (json!({"event": "group_kanban", "app": "desktop", "action": "quote"}), Event::GroupKanban),
             (
                 json!({"event": "list_layout_changed", "app": "desktop", "list": "threads", "option": "computer", "on": true}),
                 Event::ListLayoutChanged,

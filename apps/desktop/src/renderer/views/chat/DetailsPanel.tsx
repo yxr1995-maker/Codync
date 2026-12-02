@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { hasLibrary } from '@shared/artifacts'
+import { selectGroupTab, type KanbanTab } from '@shared/group-kanban'
 import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, threadTab, toggleSplit, type PanelView } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
 import type { WorkTask } from '@shared/work'
@@ -27,6 +29,7 @@ import '../bots/bots.css'
 import './details-panel.css'
 import { prefs, usePref } from '../../lib/prefs'
 import { useTr } from '../../lib/use-language'
+import { GroupKanbanPanel } from './GroupKanbanPanel'
 
 export type DetailsTab = PanelView
 
@@ -57,7 +60,7 @@ export function splitPanel() {
  * the same workbench a bot's panel uses. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
  * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view.
  */
-export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, docked, thread, sideChat }: {
+export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat }: {
   botId: string
   routineId: string | null
   editGroup: () => void
@@ -66,6 +69,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   openCard: (taskId: string) => void
   share: () => void
   close: () => void
+  /** Fills the chat composer with a quote and focuses it; the message is never sent by the board. */
+  focusComposer?: () => void
   /** Beside the conversation, under the window's bar; false for the sheet of a narrow window. */
   docked: boolean
   /** The thread the panel is beside, when it is beside one. */
@@ -85,6 +90,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   const threads = (bot?.work ?? []).filter((t) => t.thread && t.id !== thread?.id)
   const fixed: PaneView[] = [...own, ...(sideChat ? [SIDE_CHAT] : []), ...threads.map((t) => ({ id: threadTab(t.id), label: t.title, icon: 'arrow.triangle.branch', verbatim: true }))]
   const [stored, setStored] = usePref(prefs.panelLayout)
+  const [groupTab, setGroupTab] = useState<KanbanTab>('members')
   const layout = panelLayout(stored, (tab) => fixed.some((v) => v.id === tab))
   // Browsers and terminals open as many tabs as are picked.
   const views = [...fixed, ...multiTabViews(layout.flatMap((p) => p.tabs), own, tr)]
@@ -112,20 +118,30 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
             {docked ? null : <div className="details-actions"><IconButton title="Close details" icon="xmark" size={26} onClick={close} /></div>}
             <div className="details-scroll" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
-              {bot.projects[0] ? (
-                <div className="details-members">
-                  <button className="member-row press" title={bot.projects[0]} onClick={editGroup}>
-                    <span className="member-add-icon">
-                      <Icon name={bot.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={16} color="var(--secondary)" />
-                    </span>
-                    <VStack gap={2} align="flex-start" grow shrink>
-                      <Text size="caption" tone="secondary">{tr('Workspace')}</Text>
-                      <Text truncate title={bot.projects[0]} className="member-name">{bot.projects[0]}</Text>
-                    </VStack>
-                  </button>
+              <div className="details-segmented" role="tablist" aria-label={tr('Group details tabs')}>
+                <button type="button" role="tab" aria-selected={groupTab === 'members'} className={groupTab === 'members' ? 'selected' : ''} onClick={() => setGroupTab(selectGroupTab(groupTab, 'members'))}>{tr('Members & settings')}</button>
+                <button type="button" role="tab" aria-selected={groupTab === 'board'} className={groupTab === 'board' ? 'selected' : ''} onClick={() => setGroupTab(selectGroupTab(groupTab, 'board'))}>{tr('Project kanban')}</button>
+              </div>
+              {groupTab === 'board' ? (
+                <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
+              ) : (
+                <div className="group-details-members">
+                  {bot.projects[0] ? (
+                    <div className="details-members">
+                      <button className="member-row press" title={bot.projects[0]} onClick={editGroup}>
+                        <span className="member-add-icon">
+                          <Icon name={bot.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={16} color="var(--secondary)" />
+                        </span>
+                        <VStack gap={2} align="flex-start" grow shrink>
+                          <Text size="caption" tone="secondary">{tr('Workspace')}</Text>
+                          <Text truncate title={bot.projects[0]} className="member-name">{bot.projects[0]}</Text>
+                        </VStack>
+                      </button>
+                    </div>
+                  ) : null}
+                  <GroupMembersList group={bot} editGroup={editGroup} />
                 </div>
-              ) : null}
-              <GroupMembersList group={bot} editGroup={editGroup} />
+              )}
             </div>
           </>
         ) : bot ? (

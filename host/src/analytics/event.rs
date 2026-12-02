@@ -269,6 +269,8 @@ pub enum Event {
     PanelSplit,
     PanelMaximized,
     PreviewOpened,
+    /// The group details' embedded project board was opened, saved, or quoted into the chat draft.
+    GroupKanban,
     /// Group by computer or Sort by status was switched on the desktop's Bots or Threads list.
     ListLayoutChanged,
     /// The desktop app's system notifications were turned on or off (Settings → General → System).
@@ -469,6 +471,7 @@ impl Event {
             Self::PanelSplit => "panel_split",
             Self::PanelMaximized => "panel_maximized",
             Self::PreviewOpened => "preview_opened",
+            Self::GroupKanban => "group_kanban",
             Self::ListLayoutChanged => "list_layout_changed",
             Self::DesktopNotificationsSet => "desktop_notifications_set",
             Self::DesktopNotificationOpened => "desktop_notification_opened",

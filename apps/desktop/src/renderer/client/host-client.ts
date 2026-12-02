@@ -19,6 +19,7 @@ import type { AgentModels } from '@shared/agent-models'
 import type { Artifact, ArtifactChunk, LibraryItem } from '@shared/artifacts'
 import type { SideContextLine, SideHistoryTurn } from '@shared/side-ask'
 import type { PreviewContent, PreviewFile } from '@shared/preview'
+import type { KanbanBoard } from '@shared/group-kanban'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
 import { fromOldAnswer, fromOldEvent, toHost } from '@shared/old-host'
@@ -291,6 +292,15 @@ export class HostClient {
   /** A controlled text, spreadsheet or PDF read from the conversation's bound workspace. */
   previewRead(botId: string, relativePath: string): Promise<PreviewContent> {
     return this.call('previewRead', { botId, relativePath })
+  }
+
+  /** The group-details board, keyed by the current group and stored in the host's kv table. */
+  groupKanbanGet(groupId: string): Promise<{ board: KanbanBoard }> {
+    return this.call('groupKanbanGet', { groupId })
+  }
+
+  groupKanbanSave(groupId: string, board: KanbanBoard): Promise<{ board: KanbanBoard }> {
+    return this.call('groupKanbanSave', { groupId, ...board })
   }
 
   library(botId: string): Promise<{ items: LibraryItem[] }> {

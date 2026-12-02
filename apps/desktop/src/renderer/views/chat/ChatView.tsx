@@ -187,6 +187,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       openCard={openCard}
       share={shareBot}
       close={() => setWorkbenchMode(null)}
+      focusComposer={() => setComposerFocus((value) => value + 1)}
     />
   )
 

@@ -7,6 +7,7 @@ pub mod devices;
 mod events;
 mod files;
 mod folders;
+mod group_kanban;
 mod host;
 mod http;
 mod marketplace;
@@ -104,6 +105,9 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         return files::read(hub, &b).await;
     }
     if let Some(result) = workspace::call(hub, caller, method, &b)? {
+        return Ok(result);
+    }
+    if let Some(result) = group_kanban::call(hub, matches!(caller, Caller::Local), method, &b)? {
         return Ok(result);
     }
     // Each method group answers its own methods and hands the body back otherwise.
