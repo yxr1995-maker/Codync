@@ -834,6 +834,7 @@ export interface PluginSummary {
   crashCount: number
   scopes?: string[]
   hooks?: string[]
+  tools?: string[]
   slots?: PluginSlot[]
   ui?: PluginUiSummary | null
   lastError?: string | null

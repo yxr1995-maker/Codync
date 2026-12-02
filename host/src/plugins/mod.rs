@@ -8,8 +8,8 @@ pub mod supervisor;
 pub mod ui;
 
 pub use bridge::{
-    ALL_BRIDGE_SCOPES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ, SCOPE_ROUTINES_READ,
-    SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE,
+    ALL_BRIDGE_SCOPES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ, SCOPE_PLUGIN_RPC,
+    SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE, SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE,
 };
 pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
 pub use ui::{UiAsset, UiAssetError};
@@ -46,6 +46,8 @@ pub const GROUP_WATCHDOG_SCOPES: &[&str] = &[SCOPE_CHAT_READ_GROUP, SCOPE_CHAT_O
 pub const HOST_METHOD_CHAT_ONESHOT: &str = "host/chat.oneshot";
 const ONESHOT_DEFAULT_TIMEOUT_MS: u64 = 1_500;
 const ONESHOT_MAX_TIMEOUT_MS: u64 = 3_000;
+const PLUGIN_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+const PLUGIN_UI_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Keeps the documented L2 scope table reachable from non-test code (manifest contract).
 #[inline]
@@ -88,6 +90,8 @@ pub struct PluginSummary {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +180,7 @@ impl PluginEntry {
                 crash_count: record.crash_count,
                 scopes: verified.manifest.scopes.clone(),
                 hooks: verified.manifest.hooks.iter().map(|h| h.event.clone()).collect(),
+                tools: verified.manifest.tools.iter().map(|t| t.name.clone()).collect(),
                 slots: verified.manifest.slots.clone(),
                 ui,
                 last_error: rt.last_error.clone(),
@@ -191,6 +196,7 @@ impl PluginEntry {
                 crash_count: record.crash_count,
                 scopes: Vec::new(),
                 hooks: Vec::new(),
+                tools: Vec::new(),
                 slots: Vec::new(),
                 ui: None,
                 last_error: rt.last_error.clone(),
@@ -556,9 +562,122 @@ impl PluginManager {
         self.bridge.kv_remove(&auth.canon_plugin_dir, key)
     }
 
-    pub fn bridge_call(
+    /// Returns whether at least one `Running` plugin exposes MCP tools.
+    pub fn has_running_tools(&self) -> bool {
+        let entries = self.entries.locked();
+        entries.values().any(|entry| {
+            let rt = entry.runtime.locked();
+            rt.state == PluginState::Running
+                && rt.running.is_some()
+                && rt.verified.as_ref().is_some_and(|v| !v.manifest.tools.is_empty())
+        })
+    }
+
+    /// Lists MCP tool definitions declared by active `Running` plugins for `bot_id`.
+    pub fn mcp_tools_for_bot(&self, hub: &Hub, bot_id: &str) -> Vec<Value> {
+        let Ok(Some(row)) = hub.store.bot(bot_id) else {
+            return Vec::new();
+        };
+        if row.deleted || row.config.plain {
+            return Vec::new();
+        }
+        let entries = self.entries.locked();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries.values() {
+            let rt = entry.runtime.locked();
+            if rt.state != PluginState::Running || rt.running.is_none() {
+                continue;
+            }
+            let Some(verified) = &rt.verified else { continue };
+            for tool in &verified.manifest.tools {
+                if !seen.insert(tool.name.clone()) {
+                    tracing::warn!(plugin = %entry.id, tool = %tool.name, "duplicate plugin tool name ignored");
+                    continue;
+                }
+                out.push(json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                }));
+            }
+        }
+        out
+    }
+
+    /// Forwards an MCP `tools/call` to the owning `Running` plugin via JSON-RPC `tool/invoke` with bounded timeout.
+    pub async fn call_mcp_tool(&self, hub: &Hub, bot_id: &str, tool_name: &str, args: &Value) -> Result<Value> {
+        let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).context("unknown bot")?;
+        anyhow::ensure!(!row.config.plain, "plain agents cannot invoke plugin tools");
+
+        let (group_id, is_group, raw_workspace) = if row.config.is_room() {
+            let group = crate::chat::group::thread::group_of(&hub.store, &row.config);
+            let gid = group.as_ref().map(|g| g.id.clone()).or_else(|| {
+                crate::chat::group::thread::group_id(&row.config.id, row.config.thread_of.as_deref()).map(str::to_owned)
+            });
+            let ws = group.and_then(|g| g.projects.into_iter().next()).filter(|s| !s.trim().is_empty());
+            (gid, true, ws)
+        } else if row.config.is_group() {
+            let ws = row.config.projects.first().cloned().filter(|s| !s.trim().is_empty());
+            (Some(row.config.id.clone()), true, ws)
+        } else {
+            let ws = row.config.projects.first().cloned().filter(|s| !s.trim().is_empty());
+            (None, false, ws)
+        };
+
+        let validated_ws = raw_workspace.and_then(|raw| {
+            crate::network::workspace_proxy::validate_group_workspace_dir(Path::new(&raw))
+                .ok()
+                .map(|canon| canon.to_string_lossy().into_owned())
+        });
+
+        let target = {
+            let entries = self.entries.locked();
+            entries.values().find_map(|entry| {
+                let rt = entry.runtime.locked();
+                if rt.state != PluginState::Running {
+                    return None;
+                }
+                let verified = rt.verified.as_ref()?;
+                let running = rt.running.as_ref()?;
+                verified.manifest.tools.iter().any(|t| t.name == tool_name).then(|| {
+                    let has_ws_scope = verified
+                        .manifest
+                        .scopes
+                        .iter()
+                        .any(|s| s == SCOPE_WORKSPACE_READ || s == SCOPE_WORKSPACE_WRITE);
+                    (entry.id.clone(), running.rpc.clone(), has_ws_scope)
+                })
+            })
+        };
+
+        let Some((plugin_id, rpc, has_ws_scope)) = target else {
+            anyhow::bail!("plugin tool `{tool_name}` is unavailable");
+        };
+
+        let context = json!({
+            "botId": row.config.id,
+            "groupId": group_id,
+            "isGroup": is_group,
+            "workspaceRoot": if has_ws_scope { validated_ws } else { None },
+        });
+        let arguments = if args.is_object() { args.clone() } else { json!({}) };
+        rpc.request(
+            "tool/invoke",
+            json!({
+                "name": tool_name,
+                "arguments": arguments,
+                "context": context,
+            }),
+            PLUGIN_TOOL_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("plugin `{plugin_id}` tool `{tool_name}` failed"))
+    }
+
+    pub async fn bridge_call(
         &self,
-        hub: &Hub,
+        hub: &Arc<Hub>,
         raw_token: &str,
         method: &str,
         params: &Value,
@@ -582,6 +701,52 @@ impl PluginManager {
             "storage.remove" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
                 self.bridge_kv_remove(raw_token, key)
+            }
+            "workspaces.list" => {
+                let _auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
+                BridgeRegistry::list_workspaces(hub)
+            }
+            "workspace.listFiles" | "workspace.readText" | "workspace.readBinary" | "workspace.writeText" => {
+                let required_scope =
+                    if method == "workspace.writeText" { SCOPE_WORKSPACE_WRITE } else { SCOPE_WORKSPACE_READ };
+                let _auth = self.authenticate_bridge(raw_token, required_scope)?;
+                let hub_clone = Arc::clone(hub);
+                let params_clone = params.clone();
+                let method_owned = method.to_owned();
+                tokio::task::spawn_blocking(move || match method_owned.as_str() {
+                    "workspace.listFiles" => hub_clone.plugins.bridge.workspace_list_files(&hub_clone, &params_clone),
+                    "workspace.readText" => hub_clone.plugins.bridge.workspace_read_text(&hub_clone, &params_clone),
+                    "workspace.readBinary" => hub_clone.plugins.bridge.workspace_read_binary(&hub_clone, &params_clone),
+                    "workspace.writeText" => hub_clone.plugins.bridge.workspace_write_text(&hub_clone, &params_clone),
+                    _ => Err(BridgeError::BadRequest(format!("unknown bridge method `{method_owned}`"))),
+                })
+                .await
+                .map_err(|e| BridgeError::Internal(anyhow::anyhow!("workspace worker failed: {e}")))?
+            }
+            "plugin.call" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_PLUGIN_RPC)?;
+                let rpc_method = params["method"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| BridgeError::BadRequest("`method` is required".into()))?;
+                let rpc_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+                let rpc = {
+                    let entry =
+                        self.get_entry(&auth.plugin_id).map_err(|e| BridgeError::Unauthorized(format!("{e:#}")))?;
+                    let rt = entry.runtime.locked();
+                    if rt.state != PluginState::Running {
+                        return Err(BridgeError::Conflict(format!("plugin `{}` is not running", auth.plugin_id)));
+                    }
+                    rt.running.as_ref().map(|r| r.rpc.clone()).ok_or_else(|| {
+                        BridgeError::Conflict(format!("plugin `{}` has no active rpc connection", auth.plugin_id))
+                    })?
+                };
+                let result = rpc
+                    .request("ui/call", json!({ "method": rpc_method, "params": rpc_params }), PLUGIN_UI_CALL_TIMEOUT)
+                    .await
+                    .map_err(BridgeError::Internal)?;
+                Ok(json!({ "result": result }))
             }
             _ => Err(BridgeError::BadRequest(format!("unknown bridge method `{method}`"))),
         }

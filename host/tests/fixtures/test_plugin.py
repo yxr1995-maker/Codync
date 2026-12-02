@@ -127,6 +127,37 @@ def main() -> None:
             else:
                 reply(req_id, {"verdict": "allow"})
 
+        elif method == "tool/invoke":
+            tool_name = params.get("name")
+            arguments = params.get("arguments") or {}
+            context = params.get("context") or {}
+            append_event({"event": "tool/invoke", "name": tool_name, "arguments": arguments, "context": context})
+            tool_mode = mode.get("toolMode", "echo")
+            if tool_mode == "sleep":
+                time.sleep(float(mode.get("sleepSecs", 11.5)))
+                reply(req_id, {"content": [{"type": "text", "text": "late"}], "isError": False})
+            elif tool_mode == "crash":
+                sys.stderr.write("crashing during tool/invoke as configured\n")
+                sys.stderr.flush()
+                sys.exit(2)
+            elif tool_mode == "error":
+                reply(req_id, error="tool-error-from-fixture")
+            else:
+                reply(req_id, {"tool": tool_name, "arguments": arguments, "context": context})
+
+        elif method == "ui/call":
+            rpc_method = params.get("method")
+            rpc_params = params.get("params") or {}
+            append_event({"event": "ui/call", "method": rpc_method, "params": rpc_params})
+            ui_mode = mode.get("uiMode", "echo")
+            if ui_mode == "sleep":
+                time.sleep(float(mode.get("sleepSecs", 11.5)))
+                reply(req_id, {"ok": True})
+            elif ui_mode == "error":
+                reply(req_id, error="ui-call-error-from-fixture")
+            else:
+                reply(req_id, {"echoMethod": rpc_method, "echoParams": rpc_params})
+
         elif method == "shutdown":
             if mode.get("mode") == "stubborn_with_child":
                 append_event({"event": "shutdown_ignored", "pid": os.getpid()})

@@ -1078,3 +1078,342 @@ async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
         .await;
     assert_eq!(ch_set["ok"]["ok"], true);
 }
+
+fn install_scoped_plugin_with_tools(
+    home: &Path,
+    id: &str,
+    scopes: &[&str],
+    tools: &Value,
+    ui_html: Option<&str>,
+    mode: Option<&Value>,
+) {
+    install_scoped_plugin(home, id, scopes, &json!([]), ui_html, &json!([]), mode);
+    let manifest_path = home.join("plugins").join(id).join("plugin.json");
+    let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["tools"] = tools.clone();
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn l4_plugin_mcp_tools_forwarding_stdio_fail_open_and_timeout() {
+    if common::python_missing() {
+        return;
+    }
+    let mut host = common::host::Host::start().await;
+    host.restart(|home| {
+        install_scoped_plugin_with_tools(
+            home,
+            "board-tools",
+            &["workspace:read", "workspace:write"],
+            &json!([{
+                "name": "board_echo",
+                "description": "Echo arguments and context",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } },
+                    "required": ["msg"]
+                }
+            }]),
+            Some("<h1>Board</h1>"),
+            None,
+        );
+        install_scoped_plugin_with_tools(
+            home,
+            "no-ws-tools",
+            &["bots:read"],
+            &json!([{
+                "name": "plain_ping",
+                "description": "Ping without workspace scope",
+                "inputSchema": { "type": "object" }
+            }]),
+            None,
+            None,
+        );
+    })
+    .await;
+
+    let ws = host.home.join("project-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let bot = host.fixture_bot("Lead Bot", "history_agent.py", "").await;
+    let group = host
+        .call("createBot", json!({"name": "Team Room", "kind": "group", "members": [&bot], "projects": [&ws]}))
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. PluginSummary exposes tool names.
+    let (_, _, snap) = get_plugins(&host).await;
+    let board_summary = find_plugin(&snap, "board-tools");
+    assert_eq!(board_summary["tools"], json!(["board_echo"]));
+
+    // 2. `pluginTools` returns both active plugin tools.
+    let tools_res = host.call("pluginTools", json!({"botId": &group})).await;
+    let listed_tools = tools_res["tools"].as_array().unwrap();
+    assert!(listed_tools.iter().any(|t| t["name"] == "board_echo"));
+    assert!(listed_tools.iter().any(|t| t["name"] == "plain_ping"));
+
+    // 3. `pluginCall` injects workspaceRoot ONLY for plugins holding workspace:read or workspace:write.
+    let call_board =
+        host.call("pluginCall", json!({"botId": &group, "name": "board_echo", "arguments": {"msg": "hello"}})).await;
+    assert_eq!(call_board["tool"], "board_echo");
+    assert_eq!(call_board["arguments"]["msg"], "hello");
+    assert_eq!(call_board["context"]["botId"], group);
+    assert_eq!(call_board["context"]["groupId"], group);
+    assert_eq!(call_board["context"]["isGroup"], true);
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    assert_eq!(call_board["context"]["workspaceRoot"], canon_ws.to_string_lossy().as_ref());
+
+    let call_plain = host.call("pluginCall", json!({"botId": &group, "name": "plain_ping", "arguments": {}})).await;
+    assert_eq!(call_plain["tool"], "plain_ping");
+    assert!(call_plain["context"]["workspaceRoot"].is_null(), "workspaceRoot must not leak without workspace scope");
+
+    // 4. Real `codync-host mcp plugins --bot <group>` stdio JSON-RPC `tools/list` & `tools/call`.
+    let port: u16 = host.base.rsplit(':').next().unwrap().parse().unwrap();
+    let mut mcp_child = std::process::Command::new(env!("CARGO_BIN_EXE_codync-host"))
+        .args(["mcp", "plugins", "--bot", &group, "--port", &port.to_string()])
+        .env("CODYNC_HOME", &host.home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_replies: Vec<Value> = Vec::new();
+    {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(mcp_child.stdout.take().unwrap());
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"board_echo","arguments":{{"msg":"via-mcp"}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        for _ in 0..3 {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF from codync-host mcp plugins");
+            mcp_replies.push(serde_json::from_str(&line).unwrap());
+        }
+        drop(stdin);
+    }
+    let status = mcp_child.wait().unwrap();
+    assert!(status.success(), "mcp plugins exited non-zero: {status:?}");
+    let list_reply = mcp_replies.iter().find(|r| r["id"] == 2).unwrap();
+    let mcp_tools = list_reply["result"]["tools"].as_array().unwrap();
+    assert!(mcp_tools.iter().any(|t| t["name"] == "board_echo"));
+    let call_reply = mcp_replies.iter().find(|r| r["id"] == 3).unwrap();
+    let mcp_call_text = call_reply["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_call_json: Value = serde_json::from_str(mcp_call_text).unwrap();
+    assert_eq!(mcp_call_json["arguments"]["msg"], "via-mcp");
+
+    // 5. Fail-open: plugin JSON-RPC error returns refused error without crashing plugin/host.
+    std::fs::write(host.home.join("plugins/board-tools/data/mode.json"), r#"{"toolMode":"error"}"#).unwrap();
+    let err_msg = host.refused("pluginCall", json!({"botId": &group, "name": "board_echo", "arguments": {}})).await;
+    assert!(err_msg.contains("tool-error-from-fixture"), "unexpected error: {err_msg}");
+
+    // 6. Fail-open: timeout (10s) returns cleanly without wedging host.
+    std::fs::write(host.home.join("plugins/board-tools/data/mode.json"), r#"{"toolMode":"sleep","sleepSecs":12.0}"#)
+        .unwrap();
+    let started = Instant::now();
+    let timeout_err = host.refused("pluginCall", json!({"botId": &group, "name": "board_echo", "arguments": {}})).await;
+    assert_ne!(timeout_err, "");
+    assert!(started.elapsed() < Duration::from_secs(14), "timeout exceeded expected bound: {:?}", started.elapsed());
+
+    // 7. Disabling plugin removes its tools cleanly.
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client
+            .post(format!("{}/api/plugins/board-tools/disable", host.base))
+            .bearer_auth(&host.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let tools_after_disable = host.call("pluginTools", json!({"botId": &group})).await;
+    let names_after: Vec<&str> =
+        tools_after_disable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names_after.contains(&"board_echo"));
+    assert!(names_after.contains(&"plain_ping"));
+}
+
+#[tokio::test]
+async fn l4_workspace_bridge_scopes_traversal_symlinks_and_plugin_rpc() {
+    if common::python_missing() {
+        return;
+    }
+    let mut host = common::host::Host::start().await;
+    host.restart(|home| {
+        install_scoped_plugin(
+            home,
+            "l4-bridge",
+            &["bots:read", "workspace:read", "workspace:write", "plugin:rpc"],
+            &json!([]),
+            Some("<h1>L4</h1>"),
+            &json!([{"slot": "main-nav", "title": "L4", "entry": "index.html"}]),
+            None,
+        );
+        install_scoped_plugin(
+            home,
+            "read-only-ws",
+            &["workspace:read"],
+            &json!([]),
+            Some("<h1>RO</h1>"),
+            &json!([]),
+            None,
+        );
+    })
+    .await;
+
+    let ws = host.home.join("workspaces").join("alpha-proj");
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join("docs/readme.md"), "# Hello Blackboard").unwrap();
+    std::fs::write(ws.join("bin.dat"), b"\x00\x01\x02PDF\xff\xfe").unwrap();
+    std::fs::write(ws.join(".git/config"), "[core]\nsecret = 1\n").unwrap();
+    std::fs::write(ws.join(".env"), "API_KEY=do-not-leak\n").unwrap();
+    let outside_secret = host.home.join("outside-secret.txt");
+    std::fs::write(&outside_secret, "TOP-SECRET").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, ws.join("escape.txt")).unwrap();
+
+    let bot = host.fixture_bot("Worker", "history_agent.py", "").await;
+    let group = host
+        .call("createBot", json!({"name": "Alpha Group", "kind": "group", "members": [&bot], "projects": [&ws]}))
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let client = reqwest::Client::new();
+    let tok_full = client
+        .post(format!("{}/api/plugins/l4-bridge/bridge-token", host.base))
+        .bearer_auth(&host.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tok_ro = client
+        .post(format!("{}/api/plugins/read-only-ws/bridge-token", host.base))
+        .bearer_auth(&host.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let call_bridge = |tok: String, method: &'static str, params: Value| {
+        let client = client.clone();
+        let base = host.base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/plugins/bridge/call"))
+                .header("authorization", format!("Bridge {tok}"))
+                .json(&json!({"method": method, "params": params}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. `workspaces.list` returns sanitized projection without leaking full local path.
+    let ws_list_res = call_bridge(tok_full.clone(), "workspaces.list", json!({})).await;
+    assert_eq!(ws_list_res.status(), 200);
+    let ws_list_json: Value = ws_list_res.json().await.unwrap();
+    assert!(!ws_list_json.to_string().contains(&ws.to_string_lossy().to_string()), "local path leaked: {ws_list_json}");
+    let group_ws = ws_list_json["workspaces"].as_array().unwrap().iter().find(|w| w["botId"] == group).unwrap();
+    assert_eq!(group_ws["hasProject"], true);
+    assert_eq!(group_ws["projectLabel"], "alpha-proj");
+
+    // 2. `workspace.listFiles` skips `.git`, `.env`, and symlinks.
+    let list_res = call_bridge(tok_full.clone(), "workspace.listFiles", json!({"botId": &group})).await;
+    assert_eq!(list_res.status(), 200);
+    let list_json: Value = list_res.json().await.unwrap();
+    let rels: Vec<&str> =
+        list_json["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(rels.contains(&"docs/readme.md"), "missing docs/readme.md: {rels:?}");
+    assert!(rels.contains(&"bin.dat"), "missing bin.dat: {rels:?}");
+    assert!(
+        !rels.iter().any(|p| p.contains(".git") || p.contains(".env") || p.contains("escape.txt")),
+        "sensitive/symlink leaked: {rels:?}"
+    );
+
+    // 3. `workspace.readText` & `workspace.readBinary` (base64).
+    let read_txt =
+        call_bridge(tok_full.clone(), "workspace.readText", json!({"botId": &group, "relativePath": "docs/readme.md"}))
+            .await;
+    assert_eq!(read_txt.status(), 200);
+    assert_eq!(read_txt.json::<Value>().await.unwrap()["content"], "# Hello Blackboard");
+
+    let read_bin =
+        call_bridge(tok_full.clone(), "workspace.readBinary", json!({"botId": &group, "relativePath": "bin.dat"}))
+            .await;
+    assert_eq!(read_bin.status(), 200);
+    let bin_json: Value = read_bin.json().await.unwrap();
+    assert_eq!(bin_json["encoding"], "base64");
+    assert_eq!(STANDARD.decode(bin_json["data"].as_str().unwrap()).unwrap(), b"\x00\x01\x02PDF\xff\xfe");
+
+    // 4. `workspace.writeText` creates `.codync/blackboard.json` atomically & allows reading it back.
+    let board_payload = json!({"schemaVersion": 1, "goal": "Ship L4"}).to_string();
+    let write_res = call_bridge(
+        tok_full.clone(),
+        "workspace.writeText",
+        json!({"botId": &group, "relativePath": ".codync/blackboard.json", "content": &board_payload}),
+    )
+    .await;
+    assert_eq!(write_res.status(), 200);
+    let read_board = call_bridge(
+        tok_full.clone(),
+        "workspace.readText",
+        json!({"botId": &group, "relativePath": ".codync/blackboard.json"}),
+    )
+    .await;
+    assert_eq!(read_board.status(), 200);
+    assert_eq!(read_board.json::<Value>().await.unwrap()["content"], board_payload);
+
+    // 5. Scope enforcement: read-only plugin cannot write.
+    let ro_write = call_bridge(
+        tok_ro.clone(),
+        "workspace.writeText",
+        json!({"botId": &group, "relativePath": "docs/ro.txt", "content": "nope"}),
+    )
+    .await;
+    assert_eq!(ro_write.status(), 403);
+
+    // 6. Traversal, `.git`, `.env`, symlink escape, and unbound bot rejections.
+    for bad_path in ["../outside-secret.txt", ".git/config", ".env", "escape.txt"] {
+        let bad_read =
+            call_bridge(tok_full.clone(), "workspace.readText", json!({"botId": &group, "relativePath": bad_path}))
+                .await;
+        assert!(
+            matches!(bad_read.status().as_u16(), 400 | 403),
+            "{bad_path} should be blocked, got {}",
+            bad_read.status()
+        );
+    }
+    let no_proj = call_bridge(tok_full.clone(), "workspace.listFiles", json!({"botId": &bot})).await;
+    assert_eq!(no_proj.status(), 400);
+
+    // 7. `plugin.call` -> `ui/call` RPC roundtrip + scope check.
+    let rpc_res =
+        call_bridge(tok_full.clone(), "plugin.call", json!({"method": "board.ping", "params": {"cardId": "c1"}})).await;
+    assert_eq!(rpc_res.status(), 200);
+    let rpc_json: Value = rpc_res.json().await.unwrap();
+    assert_eq!(rpc_json["result"]["echoMethod"], "board.ping");
+    assert_eq!(rpc_json["result"]["echoParams"]["cardId"], "c1");
+
+    let ro_rpc = call_bridge(tok_ro, "plugin.call", json!({"method": "board.ping", "params": {}})).await;
+    assert_eq!(ro_rpc.status(), 403);
+}

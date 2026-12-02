@@ -12,6 +12,7 @@ import {
 } from '@shared/plugin-bridge'
 import { Button } from '../components/Controls'
 import { Icon } from '../components/Icon'
+import { Dialog, ModalHeader, Sheet, SheetPage } from '../components/Overlay'
 import { HStack, Spacer } from '../components/Stack'
 import { Text } from '../components/Text'
 import { useModel } from '../lib/observable'
@@ -31,10 +32,26 @@ interface Props {
   computerId: string
   pluginId: string
   expectedEntry?: string
+  activeBotId?: string | null
   store: BotStore | null
   onOpenSettings: () => void
   onBackToBots: () => void
   onOpenBot: (ref: BotRef) => void
+}
+
+interface PendingSendRequest {
+  botId: string
+  botName: string
+  text: string
+  resolve: (sent: boolean) => void
+}
+
+interface PreviewFileState {
+  botId: string
+  botName: string
+  relativePath: string
+  content: string
+  bytes: number
 }
 
 function resolveTheme(): 'dark' | 'light' {
@@ -48,6 +65,7 @@ export function PluginSandboxView({
   computerId,
   pluginId,
   expectedEntry,
+  activeBotId = null,
   store,
   onOpenSettings,
   onBackToBots,
@@ -64,11 +82,14 @@ export function PluginSandboxView({
   )
   const [reloadNonce, setReloadNonce] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
+  const [pendingSend, setPendingSend] = useState<PendingSendRequest | null>(null)
+  const [previewFile, setPreviewFile] = useState<PreviewFileState | null>(null)
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const portRef = useRef<MessagePort | null>(null)
   const watchedTopicsRef = useRef(new Set<BridgeWatchTopic>())
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingSendRef = useRef<PendingSendRequest | null>(null)
 
   const effectiveHash = resolution.status === 'ready' ? (mountedHash ?? resolution.bundleHash) : null
   const expectedOrigin = pluginOrigin(pluginId)
@@ -84,16 +105,26 @@ export function PluginSandboxView({
   }, [])
 
   // Immediately invalidate cached bridge tokens and close ports when plugin goes unavailable.
+  const settlePendingSend = useCallback((sent: boolean) => {
+    const current = pendingSendRef.current
+    if (!current) return
+    pendingSendRef.current = null
+    setPendingSend(null)
+    current.resolve(sent)
+  }, [])
+
   useEffect(() => {
     if (resolution.status !== 'ready') {
       window.codync.plugins.invalidateSession(computerId, pluginId)
       watchedTopicsRef.current.clear()
       closePort()
+      settlePendingSend(false)
+      setPreviewFile(null)
       setMountedHash(null)
     } else if (mountedHash === null) {
       setMountedHash(resolution.bundleHash)
     }
-  }, [closePort, computerId, mountedHash, pluginId, resolution])
+  }, [closePort, computerId, mountedHash, pluginId, resolution, settlePendingSend])
 
   // Inform main process which host computer owns active plugin UI fetches.
   useEffect(() => {
@@ -105,9 +136,10 @@ export function PluginSandboxView({
   useEffect(() => {
     return () => {
       closePort()
+      settlePendingSend(false)
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     }
-  }, [closePort])
+  }, [closePort, settlePendingSend])
 
   const sendToFrame = useCallback(
     (payload: BridgeResponseMessage | BridgeEventMessage) => {
@@ -171,6 +203,8 @@ export function PluginSandboxView({
             watchedTopicsRef.current.delete(topic)
             return replyOk({ ok: true, topic })
           }
+          case 'host.getActiveContext':
+            return replyOk({ computerId, activeBotId: activeBotId ?? null })
           case 'ui.getTheme':
             return replyOk({ resolved: resolveTheme() })
           case 'ui.openBot': {
@@ -180,6 +214,62 @@ export function PluginSandboxView({
             }
             onOpenBot({ computerId, botId: botId.trim() })
             return replyOk({ ok: true })
+          }
+          case 'ui.draftMessage': {
+            const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
+            const text = typeof req.params.text === 'string' ? req.params.text : ''
+            if (!botId) return replyErr(400, '`botId` is required')
+            if (!store || !model?.bots.has(botId)) return replyErr(404, 'Bot not found')
+            store.composerDrafts.set(botId, text)
+            onOpenBot({ computerId, botId })
+            return replyOk({ ok: true, botId })
+          }
+          case 'ui.sendMessage': {
+            if (!plugin?.scopes?.includes('chat:send')) {
+              return replyErr(403, 'Plugin lacks chat:send scope')
+            }
+            const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
+            const text = typeof req.params.text === 'string' ? req.params.text.trim() : ''
+            if (!botId) return replyErr(400, '`botId` is required')
+            if (!text) return replyErr(400, '`text` is required')
+            const bot = store && model?.bots.get(botId)
+            if (!store || !bot) return replyErr(404, 'Bot not found')
+            if (pendingSendRef.current) {
+              return replyErr(409, 'Another message confirmation is already open')
+            }
+            const approved = await new Promise<boolean>((resolve) => {
+              const next: PendingSendRequest = { botId, botName: bot.name, text, resolve }
+              pendingSendRef.current = next
+              setPendingSend(next)
+            })
+            if (!approved) {
+              return replyOk({ ok: false, sent: false, cancelled: true, botId })
+            }
+            store.send(text, botId)
+            return replyOk({ ok: true, sent: true, botId })
+          }
+          case 'ui.openWorkspaceFile': {
+            const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
+            const relativePath = typeof req.params.relativePath === 'string' ? req.params.relativePath.trim() : ''
+            if (!botId) return replyErr(400, '`botId` is required')
+            if (!relativePath) return replyErr(400, '`relativePath` is required')
+            const res = (await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.readText',
+              { botId, relativePath },
+            )) as { relativePath?: string; content?: string; bytes?: number }
+            const resolvedPath = res?.relativePath ?? relativePath
+            const bytes = typeof res?.bytes === 'number' ? res.bytes : (res?.content?.length ?? 0)
+            setPreviewFile({
+              botId,
+              botName: model?.bots.get(botId)?.name ?? botId,
+              relativePath: resolvedPath,
+              content: res?.content ?? '',
+              bytes,
+            })
+            return replyOk({ ok: true, relativePath: resolvedPath, bytes })
           }
           case 'ui.openLink': {
             const url = req.params.url
@@ -211,7 +301,7 @@ export function PluginSandboxView({
         replyErr(typeof err?.status === 'number' ? err.status : 500, err?.message ?? 'Bridge request failed')
       }
     },
-    [computerId, effectiveHash, onOpenBot, pluginId, resolution.status, sendToFrame, showToast],
+    [activeBotId, computerId, effectiveHash, model?.bots, onOpenBot, plugin?.scopes, pluginId, resolution.status, sendToFrame, showToast, store],
   )
 
   // Listen to direct window.parent.postMessage calls from the sandbox iframe with strict source + origin + method check.
@@ -351,6 +441,27 @@ export function PluginSandboxView({
           <Text size="callout" tone="text">{toast}</Text>
         </div>
       ) : null}
+      <Dialog
+        open={pendingSend !== null}
+        title={tr('Send to a bot')}
+        message={pendingSend?.botName}
+        cancel="Cancel"
+        actions={pendingSend ? [{ title: 'Send', action: () => settlePendingSend(true) }] : []}
+        onCancel={() => settlePendingSend(false)}
+        onClose={() => settlePendingSend(false)}
+      >
+        {pendingSend ? <pre className="plugin-sandbox-send-preview">{pendingSend.text}</pre> : null}
+      </Dialog>
+      <Sheet open={previewFile !== null} onClose={() => setPreviewFile(null)} width={700} height={560}>
+        {previewFile ? (
+          <SheetPage>
+            <ModalHeader title={previewFile.relativePath} subtitle={previewFile.botName} closeTitle="Close" />
+            <div className="plugin-sandbox-file-body">
+              <pre className="plugin-sandbox-file-preview">{previewFile.content}</pre>
+            </div>
+          </SheetPage>
+        ) : null}
+      </Sheet>
     </div>
   )
 }

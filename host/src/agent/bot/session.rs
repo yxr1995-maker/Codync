@@ -154,6 +154,7 @@ impl Actor {
             self.cfg.computer.then_some("computer"),
             composio.then_some("composio"),
             remote_workspace.then_some("group-workspace"),
+            self.hub.plugins.has_running_tools().then_some("plugins"),
         ];
         for name in builtin.into_iter().flatten() {
             // A thread's `memory` server is the thread's too: it reads and writes its bot's memory (`memory::tool_call`),

@@ -719,6 +719,7 @@ function ChatSplitView() {
               computerId={activePluginTarget.computerId}
               pluginId={activePluginTarget.pluginId}
               expectedEntry={activePluginSlot?.entry}
+              activeBotId={app.selection?.computerId === activePluginTarget.computerId ? app.selection.botId : null}
               store={app.store(activePluginTarget.computerId) ?? null}
               onOpenSettings={() => {
                 setSettingsPage('plugins')

@@ -8,13 +8,11 @@ import {
   isPluginURL,
   isValidPluginId,
   PLUGIN_BRIDGE_SDK_PATH,
+  PLUGIN_FRAME_CSP,
   PLUGIN_SCHEME,
 } from '../shared/plugin-bridge'
 import type { AccountService } from './account'
 import { callChannel } from './channel'
-
-const PLUGIN_FRAME_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
 
 const MAX_ASSET_CACHE = 256
 
@@ -270,6 +268,45 @@ function mapBridgeMethodToHost(method: string, params: Record<string, unknown>):
         hostMethod: 'storage.remove',
         hostParams: { key: params.key },
         unwrap: (v) => v,
+      }
+    case 'workspaces.list':
+      return {
+        hostMethod: 'workspaces.list',
+        hostParams: {},
+        unwrap: (v) => v.workspaces ?? [],
+      }
+    case 'workspace.listFiles':
+      return {
+        hostMethod: 'workspace.listFiles',
+        hostParams: params,
+        unwrap: (v) => v,
+      }
+    case 'workspace.readText':
+      return {
+        hostMethod: 'workspace.readText',
+        hostParams: params,
+        unwrap: (v) => v,
+      }
+    case 'workspace.readBinary':
+      return {
+        hostMethod: 'workspace.readBinary',
+        hostParams: params,
+        unwrap: (v) => v,
+      }
+    case 'workspace.writeText':
+      return {
+        hostMethod: 'workspace.writeText',
+        hostParams: params,
+        unwrap: (v) => v,
+      }
+    case 'plugin.call':
+      return {
+        hostMethod: 'plugin.call',
+        hostParams: {
+          method: params.method,
+          params: typeof params.params === 'object' && params.params !== null && !Array.isArray(params.params) ? params.params : {},
+        },
+        unwrap: (v) => ('result' in v ? v.result : null),
       }
     case 'storage.list':
       return {

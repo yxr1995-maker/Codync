@@ -42,6 +42,7 @@ pub enum Server {
     Memory,
     Composio,
     GroupWorkspace,
+    Plugins,
     /// For coding agents' sessions on this computer that aren't Codync bots (`bot` is empty).
     Network,
 }
@@ -111,6 +112,11 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
         Server::GroupWorkspace => {
             ("codync-group-workspace", crate::network::workspace_proxy::MCP_INSTRUCTIONS.to_owned(), Value::Null)
         }
+        Server::Plugins => (
+            "codync-plugins",
+            "Tools provided by active Codync plugins installed on this computer.".to_owned(),
+            Value::Null,
+        ),
         // The one server agents that aren't bots add as `codync` (the cloud connector's name too); more tools join it.
         Server::Network => {
             ("codync", crate::chat::team::assistant::INSTRUCTIONS.to_owned(), crate::chat::team::assistant::tools())
@@ -157,6 +163,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                     match server {
                         Server::Computer => computer_tools(port, &token).await,
                         Server::GroupWorkspace => group_workspace_tools(port, &token, &bot).await,
+                        Server::Plugins => plugin_tools(port, &token, &bot).await,
                         _ => json!({"tools": available_tools}),
                     },
                     None,
@@ -241,6 +248,21 @@ async fn computer_tools(port: u16, token: &str) -> Value {
 async fn group_workspace_tools(port: u16, token: &str, bot: &str) -> Value {
     let res = crate::http()
         .post(format!("http://127.0.0.1:{port}/api/groupWorkspaceTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
+/// The `plugins` tools the host offers for `bot`; empty if no active plugin exposes tools.
+async fn plugin_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/pluginTools"))
         .bearer_auth(token)
         .json(&json!({"botId": bot}))
         .timeout(Duration::from_secs(10))
@@ -348,6 +370,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Memory => ("memoryCall", Duration::from_mins(2)),
         Server::Composio => ("composioCall", Duration::from_mins(2)),
         Server::GroupWorkspace => ("groupWorkspaceCall", Duration::from_secs(20)),
+        Server::Plugins => ("pluginCall", Duration::from_secs(15)),
         // A session may wait for its mail, or on a thread.
         Server::Network if params["name"] == "check_inbox" || params["name"] == "thread_wait" => {
             ("agentCall", WAIT_REPLY)
@@ -366,6 +389,9 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                     return match server {
                         Server::Computer if v["isError"] == true => json!({"content": v["content"], "isError": true}),
                         Server::Computer => json!({"content": v["content"]}),
+                        Server::Plugins if v["isError"] == true && v["content"].is_array() => {
+                            json!({"content": v["content"], "isError": true})
+                        }
                         Server::Chat
                         | Server::Team
                         | Server::Manage
@@ -374,7 +400,8 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                         | Server::Workflows
                         | Server::Network
                         | Server::Connectors
-                        | Server::GroupWorkspace => {
+                        | Server::GroupWorkspace
+                        | Server::Plugins => {
                             json!({"content": [{"type": "text", "text": v.to_string()}]})
                         }
                         Server::Composio => json!({"content": [{"type": "text", "text": v["result"].to_string()}]}),

@@ -14,6 +14,8 @@ pub const MAX_HOOK_TIMEOUT_MS: u64 = 3000;
 
 static PLUGIN_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{1,62}$").expect("valid plugin id regex"));
+static TOOL_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$").expect("valid tool name regex"));
 
 const fn default_hook_timeout_ms() -> u64 {
     DEFAULT_HOOK_TIMEOUT_MS
@@ -46,6 +48,14 @@ impl PluginHookSpec {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
 /// Forward-compatible `plugin.json` manifest (`tools`, `hooks`, `slots`, `scopes`, `ui`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +72,7 @@ pub struct PluginManifest {
     #[serde(default)]
     pub hooks: Vec<PluginHookSpec>,
     #[serde(default)]
-    pub tools: Vec<Value>,
+    pub tools: Vec<PluginToolSpec>,
     #[serde(default)]
     pub slots: Vec<Value>,
     #[serde(default)]
@@ -162,6 +172,17 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         hook.timeout_ms = hook.clamped_timeout_ms();
     }
 
+    let mut seen_tools = std::collections::HashSet::new();
+    for tool in &manifest.tools {
+        ensure!(TOOL_NAME_RE.is_match(&tool.name), "invalid tool name '{}'", tool.name);
+        ensure!(seen_tools.insert(tool.name.as_str()), "duplicate tool name '{}'", tool.name);
+        ensure!(!tool.description.trim().is_empty(), "tool '{}' description must not be empty", tool.name);
+        ensure!(tool.input_schema.is_object(), "tool '{}' inputSchema must be a JSON object", tool.name);
+        if let Some(ty) = tool.input_schema.get("type") {
+            ensure!(ty == "object", "tool '{}' inputSchema.type must be 'object'", tool.name);
+        }
+    }
+
     let entry_rel = validate_rel_path(&manifest.entry, "entry")?;
     let entry_joined = canon_plugin_dir.join(&entry_rel);
     let canon_entry =
@@ -251,7 +272,7 @@ mod tests {
                     {"event": "before_turn"},
                     {"event": "after_reply", "timeoutMs": 99999}
                 ],
-                "tools": [{"name": "ping"}],
+                "tools": [{"name": "ping", "description": "Ping the plugin.", "inputSchema": {"type": "object", "properties": {}}}],
                 "slots": [{"slot": "sidebar"}],
                 "ui": {"dir": "ui", "entry": "index.html", "slots": ["sidebar"]}
             }"#,
@@ -262,6 +283,8 @@ mod tests {
         assert_eq!(verified.manifest.scopes, Vec::<String>::new());
         assert_eq!(verified.manifest.hooks[0].timeout_ms, 1500);
         assert_eq!(verified.manifest.hooks[1].timeout_ms, 3000);
+        assert_eq!(verified.manifest.tools.len(), 1);
+        assert_eq!(verified.manifest.tools[0].name, "ping");
         assert_eq!(verified.ui.unwrap().entry_rel, "index.html");
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
@@ -353,5 +376,30 @@ mod tests {
         }
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_tool_specs() {
+        let dir = temp_plugin_dir("tool-val");
+        write_exec(&dir.join("run.sh"));
+
+        for bad_tools in [
+            r#"[{"name":"bad tool!","description":"ok","inputSchema":{"type":"object"}}]"#,
+            r#"[{"name":"empty_desc","description":"   ","inputSchema":{"type":"object"}}]"#,
+            r#"[{"name":"missing_schema","description":"ok"}]"#,
+            r#"[{"name":"bad_schema_type","description":"ok","inputSchema":{"type":"string"}}]"#,
+            r#"[{"name":"dup","description":"a","inputSchema":{"type":"object"}},{"name":"dup","description":"b","inputSchema":{"type":"object"}}]"#,
+        ] {
+            fs::write(
+                dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"tool-val","name":"Tool Val","version":"1.0.0","apiVersion":"codync/plugin/v1","entry":"run.sh","tools":{bad_tools}}}"#
+                ),
+            )
+            .unwrap();
+            assert!(load_and_verify(&dir, Some("tool-val")).is_err(), "should reject {bad_tools}");
+        }
+
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

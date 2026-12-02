@@ -189,6 +189,7 @@ pub(super) fn bridge_error_status(err: &BridgeError) -> (StatusCode, String) {
     match err {
         BridgeError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
         BridgeError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+        BridgeError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
         BridgeError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
         BridgeError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
         BridgeError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
@@ -273,7 +274,7 @@ pub(super) async fn bridge_http_call(
     let token = bridge_token_from_headers(&headers, peer)?;
     let method =
         body["method"].as_str().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "`method` is required".into()))?;
-    map_bridge_result(hub.plugins.bridge_call(&hub, token, method, &body["params"]))
+    map_bridge_result(hub.plugins.bridge_call(&hub, token, method, &body["params"]).await)
 }
 
 pub(super) async fn ui_index(
@@ -395,7 +396,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 .or_else(|| b["token"].as_str())
                 .ok_or_else(|| anyhow!("`bridgeToken` is required"))?;
             let bridge_method = str_arg(&b, "method")?;
-            hub.plugins.bridge_call(hub, token, bridge_method, &b["params"]).map_err(anyhow::Error::new)?
+            hub.plugins.bridge_call(hub, token, bridge_method, &b["params"]).await.map_err(anyhow::Error::new)?
         }
         _ => return Ok(ControlFlow::Continue(b)),
     }))

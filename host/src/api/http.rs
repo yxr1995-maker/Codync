@@ -47,7 +47,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
                     .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
             ),
         )
-        .route("/api/plugins/bridge/call", post(super::plugins::bridge_http_call))
+        .route(
+            "/api/plugins/bridge/call",
+            post(super::plugins::bridge_http_call).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/{method}", post(command))
         .route("/api/setIcon", post(icon_command).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/term/{id}", get(term_stream))

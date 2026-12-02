@@ -4,19 +4,31 @@ export const PLUGIN_SCHEME = 'codync-plugin'
 export const PLUGIN_BRIDGE_API_VERSION = 'codync/bridge/v1'
 export const PLUGIN_BRIDGE_SDK_PATH = '_codync/bridge.js'
 export const PLUGIN_BRIDGE_MESSAGE_KIND = 'codync-plugin-bridge'
+export const PLUGIN_FRAME_CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'"
 
 export const PLUGIN_BRIDGE_METHODS = [
   'host.getBots',
   'host.getRoutines',
+  'host.getActiveContext',
   'host.get',
   'host.watch',
   'host.unwatch',
+  'workspaces.list',
+  'workspace.listFiles',
+  'workspace.readText',
+  'workspace.readBinary',
+  'workspace.writeText',
+  'plugin.call',
   'storage.get',
   'storage.set',
   'storage.remove',
   'storage.list',
   'ui.getTheme',
   'ui.openBot',
+  'ui.draftMessage',
+  'ui.sendMessage',
+  'ui.openWorkspaceFile',
   'ui.openLink',
   'ui.notify',
 ] as const
@@ -298,6 +310,7 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
     host: Object.freeze({
       getBots: function () { return call('host.getBots', {}); },
       getRoutines: function (botId) { return call('host.getRoutines', botId ? { botId: botId } : {}); },
+      getActiveContext: function () { return call('host.getActiveContext', {}); },
       get: function (resource, params) { return call('host.get', Object.assign({ resource: resource }, params || {})); },
       watch: function (topic, callback) {
         if (typeof callback !== 'function') throw new TypeError('watch callback must be a function');
@@ -320,6 +333,21 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
         };
       }
     }),
+    workspaces: Object.freeze({
+      list: function () { return call('workspaces.list', {}); }
+    }),
+    workspace: Object.freeze({
+      listFiles: function (params) { return call('workspace.listFiles', params || {}); },
+      readText: function (params) { return call('workspace.readText', params || {}); },
+      readBinary: function (params) { return call('workspace.readBinary', params || {}); },
+      writeText: function (params) { return call('workspace.writeText', params || {}); }
+    }),
+    plugin: Object.freeze({
+      call: function (method, params) {
+        if (typeof method === 'object' && method !== null) return call('plugin.call', method);
+        return call('plugin.call', { method: method, params: params || {} });
+      }
+    }),
     storage: Object.freeze({
       get: function (key) { return call('storage.get', { key: key }); },
       set: function (key, value) { return call('storage.set', { key: key, value: value }); },
@@ -329,6 +357,9 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
     ui: Object.freeze({
       getTheme: function () { return call('ui.getTheme', {}); },
       openBot: function (botId) { return call('ui.openBot', { botId: botId }); },
+      draftMessage: function (params) { return call('ui.draftMessage', params || {}); },
+      sendMessage: function (params) { return call('ui.sendMessage', params || {}); },
+      openWorkspaceFile: function (params) { return call('ui.openWorkspaceFile', params || {}); },
       openLink: function (url) { return call('ui.openLink', { url: url }); },
       notify: function (messageOrOpts) {
         var params = typeof messageOrOpts === 'string' ? { message: messageOrOpts } : (messageOrOpts || {});

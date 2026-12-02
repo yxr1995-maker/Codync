@@ -5,8 +5,10 @@ import {
   extractMainNavSlots,
   generateBridgeSdkJs,
   injectBridgeScriptTag,
+  isAllowedBridgeMethod,
   PLUGIN_BRIDGE_API_VERSION,
   PLUGIN_BRIDGE_MESSAGE_KIND,
+  PLUGIN_FRAME_CSP,
   pluginOrigin,
   validateBridgePostMessage,
 } from './plugin-bridge.ts'
@@ -96,4 +98,39 @@ test('injectBridgeScriptTag and generateBridgeSdkJs never embed secrets or wildc
   assert.match(sdk, /codync\/bridge\/v1/)
   assert.doesNotMatch(sdk, /postMessage\([^)]*['"]\*['"]/)
   assert.doesNotMatch(sdk, /bridgeToken|hubToken|ipcRenderer/)
+})
+
+test('PLUGIN_FRAME_CSP permits self workers, wasm, and self fetch while blocking external networks', () => {
+  assert.match(PLUGIN_FRAME_CSP, /connect-src 'self'/)
+  assert.match(PLUGIN_FRAME_CSP, /worker-src 'self' blob:/)
+  assert.match(PLUGIN_FRAME_CSP, /script-src 'self' 'wasm-unsafe-eval'/)
+  assert.doesNotMatch(PLUGIN_FRAME_CSP, /https:|http:|ws:|wss:|\*/)
+})
+
+test('PLUGIN_BRIDGE_METHODS allows new L4 workspace, rpc, context, and ui methods', () => {
+  for (const method of [
+    'host.getActiveContext',
+    'workspaces.list',
+    'workspace.listFiles',
+    'workspace.readText',
+    'workspace.readBinary',
+    'workspace.writeText',
+    'plugin.call',
+    'ui.draftMessage',
+    'ui.sendMessage',
+    'ui.openWorkspaceFile',
+  ]) {
+    assert.equal(isAllowedBridgeMethod(method), true, `expected allowlisted method: ${method}`)
+  }
+
+  const sdk = generateBridgeSdkJs('project-blackboard', 'deadbeef')
+  assert.match(sdk, /getActiveContext/)
+  assert.match(sdk, /workspaces:/)
+  assert.match(sdk, /workspace:/)
+  assert.match(sdk, /readBinary/)
+  assert.match(sdk, /writeText/)
+  assert.match(sdk, /plugin:/)
+  assert.match(sdk, /draftMessage/)
+  assert.match(sdk, /sendMessage/)
+  assert.match(sdk, /openWorkspaceFile/)
 })

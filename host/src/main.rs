@@ -342,6 +342,13 @@ enum McpServer {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
     },
+    /// Tools exposed by running plugins.
+    Plugins {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
 }
 
 /// The database id + local API token live in the database; the token is mirrored to
@@ -540,6 +547,7 @@ async fn main() -> Result<()> {
         Sub::Mcp { server: McpServer::GroupWorkspace { bot, port } } => {
             mcp::serve(bot, port, mcp::Server::GroupWorkspace).await
         }
+        Sub::Mcp { server: McpServer::Plugins { bot, port } } => mcp::serve(bot, port, mcp::Server::Plugins).await,
         Sub::Mcp { server: McpServer::Network { port, token } } => mcp::serve_network(port, token).await,
         Sub::Mcp { server: McpServer::Local { connector, port } } => mcp::serve_local(connector, port).await,
         Sub::Mcp { server: McpServer::Remote { connector, port } } => mcp::serve_remote(connector, port).await,
