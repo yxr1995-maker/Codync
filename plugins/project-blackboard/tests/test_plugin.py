@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -385,6 +386,170 @@ class ProjectBlackboardTests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_cross_group_and_dm_group_id_hijack_rejected(self) -> None:
+        ws_a = self.root / "wsA"
+        ws_b = self.root / "wsB"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        ctx_a = {"botId": "bot-A", "groupId": "group-A", "isGroup": True, "workspaceRoot": str(ws_a)}
+        ctx_b = {"botId": "bot-B", "groupId": "group-B", "isGroup": True, "workspaceRoot": str(ws_b)}
+
+        mod.handle_tool_invoke(
+            {
+                "name": "board_set_goal",
+                "arguments": {"goal": "SECRET-B-GOAL"},
+                "context": ctx_b,
+            },
+            self.data_dir,
+        )
+        mod.handle_tool_invoke(
+            {
+                "name": "board_upsert_card",
+                "arguments": {"id": "card-b1", "title": "Secret B Card", "column": "todo"},
+                "context": ctx_b,
+            },
+            self.data_dir,
+        )
+        b_board_path = ws_b / ".codync" / "blackboard.json"
+        b_before = b_board_path.read_text(encoding="utf-8")
+
+        for bad_arg in (
+            {"group_id": "group-B"},
+            {"groupId": "group-B"},
+            {"group_id": "bot-A"},
+            {"group_id": ""},
+        ):
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {"name": "board_get", "arguments": {**bad_arg}, "context": ctx_a},
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {"name": "board_set_goal", "arguments": {**bad_arg, "goal": "PWNED"}, "context": ctx_a},
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "board_upsert_card",
+                        "arguments": {**bad_arg, "id": "evil", "title": "Evil", "column": "todo"},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {
+                        "name": "board_move_card",
+                        "arguments": {**bad_arg, "id": "card-b1", "column": "done"},
+                        "context": ctx_a,
+                    },
+                    self.data_dir,
+                )
+
+        # Group B board and workspace_index remain completely untouched
+        self.assertEqual(b_board_path.read_text(encoding="utf-8"), b_before)
+        idx_map = json.loads((self.data_dir / "workspace_index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_map, {"group-B": str(ws_b.resolve())})
+        self.assertFalse((ws_a / ".codync").exists())
+
+        # DM bot cannot read/write group-B or another bot's board
+        ws_dm = self.root / "wsDM"
+        ws_dm.mkdir()
+        ctx_dm = {"botId": "dm-bot", "groupId": None, "isGroup": False, "workspaceRoot": str(ws_dm)}
+        for bad_dm_arg in ({"group_id": "group-B"}, {"group_id": "other-bot"}):
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {"name": "board_get", "arguments": {**bad_dm_arg}, "context": ctx_dm},
+                    self.data_dir,
+                )
+            with self.assertRaises(mod.ValidationError):
+                mod.handle_tool_invoke(
+                    {"name": "board_set_goal", "arguments": {**bad_dm_arg, "goal": "DM-PWN"}, "context": ctx_dm},
+                    self.data_dir,
+                )
+
+        # Empty context cannot specify group_id
+        with self.assertRaises(mod.ValidationError):
+            mod.handle_tool_invoke(
+                {"name": "board_get", "arguments": {"group_id": "group-B"}, "context": {"workspaceRoot": str(ws_a)}},
+                self.data_dir,
+            )
+        self.assertEqual(b_board_path.read_text(encoding="utf-8"), b_before)
+
+        # Matching explicit group_id succeeds for both Group and DM
+        ok_a = mod.handle_tool_invoke(
+            {"name": "board_set_goal", "arguments": {"group_id": "group-A", "goal": "Legit A"}, "context": ctx_a},
+            self.data_dir,
+        )
+        self.assertEqual(ok_a["board"]["goal"], "Legit A")
+        ok_dm = mod.handle_tool_invoke(
+            {"name": "board_set_goal", "arguments": {"group_id": "dm-bot", "goal": "Legit DM"}, "context": ctx_dm},
+            self.data_dir,
+        )
+        self.assertEqual(ok_dm["board"]["goal"], "Legit DM")
+
+    def test_fifo_board_and_lock_rejected_without_blocking(self) -> None:
+        codync_dir = self.ws / ".codync"
+        codync_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. FIFO at blackboard.json must fail in milliseconds without blocking
+        board_fifo = codync_dir / "blackboard.json"
+        os.mkfifo(board_fifo)
+        t0 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_get", {})
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # Bypass _assert_safe_existing_entry to verify O_NONBLOCK + post-open fstat S_ISREG in _read_json_or_none
+        orig_assert = mod._assert_safe_existing_entry
+        mod._assert_safe_existing_entry = lambda _dir_fd, _name: None
+        try:
+            dir_fd = os.open(codync_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                t1 = time.monotonic()
+                with self.assertRaises(mod.ValidationError):
+                    mod._read_json_or_none(dir_fd, "blackboard.json")
+                self.assertLess(time.monotonic() - t1, 0.5)
+            finally:
+                os.close(dir_fd)
+        finally:
+            mod._assert_safe_existing_entry = orig_assert
+        board_fifo.unlink()
+
+        # 2. FIFO or symlink at blackboard.json.lock must fail in milliseconds without blocking
+        lock_fifo = codync_dir / "blackboard.json.lock"
+        os.mkfifo(lock_fifo)
+        t2 = time.monotonic()
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_set_goal", {"goal": "blocked"})
+        self.assertLess(time.monotonic() - t2, 0.5)
+        lock_fifo.unlink()
+
+        outside_lock = self.root / "outside.lock"
+        outside_lock.write_text("", encoding="utf-8")
+        os.symlink(outside_lock, lock_fifo)
+        with self.assertRaises(mod.ValidationError):
+            self.invoke_tool("board_set_goal", {"goal": "sym-blocked"})
+
+    def test_ui_call_ignores_arbitrary_workspace_root(self) -> None:
+        arbitrary_ws = self.root / "arbitrary-bb"
+        arbitrary_ws.mkdir()
+        res = mod.handle_ui_call(
+            {
+                "method": "board.setGoal",
+                "params": {
+                    "groupId": "unbound-bb-ui",
+                    "workspaceRoot": str(arbitrary_ws),
+                    "goal": "should-not-hit-arbitrary-ws",
+                },
+            },
+            self.data_dir,
+        )
+        self.assertEqual(res["storage"], "kv")
+        self.assertFalse((arbitrary_ws / ".codync").exists())
 
 
 if __name__ == "__main__":
