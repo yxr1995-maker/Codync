@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
-import { attachmentKeyOf, shownPreview } from './preview-panel.ts'
+import { attachmentKeyOf, shownPreview, shownSheet } from './preview-panel.ts'
 
 const target = (uploadId: string, name: string, entryId?: string): AttachmentPreviewTarget => ({
   botId: 'b1',
@@ -40,4 +40,14 @@ test('without an attachment the workspace document is what the pane shows', () =
 test('files shared in different messages of one bot get different keys', () => {
   assert.notEqual(attachmentKeyOf(target('f1', 'a.xls', 'e1')), attachmentKeyOf(target('f1', 'a.xls', 'e2')))
   assert.equal(attachmentKeyOf(target('f1', 'a.xls', 'e1')), attachmentKeyOf(target('f1', 'a.xls', 'e1')))
+})
+
+test('a sheet tab left over from a bigger workbook falls back to the first sheet', () => {
+  const sheets = [
+    { name: 'One', rows: [['a']], totalRows: 1, totalColumns: 1 },
+    { name: 'Two', rows: [['b']], totalRows: 1, totalColumns: 1 },
+  ]
+  assert.equal(shownSheet(sheets, 1)?.name, 'Two')
+  assert.equal(shownSheet(sheets.slice(0, 1), 1)?.name, 'One')
+  assert.equal(shownSheet([], 0), undefined)
 })

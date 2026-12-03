@@ -816,6 +816,41 @@ mod tests {
                 ControlFlow::Break(value) | ControlFlow::Continue(value) => Ok(value),
             }
         }
+
+        /// Publishes `bytes` as one of this bot's file snapshots and returns the id of the message sharing it.
+        fn share(&self, name: &str, bytes: &[u8], data: Value) -> (String, String) {
+            use sha2::{Digest as _, Sha256};
+            let root = crate::chat::files::root("b1");
+            std::fs::create_dir_all(&root).unwrap();
+            let file = uuid::Uuid::new_v4().to_string();
+            std::fs::write(root.join(&file), bytes).unwrap();
+            let mut data = data;
+            data["files"] = json!([{
+                "id": file,
+                "name": name,
+                "size": bytes.len(),
+                "sha256": crate::chat::files::digest_hex(&Sha256::digest(bytes)),
+            }]);
+            let entry = self.hub.store.insert_entry(&Lane::main("b1"), EntryKind::Agent, 1, &data).unwrap();
+            (entry.id, file)
+        }
+
+        async fn read_shared(&self, entry: &str, file: &str) -> Result<Value> {
+            match call(
+                &self.hub,
+                &Caller::Local,
+                "previewAttachment",
+                json!({"botId": "b1", "uploadId": file, "entryId": entry}),
+            )
+            .await?
+            {
+                ControlFlow::Break(value) | ControlFlow::Continue(value) => Ok(value),
+            }
+        }
+
+        fn said(&self) -> Value {
+            json!({"text": "shared", "final": true, "author": "b1"})
+        }
     }
 
     impl Drop for Fixture {
@@ -838,12 +873,18 @@ mod tests {
     }
 
     fn xlsx() -> Vec<u8> {
-        zip_bytes(&[
+        xlsx_with(&[])
+    }
+
+    fn xlsx_with(extra: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut all: Vec<(&str, Vec<u8>)> = vec![
             ("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec()),
             ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec()),
             ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec()),
             ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1"><v>3</v></c></row></sheetData></worksheet>"#.to_vec()),
-        ])
+        ];
+        all.extend(extra.iter().cloned());
+        zip_bytes(&all)
     }
 
     #[tokio::test]
@@ -904,5 +945,68 @@ mod tests {
         )]);
         let id = fixture.upload("bomb.xlsx", &bomb);
         assert!(fixture.read(&id).await.is_err(), "a workbook that expands past 32 MiB is refused");
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_reads_a_file_a_bot_shared() {
+        let fixture = Fixture::new();
+        let (entry, file) = fixture.share("book.xlsx", &xlsx(), fixture.said());
+        let shared = fixture.read_shared(&entry, &file).await.unwrap();
+        assert_eq!(shared["kind"], "sheet");
+        assert_eq!(shared["sheets"][0]["name"], "Data");
+        // A snapshot longer than one read chunk is read whole, not truncated at the chunk boundary.
+        let big = format!("{}TAIL", "a".repeat(500 * 1024));
+        let (entry, file) = fixture.share("notes.md", big.as_bytes(), fixture.said());
+        let shared = fixture.read_shared(&entry, &file).await.unwrap();
+        assert_eq!(shared["kind"], "document");
+        assert_eq!(shared["content"].as_str(), Some(big.as_str()));
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_refuses_anything_but_the_callers_own_final_file_message() {
+        let fixture = Fixture::new();
+        let (entry, file) = fixture.share("book.xlsx", &xlsx(), fixture.said());
+        let elsewhere = uuid::Uuid::new_v4().to_string();
+        assert!(fixture.read_shared(&elsewhere, &file).await.is_err(), "an unknown message is an error");
+        assert!(
+            fixture.read_shared(&entry, &uuid::Uuid::new_v4().to_string()).await.is_err(),
+            "a file outside this message is refused"
+        );
+        let (_, stranger) =
+            fixture.share("book.xlsx", &xlsx(), json!({"text": "shared", "final": true, "author": "b2"}));
+        assert!(fixture.read_shared(&entry, &stranger).await.is_err(), "another bot's file is not this bot's");
+        let (streaming, file) = fixture.share("book.xlsx", &xlsx(), json!({"text": "working", "author": "b1"}));
+        assert!(fixture.read_shared(&streaming, &file).await.is_err(), "a message still streaming is not final");
+        let file = uuid::Uuid::new_v4().to_string();
+        let user = fixture
+            .hub
+            .store
+            .insert_entry(
+                &Lane::main("b1"),
+                EntryKind::User,
+                1,
+                &json!({"text": "hi", "files": [{"id": file, "name": "book.xlsx", "size": 1, "sha256": ""}]}),
+            )
+            .unwrap();
+        assert!(fixture.read_shared(&user.id, &file).await.is_err(), "only a bot's file message is a file message");
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_refuses_a_shared_file_past_the_preview_limit() {
+        let fixture = Fixture::new();
+        let file = uuid::Uuid::new_v4().to_string();
+        let entry = fixture
+            .hub
+            .store
+            .insert_entry(
+                &Lane::main("b1"),
+                EntryKind::Agent,
+                1,
+                &json!({"text": "big", "final": true, "author": "b1", "files": [
+                    {"id": file, "name": "big.pdf", "size": 16 * 1024 * 1024 + 1, "sha256": "00"}
+                ]}),
+            )
+            .unwrap();
+        assert!(fixture.read_shared(&entry.id, &file).await.is_err(), "a shared PDF over 16 MiB is refused");
     }
 }

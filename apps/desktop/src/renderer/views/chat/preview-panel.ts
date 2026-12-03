@@ -1,4 +1,4 @@
-import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
+import type { AttachmentPreviewTarget, PreviewContent, PreviewSheet } from '@shared/preview'
 
 /** Identifies the attachment a read belongs to, so a read of the previous one is never drawn under the new title. */
 export function attachmentKeyOf(attachment: AttachmentPreviewTarget | null): string {
@@ -19,4 +19,12 @@ export function shownPreview(
 ): PreviewContent | null {
   if (!attachment) return workspace
   return stored && stored.key === key ? stored.content : null
+}
+
+/**
+ * The sheet the pane draws. Switching from a workbook with several sheets to one with fewer must not leave the pane
+ * on a sheet that no longer exists (blank table, no tab to get back).
+ */
+export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet | undefined {
+  return sheets[index] ?? sheets[0]
 }

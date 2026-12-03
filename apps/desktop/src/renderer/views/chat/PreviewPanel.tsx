@@ -13,7 +13,7 @@ import {
   type PreviewAnnotation,
 } from '@shared/preview-annotations'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
-import { attachmentKeyOf, shownPreview } from './preview-panel'
+import { attachmentKeyOf, shownPreview, shownSheet } from './preview-panel'
 import './preview-panel.css'
 
 interface PreviewPanelProps {
@@ -93,6 +93,8 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   }, [attachment, botId, store])
 
   useEffect(() => {
+    // While an attachment is open the workspace file is not read at all, so its failure cannot land in the attachment's error line.
+    if (attachment) return
     if (!activePath) {
       setContent(null)
       return
@@ -107,7 +109,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
       if (alive) setError(String(reason))
     })
     return () => { alive = false }
-  }, [activePath, botId, store])
+  }, [attachment, activePath, botId, store])
 
   // A chat attachment bypasses the workspace file list. The current host parses it; an older computer, or a
   // network bot this host doesn't own, falls back to the universal bytes path the image viewer uses. A file a bot
@@ -125,6 +127,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     setError('')
     setPending(null)
     setSelectedComment(null)
+    setSheetIndex(0)
     const bytes = async () => {
       if (!target.shared) return store.attachmentData(target.uploadId, target.botId)
       const file: SharedFile = { id: target.uploadId, name: target.name, size: target.shared.size, sha256: target.shared.sha256 }
@@ -269,7 +272,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     } else if (shown && 'content' in shown && isTextTab(shownFile ?? { name: '', relativePath: '', kind: 'document', size: 0 })) {
       rows = parseDelimited(shown.content, shownFile?.name.toLowerCase().endsWith('.tsv') ? '\t' : ',')
     }
-    const sheet = sheets[sheetIndex]
+    const sheet = shownSheet(sheets, sheetIndex)
     if (sheet) {
       rows = sheet.rows
       name = sheet.name
