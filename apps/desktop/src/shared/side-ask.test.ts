@@ -4,11 +4,13 @@ import {
   EMPTY_SIDE_ASK,
   draftWithConclusion,
   latestConclusion,
+  sideActionsShown,
   sideAskBody,
   sideAskReducer,
   sideContext,
   sideErrorKind,
   sideHistory,
+  sideQuoteLine,
   type SideAskState,
 } from './side-ask.ts'
 import type { Entry } from './models.ts'
@@ -104,4 +106,16 @@ test('three follow-ups keep all answers and the newest conclusion, as a multi-tu
   assert.deepEqual(state.turns.filter((turn) => turn.status === 'done').map((turn) => (turn.status === 'done' ? turn.answer : '')), ['one', 'two', 'three'])
   assert.equal(state.asking, false)
   assert.equal(latestConclusion(state.turns), 'three')
+})
+
+test('a quoted message joins the question as its own context line', () => {
+  assert.deepEqual(sideQuoteLine({ author: 'user', text: '  why is\nthis slow?  ' }), { who: 'User', text: 'why is this slow?' })
+  assert.deepEqual(sideQuoteLine({ author: 'Chief', text: 'the build failed' }), { who: 'Chief', text: 'the build failed' })
+  assert.deepEqual(sideQuoteLine({ author: '', text: 'anon' }), { who: 'User', text: 'anon' })
+  assert.equal(sideQuoteLine({ author: 'Chief', text: 'x'.repeat(2_000) }).text.length, 1_200)
+})
+
+test('the side conversation acts only once it has answered something', () => {
+  assert.equal(sideActionsShown(0), false)
+  assert.equal(sideActionsShown(1), true)
 })

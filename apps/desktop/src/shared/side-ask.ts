@@ -93,6 +93,19 @@ export function sideContext(
 }
 
 /** The answered turns a follow-up carries, newest last. */
+export function sideQuoteLine(quote: { author: string; text: string }, chars = SIDE_CONTEXT_CHARS): SideContextLine {
+  const author = quote.author.trim()
+  return {
+    who: author && author !== 'user' ? author : 'User',
+    text: quote.text.trim().replace(/\s+/g, ' ').slice(0, chars),
+  }
+}
+
+/** Whether the side conversation has anything to act on yet: its actions wait for the first answer. */
+export function sideActionsShown(turnCount: number): boolean {
+  return turnCount > 0
+}
+
 export function sideHistory(turns: readonly SideAskTurn[]): SideHistoryTurn[] {
   return turns
     .flatMap((turn) => (turn.status === 'done' && turn.answer.trim() ? [{ question: turn.question, answer: turn.answer }] : []))

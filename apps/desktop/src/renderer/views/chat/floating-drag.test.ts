@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { closesSideAskOnKey, startsWindowDrag } from './floating-drag.ts'
+
+/** A press target whose `closest` answers for the selectors below it. */
+const inside = (tag: string) => ({ closest: (selector: string) => (selector.includes(tag) ? { tag } : null) })
+const plain = { closest: () => null }
+
+test('a press on the close button or a field never starts moving the window', () => {
+  assert.equal(startsWindowDrag(inside('button')), false)
+  assert.equal(startsWindowDrag(inside('input')), false)
+  assert.equal(startsWindowDrag(inside('textarea')), false)
+  assert.equal(startsWindowDrag(inside('[data-no-drag]')), false)
+  // The bar itself, its title and its badge still drag.
+  assert.equal(startsWindowDrag(plain), true)
+  // A press without an element (a synthetic event) does not drag either.
+  assert.equal(startsWindowDrag(null), true)
+})
+
+test('Escape closes the side question, unless an input method is composing', () => {
+  assert.equal(closesSideAskOnKey('Escape', false), true)
+  assert.equal(closesSideAskOnKey('Escape', true), false)
+  assert.equal(closesSideAskOnKey('Enter', false), false)
+})

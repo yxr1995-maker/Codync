@@ -25,7 +25,6 @@ import { DevServerTitle } from './DevServersSection'
 import { WorkingTransition } from './WorkingTransition'
 import { RoutineNotice } from './RoutineNotice'
 import { Composer } from './Composer'
-import { canSideQuestion, withSidePrefix } from './slash-commands'
 import { QueuedMessages } from './QueuedMessages'
 import { WorkCapsule } from './WorkCapsule'
 import { fill } from '@shared/fill'
@@ -67,11 +66,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const [showTrace, setShowTrace] = useState(false)
   const [replyTo, setReplyTo] = useState<ReplyQuote | null>(null)
   const cancelReply = useCallback(() => setReplyTo(null), [])
-  const startSideQuestion = useCallback((quote: ReplyQuote) => {
-    setReplyTo(quote)
-    store.composerDrafts.set(botId, withSidePrefix(store.composerDrafts.get(botId)))
-  }, [store, botId])
-  const allowSideQuestion = !store.mismatch && canSideQuestion(bot, store.hostVersion?.version)
+  // The side question the floating window asks, and a rising number that brings its caret there when it opens.
+  const [sideQuote, setSideQuote] = useState<ReplyQuote | null>(null)
+  const [sideFocus, setSideFocus] = useState(0)
+  const allowSideQuestion = !store.mismatch && !!bot
   const [botChat, setBotChat] = useState<string | null>(null)
   /** The voice call whose conversation is open (its line's entry id). */
   const [callLine, setCallLine] = useState<string | null>(null)
@@ -112,6 +110,24 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const chatEntries = store.allEntries(botId)
   const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
   const sideAsk = useSideAsk(botId, sideContextLines, group)
+  // Every way into a side question — a message's action, the `/` menu, a typed `/side …` — opens this one window,
+  // carrying the quoted message when there is one and asking at once when the typed command had a question.
+  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string) => {
+    setSideQuote(quote)
+    setFloatingSideAsk(true)
+    setSideFocus((focus) => focus + 1)
+    if (question) void sideAsk.ask(question, quote)
+  }, [sideAsk])
+  const startSideQuestion = useCallback((quote: ReplyQuote) => showSideAsk(quote), [showSideAsk])
+  const openSideAsk = useCallback((question?: string, quote?: ReplyQuote | null) => showSideAsk(quote ?? null, question), [showSideAsk])
+  const closeSideAsk = useCallback(() => {
+    setFloatingSideAsk(false)
+    setSideQuote(null)
+  }, [])
+  const toggleSideAsk = useCallback(() => {
+    if (floatingSideAsk) closeSideAsk()
+    else setFloatingSideAsk(true)
+  }, [floatingSideAsk, closeSideAsk])
   // Read only while the conversation shows.
   useReading(store, botId, !covered)
   const bar = useContext(WindowBarSlots)
@@ -121,7 +137,6 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
   }, [])
   const toggleDetails = useCallback(() => toggleWorkbench('details'), [toggleWorkbench])
-  const toggleSideAsk = useCallback(() => setFloatingSideAsk((open) => !open), [])
   const togglePreview = useCallback(() => {
     setPreviewFocus(null)
     setAttachmentTarget(null)
@@ -264,6 +279,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                 cancelReply={cancelReply}
                 onCall={!calling && bot ? () => setCalling(true) : null}
                 onInterrupt={callSpeaking ? () => interruptCall.current?.() : null}
+                onSideAsk={openSideAsk}
                 focusRequest={composerFocus}
               />
             </>
@@ -298,12 +314,15 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           />
         ) : workbenchMode === 'details' ? details : null}
       </RightWorkbenchPane>
-      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} onClose={() => setFloatingSideAsk(false)}>
+      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk}>
         <FloatingSideAskContent
           name={bot?.name ?? ''}
           contextCount={sideContextLines.length}
           session={sideAsk}
-          onClose={() => setFloatingSideAsk(false)}
+          onClose={closeSideAsk}
+          quote={sideQuote}
+          onClearQuote={() => setSideQuote(null)}
+          focusRequest={sideFocus}
           onBringBack={() => {
             if (!sideAsk.conclusion) return
             store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
@@ -384,11 +403,26 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
   useDockHeight(root, dock)
   useScreenViewed('side_chat')
   const [replyTo, setReplyTo] = useState<ReplyQuote | null>(null)
-  const startSideQuestion = useCallback((quote: ReplyQuote) => {
-    setReplyTo(quote)
-    store.composerDrafts.set(botId, withSidePrefix(store.composerDrafts.get(botId)))
-  }, [store, botId])
-  const allowSideQuestion = !store.mismatch && canSideQuestion(bot, store.hostVersion?.version)
+  const [sideQuote, setSideQuote] = useState<ReplyQuote | null>(null)
+  const [sideFocus, setSideFocus] = useState(0)
+  const [floatingSideAsk, setFloatingSideAsk] = useState(false)
+  const group = !!bot && isGroup(bot)
+  const chatEntries = store.allEntries(botId)
+  const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
+  const sideAsk = useSideAsk(botId, sideContextLines, group)
+  const allowSideQuestion = !store.mismatch && !!bot
+  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string) => {
+    setSideQuote(quote)
+    setFloatingSideAsk(true)
+    setSideFocus((focus) => focus + 1)
+    if (question) void sideAsk.ask(question, quote)
+  }, [sideAsk])
+  const startSideQuestion = useCallback((quote: ReplyQuote) => showSideAsk(quote), [showSideAsk])
+  const openSideAsk = useCallback((question?: string, quote?: ReplyQuote | null) => showSideAsk(quote ?? null, question), [showSideAsk])
+  const closeSideAsk = useCallback(() => {
+    setFloatingSideAsk(false)
+    setSideQuote(null)
+  }, [])
   const [trace, setTrace] = useState(false)
   const [peer, setPeer] = useState<string | null>(null)
   const [line, setLine] = useState<string | null>(null)
@@ -399,9 +433,25 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
         <Transcript botId={botId} reveal={null} openTrace={() => setTrace(true)} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} openRoutine={nothing} openAgent={nothing} openBotChat={setPeer} openArtifact={openArtifact} openCall={setLine} />
         <div className="composer-dock" ref={dock}>
           <div className="composer-fade" />
-          {store.mismatch ? null : <Composer botId={botId} reply={replyTo} cancelReply={() => setReplyTo(null)} />}
+          {store.mismatch ? null : <Composer botId={botId} reply={replyTo} cancelReply={() => setReplyTo(null)} onSideAsk={openSideAsk} />}
         </div>
       </div>
+      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk}>
+        <FloatingSideAskContent
+          name={bot?.name ?? ''}
+          contextCount={sideContextLines.length}
+          session={sideAsk}
+          onClose={closeSideAsk}
+          quote={sideQuote}
+          onClearQuote={() => setSideQuote(null)}
+          focusRequest={sideFocus}
+          onBringBack={() => {
+            if (!sideAsk.conclusion) return
+            store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
+          }}
+          onClear={sideAsk.clear}
+        />
+      </FloatingSideAskWindow>
       <Sheet open={trace} onClose={() => setTrace(false)} width={620} height={560}><TraceView botId={botId} /></Sheet>
       <Sheet open={peer !== null} onClose={() => setPeer(null)} width={620} height={560}>{peer ? <BotConversationView botId={botId} peerId={peer} /> : null}</Sheet>
       <Sheet open={line !== null} onClose={() => setLine(null)} width={620} height={560}>{line ? <CallConversationView botId={botId} lineId={line} /> : null}</Sheet>

@@ -23,9 +23,11 @@ test('resize has minimum dimensions and never pushes the window off-screen', () 
   assert.ok(big.y + big.height <= viewport.height - 12)
 })
 
-test('a floating window starts near the top right with the documented size', () => {
+test('a floating window opens at the chat’s lower right, above its message box', () => {
   const box = defaultGeometry({ width: 1600, height: 1000 })
-  assert.deepEqual([box.width, box.height], [380, 480])
-  assert.equal(box.x + box.width, 1600 - 48)
-  assert.equal(box.y, 64)
+  assert.deepEqual([box.width, box.height], [380, 340])
+  assert.equal(box.x + box.width, 1600 - 24)
+  assert.equal(box.y, 1000 - 340 - 96)
+  // Never under the window bar, even in a short window.
+  assert.ok(defaultGeometry({ width: 1600, height: 420 }).y >= 60)
 })

@@ -3,7 +3,6 @@
 // (host/src/market/skills.rs `expand_command`). A group lists its members' commands: Fast mode
 // for all of them, and every skill one of them has. A bot's own chat then lists its agent's commands (`agentCommands`),
 // which fill in `/<name> ` and reach the agent as typed. docs/features/marketplace.md, "Commands".
-import { isBelow } from '../../../shared/compat.ts'
 import { fastModeDetail, fastModeShown, fastModeState, groupFastMode, type FastModeState } from '../../../shared/fast-mode.ts'
 import { runningAgent } from '../../../shared/fallbacks.ts'
 import type { Bot } from '../../../shared/models.ts'
@@ -25,32 +24,22 @@ export function slashQuery(draft: string): string | null {
   return /^\/\S*$/.test(draft) ? draft.slice(1) : null
 }
 
-/** The first host that answers `/side` off to the side; an older one would run it as a turn of the bot's. */
-const SIDE_HOST = '2.55.0'
-
-/** Whether a side question (`/side`) is offered for `bot` on `hostVersion` (a bot's own chat, never a group). */
-export function canSideQuestion(bot: Bot | null, hostVersion: string | undefined): boolean {
-  return !!bot && bot.kind !== 'group' && (!hostVersion || !isBelow(hostVersion, SIDE_HOST))
-}
-
-/** Prefixes `draft` with `/side ` unless it already starts with `/side`. */
-export function withSidePrefix(draft: string): string {
-  const trimmed = draft.trimStart()
-  const rest = trimmed.startsWith('/side') ? trimmed.slice(5) : null
-  if (rest !== null && (rest === '' || /^\s/.test(rest))) {
-    return rest.trim() === '' ? '/side ' : trimmed
-  }
-  return trimmed ? `/side ${trimmed}` : '/side '
+/**
+ * The question a typed `/side` command carries, or null when `draft` is not that command. `/side` alone opens the
+ * side question with an empty question; `/side <text>` asks it at once. Only the whole word counts: `/sidebar` is
+ * a message as before.
+ */
+export function sideCommandQuestion(draft: string): { question: string } | null {
+  const match = /^\/side(?:\s+([\s\S]*))?$/.exec(draft.trim())
+  return match ? { question: (match[1] ?? '').trim() } : null
 }
 
 /** The bot's built-in commands; a group's Fast mode is its members' (`groupFastMode`). */
-function builtIn(bot: Bot, members: Bot[], hostVersion: string | undefined): SlashCommand[] {
+function builtIn(bot: Bot, members: Bot[], _hostVersion: string | undefined): SlashCommand[] {
   const fast = bot.kind === 'group' ? groupFastMode(members) : ownFastMode(bot)
   const fastCommand = fast ? [{ name: 'fast', icon: 'bolt', title: 'Fast mode', detail: fast.detail, warning: fast.state === 'refused', action: { kind: 'fast' as const } }] : []
-  // `/side` is a host command: one read-only question from the chat so far. Only a bot's own chat, never a group.
-  const sideCommand = canSideQuestion(bot, hostVersion)
-    ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn', warning: false, action: { kind: 'side' as const } }]
-    : []
+  // `/side` opens the floating side question: one read-only question about the chat so far, answered beside it.
+  const sideCommand = [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn', warning: false, action: { kind: 'side' as const } }]
   return [...fastCommand, ...sideCommand]
 }
 

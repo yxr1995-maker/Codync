@@ -3,16 +3,20 @@ import { IconButton } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { clampGeometry, defaultGeometry, moveGeometry, resizeGeometry, type FloatingGeometry } from '@shared/floating-window'
+import { closesSideAskOnKey, startsWindowDrag } from './floating-drag'
 import { SideAskPanel } from './SideAskPanel'
 import './floating-side-ask.css'
 
 /**
  * The side question beside the chat: a small window the user can drag anywhere and resize from its bottom-right
  * corner. It floats over the conversation without touching the right workbench, so a preview or the details can
- * stay open next to it. Drag and resize use Pointer Events so a mouse, pen or trackpad all behave the same.
+ * stay open next to it. Drag and resize use Pointer Events so a mouse, pen or trackpad all behave the same; a
+ * press on one of its own controls (the close button first of all) is never taken as the start of a drag.
  */
-export function FloatingSideAskWindow({ open, children, onClose }: {
+export function FloatingSideAskWindow({ open, name, onClose, children }: {
   open: boolean
+  /** Whose chat this asks about, shown after the title. */
+  name?: string
   children: ReactNode
   onClose: () => void
 }) {
@@ -38,8 +42,18 @@ export function FloatingSideAskWindow({ open, children, onClose }: {
     return () => window.removeEventListener('resize', place)
   }, [open, place])
 
+  // Escape closes it, as a panel would; an input method composing a word keeps its own Escape.
+  useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent) => {
+      if (closesSideAskOnKey(event.key, event.isComposing)) onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
   const begin = useCallback((kind: 'move' | 'resize', event: PointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || !box) return
+    if (event.button !== 0 || !box || !startsWindowDrag(event.target)) return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     gesture.current = { kind, start: { x: event.clientX, y: event.clientY }, origin: box }
@@ -71,19 +85,23 @@ export function FloatingSideAskWindow({ open, children, onClose }: {
     >
       <div
         className="floating-side-ask-titlebar"
+        title={tr('Drag to move')}
         onPointerDown={(event) => begin('move', event)}
         onPointerMove={continueGesture}
         onPointerUp={end}
         onPointerCancel={end}
       >
-        <Icon name="bubble.left.and.bubble.right" size={14} color="var(--secondary)" />
-        <span className="floating-side-ask-drag-hint">{tr('Drag to move')}</span>
+        <Icon name="bubble.left.and.bubble.right" size={13} color="var(--secondary)" />
+        <span className="floating-side-ask-title">{tr('Side question')}</span>
+        {name ? <span className="floating-side-ask-name">· {name}</span> : null}
+        <span className="floating-side-ask-space" />
         <IconButton title={tr('Close side question')} icon="xmark" size={24} onClick={onClose} />
       </div>
-      <div className="floating-side-ask-body">{children}</div>
+      <div className="floating-side-ask-body" data-no-drag>{children}</div>
       <div
         className="floating-side-ask-resize"
         title={tr('Drag to resize')}
+        data-no-drag
         onPointerDown={(event) => begin('resize', event)}
         onPointerMove={continueGesture}
         onPointerUp={end}

@@ -1,6 +1,7 @@
 import { useCallback, useReducer, useRef } from 'react'
-import { EMPTY_SIDE_ASK, latestConclusion, sideAskReducer, sideErrorKind, sideHistory, type SideAskTurn, type SideContextLine } from '@shared/side-ask'
+import { EMPTY_SIDE_ASK, latestConclusion, sideAskReducer, sideErrorKind, sideHistory, sideQuoteLine, type SideAskTurn, type SideContextLine } from '@shared/side-ask'
 import { shouldRetryLocally, sideAskFallbackBody } from '@shared/side-ask-route'
+import type { ReplyQuote } from '@shared/models'
 import { analytics } from '../../store/analytics'
 import { useApp, useStore } from '../../store/context'
 
@@ -9,7 +10,8 @@ export interface SideAskSession {
   draft: string
   setDraft: (draft: string) => void
   asking: boolean
-  ask: () => Promise<void>
+  /** Asks `overrideQuestion` at once (a typed `/side …`), or what is in the box; `quote` joins its context. */
+  ask: (overrideQuestion?: string, quote?: ReplyQuote | null) => Promise<void>
   clear: () => void
   conclusion: string | null
 }
@@ -27,12 +29,13 @@ export function useSideAsk(botId: string, context: SideContextLine[], group: boo
   const run = useRef(0)
   const busy = useRef(false)
 
-  const ask = useCallback(async () => {
-    const question = state.draft.trim()
+  const ask = useCallback(async (overrideQuestion?: string, quote?: ReplyQuote | null) => {
+    const question = (overrideQuestion ?? state.draft).trim()
     if (!question || busy.current) return
     busy.current = true
     const id = crypto.randomUUID()
     const current = ++run.current
+    const asked = quote ? [...context, sideQuoteLine(quote)] : context
     dispatch({ type: 'ask', id, question })
     analytics.track({ event: 'side_question_asked' })
     try {
@@ -40,7 +43,7 @@ export function useSideAsk(botId: string, context: SideContextLine[], group: boo
       const history = sideHistory(state.turns)
       let answer = ''
       try {
-        answer = (await client.sideAsk(botId, question, context, history)).answer.trim()
+        answer = (await client.sideAsk(botId, question, asked, history)).answer.trim()
       } catch (error) {
         const remote = !store.bots.has(botId) && !!store.remoteMember(botId)
         // An SSH-managed computer's bot is in that computer's store, not this Mac's: its 2.55 host has no `sideAsk`.
@@ -52,7 +55,7 @@ export function useSideAsk(botId: string, context: SideContextLine[], group: boo
         const localClient = await local.ready()
         answer = (await localClient.call<{ answer: string }>(
           'sideAsk',
-          sideAskFallbackBody(botId, question, context, history),
+          sideAskFallbackBody(botId, question, asked, history),
           240_000,
         )).answer.trim()
       }

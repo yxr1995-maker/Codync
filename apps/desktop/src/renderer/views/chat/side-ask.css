@@ -62,6 +62,35 @@
   color: var(--secondary);
 }
 
+.side-ask-hint {
+  margin: 8px 0 0;
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  color: var(--tertiary);
+}
+
+/* The message the next question quotes, above the box until it is asked or cleared. */
+.side-ask-quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 5px 6px 5px 10px;
+  border-radius: var(--radius-s);
+  border-left: 3px solid var(--stroke-strong);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.side-ask-quote-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
 .side-ask-turns {
   flex: 1;
   min-height: 0;
@@ -126,7 +155,15 @@
 .side-ask-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+/* A conclusion and Clear are secondary actions: light, at the weight of the text they act on. */
+.side-ask-secondary {
+  height: 28px;
+  padding: 0 10px;
+  font-size: calc(12px * var(--scale, 1));
 }
 
 .side-ask-clear {

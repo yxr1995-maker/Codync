@@ -22,7 +22,7 @@ import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
 import { DictationEngineMenu } from './DictationEngineMenu'
 import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions'
-import { builtInCommand, returnRuns, slashCommands, slashQuery, type SlashCommand } from './slash-commands'
+import { builtInCommand, returnRuns, sideCommandQuestion, slashCommands, slashQuery, type SlashCommand } from './slash-commands'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
@@ -53,12 +53,14 @@ export interface ThreadBox {
  * the same box, writing there: text, dictation and files where the thread takes them, without what only the chat takes
  * (replies, calls, Fast).
  */
-export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, focusRequest = 0 }: {
+export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0 }: {
   botId: string
   reply?: ReplyQuote | null
   about?: Artifact | null
   thread?: ThreadBox | null
   cancelReply?: () => void
+  /** Opens the floating side question; `question` asks it at once (`/side …`), `quote` is the message it quotes. */
+  onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void
   /** Starts a voice call; while the box is empty it takes the send button's place. */
   onCall?: (() => void) | null
   /** Interrupts the bot while it is speaking in a voice call. */
@@ -69,11 +71,11 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
   return <DestinationComposer key={JSON.stringify([store.contextId, store.computer.id, botId, about?.id, thread?.draftKey])}
-    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} focusRequest={focusRequest} />
+    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} />
 }
 
-function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, focusRequest }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; focusRequest: number
+function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest }: {
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number
 }) {
   const store = useStore()
   const tr = useTr()
@@ -151,7 +153,10 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
         setDraft('')
         break
       case 'side':
-        setDraft('/side ')
+        // The side question is its own small window, never a line in this chat's draft.
+        setDraft('')
+        cancelReply?.()
+        onSideAsk?.(undefined, reply)
         break
       case 'skill':
         setDraft(`/${command.action.id} `)
@@ -165,10 +170,20 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const commandMenu = useComposerMenu(draft, commands, run, returnRuns)
 
   const submit = () => {
-    const command = files.length || thread ? null : builtInCommand(bot, draft, members, store.hostVersion?.version)
-    if (!command && !canSend) return
     // Sent once the words still on their way are in the box, with what was typed.
     if (dictation.busy) return dictation.finish(submitLater)
+    // `/side …` opens the side question beside the chat; it never leaves this app as a chat message, whatever the
+    // computer on the other end runs.
+    const side = thread ? null : sideCommandQuestion(draft)
+    if (side) {
+      const quote = reply ?? null
+      cancelReply?.()
+      setDraft('')
+      onSideAsk?.(side.question || undefined, quote)
+      return
+    }
+    const command = files.length || thread ? null : builtInCommand(bot, draft, members, store.hostVersion?.version)
+    if (!command && !canSend) return
     if (command) return run(command)
     const sent = () => {
       cancelReply?.()

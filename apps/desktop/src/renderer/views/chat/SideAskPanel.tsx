@@ -1,33 +1,47 @@
 import { useEffect, useRef } from 'react'
 import { fill } from '@shared/fill'
-import type { SideAskFailure } from '@shared/side-ask'
+import type { ReplyQuote } from '@shared/models'
+import { sideActionsShown, type SideAskFailure } from '@shared/side-ask'
 import { Button, IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
+import { ComposerReveal } from './Composer'
 import type { SideAskSession } from './use-side-ask'
 import './side-ask.css'
 
 /**
- * The right workbench's side conversation: a title, what it is reading, its own turns and message box, and the
- * action that puts its newest conclusion back into the main composer for the user to send.
+ * The side conversation: a title, what it is reading, its own turns and message box, and the action that puts its
+ * newest conclusion back into the main composer for the user to send. In the floating window the window's own bar
+ * carries the title, the panel keeps only the conversation, and its actions appear once there is an answer.
  */
-export function SideAskPanel({ name, contextCount, session, onClose, onBringBack, onClear, floating = false }: {
+export function SideAskPanel({ name, contextCount, session, onClose, onBringBack, onClear, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
   name: string
   contextCount: number
   session: SideAskSession
   onClose: () => void
   onBringBack: () => void
   onClear: () => void
+  /** The message this question quotes, shown above the box until it is asked or cleared. */
+  quote?: ReplyQuote | null
+  onClearQuote?: () => void
+  /** A rising number asks the box to take the focus (the window opened for a new question). */
+  focusRequest?: number
   floating?: boolean
 }) {
   const tr = useTr()
   const turns = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLInputElement>(null)
   const submitting = session.asking
   const disabled = submitting
   useEffect(() => {
     const el = turns.current
     if (el) el.scrollTop = el.scrollHeight
   }, [session.turns, session.asking])
+  // Opening the window (or a new question picked in the chat) puts the caret where the question is typed.
+  useEffect(() => {
+    if (floating) input.current?.focus()
+  }, [floating, focusRequest])
+  const empty = !session.turns.length
   return (
     <section className="side-ask" aria-label={tr('Side question')}>
       {floating ? null : (
@@ -43,6 +57,7 @@ export function SideAskPanel({ name, contextCount, session, onClose, onBringBack
         <span className="side-ask-context-chip">
           {fill(tr('Referenced {count} messages · {name}'), { count: String(contextCount), name })}
         </span>
+        {floating && empty ? <p className="side-ask-hint">{tr('Based on the current context · Not written to the main chat')}</p> : null}
       </div>
       <div className="side-ask-turns" ref={turns} aria-live="polite">
         {session.turns.map((turn) => (
@@ -68,19 +83,30 @@ export function SideAskPanel({ name, contextCount, session, onClose, onBringBack
         ))}
       </div>
       <footer className="side-ask-footer">
-        <div className="side-ask-actions">
-          <Button onClick={onBringBack} disabled={!session.conclusion}>{tr('Bring conclusion to chat')}</Button>
-          <button className="side-ask-clear press" onClick={onClear} disabled={!session.turns.length && !session.draft}>{tr('Clear')}</button>
-        </div>
+        <ComposerReveal open={sideActionsShown(session.turns.length)}>
+          <div className="side-ask-actions">
+            <Button kind="secondary" onClick={onBringBack} disabled={!session.conclusion} className="side-ask-secondary">
+              {tr('Bring conclusion to chat')}
+            </Button>
+            <button className="side-ask-clear press" onClick={onClear} disabled={!session.turns.length && !session.draft}>{tr('Clear')}</button>
+          </div>
+        </ComposerReveal>
+        <ComposerReveal open={!!quote}>
+          <div className="side-ask-quote">
+            <span className="side-ask-quote-text">{quote?.text ?? ''}</span>
+            <IconButton title={tr('Clear')} icon="xmark" size={20} onClick={() => onClearQuote?.()} />
+          </div>
+        </ComposerReveal>
         <form className="side-ask-composer" onSubmit={(event) => {
           event.preventDefault()
-          void session.ask()
+          void session.ask(undefined, quote)
         }}>
           <input
+            ref={input}
             className="side-ask-input"
             value={session.draft}
             onChange={(event) => session.setDraft(event.target.value)}
-            placeholder={tr("Keep asking, won't write to the main chat…")}
+            placeholder={empty ? tr('Ask a question about this conversation…') : tr("Keep asking, won't write to the main chat…")}
             aria-label={tr('Side question')}
             disabled={disabled}
           />

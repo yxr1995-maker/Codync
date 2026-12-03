@@ -2727,5 +2727,6 @@
   "Drag to move": "Zum Verschieben ziehen",
   "Drag to resize": "Zum Größenändern ziehen",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "Die Nebenfrage benötigt einen werkzeugfreien Endpunkt. Starte Magpie oder setze CODYNC_SIDE_FALLBACK_URL.",
-  "PDF could not be loaded in this window.": "Die PDF konnte in diesem Fenster nicht geladen werden."
+  "PDF could not be loaded in this window.": "Die PDF konnte in diesem Fenster nicht geladen werden.",
+  "Ask a question about this conversation…": "Stelle eine Frage zu dieser Unterhaltung…"
 }

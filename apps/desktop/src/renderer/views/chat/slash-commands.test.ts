@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { groupFastMode } from '../../../shared/fast-mode.ts'
 import { normalizeBot } from '../../../shared/models.ts'
-import { builtInCommand, canSideQuestion, returnRuns, slashCommands, slashQuery, withSidePrefix } from './slash-commands.ts'
+import { builtInCommand, returnRuns, sideCommandQuestion, slashCommands, slashQuery } from './slash-commands.ts'
 
 const installed = [
   { id: 'pdf', name: 'PDF', description: 'PDFs' },
@@ -40,15 +40,15 @@ test('a bot\'s agent commands follow its skills, matched by name, and fill in li
   assert.equal(returnRuns(listed[2], '/rev'), true)
   assert.equal(returnRuns(listed[2], '/review'), false, 'typed out, Return sends it')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'], agentCommands })
-  assert.deepEqual(slashCommands(group, '', installed, [bot]).map((c) => c.name), ['pdf'], 'a group has no agent of its own')
+  assert.deepEqual(slashCommands(group, '', installed, [bot]).map((c) => c.name), ['side', 'pdf'], 'a group has no agent of its own')
 })
 
 test('a group lists its bots\' commands: Fast mode for all of them, then every skill one of them has', () => {
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['a', 'b'] })
   const a = normalizeBot({ id: 'a', name: 'Ada', skills: ['pdf'], fastModeSupport: 'offered' })
   const b = normalizeBot({ id: 'b', name: 'Bo', skills: ['pdf', 'xlsx'], fastModeSupport: 'unsupported' })
-  assert.deepEqual(slashCommands(group, '', installed, [a, b]).map((c) => c.name), ['fast', 'pdf', 'xlsx'])
-  assert.deepEqual(slashCommands(group, '', installed, [b]).map((c) => c.name), ['pdf', 'xlsx'], 'no bot here has Fast mode')
+  assert.deepEqual(slashCommands(group, '', installed, [a, b]).map((c) => c.name), ['fast', 'side', 'pdf', 'xlsx'])
+  assert.deepEqual(slashCommands(group, '', installed, [b]).map((c) => c.name), ['side', 'pdf', 'xlsx'], 'no bot here has Fast mode')
   assert.equal(builtInCommand(group, '/fast', [a, b])?.action.kind, 'fast')
   assert.equal(builtInCommand(group, '/fast', [b]), null)
 
@@ -81,37 +81,28 @@ test('Return runs the highlighted command, but sends a skill already typed out',
   assert.equal(returnRuns(pdf, '/pdf'), false)
 })
 
-test('side question is listed in a bot chat, not in a group, and fills the draft', () => {
+test('side question is offered in every chat the app opens, old hosts included', () => {
   const bot = normalizeBot({ id: 'b', fastModeSupport: 'offered' })
   const own = slashCommands(bot, 'side', installed)
   const side = own.find((c) => c.name === 'side')
   assert.equal(side?.action.kind, 'side')
   assert.equal(side?.detail, 'Ask one question about the chat so far, without tools or a new turn')
-  assert.equal(returnRuns(side!, '/side'), true, 'a bare /side fills in the question')
+  assert.equal(returnRuns(side!, '/side'), true, 'a bare /side opens the window')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
-  assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side'), undefined)
+  assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side')?.action.kind, 'side')
   assert.equal(builtInCommand(bot, '/side')?.action.kind, 'side')
-  assert.equal(slashCommands(bot, 'side', installed, [], '2.54.0').length, 0, 'an older host would run it as a turn')
-  assert.equal(builtInCommand(bot, '/side', [], '2.54.0'), null)
-  assert.equal(builtInCommand(bot, '/side', [], '2.55.0')?.action.kind, 'side')
+  // The question leaves the app for the floating window, so an older host never turns it into a chat turn.
+  assert.equal(builtInCommand(bot, '/side', [], '2.54.0')?.action.kind, 'side')
 })
 
-test('side question helper gates on single-bot chats and modern hosts, and prefixes drafts without duplicating', () => {
-  const bot = normalizeBot({ id: 'b' })
-  const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
-  assert.equal(canSideQuestion(null, '2.55.0'), false)
-  assert.equal(canSideQuestion(group, '2.55.0'), false)
-  assert.equal(canSideQuestion(bot, '2.54.9'), false)
-  assert.equal(canSideQuestion(bot, '2.55.0'), true)
-  assert.equal(canSideQuestion(bot, undefined), true)
-
-  assert.equal(withSidePrefix(''), '/side ')
-  assert.equal(withSidePrefix('   '), '/side ')
-  assert.equal(withSidePrefix('why did this fail?'), '/side why did this fail?')
-  assert.equal(withSidePrefix('  why did this fail?'), '/side why did this fail?')
-  assert.equal(withSidePrefix('/side'), '/side ')
-  assert.equal(withSidePrefix('/side   '), '/side ')
-  assert.equal(withSidePrefix('/side why?'), '/side why?')
-  assert.equal(withSidePrefix('  /side why?'), '/side why?')
-  assert.equal(withSidePrefix('/sidebar'), '/side /sidebar')
+test('a typed /side command carries its question, and nothing else counts as one', () => {
+  assert.deepEqual(sideCommandQuestion('/side'), { question: '' })
+  assert.deepEqual(sideCommandQuestion('  /side  '), { question: '' })
+  assert.deepEqual(sideCommandQuestion('/side 测试'), { question: '测试' })
+  assert.deepEqual(sideCommandQuestion('/side why did this fail?'), { question: 'why did this fail?' })
+  assert.deepEqual(sideCommandQuestion('/side\n第二行'), { question: '第二行' })
+  assert.equal(sideCommandQuestion('/sidebar'), null)
+  assert.equal(sideCommandQuestion('/sidecar x'), null)
+  assert.equal(sideCommandQuestion('hello /side x'), null)
+  assert.equal(sideCommandQuestion(''), null)
 })
