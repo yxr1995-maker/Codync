@@ -30,6 +30,16 @@ export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet 
   return sheets[index] ?? sheets[0]
 }
 
+/**
+ * The preview links a bot wrote on purpose in a message. A file name in the text is not one — the file usually isn't
+ * in this computer's workspace — and a bracketed link (`[codync-preview:…]`) ends at the bracket.
+ */
+export function previewLinks(text: string): { target: string; label: string }[] {
+  return [...text.match(/codync-preview:[^\s)\]]+/g) ?? []]
+    .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
+    .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
+}
+
 /** Whether a failed host call means "this computer's host is too old for the workspace view", not a real failure. */
 export function isUnknownMethodError(reason: unknown): boolean {
   const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null

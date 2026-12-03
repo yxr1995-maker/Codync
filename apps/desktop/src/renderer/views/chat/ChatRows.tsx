@@ -21,6 +21,7 @@ import { copyMessageText, messageCopyItems, type MessageMenu } from './use-image
 import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
 import { MarkdownText } from './Markdown'
+import { previewLinks } from './preview-panel'
 import { canReplyToPart, useSelectedPart } from './selected-part'
 import { DecisionCard } from './DecisionCard'
 import { PermissionCard, ThreadLine } from './PermissionCard'
@@ -54,11 +55,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
   const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
   const sideQuestion = onSideQuestion && isReplyable(entry) ? () => onSideQuestion(quote()) : undefined
-  // Only a link a bot wrote on purpose opens the workspace preview: a file name in the message text is just text
-  // (the file usually isn't in this computer's workspace, and the name would grow a false button under the bubble).
-  const previewTargets = [...(entry.data.text ?? '').match(/codync-preview:[^\s)]+/g) ?? []]
-    .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
-    .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
+  // Only a link a bot wrote on purpose opens the workspace preview: a file name in the message text is just text.
+  const previewTargets = previewLinks(entry.data.text ?? '')
   switch (entry.kind) {
     case 'user':
       return (

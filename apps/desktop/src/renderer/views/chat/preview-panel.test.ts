@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
 import type { Entry } from '@shared/models'
-import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel.ts'
+import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, previewLinks, shownPreview, shownSheet } from './preview-panel.ts'
 
 const target = (uploadId: string, name: string, entryId?: string): AttachmentPreviewTarget => ({
   botId: 'b1',
@@ -62,6 +62,14 @@ test('an older host answers unknown method, and only that falls back to the chat
   assert.equal(isUnknownMethodError(new Error('timeout after 60s')), false)
   assert.equal(isUnknownMethodError({ status: 500 }), false)
   assert.equal(isUnknownMethodError(new Error('file not found')), false)
+})
+
+test('only a deliberate preview link is a button, and a bracketed one ends at its bracket', () => {
+  assert.deepEqual(previewLinks('合同见 租吾顶合同.pdf 和 notes.md'), [])
+  assert.deepEqual(previewLinks('[codync-preview:notes.md] 见上'), [{ target: 'codync-preview:notes.md', label: 'notes.md' }])
+  assert.deepEqual(previewLinks('codync-preview:a%20b.md?line=3 codync-preview:a%20b.md?line=3'), [
+    { target: 'codync-preview:a%20b.md?line=3', label: 'a b.md' },
+  ])
 })
 
 test('the chat list is every file the chat can open, newest first, one row per name, sharing each file is asked from', () => {
