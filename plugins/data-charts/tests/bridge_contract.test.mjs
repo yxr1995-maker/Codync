@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const chartsModel = require('../ui/charts.js');
+const xlsxModel = require('../ui/xlsx.js');
 const bridgeApp = require('../ui/app.js');
 
 function createDesktopBridgeHarness({
@@ -332,4 +334,399 @@ test('Drift guard: apps/desktop/src/main/plugins.ts mapBridgeMethodToHost unwrap
   assert.match(body, /case\s+['"]storage\.get['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*\(?v\.found\s*\?\s*v\.value\s*:\s*null\)?/);
   assert.match(body, /case\s+['"]storage\.set['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*v\b/);
   assert.match(body, /case\s+['"]plugin\.call['"]:[\s\S]*?unwrap:\s*\(v\)\s*=>\s*\(?['"]result['"]\s+in\s+v\s*\?\s*v\.result\s*:\s*null\)?/);
+});
+function buildTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(entries)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const rawBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034B50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, compBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014B50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(compBuf.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+
+    offset += lfh.length + nameBuf.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054B50, 0);
+  eocd.writeUInt16LE(Object.keys(entries).length, 8);
+  eocd.writeUInt16LE(Object.keys(entries).length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function buildMinimalBiff8Ole2Xls() {
+  function biffRec(id, payload) {
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt16LE(id, 0);
+    hdr.writeUInt16LE(payload.length, 2);
+    return Buffer.concat([hdr, payload]);
+  }
+  function biffShortStr(s) {
+    const strBuf = Buffer.from(s, 'latin1');
+    return Buffer.concat([Buffer.from([strBuf.length, 0x00]), strBuf]);
+  }
+  function biffLabel16(row, col, s) {
+    const hdr = Buffer.alloc(8);
+    hdr.writeUInt16LE(row, 0);
+    hdr.writeUInt16LE(col, 2);
+    hdr.writeUInt16LE(0, 4);
+    const strBuf = Buffer.from(s, 'latin1');
+    hdr.writeUInt16LE(strBuf.length, 6);
+    return biffRec(0x0204, Buffer.concat([hdr, Buffer.from([0x00]), strBuf]));
+  }
+  function biffNumber(row, col, val) {
+    const payload = Buffer.alloc(14);
+    payload.writeUInt16LE(row, 0);
+    payload.writeUInt16LE(col, 2);
+    payload.writeUInt16LE(0, 4);
+    payload.writeDoubleLE(val, 6);
+    return biffRec(0x0203, payload);
+  }
+
+  const bofGlobals = Buffer.alloc(16);
+  bofGlobals.writeUInt16LE(0x0600, 0);
+  bofGlobals.writeUInt16LE(0x0005, 2);
+  const recBofG = biffRec(0x0809, bofGlobals);
+
+  const bsName = biffShortStr('Sales');
+  const bsMeta = Buffer.alloc(6);
+  // Placeholder bofOffset updated below
+  const recBoundTemp = biffRec(0x0085, Buffer.concat([bsMeta, bsName]));
+  const recEofG = biffRec(0x000A, Buffer.alloc(0));
+
+  const sheetStart = recBofG.length + recBoundTemp.length + recEofG.length;
+  bsMeta.writeUInt32LE(sheetStart, 0);
+  const recBound = biffRec(0x0085, Buffer.concat([bsMeta, bsName]));
+
+  const bofSheet = Buffer.alloc(16);
+  bofSheet.writeUInt16LE(0x0600, 0);
+  bofSheet.writeUInt16LE(0x0010, 2);
+  const workbookStream = Buffer.concat([
+    recBofG,
+    recBound,
+    recEofG,
+    biffRec(0x0809, bofSheet),
+    biffLabel16(0, 0, 'region'),
+    biffLabel16(0, 1, 'amount'),
+    biffLabel16(1, 0, 'North'),
+    biffNumber(1, 1, 320),
+    biffRec(0x000A, Buffer.alloc(0)),
+  ]);
+
+  // Wrap workbookStream into minimal OLE2 CDF (sector 0..N, FAT in sector 0, dir in sector 1, stream starts at sector 2)
+  const SECTOR = 512;
+  const streamSectors = Math.max(1, Math.ceil(workbookStream.length / SECTOR));
+  const totalSectors = 2 + streamSectors;
+  const fileBuf = Buffer.alloc(SECTOR * (1 + totalSectors));
+
+  // Header
+  Buffer.from([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]).copy(fileBuf, 0);
+  fileBuf.writeUInt16LE(0xFFFE, 28);
+  fileBuf.writeUInt16LE(9, 30); // sectorSize = 512
+  fileBuf.writeUInt16LE(6, 32);
+  fileBuf.writeUInt32LE(1, 44); // 1 FAT sector
+  fileBuf.writeUInt32LE(1, 48); // first dir sector = 1
+  fileBuf.writeUInt32LE(0x1000, 56); // mini stream cutoff
+  fileBuf.writeUInt32LE(0xFFFFFFFE, 60);
+  fileBuf.writeUInt32LE(0xFFFFFFFE, 68);
+  fileBuf.writeInt32LE(0, 76); // DIFAT[0] = sector 0
+  for (let i = 1; i < 109; i += 1) fileBuf.writeUInt32LE(0xFFFFFFFF, 76 + i * 4);
+
+  // Sector 0: FAT
+  const fatBase = SECTOR;
+  fileBuf.writeUInt32LE(0xFFFFFFFD, fatBase + 0 * 4); // FAT sector
+  fileBuf.writeUInt32LE(0xFFFFFFFE, fatBase + 1 * 4); // Dir sector
+  for (let s = 0; s < streamSectors; s += 1) {
+    const secId = 2 + s;
+    const nextId = s + 1 < streamSectors ? secId + 1 : 0xFFFFFFFE;
+    fileBuf.writeUInt32LE(nextId, fatBase + secId * 4);
+  }
+  for (let k = totalSectors; k < 128; k += 1) {
+    fileBuf.writeUInt32LE(0xFFFFFFFF, fatBase + k * 4);
+  }
+
+  // Sector 1: Directory (Entry 0 = Root Entry, Entry 1 = Workbook)
+  const dirBase = SECTOR * 2;
+  const rootName = Buffer.from('Root Entry\0', 'utf16le');
+  rootName.copy(fileBuf, dirBase);
+  fileBuf.writeUInt16LE(rootName.length, dirBase + 64);
+  fileBuf[dirBase + 66] = 5; // Root Storage
+  fileBuf.writeUInt32LE(1, dirBase + 76); // child = 1
+
+  const wbOff = dirBase + 128;
+  const wbName = Buffer.from('Workbook\0', 'utf16le');
+  wbName.copy(fileBuf, wbOff);
+  fileBuf.writeUInt16LE(wbName.length, wbOff + 64);
+  fileBuf[wbOff + 66] = 2; // Stream
+  fileBuf.writeUInt32LE(0xFFFFFFFF, wbOff + 68);
+  fileBuf.writeUInt32LE(0xFFFFFFFF, wbOff + 72);
+  fileBuf.writeUInt32LE(0xFFFFFFFF, wbOff + 76);
+  fileBuf.writeUInt32LE(2, wbOff + 116); // startSector = 2
+  fileBuf.writeUInt32LE(workbookStream.length, wbOff + 120);
+
+  // Sector 2+: Workbook stream
+  workbookStream.copy(fileBuf, SECTOR * 3);
+  return fileBuf;
+}
+
+test('xlsx.js: parses multi-sheet deflate-raw .xlsx, clamps maxRows, and handles .xls variants offline', async () => {
+  const sheet1Rows = [
+    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>',
+  ];
+  for (let i = 1; i <= 15; i += 1) {
+    sheet1Rows.push(
+      `<row r="${i + 1}"><c r="A${i + 1}" t="inlineStr"><is><t>Item-${i}</t></is></c><c r="B${i + 1}"><v>${i * 10}</v></c></row>`,
+    );
+  }
+  const xlsxBuf = buildTestZip({
+    'xl/workbook.xml': `<?xml version="1.0" encoding="UTF-8"?>
+      <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets>
+          <sheet name="Summary" sheetId="1" r:id="rId1"/>
+          <sheet name="Details" sheetId="2" r:id="rId2"/>
+        </sheets>
+      </workbook>`,
+    'xl/_rels/workbook.xml.rels': `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+      </Relationships>`,
+    'xl/sharedStrings.xml': `<?xml version="1.0" encoding="UTF-8"?>
+      <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+        <si><t>category</t></si>
+        <si><t>revenue</t></si>
+      </sst>`,
+    'xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>${sheet1Rows.join('')}</sheetData>
+      </worksheet>`,
+    'xl/worksheets/sheet2.xml': `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>
+          <row r="1"><c r="A1" t="inlineStr"><is><t>city</t></is></c><c r="B1" t="inlineStr"><is><t>orders</t></is></c></row>
+          <row r="2"><c r="A2" t="inlineStr"><is><t>Shanghai</t></is></c><c r="B2"><v>88</v></c></row>
+        </sheetData>
+      </worksheet>`,
+  });
+
+  const parsedS1 = await xlsxModel.parseSpreadsheetBuffer(xlsxBuf, 'sales.xlsx', { maxRows: 10 });
+  assert.equal(parsedS1.format, 'xlsx');
+  assert.deepEqual(parsedS1.sheets, ['Summary', 'Details']);
+  assert.equal(parsedS1.activeSheet, 'Summary');
+  assert.deepEqual(parsedS1.columns, ['category', 'revenue']);
+  assert.equal(parsedS1.totalRows, 15);
+  assert.equal(parsedS1.truncated, true);
+  assert.equal(parsedS1.rows.length, 10);
+  assert.equal(parsedS1.rows[0].category, 'Item-1');
+  assert.equal(parsedS1.rows[0].revenue, 10);
+
+  const parsedS2 = await xlsxModel.parseSpreadsheetBuffer(xlsxBuf, 'sales.xlsx', { sheetName: 'Details' });
+  assert.equal(parsedS2.activeSheet, 'Details');
+  assert.deepEqual(parsedS2.columns, ['city', 'orders']);
+  assert.equal(parsedS2.rows[0].city, 'Shanghai');
+  assert.equal(parsedS2.rows[0].orders, 88);
+
+  // BIFF8 OLE2 .xls
+  const biffBuf = buildMinimalBiff8Ole2Xls();
+  const parsedBiff = await xlsxModel.parseSpreadsheetBuffer(biffBuf, 'legacy.xls');
+  assert.equal(parsedBiff.format, 'xls-biff8');
+  assert.deepEqual(parsedBiff.sheets, ['Sales']);
+  assert.deepEqual(parsedBiff.columns, ['region', 'amount']);
+  assert.equal(parsedBiff.rows[0].region, 'North');
+  assert.equal(parsedBiff.rows[0].amount, 320);
+
+  // SpreadsheetML 2003 XML .xls
+  const xmlXls = `<Workbook><Worksheet ss:Name="Q1"><Table>
+    <Row><Cell><Data>dept</Data></Cell><Cell><Data>cost</Data></Cell></Row>
+    <Row><Cell><Data>R&amp;D</Data></Cell><Cell><Data>512</Data></Cell></Row>
+  </Table></Worksheet></Workbook>`;
+  const parsedXml = await xlsxModel.parseSpreadsheetBuffer(Buffer.from(xmlXls, 'utf8'), 'report.xls');
+  assert.equal(parsedXml.format, 'xls-xml');
+  assert.deepEqual(parsedXml.sheets, ['Q1']);
+  assert.equal(parsedXml.rows[0].dept, 'R&D');
+  assert.equal(parsedXml.rows[0].cost, 512);
+
+  // HTML table .xls
+  const htmlXls = `<table><tr><th>k</th><th>v</th></tr><tr><td>Alpha</td><td>99</td></tr></table>`;
+  const parsedHtml = await xlsxModel.parseSpreadsheetBuffer(Buffer.from(htmlXls, 'utf8'), 'export.xls');
+  assert.equal(parsedHtml.format, 'xls-html');
+  assert.equal(parsedHtml.rows[0].k, 'Alpha');
+  assert.equal(parsedHtml.rows[0].v, 99);
+});
+
+test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings, uiState cap, commands, and card extraction', async () => {
+  const xlsxBuf = buildTestZip({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml': `<worksheet><sheetData>
+      <row r="1"><c r="A1" t="inlineStr"><is><t>team</t></is></c><c r="B1" t="inlineStr"><is><t>score</t></is></c></row>
+      <row r="2"><c r="A2" t="inlineStr"><is><t>Core</t></is></c><c r="B2"><v>95</v></c></row>
+    </sheetData></worksheet>`,
+  });
+
+  const handleCalls = [];
+  const fetchCalls = [];
+  const draftCalls = [];
+  let sendMessageCalled = false;
+
+  const v2Api = {
+    attachment: {
+      async getHandle(params) {
+        handleCalls.push(params);
+        return { url: 'codync-plugin://data-charts/_codync/attachment/tok-fresh', name: 'metrics.xlsx', size: xlsxBuf.length };
+      },
+    },
+    chat: {
+      async setDraft(params) {
+        draftCalls.push(params);
+        return { ok: true, drafted: true };
+      },
+    },
+    ui: {
+      async sendMessage() {
+        sendMessageCalled = true;
+        throw new Error('ui.sendMessage must never be called in v2');
+      },
+    },
+  };
+
+  async function mockFetch(url) {
+    fetchCalls.push(url);
+    if (url.includes('tok-stale')) {
+      return { ok: false, status: 403 };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async arrayBuffer() {
+        return xlsxBuf.buffer.slice(xlsxBuf.byteOffset, xlsxBuf.byteOffset + xlsxBuf.byteLength);
+      },
+    };
+  }
+
+  // Case 1: attachment context without handleUrl calls getHandle + streams fetch(url)
+  const loadedFromHandle = await bridgeApp.loadAttachmentViaHandleWithApi(
+    v2Api,
+    mockFetch,
+    { attachment: { botId: 'grp-1', uploadId: 'up-1', entryId: 'ent-1', name: 'metrics.xlsx', source: 'uploads' } },
+    { defaultChartType: 'pie', maxRows: 100, showLegend: false },
+  );
+  assert.equal(handleCalls.length, 1);
+  assert.equal(handleCalls[0].botId, 'grp-1');
+  assert.equal(fetchCalls[0], 'codync-plugin://data-charts/_codync/attachment/tok-fresh');
+  assert.equal(loadedFromHandle.dataset.rows[0].team, 'Core');
+  assert.equal(loadedFromHandle.dataset.rows[0].score, 95);
+
+  // Case 2: stale pre-minted handleUrl falls back cleanly to getHandle
+  const loadedAfterRetry = await bridgeApp.loadAttachmentViaHandleWithApi(
+    v2Api,
+    mockFetch,
+    {
+      handleUrl: 'codync-plugin://data-charts/_codync/attachment/tok-stale',
+      attachment: { botId: 'grp-1', uploadId: 'up-1', entryId: 'ent-1', name: 'metrics.xlsx' },
+    },
+    {},
+  );
+  assert.equal(handleCalls.length, 2);
+  assert.equal(loadedAfterRetry.dataset.rows[0].score, 95);
+
+  // Drafting writes via chat.setDraft and never calls ui.sendMessage
+  await bridgeApp.writeInsightDraftWithApi(
+    v2Api,
+    'grp-1',
+    {
+      id: 'score-card',
+      title: '团队得分',
+      chartType: 'bar',
+      columns: ['team', 'score'],
+      xField: 'team',
+      yFields: ['score'],
+      dataRows: [{ team: 'Core', score: 95 }],
+      kpiCards: [{ label: '最高分', value: 95 }],
+    },
+    '.codync/charts/score-card.chart.json',
+  );
+  assert.equal(sendMessageCalled, false);
+  assert.equal(draftCalls.length, 1);
+  assert.equal(draftCalls[0].botId, 'grp-1');
+  assert.equal(draftCalls[0].mode, 'replace');
+  assert.match(draftCalls[0].text, /团队得分/);
+
+  // Settings normalization + showLegend/compact ECharts options
+  const norm = bridgeApp.normalizeSettings({ defaultChartType: 'invalid', maxRows: 999999, showLegend: false });
+  assert.deepEqual(norm, { defaultChartType: 'bar', maxRows: 50000, showLegend: false });
+
+  const compactOpt = chartsModel.buildEChartsOption({
+    id: 'cmp',
+    title: 'Compact',
+    chartType: 'bar',
+    columns: ['team', 'score'],
+    xField: 'team',
+    yFields: ['score'],
+    dataRows: [{ team: 'Core', score: 95 }],
+  }, false, { showLegend: false, compact: true });
+  assert.equal(compactOpt.legend.show, false);
+
+  // uiState snapshot stays well under 64 KiB cap even with huge inputs
+  const oversizedY = Array.from({ length: 100 }, (_, i) => `metric_${i}_${'x'.repeat(200)}`);
+  const snap = bridgeApp.compactUiStateSnapshot({
+    slot: 'chat-right-panel',
+    selectedGroupId: 'grp-1',
+    title: 'T'.repeat(5000),
+    yFields: oversizedY,
+    tableCollapsed: true,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(snap), 'utf8') <= 64 * 1024);
+  assert.equal(snap.tableCollapsed, true);
+
+  // Command routing (/chart pie, saved chart, workspace file, recent attachment)
+  assert.deepEqual(bridgeApp.resolveCommandArgsEffect('pie', [], [], []), { kind: 'chartType', chartType: 'pie' });
+  assert.equal(bridgeApp.resolveCommandArgsEffect('sales.csv', [], [{ relativePath: 'data/sales.csv' }], []).kind, 'workspaceFile');
+  assert.equal(bridgeApp.resolveCommandArgsEffect('q4.xlsx', [], [], [{ name: 'q4.xlsx' }]).kind, 'attachment');
+
+  // Message-card toolResult extraction
+  const extracted = bridgeApp.extractChartFromToolResult({
+    structuredContent: {
+      chart: {
+        id: 'rev-card',
+        title: 'Revenue Card',
+        chartType: 'bar',
+        columns: ['m', 'v'],
+        xField: 'm',
+        yFields: ['v'],
+        dataRows: [{ m: 'Jan', v: 120 }],
+      },
+    },
+  });
+  assert.equal(extracted.id, 'rev-card');
+  assert.equal(extracted.dataRows[0].v, 120);
 });

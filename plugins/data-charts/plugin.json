@@ -1,9 +1,9 @@
 {
   "id": "data-charts",
   "name": "Data Charts",
-  "version": "0.1.0",
-  "apiVersion": "codync/plugin/v1",
-  "description": "Offline interactive data charts & KPI dashboard with workspace CSV/TSV/JSON exploration, declarative chart specs, and SVG/HTML/PNG exports.",
+  "version": "0.2.0",
+  "apiVersion": "codync/plugin/v2",
+  "description": "群聊协作交互式数据图表（v2 原生槽位：CSV/TSV/XLSX 附件查看、右侧图表面板、消息卡片、/chart 命令与原生设置）",
   "entry": "bin/run.sh",
   "scopes": [
     "bots:read",
@@ -12,7 +12,10 @@
     "plugin:rpc",
     "chat:send",
     "plugin:storage:read",
-    "plugin:storage:write"
+    "plugin:storage:write",
+    "chat:context:read",
+    "chat:draft:write",
+    "chat:attachments:read"
   ],
   "tools": [
     {
@@ -27,6 +30,11 @@
           }
         },
         "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://data-charts/card.html"
+        }
       }
     },
     {
@@ -49,7 +57,14 @@
           },
           "chart_type": {
             "type": "string",
-            "enum": ["bar", "line", "area", "pie", "scatter", "kpi"],
+            "enum": [
+              "bar",
+              "line",
+              "area",
+              "pie",
+              "scatter",
+              "kpi"
+            ],
             "description": "Chart visualization type."
           },
           "subtitle": {
@@ -58,12 +73,16 @@
           },
           "data_rows": {
             "type": "array",
-            "items": { "type": "object" },
+            "items": {
+              "type": "object"
+            },
             "description": "Declarative row records (<= 5000 rows)."
           },
           "columns": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "Optional ordered column names (<= 64 columns)."
           },
           "x_field": {
@@ -72,7 +91,9 @@
           },
           "y_fields": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "Metric / Y-axis field names."
           },
           "series_field": {
@@ -81,7 +102,13 @@
           },
           "agg": {
             "type": "string",
-            "enum": ["sum", "avg", "count", "min", "max"],
+            "enum": [
+              "sum",
+              "avg",
+              "count",
+              "min",
+              "max"
+            ],
             "description": "Aggregation mode."
           },
           "kpi_cards": {
@@ -89,12 +116,26 @@
             "items": {
               "type": "object",
               "properties": {
-                "label": { "type": "string" },
-                "value": { "type": ["number", "string"] },
-                "unit": { "type": "string" },
-                "delta": { "type": "string" }
+                "label": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": [
+                    "number",
+                    "string"
+                  ]
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "delta": {
+                  "type": "string"
+                }
               },
-              "required": ["label", "value"],
+              "required": [
+                "label",
+                "value"
+              ],
               "additionalProperties": false
             },
             "description": "Optional explicit KPI summary cards."
@@ -112,8 +153,16 @@
             "description": "Optional display name or bot ID of the updater."
           }
         },
-        "required": ["title", "chart_type"],
+        "required": [
+          "title",
+          "chart_type"
+        ],
         "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://data-charts/card.html"
+        }
       }
     },
     {
@@ -140,7 +189,14 @@
           },
           "chart_type": {
             "type": "string",
-            "enum": ["bar", "line", "area", "pie", "scatter", "kpi"],
+            "enum": [
+              "bar",
+              "line",
+              "area",
+              "pie",
+              "scatter",
+              "kpi"
+            ],
             "description": "Visualization type. Defaults to bar."
           },
           "x_field": {
@@ -149,7 +205,9 @@
           },
           "y_fields": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "Numeric Y-axis column names (optional when agg is count)."
           },
           "series_field": {
@@ -158,12 +216,22 @@
           },
           "agg": {
             "type": "string",
-            "enum": ["sum", "avg", "count", "min", "max"],
+            "enum": [
+              "sum",
+              "avg",
+              "count",
+              "min",
+              "max"
+            ],
             "description": "Aggregation function. Defaults to sum (or count if no y_fields)."
           },
           "sort": {
             "type": "string",
-            "enum": ["none", "asc", "desc"],
+            "enum": [
+              "none",
+              "asc",
+              "desc"
+            ],
             "description": "Sort direction by primary Y metric. Defaults to desc."
           },
           "top_n": {
@@ -177,24 +245,127 @@
             "description": "Optional display name or bot ID of the updater."
           }
         },
-        "required": ["relative_path", "x_field"],
+        "required": [
+          "relative_path",
+          "x_field"
+        ],
         "additionalProperties": false
+      },
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://data-charts/card.html"
+        }
       }
     }
   ],
   "slots": [
     {
-      "slot": "main-nav",
+      "slot": "attachment-viewer",
+      "title": "图表查看器",
+      "icon": "chart.bar.xaxis",
+      "entry": "viewer.html"
+    },
+    {
+      "slot": "chat-right-panel",
       "title": "数据图表",
       "icon": "chart.bar.xaxis",
-      "entry": "index.html"
+      "entry": "panel.html"
+    },
+    {
+      "slot": "message-card",
+      "title": "图表卡片",
+      "icon": "chart.bar.xaxis",
+      "entry": "card.html"
     }
   ],
   "ui": {
     "dir": "ui",
     "entry": "index.html",
     "slots": [
-      "main-nav"
+      "attachment-viewer",
+      "chat-right-panel",
+      "message-card"
     ]
+  },
+  "activationEvents": [
+    "onCommand:chart",
+    "onAttachment:*.csv",
+    "onAttachment:*.tsv",
+    "onAttachment:*.xlsx",
+    "onAttachment:*.xls",
+    "onToolUi:ui://data-charts/card.html",
+    "onSlot:attachment-viewer",
+    "onSlot:chat-right-panel",
+    "onSlot:message-card"
+  ],
+  "contributes": {
+    "attachmentEditors": [
+      {
+        "id": "tabular-chart-viewer",
+        "title": "数据图表查看器",
+        "icon": "chart.bar.xaxis",
+        "entry": "viewer.html",
+        "extensions": [
+          "csv",
+          "tsv",
+          "xlsx",
+          "xls"
+        ],
+        "mimeTypes": [
+          "text/csv",
+          "text/tab-separated-values",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "application/vnd.ms-excel"
+        ],
+        "priority": 0,
+        "modes": [
+          "uploads",
+          "shared-files"
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "chart",
+        "title": "数据图表",
+        "detail": "打开数据图表面板，探索工作区数据集、附件或生成图表",
+        "icon": "chart.bar.xaxis",
+        "slotTarget": "chat-right-panel"
+      }
+    ],
+    "settings": {
+      "type": "object",
+      "title": "数据图表默认设置",
+      "description": "配置默认图表类型、最大预览行数与图例显示。",
+      "additionalProperties": false,
+      "properties": {
+        "defaultChartType": {
+          "type": "string",
+          "title": "默认图表类型",
+          "description": "打开新数据集或新建图表时默认使用的图表类型。",
+          "enum": [
+            "bar",
+            "line",
+            "pie",
+            "scatter"
+          ],
+          "default": "bar"
+        },
+        "maxRows": {
+          "type": "integer",
+          "title": "最大预览行数",
+          "description": "前端解析 CSV/TSV/XLSX 时保留的最大行数（10–50000）。",
+          "minimum": 10,
+          "maximum": 50000,
+          "default": 5000
+        },
+        "showLegend": {
+          "type": "boolean",
+          "title": "显示图例",
+          "description": "是否在图表中显示系列图例。",
+          "default": true
+        }
+      }
+    }
   }
 }

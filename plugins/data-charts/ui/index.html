@@ -2,21 +2,25 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>数据图表 Data Charts</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>数据图表 · Codync v2</title>
+  <link rel="stylesheet" href="/_codync/base.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
-<body>
+<body data-slot="chat-right-panel">
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
-        <span class="brand-badge">📊 数据图表</span>
-        <select id="group-select" class="select-ctrl" aria-label="选择群聊或 Bot"></select>
-        <span id="storage-pill" class="pill pill-kv">
-          <span id="storage-label">插件 KV 存储</span>
-        </span>
+        <span class="brand-badge">数据图表</span>
+        <select id="group-select" class="select-ctrl" aria-label="选择会话或群组"></select>
+        <span id="storage-badge" class="pill pill-kv">未连接</span>
+        <span id="settings-badge" class="badge">默认 bar · 5000行</span>
       </div>
       <div class="topbar-actions">
+        <label id="sheet-wrap" class="quick-controls hidden">
+          <span class="meta-text">工作表</span>
+          <select id="sheet-select" class="select-ctrl" aria-label="选择工作表"></select>
+        </label>
         <button id="btn-load-sample" class="btn btn-secondary" type="button">示例数据</button>
         <button id="btn-paste-data" class="btn btn-secondary" type="button">粘贴 CSV/JSON</button>
         <button id="btn-refresh" class="btn btn-secondary" type="button">刷新</button>
@@ -25,30 +29,38 @@
 
     <div class="workspace-grid">
       <aside class="sidebar">
-        <section class="panel">
+        <section id="recent-attachments-panel" class="panel sidebar-files-only">
+          <div class="panel-header">
+            <h2>当前会话表格附件</h2>
+            <span id="recent-attachments-count" class="badge">0</span>
+          </div>
+          <div id="recent-attachments-list" class="item-list"></div>
+        </section>
+
+        <section class="panel sidebar-files-only">
+          <div class="panel-header">
+            <h2>工作区数据集</h2>
+            <span id="data-files-count" class="badge">0</span>
+          </div>
+          <div id="data-files-list" class="item-list"></div>
+        </section>
+
+        <section class="panel sidebar-files-only">
           <div class="panel-header">
             <h2>已保存图表</h2>
-            <span id="saved-count" class="badge">0</span>
+            <span id="saved-charts-count" class="badge">0</span>
           </div>
           <div id="saved-charts-list" class="item-list"></div>
         </section>
 
         <section class="panel">
           <div class="panel-header">
-            <h2>工作区数据文件</h2>
-            <span id="files-count" class="badge">0</span>
-          </div>
-          <div id="data-files-list" class="item-list"></div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-header">
-            <h2>图表配置</h2>
+            <h2>图表与聚合配置</h2>
           </div>
           <div class="form-stack">
             <label class="field">
-              <span>标题</span>
-              <input id="cfg-title" type="text" placeholder="输入图表标题">
+              <span>图表标题</span>
+              <input id="cfg-title" type="text" placeholder="例如：各区域销售额统计">
             </label>
             <label class="field">
               <span>图表 ID</span>
@@ -114,15 +126,14 @@
           <div class="chart-toolbar">
             <div>
               <h1 id="chart-heading" class="chart-title">暂无图表</h1>
-              <div id="chart-subheading" class="chart-subtitle">选择左侧数据文件或加载示例数据即可生成图表</div>
+              <div id="chart-subheading" class="chart-subtitle">选择工作区数据、会话表格附件或示例数据即可生成图表</div>
             </div>
             <div class="btn-group">
               <button id="btn-save-spec" class="btn btn-primary" type="button">保存图表</button>
               <button id="btn-export-svg" class="btn btn-secondary" type="button">导出 SVG</button>
               <button id="btn-export-html" class="btn btn-secondary" type="button">离线 HTML</button>
               <button id="btn-export-png" class="btn btn-secondary" type="button">PNG 预览</button>
-              <button id="btn-draft-chat" class="btn btn-secondary" type="button">填入群草稿</button>
-              <button id="btn-send-chat" class="btn btn-accent" type="button">发回群聊</button>
+              <button id="btn-draft-chat" class="btn btn-accent" type="button">写入摘要到草稿</button>
             </div>
           </div>
 
@@ -202,7 +213,6 @@
         <textarea id="html-output" class="code-input" rows="12" readonly></textarea>
       </div>
       <div class="modal-footer">
-        <button id="btn-preview-html-file" class="btn btn-secondary hidden" type="button">打开工作区预览</button>
         <button id="btn-copy-html" class="btn btn-primary" type="button">复制 HTML</button>
       </div>
     </div>
@@ -211,6 +221,7 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="./vendor/echarts.min.js"></script>
+  <script src="./xlsx.js"></script>
   <script src="./charts.js"></script>
   <script src="./app.js"></script>
 </body>

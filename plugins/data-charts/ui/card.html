@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>数据图表卡片</title>
+  <link rel="stylesheet" href="/_codync/base.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-slot="message-card">
+  <div class="card-shell codync-card">
+    <div class="card-header">
+      <div>
+        <div id="chart-heading" class="brand-badge">数据图表卡片</div>
+        <div id="chart-subheading" class="chart-subtitle">等待图表结果…</div>
+      </div>
+      <div class="btn-group">
+        <select id="cfg-type" class="select-ctrl" aria-label="切换图表类型">
+          <option value="bar">柱状图</option>
+          <option value="line">折线图</option>
+          <option value="area">面积图</option>
+          <option value="pie">饼图</option>
+          <option value="scatter">散点图</option>
+          <option value="kpi">KPI</option>
+        </select>
+        <button id="btn-draft-chat" class="btn btn-accent" type="button">写入摘要到草稿</button>
+      </div>
+    </div>
+    <div id="kpi-strip" class="card-kpi-row"></div>
+    <div id="chart-canvas" class="card-canvas"></div>
+    <div id="kpi-board" class="kpi-board hidden"></div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./vendor/echarts.min.js"></script>
+  <script src="./xlsx.js"></script>
+  <script src="./charts.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

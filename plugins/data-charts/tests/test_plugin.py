@@ -63,10 +63,29 @@ class DataChartsTests(unittest.TestCase):
     def test_manifest_contract_and_offline_vendor_bundle(self) -> None:
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["id"], "data-charts")
-        self.assertEqual(manifest["apiVersion"], "codync/plugin/v1")
+        self.assertEqual(manifest["apiVersion"], "codync/plugin/v2")
+        for req_scope in ("chat:context:read", "chat:draft:write", "chat:attachments:read"):
+            self.assertIn(req_scope, manifest["scopes"])
         self.assertEqual([t["name"] for t in manifest["tools"]], ["chart_list", "chart_save_spec", "chart_from_csv"])
-        self.assertEqual(manifest["slots"][0]["slot"], "main-nav")
-        self.assertEqual(manifest["slots"][0]["title"], "数据图表")
+        for tool in manifest["tools"]:
+            self.assertEqual(tool["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
+
+        slot_names = [s["slot"] for s in manifest["slots"]]
+        self.assertEqual(slot_names, ["attachment-viewer", "chat-right-panel", "message-card"])
+        self.assertNotIn("main-nav", slot_names)
+        self.assertEqual(manifest["ui"]["slots"], ["attachment-viewer", "chat-right-panel", "message-card"])
+
+        contributes = manifest["contributes"]
+        editors = contributes["attachmentEditors"]
+        self.assertEqual(len(editors), 1)
+        self.assertEqual(editors[0]["extensions"], ["csv", "tsv", "xlsx", "xls"])
+        self.assertEqual(editors[0]["priority"], 0)
+        self.assertEqual(contributes["commands"][0]["command"], "chart")
+        self.assertEqual(contributes["commands"][0]["slotTarget"], "chat-right-panel")
+        props = contributes["settings"]["properties"]
+        self.assertEqual(props["defaultChartType"]["enum"], ["bar", "line", "pie", "scatter"])
+        self.assertEqual((props["maxRows"]["minimum"], props["maxRows"]["maximum"], props["maxRows"]["default"]), (10, 50000, 5000))
+        self.assertEqual((props["showLegend"]["type"], props["showLegend"]["default"]), ("boolean", True))
 
         vendor_dir = PLUGIN_DIR / "ui" / "vendor"
         echarts_js = vendor_dir / "echarts.min.js"
@@ -84,10 +103,22 @@ class DataChartsTests(unittest.TestCase):
         js_text = raw_js.decode("utf-8")
         self.assertIsNone(re.search(r"https?://(cdn|unpkg|jsdelivr|cdnjs|esm\.sh|fonts\.|echarts\.apache\.org)", js_text))
 
-        # Self-written UI and Python files must have zero external URLs (only SVG_XMLNS allowed in plugin.py)
-        for p in [
+        # Self-written UI files: zero external URLs, zero inline scripts, zero sendMessage
+        html_files = [
             PLUGIN_DIR / "ui" / "index.html",
+            PLUGIN_DIR / "ui" / "panel.html",
+            PLUGIN_DIR / "ui" / "viewer.html",
+            PLUGIN_DIR / "ui" / "card.html",
+        ]
+        for p in html_files:
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn('/_codync/base.css', txt, f"base.css missing in {p}")
+            self.assertIsNone(re.search(r"<script(?![^>]*\bsrc=)", txt, re.IGNORECASE), f"inline script found in {p}")
+            self.assertNotIn("btn-send-chat", txt, f"send button forbidden in v2 {p}")
+
+        for p in html_files + [
             PLUGIN_DIR / "ui" / "styles.css",
+            PLUGIN_DIR / "ui" / "xlsx.js",
             PLUGIN_DIR / "ui" / "charts.js",
             PLUGIN_DIR / "ui" / "app.js",
         ]:
@@ -95,10 +126,34 @@ class DataChartsTests(unittest.TestCase):
             self.assertNotIn("http://", txt, f"http:// found in {p}")
             self.assertNotIn("https://", txt, f"https:// found in {p}")
             self.assertNotIn("download=", txt.lower(), f"<a download> forbidden in {p}")
+            self.assertNotIn("sendMessage", txt, f"ui.sendMessage forbidden in v2 {p}")
 
         py_txt = PLUGIN_PY.read_text(encoding="utf-8")
         found_urls = set(re.findall(r"https?://[^\s\"'<>)]+", py_txt))
         self.assertTrue(found_urls <= {mod.SVG_XMLNS}, f"unexpected URLs in plugin.py: {found_urls}")
+
+    def test_v2_tool_results_include_mcp_apps_meta_and_text_summary(self) -> None:
+        listed = self.invoke_tool("chart_list", {})
+        self.assertEqual(listed["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
+        self.assertTrue(listed["content"][0]["text"])
+        self.assertEqual(listed["structuredContent"]["ok"], True)
+
+        saved = self.invoke_tool(
+            "chart_save_spec",
+            {"id": "v2-card", "title": "v2 卡片", "chart_type": "bar", "data_rows": [{"k": "A", "v": 10}]},
+        )
+        self.assertEqual(saved["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
+        self.assertIn("v2 卡片", saved["content"][0]["text"])
+        self.assertEqual(saved["structuredContent"]["chartId"], "v2-card")
+
+        (self.ws / "sales.csv").write_text("region,amount\nEast,42\n", encoding="utf-8")
+        from_csv = self.invoke_tool(
+            "chart_from_csv",
+            {"relative_path": "sales.csv", "x_field": "region", "y_fields": ["amount"]},
+        )
+        self.assertEqual(from_csv["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
+        self.assertIn("sales.csv", from_csv["content"][0]["text"])
+        self.assertEqual(from_csv["structuredContent"]["rowCount"], 1)
 
     def test_workspace_root_symlink_and_toctou_nofollow_anchoring(self) -> None:
         outside_ws = self.root / "outside-ws"

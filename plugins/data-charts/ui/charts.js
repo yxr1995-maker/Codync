@@ -460,12 +460,26 @@
     };
   }
 
-  function buildEChartsOption(spec, isDark) {
+  function readCssToken(name, fallback) {
+    try {
+      if (typeof document !== 'undefined' && typeof getComputedStyle === 'function' && document.documentElement) {
+        var val = getComputedStyle(document.documentElement).getPropertyValue(name);
+        if (val && val.trim()) return val.trim();
+      }
+    } catch (_e) {}
+    return fallback;
+  }
+
+  function buildEChartsOption(spec, isDark, options) {
     var safeSpec = sanitizeChartSpec(spec, spec && spec.groupId);
+    var opts = options && typeof options === 'object' ? options : {};
+    var showLegend = opts.showLegend !== false;
+    var compact = Boolean(opts.compact);
     var palette = isDark ? PALETTE_DARK : PALETTE_LIGHT;
-    var textPrimary = isDark ? '#e2e8f0' : '#0f172a';
-    var textMuted = isDark ? '#94a3b8' : '#64748b';
-    var borderCol = isDark ? '#334155' : '#e2e8f0';
+    var textPrimary = readCssToken('--codync-color-text', isDark ? '#e2e8f0' : '#0f172a');
+    var textMuted = readCssToken('--codync-color-text-secondary', isDark ? '#94a3b8' : '#64748b');
+    var borderCol = readCssToken('--codync-color-border', isDark ? '#334155' : '#e2e8f0');
+    var surfaceCol = readCssToken('--codync-color-surface', isDark ? '#0f172a' : '#ffffff');
     var rows = safeSpec.dataRows || [];
     var xField = safeSpec.xField || (safeSpec.columns[0] || 'label');
     var yFields = safeSpec.yFields && safeSpec.yFields.length > 0 ? safeSpec.yFields : ['count'];
@@ -487,6 +501,7 @@
         backgroundColor: 'transparent',
         tooltip: { trigger: 'item' },
         legend: {
+          show: showLegend,
           bottom: 4,
           type: 'scroll',
           textStyle: { color: textMuted },
@@ -495,10 +510,10 @@
           {
             name: yCol,
             type: 'pie',
-            radius: ['38%', '68%'],
-            center: ['50%', '46%'],
-            itemStyle: { borderRadius: 6, borderColor: isDark ? '#0f172a' : '#ffffff', borderWidth: 2 },
-            label: { show: showLabel || pieData.length <= 10, color: textPrimary },
+            radius: compact ? ['34%', '66%'] : ['38%', '68%'],
+            center: showLegend ? ['50%', '44%'] : ['50%', '50%'],
+            itemStyle: { borderRadius: 6, borderColor: surfaceCol, borderWidth: 2 },
+            label: { show: showLabel || (!compact && pieData.length <= 10), color: textPrimary },
             data: pieData,
           },
         ],
@@ -517,7 +532,14 @@
         color: palette,
         backgroundColor: 'transparent',
         tooltip: { trigger: 'item' },
-        grid: { left: 56, right: 24, top: 36, bottom: 48, containLabel: true },
+        legend: { show: showLegend, top: 4, textStyle: { color: textMuted } },
+        grid: {
+          left: compact ? 36 : 56,
+          right: compact ? 14 : 24,
+          top: showLegend ? 36 : 20,
+          bottom: compact ? 30 : 48,
+          containLabel: true,
+        },
         xAxis: {
           type: 'value',
           name: xNumCol,
@@ -610,11 +632,18 @@
       backgroundColor: 'transparent',
       tooltip: { trigger: 'axis' },
       legend: {
+        show: showLegend,
         top: 4,
         type: 'scroll',
         textStyle: { color: textMuted },
       },
-      grid: { left: 48, right: 24, top: 44, bottom: categories.length > 16 ? 72 : 44, containLabel: true },
+      grid: {
+        left: compact ? 32 : 48,
+        right: compact ? 12 : 24,
+        top: showLegend ? (compact ? 32 : 44) : (compact ? 16 : 22),
+        bottom: categories.length > 16 && !compact ? 72 : (compact ? 26 : 44),
+        containLabel: true,
+      },
       xAxis: {
         type: 'category',
         data: categories,

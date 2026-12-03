@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>数据图表面板 · Codync v2</title>
+  <link rel="stylesheet" href="/_codync/base.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-slot="chat-right-panel">
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-badge">数据图表</span>
+        <select id="group-select" class="select-ctrl" aria-label="选择会话或群组"></select>
+        <span id="storage-badge" class="pill pill-kv">未连接</span>
+        <span id="settings-badge" class="badge">默认 bar · 5000行</span>
+      </div>
+      <div class="topbar-actions">
+        <label id="sheet-wrap" class="quick-controls hidden">
+          <span class="meta-text">工作表</span>
+          <select id="sheet-select" class="select-ctrl" aria-label="选择工作表"></select>
+        </label>
+        <button id="btn-load-sample" class="btn btn-secondary" type="button">示例数据</button>
+        <button id="btn-paste-data" class="btn btn-secondary" type="button">粘贴 CSV/JSON</button>
+        <button id="btn-refresh" class="btn btn-secondary" type="button">刷新</button>
+      </div>
+    </header>
+
+    <div class="workspace-grid">
+      <aside class="sidebar">
+        <section id="recent-attachments-panel" class="panel sidebar-files-only">
+          <div class="panel-header">
+            <h2>当前会话表格附件</h2>
+            <span id="recent-attachments-count" class="badge">0</span>
+          </div>
+          <div id="recent-attachments-list" class="item-list"></div>
+        </section>
+
+        <section class="panel sidebar-files-only">
+          <div class="panel-header">
+            <h2>工作区数据集</h2>
+            <span id="data-files-count" class="badge">0</span>
+          </div>
+          <div id="data-files-list" class="item-list"></div>
+        </section>
+
+        <section class="panel sidebar-files-only">
+          <div class="panel-header">
+            <h2>已保存图表</h2>
+            <span id="saved-charts-count" class="badge">0</span>
+          </div>
+          <div id="saved-charts-list" class="item-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>图表与聚合配置</h2>
+          </div>
+          <div class="form-stack">
+            <label class="field">
+              <span>图表标题</span>
+              <input id="cfg-title" type="text" placeholder="例如：各区域销售额统计">
+            </label>
+            <label class="field">
+              <span>图表 ID</span>
+              <input id="cfg-id" type="text" placeholder="自动生成或自定义">
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>图表类型</span>
+                <select id="cfg-type">
+                  <option value="bar">柱状图 (bar)</option>
+                  <option value="line">折线图 (line)</option>
+                  <option value="area">面积图 (area)</option>
+                  <option value="pie">饼图 (pie)</option>
+                  <option value="scatter">散点图 (scatter)</option>
+                  <option value="kpi">KPI 指标卡 (kpi)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>聚合</span>
+                <select id="cfg-agg">
+                  <option value="sum">求和 (sum)</option>
+                  <option value="avg">均值 (avg)</option>
+                  <option value="count">计数 (count)</option>
+                  <option value="min">最小 (min)</option>
+                  <option value="max">最大 (max)</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>X 轴 / 维度字段</span>
+              <select id="cfg-x"></select>
+            </label>
+            <div class="field">
+              <span>Y 轴指标（可多选）</span>
+              <div id="cfg-y-list" class="checkbox-grid"></div>
+            </div>
+            <label class="field">
+              <span>分组系列 (seriesField)</span>
+              <select id="cfg-series"></select>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>排序</span>
+                <select id="cfg-sort">
+                  <option value="desc">降序</option>
+                  <option value="asc">升序</option>
+                  <option value="none">原始顺序</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Top N</span>
+                <input id="cfg-topn" type="number" min="1" max="200" value="30">
+              </label>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <main class="stage">
+        <div id="kpi-strip" class="kpi-strip"></div>
+
+        <section class="panel chart-panel">
+          <div class="chart-toolbar">
+            <div>
+              <h1 id="chart-heading" class="chart-title">暂无图表</h1>
+              <div id="chart-subheading" class="chart-subtitle">输入 /chart 或选择数据集/表格附件，配置后可写入摘要到草稿</div>
+            </div>
+            <div class="btn-group">
+              <button id="btn-save-spec" class="btn btn-primary" type="button">保存图表</button>
+              <button id="btn-export-svg" class="btn btn-secondary" type="button">导出 SVG</button>
+              <button id="btn-export-html" class="btn btn-secondary" type="button">离线 HTML</button>
+              <button id="btn-export-png" class="btn btn-secondary" type="button">PNG 预览</button>
+              <button id="btn-draft-chat" class="btn btn-accent" type="button">写入摘要到草稿</button>
+            </div>
+          </div>
+
+          <div id="chart-canvas" class="chart-canvas"></div>
+          <div id="kpi-board" class="kpi-board hidden"></div>
+        </section>
+
+        <section class="panel table-panel">
+          <div class="panel-header">
+            <button id="btn-toggle-table" class="btn-link" type="button">数据明细预览 ▾</button>
+            <span id="table-meta" class="meta-text">0 行</span>
+          </div>
+          <div id="data-table-wrap" class="table-wrap"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Paste CSV/JSON Modal -->
+  <div id="paste-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>粘贴 CSV / TSV / JSON 数据</h3>
+        <button id="btn-close-paste" class="btn-icon" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <label class="field">
+            <span>格式</span>
+            <select id="paste-format">
+              <option value=".csv">CSV（逗号分隔）</option>
+              <option value=".tsv">TSV（制表符分隔）</option>
+              <option value=".json">JSON 数组</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>标题</span>
+            <input id="paste-title" type="text" placeholder="自定义图表标题">
+          </label>
+        </div>
+        <textarea id="paste-textarea" class="code-input" rows="10" placeholder="粘贴数据内容..."></textarea>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-cancel-paste" class="btn btn-secondary" type="button">取消</button>
+        <button id="btn-apply-paste" class="btn btn-primary" type="button">解析并成图</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PNG Preview Modal -->
+  <div id="png-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>高清 PNG 预览</h3>
+        <button id="btn-close-png" class="btn-icon" type="button">✕</button>
+      </div>
+      <div class="modal-body png-preview-body">
+        <img id="png-preview-img" class="png-img" alt="PNG 预览">
+        <div id="png-status-note" class="meta-text"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-copy-png" class="btn btn-primary" type="button">复制 PNG 到剪贴板</button>
+        <button id="btn-save-png-ws" class="btn btn-secondary" type="button">落盘工作区 .png</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- HTML Report Preview Modal -->
+  <div id="html-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>离线 HTML 报告</h3>
+        <button id="btn-close-html" class="btn-icon" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="html-path-note" class="meta-text"></div>
+        <textarea id="html-output" class="code-input" rows="12" readonly></textarea>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-copy-html" class="btn btn-primary" type="button">复制 HTML</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./vendor/echarts.min.js"></script>
+  <script src="./xlsx.js"></script>
+  <script src="./charts.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

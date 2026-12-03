@@ -1340,6 +1340,57 @@ def op_save_png(group_id: str, data_dir: Path, params: dict[str, Any]) -> dict[s
     }
 
 
+CHART_CARD_RESOURCE_URI = "ui://data-charts/card.html"
+
+
+def _format_tool_text_summary(tool_name: str, payload: dict[str, Any]) -> str:
+    if tool_name == "chart_list":
+        charts = payload.get("charts") or []
+        storage = payload.get("storage") or "workspace"
+        if not charts:
+            return f"暂无已保存图表（存储: {storage}）。"
+        names = ", ".join(
+            f"{c.get('title') or c.get('id')} ({c.get('chartType') or 'bar'})"
+            for c in charts[:5]
+            if isinstance(c, dict)
+        )
+        extra = f" 等共 {len(charts)} 个图表" if len(charts) > 5 else f"（共 {len(charts)} 个图表）"
+        return f"已读取图表列表（{storage}）：{names}{extra}。"
+
+    chart = payload.get("chart") if isinstance(payload.get("chart"), dict) else {}
+    title = chart.get("title") or payload.get("chartId") or "数据图表"
+    chart_type = chart.get("chartType") or "bar"
+    rel_path = payload.get("relativePath") or chart.get("relativePath") or ""
+    kpis = payload.get("kpiCards") or chart.get("kpiCards") or []
+    kpi_parts = []
+    for k in kpis[:4]:
+        if not isinstance(k, dict):
+            continue
+        unit = f" {k['unit']}" if k.get("unit") else ""
+        kpi_parts.append(f"{k.get('label', '')}: {k.get('value', '')}{unit}")
+    kpi_line = f" 关键指标: {' | '.join(kpi_parts)}。" if kpi_parts else ""
+    if tool_name == "chart_from_csv":
+        src_rows = payload.get("sourceRows")
+        row_cnt = payload.get("rowCount")
+        src_file = chart.get("sourceFile") or ""
+        return (
+            f"已生成图表「{title}」（{chart_type}，来源 {src_file}，原始 {src_rows} 行 → 聚合 {row_cnt} 组，"
+            f"路径: {rel_path}）。{kpi_line}"
+        ).strip()
+    row_cnt = len(chart.get("dataRows") or [])
+    return f"已保存图表「{title}」（{chart_type}，{row_cnt} 行，路径: {rel_path}）。{kpi_line}".strip()
+
+
+def _attach_mcp_apps_envelope(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    summary = _format_tool_text_summary(tool_name, payload)
+    structured = dict(payload)
+    out = dict(payload)
+    out["content"] = [{"type": "text", "text": summary}]
+    out["structuredContent"] = structured
+    out["_meta"] = {"ui": {"resourceUri": CHART_CARD_RESOURCE_URI}}
+    return out
+
+
 def handle_tool_invoke(params: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     tool_name = params.get("name")
     arguments = params.get("arguments")
@@ -1356,11 +1407,11 @@ def handle_tool_invoke(params: dict[str, Any], data_dir: Path) -> dict[str, Any]
     group_id, ws_root, actor = _resolve_target_for_tool(arguments, context, data_dir)
 
     if tool_name == "chart_list":
-        return op_chart_list(group_id, ws_root, data_dir)
+        return _attach_mcp_apps_envelope("chart_list", op_chart_list(group_id, ws_root, data_dir))
     if tool_name == "chart_save_spec":
-        return op_chart_save_spec(group_id, ws_root, data_dir, arguments, actor)
+        return _attach_mcp_apps_envelope("chart_save_spec", op_chart_save_spec(group_id, ws_root, data_dir, arguments, actor))
     if tool_name == "chart_from_csv":
-        return op_chart_from_csv(group_id, ws_root, data_dir, arguments, actor)
+        return _attach_mcp_apps_envelope("chart_from_csv", op_chart_from_csv(group_id, ws_root, data_dir, arguments, actor))
     raise NotFoundError(f"unknown tool `{tool_name}`")
 
 
