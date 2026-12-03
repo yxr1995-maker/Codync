@@ -10,7 +10,7 @@ import {
   extractMessageCardSlots,
   type PluginUiSlotEntry,
 } from '@shared/plugin-slots'
-import { isPreviewableName } from '@shared/preview'
+import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { BotAvatar } from '../../components/Avatar'
 import { Button, IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -74,31 +74,33 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
     .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
     .concat(localPaths.map((target) => ({ target, label: target })))
     .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
-  const pluginActions = useMemo(() => {
+  const pluginMenuItems = (): MenuItem[] => {
     const whenCtx = {
-      chatKind: chat?.kind,
+      chatKind: chat?.kind === 'group' ? 'group' : 'single',
       messageRole: entry.kind,
-      hasSelection: false,
+      hasSelection: Boolean(selected.part()),
+      hasAttachments: Boolean(entry.data.attachments?.length || entry.data.files?.length),
       fileExt: '',
       botId: entry.botId,
       platform: 'desktop',
     }
-    return extractMessageActions(store.plugins).filter((row) => evaluateWhen(row.action.when, whenCtx))
-  }, [chat?.kind, entry.botId, entry.kind, store.plugins])
-  const pluginMenuItems = (): MenuItem[] =>
-    pluginActions.map((row) => ({
+    const actions = extractMessageActions(store.plugins).filter((row) => evaluateWhen(row.action.when, whenCtx))
+    return actions.map((row) => ({
       title: row.action.title,
       icon: row.action.icon || 'puzzlepiece',
       action: () => {
         if (row.action.targetSlot && openPluginSlot) {
           const slots = extractChatRightPanelSlots(store.computer.id, store.plugins)
-          const match = slots.find((slot) => slot.pluginId === row.pluginId) ?? slots[0]
-          if (match) openPluginSlot(match)
-          return
+          const match = slots.find((slot) => slot.pluginId === row.pluginId)
+          if (match) {
+            openPluginSlot(match)
+            return
+          }
         }
         onComposerDraft?.(`/${row.action.id} ${row.action.title}`)
       },
     }))
+  }
   switch (entry.kind) {
     case 'user':
       return (
@@ -359,7 +361,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
                 entry={entry}
                 file={file}
                 menu={menu}
-                onPreview={openAttachmentPreview && isPreviewableName(file.name) ? previewFile : undefined}
+                onPreview={openAttachmentPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? previewFile : undefined}
               />
             ))}</div>
           ) : (

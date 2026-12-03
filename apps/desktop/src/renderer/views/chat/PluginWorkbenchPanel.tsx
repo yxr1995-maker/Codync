@@ -33,12 +33,16 @@ export function PluginWorkbenchPanel({ botId, target, onClose, onUseNativePrevie
   const store = useStore()
   const [ready, setReady] = useState(false)
   const [timedOut, setTimedOut] = useState(false)
-  const [startedAt] = useState(() => Date.now())
+  const [startedAt, setStartedAt] = useState(() => Date.now())
 
   useEffect(() => {
     setReady(false)
     setTimedOut(false)
-  }, [target.remountKey, target.kind === 'attachment-viewer' ? target.viewer.pluginId : target.slot.pluginId])
+    setStartedAt(Date.now())
+  }, [
+    target.kind === 'attachment-viewer' ? target.remountKey : target.slot.entry,
+    target.kind === 'attachment-viewer' ? target.viewer.pluginId : target.slot.pluginId,
+  ])
 
   useEffect(() => {
     if (ready || timedOut) return
@@ -76,7 +80,7 @@ export function PluginWorkbenchPanel({ botId, target, onClose, onUseNativePrevie
             source: target.attachment.source ?? 'uploads',
           },
         }
-      : undefined
+      : target.commandContext
 
   const pluginId = target.kind === 'attachment-viewer' ? target.viewer.pluginId : target.slot.pluginId
   const entry = target.kind === 'attachment-viewer' ? target.viewer.entry : target.slot.entry
@@ -156,7 +160,7 @@ export function PluginWorkbenchPanel({ botId, target, onClose, onUseNativePrevie
         </div>
       ) : null}
       <PluginSlotFrame
-        key={`${pluginId}:${entry}:${target.remountKey}:${target.kind === 'attachment-viewer' ? target.handleUrl ?? '' : ''}`}
+        key={target.kind === 'attachment-viewer' ? `${pluginId}:${entry}:${target.remountKey}:${target.handleUrl ?? ''}` : `${pluginId}:${entry}`}
         computerId={store.computer.id}
         pluginId={pluginId}
         entry={entry}

@@ -33,6 +33,7 @@ import {
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
   setPluginUiState,
+  subscribePluginSettingsChanged,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
 import { pluginThemeSnapshot } from './plugin-theme'
@@ -429,13 +430,27 @@ export function PluginSlotFrame({
 
   useEffect(() => {
     if (resolution.status !== 'ready' || toolContext === undefined) return
+    const ctx = toolContext as { command?: unknown } | null
+    const event = ctx && typeof ctx === 'object' && typeof ctx.command === 'string' ? 'command:invoked' : 'attachment:selected'
     sendToFrame({
       kind: PLUGIN_BRIDGE_MESSAGE_KIND,
       apiVersion: PLUGIN_BRIDGE_API_VERSION,
-      event: 'attachment:selected',
+      event,
       payload: toolContext,
     })
   }, [resolution.status, sendToFrame, toolContext])
+
+  useEffect(() => {
+    if (resolution.status !== 'ready') return
+    return subscribePluginSettingsChanged(computerId, pluginId, (settings) => {
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'settings:changed',
+        payload: { pluginId, settings },
+      })
+    })
+  }, [computerId, pluginId, resolution.status, sendToFrame])
 
   const sendInit = useCallback(() => {
     const win = iframeRef.current?.contentWindow

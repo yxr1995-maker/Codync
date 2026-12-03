@@ -421,6 +421,15 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             hub.plugins.ensure_activated(hub, id).await?;
             serde_json::to_value(hub.plugins.issue_bridge_token(id, &caller_kind, allowed_scopes, bound_bot_id)?)?
         }
+        "pluginGetSettings" => {
+            let id = str_arg(&b, "pluginId")?;
+            hub.plugins.get_plugin_settings(id).map_err(anyhow::Error::new)?
+        }
+        "pluginSetSettings" => {
+            let id = str_arg(&b, "pluginId")?;
+            let value = b.get("value").ok_or_else(|| anyhow!("`value` is required"))?;
+            hub.plugins.set_plugin_settings(id, value).map_err(anyhow::Error::new)?
+        }
         "pluginBridgeCall" => {
             let token = b["bridgeToken"]
                 .as_str()

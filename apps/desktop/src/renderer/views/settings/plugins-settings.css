@@ -113,12 +113,18 @@
 
 .plugin-settings-details {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  flex-direction: column;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: var(--radius-s);
   background: var(--group);
+}
+
+.plugin-settings-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
 }
 
 .plugin-settings-capabilities {

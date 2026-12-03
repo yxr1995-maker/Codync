@@ -33,6 +33,7 @@ import { BotSections } from './bot-sections'
 import { DevServerCommands } from './dev-servers'
 import { BotSync, sleep } from './bot-sync'
 import { filesToResend, type OutgoingFile } from './outgoing-files.ts'
+import { emitPluginSettingsChanged } from '../views/plugin-sandbox'
 
 export { builtInBackendName, type Connection } from './bot-mirror'
 
@@ -907,27 +908,28 @@ export class BotStore extends BotSync {
     await this.syncPlugins(true)
   }
 
-  /** Reads a plugin's settings object via the host bridge (`settings.get`). */
+  /** Reads a plugin's `_settings` object directly via Host `pluginGetSettings`. */
   async getPluginSettings(pluginId: string): Promise<Record<string, unknown>> {
-    const plugin = this.plugins.find((row) => row.id === pluginId)
-    const uiHash = plugin?.ui?.bundleHash
-    if (!uiHash) return {}
-    const api = window.codync.plugins
-    const target = this.client?.transport.pluginTarget?.()
-    if (target) api.registerTarget(this.computer.id, target)
-    const value = await api.bridgeCall(this.computer.id, pluginId, uiHash, 'settings.get', {})
-    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+    if (!this.client) throw new Error('Host is offline')
+    const res = await this.client.pluginGetSettings(pluginId)
+    const value = res?.value
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   }
 
-  /** Writes a plugin's settings object via the host bridge (`settings.set`). */
-  async setPluginSettings(pluginId: string, value: Record<string, unknown>): Promise<void> {
-    const plugin = this.plugins.find((row) => row.id === pluginId)
-    const uiHash = plugin?.ui?.bundleHash
-    if (!uiHash) throw { status: 404, message: 'Plugin UI is unavailable' }
-    const api = window.codync.plugins
-    const target = this.client?.transport.pluginTarget?.()
-    if (target) api.registerTarget(this.computer.id, target)
-    await api.bridgeCall(this.computer.id, pluginId, uiHash, 'settings.set', { value })
+  /** Writes a plugin's `_settings` object via Host `pluginSetSettings` and notifies active iframes. */
+  async setPluginSettings(pluginId: string, value: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Host is offline')
+    const res = await this.client.pluginSetSettings(pluginId, value)
+    const saved = res?.value && typeof res.value === 'object' && !Array.isArray(res.value) ? res.value : value
+    emitPluginSettingsChanged(this.computer.id, pluginId, saved)
+    return saved
+  }
+
+  /** Fetches attachment bytes from a short-lived `codync-plugin://` handle URL on behalf of views. */
+  async readPluginAttachmentHandle(handleUrl: string): Promise<Uint8Array | null> {
+    const res = await fetch(handleUrl)
+    if (!res.ok) return null
+    return new Uint8Array(await res.arrayBuffer())
   }
 
   setSelection(id: string | null) {

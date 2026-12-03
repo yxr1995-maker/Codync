@@ -40,6 +40,7 @@ import {
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
   setPluginUiState,
+  subscribePluginSettingsChanged,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
 import { pluginThemeSnapshot } from './plugin-theme'
@@ -537,6 +538,18 @@ export function PluginSandboxView({
       payload: { resolved: theme.mode, ...theme },
     })
   }, [dark, effectiveHash, resolution.status, sendToFrame])
+
+  useEffect(() => {
+    if (resolution.status !== 'ready' || !effectiveHash) return
+    return subscribePluginSettingsChanged(computerId, pluginId, (settings) => {
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'settings:changed',
+        payload: { pluginId, settings },
+      })
+    })
+  }, [computerId, effectiveHash, pluginId, resolution.status, sendToFrame])
 
   const sendInit = useCallback(() => {
     const win = iframeRef.current?.contentWindow

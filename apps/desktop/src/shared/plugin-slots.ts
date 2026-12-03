@@ -15,6 +15,7 @@ export type WhenContext = {
   chatKind?: string
   messageRole?: string
   hasSelection?: boolean
+  hasAttachments?: boolean
   /** File extension without dot; also readable as `attachment.ext`. */
   fileExt?: string
   botId?: string
@@ -99,6 +100,8 @@ export interface SlashPluginCommand {
   pluginId: string
   pluginName: string
   when?: string
+  slotTarget?: string
+  icon?: string
 }
 
 export function isPluginApiV2(plugin: PluginSummary): boolean {
@@ -202,8 +205,17 @@ export function extractMessageActions(plugins: readonly PluginSummary[]): Extrac
 export function extractPluginCommands(plugins: readonly PluginSummary[]): ExtractedPluginCommand[] {
   const out: ExtractedPluginCommand[] = []
   for (const plugin of listV2MountablePlugins(plugins)) {
-    for (const command of plugin.contributes?.commands ?? []) {
-      out.push({ pluginId: plugin.id, pluginName: plugin.name, command })
+    for (const raw of plugin.contributes?.commands ?? []) {
+      const cmdName = (raw.command || raw.name || '').trim()
+      if (!cmdName) continue
+      const normalized: PluginCommandSpec = {
+        ...raw,
+        command: cmdName,
+        title: raw.title?.trim() ? raw.title : cmdName,
+        detail: raw.detail ?? raw.description,
+        slotTarget: raw.slotTarget ?? raw.panel ?? raw.slot,
+      }
+      out.push({ pluginId: plugin.id, pluginName: plugin.name, command: normalized })
     }
   }
   return out
@@ -260,6 +272,16 @@ export function resolveAttachmentViewer(args: {
   }
   if (isPreviewableName(args.fileName)) return { kind: 'native' }
   return { kind: 'download' }
+}
+
+export function canOpenAttachmentPreview(args: {
+  plugins: readonly PluginSummary[]
+  computerId: string
+  fileName: string
+  mimeType?: string
+}): boolean {
+  if (isPreviewableName(args.fileName)) return true
+  return matchingAttachmentViewers(args).length > 0
 }
 
 export function listAttachmentViewerChoices(args: {
@@ -706,8 +728,10 @@ class WhenParser {
 
   private lookup(name: string): string | number | boolean | undefined {
     if (name === 'chatKind') return this.ctx.chatKind
-    if (name === 'messageRole') return this.ctx.messageRole
-    if (name === 'hasSelection') return this.ctx.hasSelection
+    if (name === 'conversation.isGroup') return this.ctx.chatKind === 'group'
+    if (name === 'messageRole' || name === 'message.role') return this.ctx.messageRole
+    if (name === 'hasSelection' || name === 'selection.nonEmpty') return Boolean(this.ctx.hasSelection)
+    if (name === 'message.hasAttachments') return Boolean(this.ctx.hasAttachments)
     if (name === 'fileExt' || name === 'attachment.ext') return this.ctx.fileExt
     if (name === 'attachment.mime') return this.ctx.attachmentMime
     if (name === 'botId') return this.ctx.botId

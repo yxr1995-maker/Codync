@@ -117,6 +117,8 @@ export type BridgeWatchTopic =
   | 'theme:changed'
   | 'conversation:changed'
   | 'attachment:selected'
+  | 'settings:changed'
+  | 'command:invoked'
 
 export function sanitizeWatchTopic(topic: unknown): BridgeWatchTopic | null {
   if (
@@ -126,11 +128,53 @@ export function sanitizeWatchTopic(topic: unknown): BridgeWatchTopic | null {
     topic === 'routines' ||
     topic === 'theme:changed' ||
     topic === 'conversation:changed' ||
-    topic === 'attachment:selected'
+    topic === 'attachment:selected' ||
+    topic === 'settings:changed' ||
+    topic === 'command:invoked'
   ) {
     return topic
   }
   return null
+}
+
+type PluginSettingsListener = (settings: Record<string, unknown>) => void
+const settingsListeners = new Map<string, Set<PluginSettingsListener>>()
+
+function settingsBusKey(computerId: string, pluginId: string): string {
+  return `${computerId}:${pluginId}`
+}
+
+export function emitPluginSettingsChanged(
+  computerId: string,
+  pluginId: string,
+  settings: Record<string, unknown>,
+): void {
+  const set = settingsListeners.get(settingsBusKey(computerId, pluginId))
+  if (!set) return
+  for (const listener of [...set]) {
+    try {
+      listener(settings)
+      // eslint-disable-next-line no-restricted-syntax -- keep dispatching to remaining active frames
+    } catch {}
+  }
+}
+
+export function subscribePluginSettingsChanged(
+  computerId: string,
+  pluginId: string,
+  listener: PluginSettingsListener,
+): () => void {
+  const key = settingsBusKey(computerId, pluginId)
+  let set = settingsListeners.get(key)
+  if (!set) {
+    set = new Set()
+    settingsListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    set!.delete(listener)
+    if (set!.size === 0) settingsListeners.delete(key)
+  }
 }
 
 export function isExternalHttpOrMailto(url: unknown): url is string {

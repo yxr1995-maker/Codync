@@ -320,6 +320,14 @@ export class HostClient {
     return this.call('renameArtifact', { botId, artifactId, title })
   }
 
+  pluginGetSettings(pluginId: string): Promise<{ pluginId?: string; value: Record<string, unknown>; schema?: Record<string, unknown> }> {
+    return this.call('pluginGetSettings', { pluginId })
+  }
+
+  pluginSetSettings(pluginId: string, value: Record<string, unknown>): Promise<{ ok: boolean; pluginId?: string; value: Record<string, unknown> }> {
+    return this.call('pluginSetSettings', { pluginId, value })
+  }
+
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */
   constructor(readonly transport: HostTransport, private hostVersion?: string) {}
 

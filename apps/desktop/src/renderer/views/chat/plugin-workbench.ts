@@ -19,6 +19,13 @@ export type PluginWorkbenchTarget =
       kind: 'chat-right-panel'
       slot: PluginUiSlotEntry
       remountKey: number
+      commandContext?: {
+        command: string
+        args: string
+        botId: string
+        pluginId: string
+        slotTarget?: string
+      }
     }
 
 export { shouldFallbackAfterTimeout }

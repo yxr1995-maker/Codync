@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { showsAsImage, showsAsVideo, type Entry, type SharedFile } from '@shared/models'
-import { isPreviewableName } from '@shared/preview'
+import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { useStore } from '../../store/context'
 import { Icon } from '../../components/Icon'
 import { Button, Spinner } from '../../components/Controls'
@@ -156,7 +156,7 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
   const image: ImageSource = { file, entryId: entry.id }
   const view = () => setViewing(true)
   const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
-  const preview = onPreview && isPreviewableName(file.name) ? () => onPreview(file) : undefined
+  const preview = onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? () => onPreview(file) : undefined
   const actions = () => cardActions({
     state,
     audio,

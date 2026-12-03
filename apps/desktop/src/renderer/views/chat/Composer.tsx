@@ -22,7 +22,7 @@ import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
 import { DictationEngineMenu } from './DictationEngineMenu'
 import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions'
-import { builtInCommand, returnRuns, sideCommandQuestion, slashCommands, slashQuery, type SlashCommand } from './slash-commands'
+import { builtInCommand, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, slashQuery, type SlashCommand } from './slash-commands'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
@@ -68,7 +68,7 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   /** A rising number asks the box to take the focus (the side conversation brought a conclusion back). */
   focusRequest?: number
   /** Opens a plugin slot when a slash command names `slotTarget`. */
-  onPluginSlash?: (pluginId: string, slotTarget?: string) => void
+  onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void
 }) {
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
@@ -77,7 +77,7 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
 }
 
 function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (pluginId: string, slotTarget?: string) => void
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void
 }) {
   const store = useStore()
   const tr = useTr()
@@ -171,9 +171,19 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
         break
       case 'plugin': {
         const action = command.action
-        if (action.slotTarget) onPluginSlash?.(action.pluginId, action.slotTarget)
-        else onPluginSlash?.(action.pluginId)
-        setDraft(`/${action.command} `)
+        const prefix = `/${action.command}`
+        const trimmed = draft.trimStart()
+        const args = trimmed.toLowerCase().startsWith(prefix.toLowerCase())
+          ? trimmed.slice(prefix.length).trim()
+          : ''
+        onPluginSlash?.({
+          pluginId: action.pluginId,
+          command: action.command,
+          args,
+          botId,
+          slotTarget: action.slotTarget,
+        })
+        setDraft('')
         break
       }
     }
@@ -182,11 +192,16 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const commandMenu = useComposerMenu(draft, commands, run, returnRuns)
 
   const submit = () => {
+    const side = thread ? null : sideCommandQuestion(draft)
+    const pluginMatch = side || files.length || thread
+      ? null
+      : pluginSlashCommandMatch(bot, draft, plugins.installedSkills, members, store.hostVersion?.version, store.plugins)
+    const command = side || pluginMatch ? null : (files.length || thread ? null : builtInCommand(bot, draft, members, store.hostVersion?.version))
+    if (!side && !pluginMatch && !command && !canSend) return
     // Sent once the words still on their way are in the box, with what was typed.
     if (dictation.busy) return dictation.finish(submitLater)
     // `/side …` opens the side question beside the chat; it never leaves this app as a chat message, whatever the
     // computer on the other end runs.
-    const side = thread ? null : sideCommandQuestion(draft)
     if (side) {
       const quote = reply ?? null
       cancelReply?.()
@@ -194,8 +209,21 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       onSideAsk?.(side.question || undefined, quote)
       return
     }
-    const command = files.length || thread ? null : builtInCommand(bot, draft, members, store.hostVersion?.version)
-    if (!command && !canSend) return
+    if (pluginMatch) {
+      const action = pluginMatch.command.action
+      if (action.kind === 'plugin') {
+        onPluginSlash?.({
+          pluginId: action.pluginId,
+          command: action.command,
+          args: pluginMatch.args,
+          botId,
+          slotTarget: action.slotTarget,
+        })
+        setDraft('')
+        field.current?.focus()
+      }
+      return
+    }
     if (command) return run(command)
     const sent = () => {
       cancelReply?.()

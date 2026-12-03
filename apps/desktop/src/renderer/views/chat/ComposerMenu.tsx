@@ -112,12 +112,19 @@ function ComposerMenu<T>({ menu, label, row, section, ownSection = '' }: {
  */
 export function CommandMenu({ menu, agent }: { menu: ComposerMenuState<SlashCommand>; agent: { registry: (id: string) => string; name: (id: string) => string } }) {
   const tr = useTr()
-  const section = (c: SlashCommand) => c.action.kind === 'agent' ? agent.name(c.action.agent) : null
+  const section = (c: SlashCommand) =>
+    c.action.kind === 'agent' ? agent.name(c.action.agent) : c.action.kind === 'plugin' ? c.action.pluginName : null
   return <ComposerMenu menu={menu} label={tr('Commands')} section={section} ownSection="Codync" row={(c) => c.action.kind === 'agent' ? {
     key: `agent:${c.name}`,
     icon: <AgentIcon registry={agent.registry(c.action.agent)} size={12} color="var(--secondary)" />,
     title: c.title,
     detail: c.detail,
+  } : c.action.kind === 'plugin' ? {
+    key: `plugin:${c.action.pluginId}:${c.name}`,
+    icon: <Icon name={c.icon} size={12} color="var(--secondary)" />,
+    title: c.title,
+    detail: c.detail,
+    warning: c.warning,
   } : {
     key: `${c.action.kind}:${c.name}`,
     icon: <Icon name={c.icon} size={12} color="var(--secondary)" />,

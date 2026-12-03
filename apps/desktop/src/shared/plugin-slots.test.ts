@@ -19,6 +19,7 @@ import {
   listV2MountablePlugins,
   mergeSlashPluginCommands,
   parseSettingsSchema,
+  canOpenAttachmentPreview,
   resolveAttachmentViewer,
   validateSettingsValue,
 } from './plugin-slots.ts'
@@ -356,5 +357,53 @@ test('extract contributes helpers only surface v2 mountable plugins', () => {
   assert.deepEqual(
     extractSettingsSchemas(plugins).map((row) => row.pluginId),
     ['v2'],
+  )
+})
+
+
+test('when evaluator supports host dotted aliases and command aliases', () => {
+  assert.equal(
+    evaluateWhen("message.role == 'agent' && message.hasAttachments && !conversation.isGroup && selection.nonEmpty", {
+      messageRole: 'agent',
+      hasAttachments: true,
+      chatKind: 'single',
+      hasSelection: true,
+    }),
+    true,
+  )
+  assert.equal(
+    evaluateWhen("conversation.isGroup", { chatKind: 'group' }),
+    true,
+  )
+  const cmds = extractPluginCommands([
+    plugin({
+      id: 'alias.cmd',
+      name: 'Alias Plugin',
+      contributes: {
+        commands: [{ name: 'inspect', description: 'Inspect payload', panel: 'chat-right-panel' }],
+      },
+    }),
+  ])
+  assert.equal(cmds[0]?.command.command, 'inspect')
+  assert.equal(cmds[0]?.command.title, 'inspect')
+  assert.equal(cmds[0]?.command.detail, 'Inspect payload')
+  assert.equal(cmds[0]?.command.slotTarget, 'chat-right-panel')
+})
+
+test('canOpenAttachmentPreview enables preview when a v2 plugin attachment editor claims the extension', () => {
+  const jsonViewer = plugin({
+    id: 'json.viewer',
+    scopes: ['chat:attachments:read'],
+    contributes: {
+      attachmentEditors: [{ id: 'json', title: 'JSON', extensions: ['json'], priority: 50 }],
+    },
+  })
+  assert.equal(
+    canOpenAttachmentPreview({ plugins: [], computerId: 'c1', fileName: 'trace.json' }),
+    false,
+  )
+  assert.equal(
+    canOpenAttachmentPreview({ plugins: [jsonViewer], computerId: 'c1', fileName: 'trace.json' }),
+    true,
   )
 })

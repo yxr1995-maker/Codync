@@ -10,6 +10,7 @@ import { useApp } from '../../store/context'
 import type { BotStore } from '../../store/bot-store'
 import { errorText, isMac, thisMac } from './parts'
 import { pluginMountIcon, pluginRowFacts, runningPluginCount } from './plugin-settings'
+import { isPluginApiV2 } from '../plugin-sandbox'
 import { PluginSettingsForm } from './PluginSettingsForm'
 import './plugins-settings.css'
 
@@ -74,18 +75,22 @@ function PluginRow({
       </div>
       {expanded ? (
         <div className="plugin-settings-details">
-          <div className="plugin-settings-capabilities">
-            <Text size="caption" tone="tertiary">{tr('Permissions')}</Text>
-            <Text size="caption" tone="secondary">
-              {facts.capabilities.length
-                ? facts.capabilities.map((capability) => tr(capability)).join(' · ')
-                : tr('No extra permissions')}
-            </Text>
+          <div className="plugin-settings-meta">
+            <div className="plugin-settings-capabilities">
+              <Text size="caption" tone="tertiary">{tr('Permissions')}</Text>
+              <Text size="caption" tone="secondary">
+                {facts.capabilities.length
+                  ? facts.capabilities.map((capability) => tr(capability)).join(' · ')
+                  : tr('No extra permissions')}
+              </Text>
+            </div>
+            <Button kind="secondary" disabled={busy} onClick={onReload} label="Reload plugin">
+              {tr('Reload plugin')}
+            </Button>
           </div>
-          {plugin.contributes?.settings ? <PluginSettingsForm plugin={plugin} store={store} /> : null}
-          <Button kind="secondary" disabled={busy} onClick={onReload} label="Reload plugin">
-            {tr('Reload plugin')}
-          </Button>
+          {isPluginApiV2(plugin) && plugin.contributes?.settings ? (
+            <PluginSettingsForm plugin={plugin} store={store} />
+          ) : null}
         </div>
       ) : null}
       {facts.crashCount > 0 ? (

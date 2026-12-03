@@ -827,11 +827,15 @@ export interface PluginSlot {
 }
 
 export interface PluginCommandSpec {
-  command: string
-  title: string
+  command?: string
+  name?: string
+  title?: string
   detail?: string
+  description?: string
   icon?: string
   slotTarget?: string
+  panel?: string
+  slot?: string
   when?: string
 }
 

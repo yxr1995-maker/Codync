@@ -222,13 +222,16 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     }
     // Download-only: leave workbench alone; caller cards keep their download control.
   }, [openNativeAttachment, openPluginAttachment, store.computer.id, store.plugins])
-  const openRightPanelPlugin = useCallback((slot: ReturnType<typeof extractChatRightPanelSlots>[number]) => {
+  const openRightPanelPlugin = useCallback((
+    slot: ReturnType<typeof extractChatRightPanelSlots>[number],
+    commandContext?: { command: string; args: string; botId: string; pluginId: string; slotTarget?: string },
+  ) => {
     setArtifactId(null)
     setPreviewPath(null)
     setPreviewFocus(null)
     setAttachmentTarget(null)
     setPanelFilled(false)
-    setPluginTarget({ kind: 'chat-right-panel', slot, remountKey: Date.now() })
+    setPluginTarget({ kind: 'chat-right-panel', slot, remountKey: Date.now(), commandContext })
     setWorkbenchMode('plugin')
   }, [])
   const rightPanelSlots = useMemo(
@@ -374,9 +377,46 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                 onInterrupt={callSpeaking ? () => interruptCall.current?.() : null}
                 onSideAsk={openSideAsk}
                 focusRequest={composerFocus}
-                onPluginSlash={(pluginId) => {
-                  const match = rightPanelSlots.find((slot) => slot.pluginId === pluginId)
-                  if (match) openRightPanelPlugin(match)
+                onPluginSlash={(invocation) => {
+                  const panelSlot = rightPanelSlots.find((slot) => slot.pluginId === invocation.pluginId)
+                  if (panelSlot && (!invocation.slotTarget || invocation.slotTarget === 'chat-right-panel')) {
+                    openRightPanelPlugin(panelSlot, invocation)
+                    return
+                  }
+                  if (invocation.slotTarget === 'draft') {
+                    const drafted = invocation.args ? `/${invocation.command} ${invocation.args}` : `/${invocation.command} `
+                    store.composerDrafts.set(botId, drafted)
+                    setComposerFocus((value) => value + 1)
+                    return
+                  }
+                  const plugin = store.plugins.find((row) => row.id === invocation.pluginId)
+                  const uiHash = plugin?.ui?.bundleHash ?? ''
+                  void window.codync.plugins
+                    .bridgeCall(
+                      store.computer.id,
+                      invocation.pluginId,
+                      uiHash,
+                      'plugin.call',
+                      {
+                        method: 'command/invoke',
+                        params: {
+                          command: invocation.command,
+                          args: invocation.args,
+                          botId: invocation.botId,
+                        },
+                      },
+                      invocation.botId,
+                    )
+                    .then((res) => {
+                      const draft = (res as { draft?: unknown } | null)?.draft
+                      if (typeof draft === 'string') {
+                        store.composerDrafts.set(botId, draft)
+                        setComposerFocus((value) => value + 1)
+                      }
+                    })
+                    .catch((err: unknown) => {
+                      console.warn('[plugin] command/invoke failed', err)
+                    })
                 }}
               />
             </>
@@ -430,7 +470,14 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
               pluginTarget.kind === 'attachment-viewer'
                 ? () => {
                     const target = pluginTarget.attachment
-                    void store.attachmentData(target.uploadId, target.botId).then((data) => {
+                    const loadBytes = async () => {
+                      if (pluginTarget.handleUrl) {
+                        const bytes = await store.readPluginAttachmentHandle(pluginTarget.handleUrl)
+                        if (bytes) return bytes
+                      }
+                      return store.attachmentData(target.uploadId, target.botId)
+                    }
+                    void loadBytes().then((data) => {
                       if (!data) return
                       const blob = new Blob([data as BlobPart])
                       const url = URL.createObjectURL(blob)

@@ -346,6 +346,11 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
     if (data.kind !== KIND || data.apiVersion !== API_VERSION) return;
     if (typeof data.event === 'string') {
       if (data.event === 'theme') applyTheme(data.payload);
+      if (data.event === 'settings:changed') {
+        try {
+          window.dispatchEvent(new CustomEvent('codync-settings', { detail: data.payload }));
+        } catch (e) {}
+      }
       var set = watchers.get(data.event);
       if (set) {
         set.forEach(function (fn) {
@@ -473,6 +478,10 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
     attachment: Object.freeze({
       listRecent: function (params) { return call('attachment.listRecent', params || {}); },
       getHandle: function (params) { return call('attachment.getHandle', params || {}); }
+    }),
+    settings: Object.freeze({
+      get: function () { return call('settings.get', {}); },
+      set: function (value) { return call('settings.set', { value: value }); }
     }),
     events: Object.freeze({
       on: function (topic, callback) { return codyncApi.host.watch(topic, callback); }

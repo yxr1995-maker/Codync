@@ -6,14 +6,14 @@
 import { fastModeDetail, fastModeShown, fastModeState, groupFastMode, type FastModeState } from '../../../shared/fast-mode.ts'
 import { runningAgent } from '../../../shared/fallbacks.ts'
 import type { Bot, PluginSummary } from '../../../shared/models.ts'
-import { extractPluginCommands, mergeSlashPluginCommands } from '../../../shared/plugin-slots.ts'
+import { extractPluginCommands, mergeSlashPluginCommands, type WhenContext } from '../../../shared/plugin-slots.ts'
 
 export type SlashAction =
   | { kind: 'fast' }
   | { kind: 'side' }
   | { kind: 'skill'; id: string }
   | { kind: 'agent'; agent: string }
-  | { kind: 'plugin'; pluginId: string; command: string; slotTarget?: string }
+  | { kind: 'plugin'; pluginId: string; pluginName: string; command: string; slotTarget?: string }
 
 export interface SlashCommand {
   /** What follows the `/`. */
@@ -81,7 +81,12 @@ export function slashCommands(
   const q = query.toLowerCase()
   const own = [...builtIn(bot, members, hostVersion), ...skills].filter((c) => c.name.includes(q) || c.title.toLowerCase().includes(q))
   const base = bot.kind === 'group' ? own : [...own, ...agentCommands(bot).filter((c) => c.name.toLowerCase().includes(q))]
-  return [...base, ...pluginSlashCommands(plugins, query, reservedSlashNames(base, skills))]
+  const whenCtx: WhenContext = {
+    chatKind: bot.kind === 'group' ? 'group' : 'single',
+    botId: bot.id,
+    platform: 'desktop',
+  }
+  return [...base, ...pluginSlashCommands(plugins, query, reservedSlashNames(base, skills), whenCtx)]
 }
 
 /** Reserved command names that plugin slash commands must not collide with. */
@@ -93,38 +98,79 @@ export function reservedSlashNames(base: SlashCommand[], skills: SlashCommand[] 
   return reserved
 }
 
-/** Plugin slash commands filtered by query and reserved names. */
+/** Plugin slash commands filtered by query, reserved names, and static `when` context. */
 export function pluginSlashCommands(
   plugins: readonly PluginSummary[],
   query: string,
   reserved: Set<string> = new Set(['fast', 'side', 'skills']),
+  whenCtx?: WhenContext,
 ): SlashCommand[] {
-  const extracted = extractPluginCommands(plugins).map((row) => ({
-    command: row.command.command.replace(/^\//, ''),
-    title: row.command.title || row.command.command,
-    detail: row.command.detail,
-    pluginId: row.pluginId,
-    pluginName: row.pluginName,
-    when: row.command.when,
-    slotTarget: row.command.slotTarget,
-    icon: row.command.icon,
-  }))
-  return mergeSlashPluginCommands(reserved, extracted, query).map((command) => {
-    const source = extracted.find((row) => row.pluginId === command.pluginId && row.command === command.command)
+  const extracted = extractPluginCommands(plugins).map((row) => {
+    const clean = (row.command.command ?? row.command.name ?? '').replace(/^\//, '')
     return {
-      name: command.command.replace(/^\//, ''),
-      icon: source?.icon || 'puzzlepiece',
-      title: command.title,
-      detail: command.detail || command.pluginName,
+      command: clean,
+      title: row.command.title || clean,
+      detail: row.command.detail ?? row.command.description,
+      pluginId: row.pluginId,
+      pluginName: row.pluginName,
+      when: row.command.when,
+      slotTarget: row.command.slotTarget ?? row.command.panel ?? row.command.slot,
+      icon: row.command.icon,
+    }
+  })
+  return mergeSlashPluginCommands(reserved, extracted, query, whenCtx).map((command) => {
+    const cleanName = command.command.replace(/^\//, '')
+    const detailText = command.detail && command.detail !== command.pluginName
+      ? `${command.detail} · ${command.pluginName}`
+      : command.title && command.title !== cleanName
+        ? `${command.title} · ${command.pluginName}`
+        : command.pluginName
+    return {
+      name: cleanName,
+      icon: command.icon || 'puzzlepiece',
+      title: `/${cleanName}`,
+      detail: detailText,
       warning: false,
       action: {
         kind: 'plugin' as const,
         pluginId: command.pluginId,
-        command: command.command.replace(/^\//, ''),
-        slotTarget: source?.slotTarget,
+        pluginName: command.pluginName,
+        command: cleanName,
+        slotTarget: command.slotTarget,
       },
     }
   })
+}
+
+/** Matches a typed `/<pluginCommand> [args]` draft so Enter executes the plugin command instead of sending a chat message. */
+export function pluginSlashCommandMatch(
+  bot: Bot | null,
+  draft: string,
+  installedSkills: { id: string; name: string; description: string }[],
+  members: Bot[] = [],
+  hostVersion?: string,
+  plugins: readonly PluginSummary[] = [],
+): { command: SlashCommand; args: string } | null {
+  if (!bot) return null
+  const match = draft.trimStart().match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
+  if (!match) return null
+  const typedName = match[1]!.toLowerCase()
+  const args = (match[2] ?? '').trim()
+  const own = [...builtIn(bot, members, hostVersion), ...installedSkills
+    .filter((s) => (bot.kind === 'group' ? members.flatMap((m) => m.skills) : bot.skills).includes(s.id))
+    .map((s): SlashCommand => ({ name: s.id, icon: 'book.pages', title: s.name, detail: s.description, warning: false, action: { kind: 'skill', id: s.id } }))]
+  const base = bot.kind === 'group' ? own : [...own, ...agentCommands(bot)]
+  const reserved = reservedSlashNames(base)
+  if (reserved.has(typedName)) return null
+  const whenCtx: WhenContext = {
+    chatKind: bot.kind === 'group' ? 'group' : 'single',
+    botId: bot.id,
+    platform: 'desktop',
+  }
+  const found = pluginSlashCommands(plugins, typedName, reserved, whenCtx).find(
+    (item) => item.name.toLowerCase() === typedName,
+  )
+  return found ? { command: found, args } : null
 }
 
 /** A draft that is just a built-in command (`/fast`): sending it runs the command. */

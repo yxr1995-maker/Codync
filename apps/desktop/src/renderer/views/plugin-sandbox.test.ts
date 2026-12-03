@@ -30,6 +30,8 @@ registerHooks({
 
 const {
   assertBoundBotId,
+  emitPluginSettingsChanged,
+  subscribePluginSettingsChanged,
   hasBundleUpdate,
   hasDraftWriteScope,
   isExternalHttpOrMailto,
@@ -118,4 +120,17 @@ test('watch topics include conversation and attachment events', () => {
   assert.equal(sanitizeWatchTopic('attachment:selected'), 'attachment:selected')
   assert.equal(sanitizeWatchTopic('theme:changed'), 'theme:changed')
   assert.equal(MAX_ACTIVE_FRAMES, 4)
+})
+
+
+test('watch topics and event bus support settings:changed and command:invoked', () => {
+  assert.equal(sanitizeWatchTopic('settings:changed'), 'settings:changed')
+  assert.equal(sanitizeWatchTopic('command:invoked'), 'command:invoked')
+
+  const seen: Array<{ computerId: string; pluginId: string; value: Record<string, unknown> }> = []
+  const unsub = subscribePluginSettingsChanged('comp_1', 'org.demo', (value) => seen.push({ computerId: 'comp_1', pluginId: 'org.demo', value }))
+  emitPluginSettingsChanged('comp_1', 'org.demo', { limit: 5 })
+  unsub()
+  emitPluginSettingsChanged('comp_1', 'org.demo', { limit: 6 })
+  assert.deepEqual(seen, [{ computerId: 'comp_1', pluginId: 'org.demo', value: { limit: 5 } }])
 })

@@ -113,6 +113,8 @@ const LOCAL_ONLY: &[&str] = &[
     "pluginDisable",
     "pluginReload",
     "pluginUninstall",
+    "pluginGetSettings",
+    "pluginSetSettings",
 ];
 const SCREEN: &[&str] =
     &["screenPrepare", "screenOffer", "screenClose", "screenTakeover", "screenCandidate", "screenCandidates"];
@@ -308,7 +310,7 @@ mod tests {
         for m in ["mcpClientCreate", "mcpClientUpdate", "setAccessRules", "agentCall"] {
             assert!(permit(&control, m).is_err(), "{m} is decided at the computer");
         }
-        for m in ["pluginEnable", "pluginDisable", "pluginReload", "pluginUninstall"] {
+        for m in ["pluginEnable", "pluginDisable", "pluginReload", "pluginUninstall", "pluginGetSettings", "pluginSetSettings"] {
             assert!(permit(&control, m).is_err(), "{m} is local-only");
             assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
         }

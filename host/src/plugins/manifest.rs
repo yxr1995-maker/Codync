@@ -47,9 +47,16 @@ const KNOWN_SLOTS: &[&str] = &[
 ];
 const COMMAND_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "draft", "rpc"];
 const MESSAGE_ACTION_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "mcp-ui"];
-const SAFE_WHEN_PREDICATES: &[&str] = &[
-    "message.role == 'agent'",
-    "message.role == 'user'",
+const SAFE_WHEN_IDENTIFIERS: &[&str] = &[
+    "chatKind",
+    "messageRole",
+    "hasSelection",
+    "fileExt",
+    "attachment.ext",
+    "attachment.mime",
+    "botId",
+    "platform",
+    "message.role",
     "message.hasAttachments",
     "conversation.isGroup",
     "selection.nonEmpty",
@@ -105,13 +112,15 @@ pub struct PluginToolSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginCommandSpec {
+    #[serde(alias = "name")]
     pub command: String,
+    #[serde(default)]
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "description", skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "panel", alias = "slot", skip_serializing_if = "Option::is_none")]
     pub slot_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
@@ -302,10 +311,84 @@ pub fn validate_ui_uri(uri: &str) -> Result<()> {
 }
 
 fn validate_safe_when(when: &str) -> Result<()> {
-    ensure!(
-        SAFE_WHEN_PREDICATES.contains(&when.trim()),
-        "unsupported `when` predicate `{when}` (only static predicates are allowed)"
-    );
+    let trimmed = when.trim();
+    ensure!(!trimmed.is_empty(), "`when` predicate must not be empty");
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut expect_operand = true;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            ensure!(expect_operand, "unexpected `(` in `when` predicate `{when}`");
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            ensure!(!expect_operand && paren_depth > 0, "unbalanced `)` in `when` predicate `{when}`");
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if ch == '!' && bytes.get(i + 1) != Some(&b'=') {
+            ensure!(expect_operand, "unexpected `!` in `when` predicate `{when}`");
+            i += 1;
+            continue;
+        }
+        if (ch == '=' && bytes.get(i + 1) == Some(&b'='))
+            || (ch == '!' && bytes.get(i + 1) == Some(&b'='))
+            || (ch == '&' && bytes.get(i + 1) == Some(&b'&'))
+            || (ch == '|' && bytes.get(i + 1) == Some(&b'|'))
+        {
+            ensure!(!expect_operand, "unexpected operator in `when` predicate `{when}`");
+            expect_operand = true;
+            i += 2;
+            continue;
+        }
+        ensure!(expect_operand, "missing operator in `when` predicate `{when}`");
+        if ch == '\'' || ch == '"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ensure!(i < bytes.len() && bytes[i] == quote, "unterminated string in `when` predicate `{when}`");
+            i += 1;
+            expect_operand = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            expect_operand = false;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+                i += 1;
+            }
+            let ident = &trimmed[start..i];
+            ensure!(
+                ident == "true" || ident == "false" || SAFE_WHEN_IDENTIFIERS.contains(&ident),
+                "unsupported `when` identifier `{ident}` in `{when}`"
+            );
+            expect_operand = false;
+            continue;
+        }
+        bail!("unsupported character in `when` predicate `{when}`");
+    }
+    ensure!(!expect_operand && paren_depth == 0, "incomplete `when` predicate `{when}`");
     Ok(())
 }
 
@@ -531,7 +614,7 @@ fn validate_tool_meta(name: &str, meta: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
-fn validate_protocol_extensions(manifest: &PluginManifest) -> Result<()> {
+fn validate_protocol_extensions(manifest: &mut PluginManifest) -> Result<()> {
     if manifest.api_version != API_VERSION_V2 {
         // v1 manifests keep their original behavior: unknown activation events and slots are ignored.
         ensure!(
@@ -561,7 +644,7 @@ fn validate_protocol_extensions(manifest: &PluginManifest) -> Result<()> {
         }
     }
 
-    let Some(contributes) = &manifest.contributes else { return Ok(()) };
+    let Some(contributes) = &mut manifest.contributes else { return Ok(()) };
     validate_slots(&contributes.slots, true)?;
     for slot in &contributes.group_details_tabs {
         validate_slots(std::slice::from_ref(slot), true)?;
@@ -571,7 +654,10 @@ fn validate_protocol_extensions(manifest: &PluginManifest) -> Result<()> {
     }
 
     let mut seen_commands = std::collections::HashSet::new();
-    for command in &contributes.commands {
+    for command in &mut contributes.commands {
+        if command.title.is_empty() {
+            command.title = command.command.clone();
+        }
         ensure!(COMMAND_RE.is_match(&command.command), "invalid command name `{}`", command.command);
         ensure!(!command.title.trim().is_empty(), "command `{}` title must not be empty", command.command);
         ensure!(seen_commands.insert(command.command.as_str()), "duplicate command `{}`", command.command);
@@ -689,7 +775,7 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         }
         validate_tool_meta(&tool.name, tool.meta.as_ref())?;
     }
-    validate_protocol_extensions(&manifest)?;
+    validate_protocol_extensions(&mut manifest)?;
 
     let entry_rel = validate_rel_path(&manifest.entry, "entry")?;
     let entry_joined = canon_plugin_dir.join(&entry_rel);
@@ -932,6 +1018,43 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v2_command_supports_name_description_panel_and_static_when() {
+        let dir = temp_plugin_dir("v2.cmd");
+        write_exec(&dir.join("run.sh"));
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui/index.html"), "<h1>v2</h1>").unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{
+                "id": "v2.cmd",
+                "name": "Cmd",
+                "version": "1.0.0",
+                "apiVersion": "codync/plugin/v2",
+                "entry": "run.sh",
+                "ui": {"dir": "ui", "entry": "index.html", "slots": ["chat-right-panel"]},
+                "contributes": {
+                    "commands": [
+                        {
+                            "name": "summarize",
+                            "description": "Summarize thread",
+                            "panel": "chat-right-panel",
+                            "when": "chatKind != 'group' && messageRole == 'agent'"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let verified = load_and_verify(&dir, Some("v2.cmd")).unwrap();
+        let cmd = &verified.manifest.contributes.as_ref().unwrap().commands[0];
+        assert_eq!(cmd.command, "summarize");
+        assert_eq!(cmd.title, "summarize");
+        assert_eq!(cmd.detail.as_deref(), Some("Summarize thread"));
+        assert_eq!(cmd.slot_target.as_deref(), Some("chat-right-panel"));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

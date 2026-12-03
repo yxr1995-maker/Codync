@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { groupFastMode } from '../../../shared/fast-mode.ts'
 import { normalizeBot, type PluginSummary } from '../../../shared/models.ts'
-import { builtInCommand, pluginSlashCommands, returnRuns, sideCommandQuestion, slashCommands, slashQuery } from './slash-commands.ts'
+import { builtInCommand, pluginSlashCommandMatch, pluginSlashCommands, returnRuns, sideCommandQuestion, slashCommands, slashQuery } from './slash-commands.ts'
 
 function pluginWithCommand(command: string, overrides: Partial<PluginSummary> = {}): PluginSummary {
   return {
@@ -141,4 +141,74 @@ test('plugin slash commands inject after built-ins and never collide with reserv
   assert.equal(alone[0]?.action.kind, 'plugin')
   assert.equal(returnRuns(alone[0]!, '/sheet'), true)
 })
+
+
+test('v2 plugin commands support name/description/panel/when aliases, plugin source metadata, and typed invocation', () => {
+  const bot = normalizeBot({ id: 'b1', skills: [], fastModeSupport: 'unsupported' })
+  const group = normalizeBot({ id: 'g1', kind: 'group', members: ['b1'], skills: [] })
+  const plugins: PluginSummary[] = [
+    {
+      id: 'v1.cmd',
+      name: 'Legacy',
+      version: '1.0.0',
+      apiVersion: 'codync/plugin/v1',
+      state: 'running',
+      enabled: true,
+      scopes: [],
+      crashCount: 0,
+      lastError: null,
+      contributes: {
+        commands: [{ name: 'legacy', description: 'Should not mount' }],
+      },
+    },
+    {
+      id: 'org.charts',
+      name: 'Charts',
+      version: '2.0.0',
+      apiVersion: 'codync/plugin/v2',
+      state: 'running',
+      enabled: true,
+      scopes: ['chat:draft:write'],
+      slots: [{ slot: 'chat-right-panel', title: 'Charts', entry: 'panel.html' }],
+      ui: { entry: 'index.html', bundleHash: 'h1', slots: ['chat-right-panel'] },
+      crashCount: 0,
+      lastError: null,
+      contributes: {
+        commands: [
+          {
+            name: 'charts',
+            description: 'Open chart panel',
+            panel: 'chat-right-panel',
+            when: "chatKind == 'single'",
+          },
+          {
+            name: 'draftnote',
+            description: 'Prepare summary draft',
+          },
+        ],
+      },
+    },
+  ]
+
+  const singleListed = slashCommands(bot, '', installed, [], undefined, plugins)
+  assert.equal(singleListed.some((c) => c.name === 'legacy'), false)
+  const chartsCmd = singleListed.find((c) => c.name === 'charts')
+  assert.equal(chartsCmd?.title, '/charts')
+  assert.equal(chartsCmd?.detail, 'Open chart panel · Charts')
+  assert.deepEqual(chartsCmd?.action, {
+    kind: 'plugin',
+    pluginId: 'org.charts',
+    pluginName: 'Charts',
+    command: 'charts',
+    slotTarget: 'chat-right-panel',
+  })
+
+  const groupListed = slashCommands(group, '', installed, [bot], undefined, plugins)
+  assert.equal(groupListed.some((c) => c.name === 'charts'), false)
+  assert.equal(groupListed.some((c) => c.name === 'draftnote'), true)
+
+  const matched = pluginSlashCommandMatch(bot, '/charts Q4 revenue', installed, [], undefined, plugins)
+  assert.equal(matched?.command.name, 'charts')
+  assert.equal(matched?.args, 'Q4 revenue')
+  assert.equal(pluginSlashCommandMatch(bot, '/side why', installed, [], undefined, plugins), null)
 })

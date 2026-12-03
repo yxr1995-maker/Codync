@@ -2,49 +2,66 @@ import { useEffect, useMemo, useState } from 'react'
 import type { PluginSummary } from '@shared/models'
 import type { SettingsField } from '@shared/plugin-slots'
 import { Button, Switch } from '../../components/Controls'
+import { HStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
-import type { BotStore } from '../../store/bot-store'
+import { isPluginApiV2 } from '../plugin-sandbox'
 import {
   defaultsFromFields,
   fieldsFromPluginSettings,
+  loadPluginSettingsForm,
+  savePluginSettingsForm,
   setFieldValue,
-  validatePluginSettings,
+  type PluginSettingsBridge,
 } from './plugin-settings-form'
 
-export function PluginSettingsForm({ plugin, store }: { plugin: PluginSummary; store: BotStore }) {
+export function PluginSettingsForm({
+  plugin,
+  store,
+}: {
+  plugin: PluginSummary
+  store: PluginSettingsBridge
+}) {
   const tr = useTr()
-  const fields = useMemo(() => fieldsFromPluginSettings(plugin.contributes?.settings), [plugin.contributes?.settings])
+  const v2 = isPluginApiV2(plugin)
+  const fields = useMemo(
+    () => (v2 ? fieldsFromPluginSettings(plugin.contributes?.settings) : []),
+    [plugin.contributes?.settings, v2],
+  )
   const [values, setValues] = useState<Record<string, unknown>>(() => defaultsFromFields(fields))
   const [error, setError] = useState<string | null>(null)
+  const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    if (!v2 || fields.length === 0) return
     let cancelled = false
     setError(null)
-    void store.getPluginSettings(plugin.id).then((loaded) => {
+    setSaved(false)
+    void loadPluginSettingsForm(store, plugin.id, fields).then((merged) => {
       if (cancelled) return
-      setValues({ ...defaultsFromFields(fields), ...loaded })
+      setValues(merged)
     }).catch((err: { message?: string }) => {
       if (!cancelled) setError(err?.message ?? tr('Invalid value'))
     })
     return () => {
       cancelled = true
     }
-  }, [fields, plugin.id, store, tr])
+  }, [fields, plugin.id, store, tr, v2])
 
-  if (fields.length === 0) return null
+  if (!v2 || fields.length === 0) return null
 
   const save = async () => {
-    const validation = validatePluginSettings(fields, values)
-    if (!validation.ok) {
-      setError(validation.errors[0] ?? tr('Invalid value'))
-      return
-    }
     setBusy(true)
     setError(null)
+    setSaved(false)
     try {
-      await store.setPluginSettings(plugin.id, values)
+      const result = await savePluginSettingsForm(store, plugin.id, fields, values)
+      if (!result.ok) {
+        setError(result.error)
+        return
+      }
+      setSaved(true)
     } catch (err) {
       setError((err as { message?: string })?.message ?? tr('Invalid value'))
     } finally {
@@ -60,13 +77,20 @@ export function PluginSettingsForm({ plugin, store }: { plugin: PluginSummary; s
           key={field.key}
           field={field}
           value={values[field.key]}
-          onChange={(next) => setValues((current) => setFieldValue(current, field, next))}
+          onChange={(next) => {
+            setSaved(false)
+            setError(null)
+            setValues((current) => setFieldValue(current, field, next))
+          }}
         />
       ))}
       {error ? <Text size="caption" tone="attention">{error}</Text> : null}
-      <Button kind="secondary" disabled={busy} onClick={() => void save()}>
-        {tr('Save')}
-      </Button>
+      <HStack gap={8} align="center" className="plugin-settings-form-actions">
+        <Button kind="secondary" disabled={busy} onClick={() => void save()}>
+          {tr('Save')}
+        </Button>
+        {saved ? <Text size="caption" tone="secondary">{tr('Saved')}</Text> : null}
+      </HStack>
     </div>
   )
 }
@@ -95,20 +119,32 @@ function PluginSettingsField({
     )
   }
   if (field.enum?.length) {
+    const selectedIndex = field.enum.findIndex((option) => Object.is(option, value))
     return (
       <label className="plugin-settings-field">
         <Text size="caption" tone="secondary">{label}{field.required ? ` (${tr('Required')})` : ''}</Text>
         <select
-          value={value == null ? '' : String(value)}
-          onChange={(event) => onChange(event.target.value)}
+          value={selectedIndex >= 0 ? String(selectedIndex) : ''}
+          onChange={(event) => {
+            const raw = event.target.value
+            if (raw === '') {
+              onChange('')
+              return
+            }
+            const option = field.enum?.[Number(raw)]
+            if (typeof option === 'string' || typeof option === 'number' || typeof option === 'boolean') {
+              onChange(option)
+            }
+          }}
         >
           {!field.required ? <option value="">—</option> : null}
-          {field.enum.map((option) => (
-            <option key={String(option)} value={String(option)}>
+          {field.enum.map((option, idx) => (
+            <option key={`${idx}:${String(option)}`} value={String(idx)}>
               {String(option)}
             </option>
           ))}
         </select>
+        {field.description ? <Text size="caption" tone="tertiary">{field.description}</Text> : null}
       </label>
     )
   }
@@ -124,6 +160,7 @@ function PluginSettingsField({
           step={field.type === 'integer' ? 1 : 'any'}
           onChange={(event) => onChange(event.target.value === '' ? '' : Number(event.target.value))}
         />
+        {field.description ? <Text size="caption" tone="tertiary">{field.description}</Text> : null}
       </label>
     )
   }
@@ -133,8 +170,11 @@ function PluginSettingsField({
       <input
         type="text"
         value={typeof value === 'string' ? value : value == null ? '' : String(value)}
+        minLength={field.minLength}
+        maxLength={field.maxLength}
         onChange={(event) => onChange(event.target.value)}
       />
+      {field.description ? <Text size="caption" tone="tertiary">{field.description}</Text> : null}
     </label>
   )
 }

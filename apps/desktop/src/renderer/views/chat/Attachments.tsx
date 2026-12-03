@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { isAudioName, isImageName, type Attachment, type SharedFile } from '@shared/models'
-import { isPreviewableName } from '@shared/preview'
+import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { Icon } from '../../components/Icon'
 import { IconButtonBase, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
@@ -28,6 +28,7 @@ export function attachmentSymbol(name: string) {
 
 /** Files sent with a message: images as pictures (click for full size), other files as cards. */
 export function AttachmentList({ attachments, botId, menu, onPreview }: { attachments: Attachment[]; botId: string; menu?: MessageMenu; onPreview?: (file: Attachment) => void }) {
+  const store = useStoreRef()
   const [viewing, setViewing] = useState<Attachment | null>(null)
   return (
     <VStack align="flex-end" gap={4}>
@@ -38,7 +39,7 @@ export function AttachmentList({ attachments, botId, menu, onPreview }: { attach
               <AttachmentImage source={{ file, botId }} fit="thumbnail" />
             </button>
           </ImageContextMenu>
-        ) : isPreviewableName(file.name) && onPreview ? (
+        ) : onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? (
           <button
             key={file.id}
             type="button"

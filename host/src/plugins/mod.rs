@@ -635,7 +635,8 @@ impl PluginManager {
                 .ok_or_else(|| anyhow::anyhow!("plugin `{plugin_id}` has no verified manifest"))?
         };
         let result = self.bridge.kv_get(&canon_plugin_dir, SETTINGS_KV_KEY)?;
-        Ok(result.get("value").cloned().unwrap_or_else(|| json!({})))
+        let value = result.get("value").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+        Ok(value)
     }
 
     pub fn bridge_settings_get(&self, raw_token: &str) -> std::result::Result<Value, BridgeError> {
@@ -651,6 +652,32 @@ impl PluginManager {
         };
         validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
         self.bridge.kv_set(&auth.canon_plugin_dir, SETTINGS_KV_KEY, value)
+    }
+
+    pub fn get_plugin_settings(&self, plugin_id: &str) -> std::result::Result<Value, BridgeError> {
+        let _entry = self.get_entry(plugin_id).map_err(|e| BridgeError::NotFound(format!("{e:#}")))?;
+        let Some(schema) = self.read_settings_schema(plugin_id) else {
+            return Err(BridgeError::Forbidden("plugin declares no settings schema".into()));
+        };
+        let value = self.read_settings_value(plugin_id).map_err(BridgeError::Internal)?;
+        Ok(json!({"pluginId": plugin_id, "value": value, "schema": schema}))
+    }
+
+    pub fn set_plugin_settings(&self, plugin_id: &str, value: &Value) -> std::result::Result<Value, BridgeError> {
+        let entry = self.get_entry(plugin_id).map_err(|e| BridgeError::NotFound(format!("{e:#}")))?;
+        let Some(schema) = self.read_settings_schema(plugin_id) else {
+            return Err(BridgeError::Forbidden("plugin declares no settings schema".into()));
+        };
+        validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
+        let canon_plugin_dir = {
+            let rt = entry.runtime.locked();
+            rt.verified
+                .as_ref()
+                .map(|verified| verified.canon_plugin_dir.clone())
+                .ok_or_else(|| BridgeError::Internal(anyhow::anyhow!("plugin `{plugin_id}` has no verified manifest")))?
+        };
+        self.bridge.kv_set(&canon_plugin_dir, SETTINGS_KV_KEY, value)?;
+        Ok(json!({"ok": true, "pluginId": plugin_id, "value": value}))
     }
 
     pub fn authenticate_bridge(
@@ -1751,6 +1778,38 @@ for line in sys.stdin:
         let keys = listed["keys"].as_array().unwrap();
         assert!(keys.iter().any(|k| k.as_str() == Some("visible")));
         assert!(!keys.iter().any(|k| k.as_str().is_some_and(|s| s == "_settings" || s.starts_with("_settings."))));
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_plugin_settings_get_and_set_validate_and_persist_in_reserved_space() {
+        let root = std::env::temp_dir().join(format!("codync-host-settings-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("settings.host");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "contributes":{"settings":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":10},"mode":{"type":"string","enum":["fast","safe"]}},"required":["limit"],"additionalProperties":false}}"#,
+        );
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+
+        let initial = mgr.get_plugin_settings("settings.host").unwrap();
+        assert_eq!(initial["value"], json!({}));
+
+        let err = mgr.set_plugin_settings("settings.host", &json!({"limit": 99})).unwrap_err();
+        assert!(matches!(err, BridgeError::BadRequest(_)));
+
+        let saved = mgr.set_plugin_settings("settings.host", &json!({"limit": 4, "mode": "safe"})).unwrap();
+        assert_eq!(saved["ok"], true);
+        let loaded = mgr.get_plugin_settings("settings.host").unwrap();
+        assert_eq!(loaded["value"], json!({"limit": 4, "mode": "safe"}));
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
