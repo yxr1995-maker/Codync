@@ -207,12 +207,14 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   const openFile = useCallback((path: string) => setActivePath(path), [])
 
   useEffect(() => {
-    const url = shown?.kind === 'pdf' ? previewUrl(shown.data) : null
+    const base = shown?.kind === 'pdf' ? previewUrl(shown.data) : null
+    const pageSuffix = base && focus && 'page' in focus && focus.page > 0 ? `#page=${focus.page}` : ''
+    const url = base ? `${base}${pageSuffix}` : null
     setPdfUrl(url)
     return () => {
-      if (url) URL.revokeObjectURL(url)
+      if (base) URL.revokeObjectURL(base)
     }
-  }, [shown])
+  }, [focus, shown])
 
   useEffect(() => {
     if (!focused || focused.relativePath !== activePath) return

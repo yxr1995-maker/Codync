@@ -95,7 +95,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const working = thread ? thread.working : !!bot && isWorkingIn(bot, botId)
   // A thread says itself whether it takes files: one about to start may have no bot yet.
   const canAttach = thread ? !!thread.files : !!bot
-  const attach = useComposerFiles(canAttach, thread?.keepFiles)
+  const attach = useComposerFiles(canAttach, thread?.keepFiles, !thread && !about ? botId : undefined)
   const files = attach.files
   const empty = !draft.trim() && !files.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).

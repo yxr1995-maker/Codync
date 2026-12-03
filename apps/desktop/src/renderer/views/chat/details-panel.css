@@ -358,3 +358,18 @@
 .details-members {
   padding: 0 20px;
 }
+
+.group-details-plugin-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 360px;
+  margin: 8px 16px 16px;
+  border-radius: var(--radius-m);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.group-details-plugin-tab > .plugin-slot-frame {
+  flex: 1;
+  min-height: 360px;
+}

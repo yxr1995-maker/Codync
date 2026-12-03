@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
   buildPluginFrameURL,
   PLUGIN_BRIDGE_API_VERSION,
@@ -14,11 +14,18 @@ import {
   type ValidatedBridgeRequest,
   type ValidatedMcpAppsRequest,
 } from '@shared/plugin-bridge'
+import type { AttachmentPreviewTarget } from '@shared/preview'
 import { Text } from '../components/Text'
 import { useModel } from '../lib/observable'
 import { useDark } from '../lib/theme'
 import { useTr } from '../lib/use-language'
 import type { BotStore } from '../store/bot-store'
+import {
+  enqueueDraftAttachments,
+  validateAndDecodeDraftAttachments,
+  validateDraftTextSize,
+} from './chat/draft-attachments'
+import { PluginChatHostContext, type PluginPreviewAnchor } from './plugin-chat-context'
 import {
   assertBoundBotId,
   getPluginUiState,
@@ -28,12 +35,19 @@ import {
   isPluginApiV2,
   pluginFrameKey,
   pluginFramePool,
+  resolvePluginResourceTarget,
   resolvePluginSandboxState,
   sanitizeWatchTopic,
+  SCOPE_CHAT_ANNOTATIONS_READ,
+  SCOPE_CHAT_ANNOTATIONS_WRITE,
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
+  SCOPE_GROUP_READ,
+  SCOPE_UI_PREVIEW,
+  SCOPE_WORKSPACE_READ,
   setPluginUiState,
   subscribePluginSettingsChanged,
+  subscribePluginWorkspaceChanged,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
 import { pluginThemeSnapshot } from './plugin-theme'
@@ -66,6 +80,7 @@ export function PluginSlotFrame({
   const tr = useTr()
   const dark = useDark()
   const model = useModel(store)
+  const hostActions = useContext(PluginChatHostContext)
   const online = !!model && model.connection.kind === 'online' && !model.mismatch
   const plugin = model?.plugins.find((p) => p.id === pluginId) ?? null
   const resolution = resolvePluginSandboxState(online, plugin, entry)
@@ -73,6 +88,7 @@ export function PluginSlotFrame({
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const portRef = useRef<MessagePort | null>(null)
   const watchedTopicsRef = useRef(new Set<BridgeWatchTopic>())
+  const watchIdsRef = useRef(new Set<string>())
   const onReadyRef = useRef(onReady)
   const onErrorRef = useRef(onError)
   onReadyRef.current = onReady
@@ -81,6 +97,7 @@ export function PluginSlotFrame({
   const frameKey = pluginFrameKey(computerId, boundBotId, pluginId, entry || 'default')
   const expectedOrigin = pluginOrigin(pluginId)
   const effectiveHash = resolution.status === 'ready' ? resolution.bundleHash : null
+  const resolutionEntry = resolution.status === 'ready' ? resolution.entry : ''
   const [reloadNonce, setReloadNonce] = useState(0)
   const [frameSuspended, setFrameSuspended] = useState(false)
 
@@ -95,14 +112,27 @@ export function PluginSlotFrame({
     }
   }, [])
 
+  const unwatchAllActive = useCallback(() => {
+    if (watchIdsRef.current.size === 0) return
+    const ids = [...watchIdsRef.current]
+    watchIdsRef.current.clear()
+    for (const watchId of ids) {
+      void window.codync.plugins
+        .bridgeCall(computerId, pluginId, effectiveHash ?? '', 'workspace.unwatch', { watchId }, boundBotId)
+        // eslint-disable-next-line no-restricted-syntax -- best-effort watcher cleanup when unmounting or session becomes unavailable
+        .catch(() => {})
+    }
+  }, [boundBotId, computerId, effectiveHash, pluginId])
+
   useEffect(() => {
     if (resolution.status === 'unavailable') {
       onErrorRef.current?.(resolution.reason)
+      unwatchAllActive()
       window.codync.plugins.invalidateSession(computerId, pluginId)
       watchedTopicsRef.current.clear()
       closePort()
     }
-  }, [closePort, computerId, pluginId, resolution])
+  }, [closePort, computerId, pluginId, resolution, unwatchAllActive])
 
   useEffect(() => {
     if (resolution.status === 'ready' && effectiveHash) {
@@ -124,7 +154,10 @@ export function PluginSlotFrame({
     }
   }, [closePort, effectiveHash, frameKey, resolution.status])
 
-  useEffect(() => () => closePort(), [closePort])
+  useEffect(() => () => {
+    unwatchAllActive()
+    closePort()
+  }, [closePort, unwatchAllActive])
 
   const sendToFrame = useCallback(
     (payload: BridgeResponseMessage | BridgeEventMessage) => {
@@ -194,12 +227,33 @@ export function PluginSlotFrame({
             const requested = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
             const bound = assertBoundBotId(boundBotId, requested || boundBotId)
             if (!bound.ok) return replyErr(bound.status, bound.message)
-            const draftText = typeof req.params.text === 'string' ? req.params.text : ''
             if (!store || !model?.bots.has(bound.botId)) return replyErr(404, 'Bot not found')
-            const mode = typeof req.params.mode === 'string' ? req.params.mode : 'replace'
-            const previous = store.composerDrafts.get(bound.botId) ?? ''
-            store.composerDrafts.set(bound.botId, mode === 'append' ? `${previous}${draftText}` : draftText)
-            return replyOk({ ok: true, botId: bound.botId })
+            const hasText = typeof req.params.text === 'string'
+            const draftText = hasText ? (req.params.text as string) : ''
+            if (hasText) {
+              const sizeCheck = validateDraftTextSize(draftText)
+              if (!sizeCheck.ok) return replyErr(sizeCheck.status, sizeCheck.message)
+            }
+            const decodedAttachments = validateAndDecodeDraftAttachments(req.params.attachments)
+            if (!decodedAttachments.ok) {
+              return replyErr(decodedAttachments.status, decodedAttachments.message)
+            }
+            if (!hasText && decodedAttachments.files.length === 0 && req.params.attachments === undefined) {
+              return replyErr(400, '`text` or `attachments` is required')
+            }
+            const mode = req.params.mode === 'append' ? 'append' : 'replace'
+            if (hasText) {
+              const previous = store.composerDrafts.get(bound.botId) ?? ''
+              const nextText = mode === 'append' ? `${previous}${draftText}` : draftText
+              const nextSize = validateDraftTextSize(nextText)
+              if (!nextSize.ok) return replyErr(nextSize.status, nextSize.message)
+              store.composerDrafts.set(bound.botId, nextText)
+            }
+            if (decodedAttachments.files.length > 0 || (mode === 'replace' && Array.isArray(req.params.attachments))) {
+              enqueueDraftAttachments(bound.botId, decodedAttachments.files, mode)
+            }
+            if (hostActions?.botId === bound.botId) hostActions.focusComposer?.()
+            return replyOk({ ok: true, botId: bound.botId, attachmentCount: decodedAttachments.files.length })
           }
           case 'ui.sendMessage':
             if (isPluginApiV2(plugin)) return replyErr(403, 'ui.sendMessage is forbidden for codync/plugin/v2')
@@ -256,6 +310,312 @@ export function PluginSlotFrame({
             )
             return replyOk(result)
           }
+          case 'ui.expandToPreview': {
+            if (!hasScope(plugin, SCOPE_UI_PREVIEW)) {
+              return replyErr(403, 'Plugin lacks ui:preview scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const target = resolvePluginResourceTarget(
+              pluginId,
+              req.params.resourceUri,
+              req.params.entry,
+              resolution.entry,
+            )
+            if (!target.ok) return replyErr(target.status, target.message)
+            const rawTitle = typeof req.params.title === 'string' ? req.params.title.trim() : ''
+            const title = (rawTitle || plugin?.name || pluginId).slice(0, 80)
+            if ('state' in req.params && req.params.state !== undefined) {
+              const targetFrameKey = pluginFrameKey(computerId, bound.botId, pluginId, target.entry || 'default')
+              setPluginUiState(targetFrameKey, req.params.state)
+            }
+            if (!hostActions?.expandToPreview || hostActions.botId !== bound.botId) {
+              return replyErr(400, 'Conversation workbench is unavailable in this view')
+            }
+            hostActions.expandToPreview({
+              pluginId,
+              entry: target.entry,
+              title,
+              state: req.params.state,
+            })
+            return replyOk({ ok: true, entry: target.entry, title })
+          }
+          case 'ui.openPreview': {
+            if (!hasScope(plugin, SCOPE_UI_PREVIEW)) {
+              return replyErr(403, 'Plugin lacks ui:preview scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const anchor: PluginPreviewAnchor = {}
+            if (typeof req.params.line === 'number' && Number.isSafeInteger(req.params.line) && req.params.line > 0) {
+              anchor.line = req.params.line
+            }
+            if (typeof req.params.sheet === 'string' && req.params.sheet) {
+              anchor.sheet = req.params.sheet
+              if (typeof req.params.row === 'number' && Number.isSafeInteger(req.params.row) && req.params.row > 0) anchor.row = req.params.row
+              if (typeof req.params.column === 'number' && Number.isSafeInteger(req.params.column) && req.params.column > 0) anchor.column = req.params.column
+            }
+            if (typeof req.params.page === 'number' && Number.isSafeInteger(req.params.page) && req.params.page > 0) {
+              anchor.page = req.params.page
+            }
+
+            const attachmentId =
+              typeof req.params.attachmentId === 'string'
+                ? req.params.attachmentId.trim()
+                : typeof req.params.sharedFileId === 'string'
+                  ? req.params.sharedFileId.trim()
+                  : ''
+            const rawPath = typeof req.params.path === 'string' ? req.params.path.trim() : ''
+
+            if (attachmentId) {
+              if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) {
+                return replyErr(403, 'Plugin lacks chat:attachments:read scope')
+              }
+              let entryId = typeof req.params.entryId === 'string' ? req.params.entryId.trim() : ''
+              let source =
+                typeof req.params.source === 'string' && req.params.source.trim()
+                  ? req.params.source.trim()
+                  : typeof req.params.sharedFileId === 'string'
+                    ? 'files'
+                    : 'uploads'
+              let name = attachmentId
+              if (!entryId) {
+                const listed = (await window.codync.plugins.bridgeCall(
+                  computerId,
+                  pluginId,
+                  effectiveHash,
+                  'attachment.listRecent',
+                  { botId: bound.botId },
+                  bound.botId,
+                )) as Array<{ id?: string; entryId?: string; source?: string; name?: string }>
+                const found = (Array.isArray(listed) ? listed : []).find((a) => a.id === attachmentId)
+                if (!found?.entryId) {
+                  return replyErr(404, 'Attachment not found in current conversation')
+                }
+                entryId = found.entryId
+                source = found.source || source
+                name = found.name || name
+              }
+              const handle = (await window.codync.plugins.bridgeCall(
+                computerId,
+                pluginId,
+                effectiveHash,
+                'attachment.getHandle',
+                { botId: bound.botId, id: attachmentId, entryId, source },
+                bound.botId,
+              )) as { name?: string; size?: number }
+              const resolvedName = handle?.name || name
+              const target: AttachmentPreviewTarget =
+                source === 'files'
+                  ? {
+                      botId: bound.botId,
+                      uploadId: attachmentId,
+                      name: resolvedName,
+                      entryId,
+                      source,
+                      shared: { entryId, size: typeof handle?.size === 'number' ? handle.size : 0, sha256: '' },
+                    }
+                  : {
+                      botId: bound.botId,
+                      uploadId: attachmentId,
+                      name: resolvedName,
+                      entryId,
+                      source,
+                    }
+              if (!hostActions?.openAttachmentTarget || hostActions.botId !== bound.botId) {
+                return replyErr(400, 'Conversation preview pane is unavailable in this view')
+              }
+              hostActions.openAttachmentTarget(target, anchor)
+              return replyOk({ ok: true, kind: 'attachment', name: resolvedName })
+            }
+
+            if (rawPath) {
+              if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) {
+                return replyErr(403, 'Plugin lacks workspace:read scope')
+              }
+              const stat = (await window.codync.plugins.bridgeCall(
+                computerId,
+                pluginId,
+                effectiveHash,
+                'workspace.stat',
+                { botId: bound.botId, relativePath: rawPath },
+                bound.botId,
+              )) as { exists?: boolean; kind?: string; relativePath?: string }
+              if (!stat?.exists) {
+                return replyErr(404, 'Workspace path not found')
+              }
+              if (stat.kind === 'dir') {
+                return replyErr(400, 'Cannot preview a directory')
+              }
+              if (!hostActions?.openPreviewPath || hostActions.botId !== bound.botId) {
+                return replyErr(400, 'Conversation preview pane is unavailable in this view')
+              }
+              const relPath = stat.relativePath || rawPath
+              hostActions.openPreviewPath(relPath, anchor)
+              return replyOk({ ok: true, kind: 'workspace', relativePath: relPath })
+            }
+
+            return replyErr(400, 'Either `attachmentId`/`sharedFileId` or `path` is required')
+          }
+          case 'chat.searchMessages': {
+            if (!hasScope(plugin, SCOPE_CHAT_CONTEXT_READ)) {
+              return replyErr(403, 'Plugin lacks chat:context:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'chat.searchMessages',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'chat.jumpToMessage': {
+            if (!hasScope(plugin, SCOPE_CHAT_CONTEXT_READ)) {
+              return replyErr(403, 'Plugin lacks chat:context:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const messageId = typeof req.params.messageId === 'string' ? req.params.messageId.trim() : ''
+            if (!messageId) return replyErr(400, '`messageId` is required')
+            const verified = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'chat.jumpToMessage',
+              { botId: bound.botId, messageId },
+              bound.botId,
+            )
+            if (hostActions?.botId === bound.botId && hostActions.jumpToMessage) {
+              await hostActions.jumpToMessage(messageId)
+            }
+            return replyOk(verified)
+          }
+          case 'chat.annotations.list': {
+            if (!hasScope(plugin, SCOPE_CHAT_ANNOTATIONS_READ)) {
+              return replyErr(403, 'Plugin lacks chat:annotations:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'chat.annotations.list',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'chat.annotations.save':
+          case 'chat.annotations.delete': {
+            if (!hasScope(plugin, SCOPE_CHAT_ANNOTATIONS_WRITE)) {
+              return replyErr(403, 'Plugin lacks chat:annotations:write scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method,
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'group.getContext':
+          case 'group.listMembers': {
+            if (!hasScope(plugin, SCOPE_GROUP_READ)) {
+              return replyErr(403, 'Plugin lacks group:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method,
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'group.listSharedFiles': {
+            if (!hasScope(plugin, SCOPE_GROUP_READ)) {
+              return replyErr(403, 'Plugin lacks group:read scope')
+            }
+            if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'group.listSharedFiles',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'workspace.stat': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) {
+              return replyErr(403, 'Plugin lacks workspace:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.stat',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'workspace.watch': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) {
+              return replyErr(403, 'Plugin lacks workspace:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = (await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.watch',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )) as { watchId?: string }
+            if (typeof result?.watchId === 'string' && result.watchId) {
+              watchIdsRef.current.add(result.watchId)
+            }
+            return replyOk(result)
+          }
+          case 'workspace.unwatch': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) {
+              return replyErr(403, 'Plugin lacks workspace:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const watchId = typeof req.params.watchId === 'string' ? req.params.watchId.trim() : ''
+            if (watchId) watchIdsRef.current.delete(watchId)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.unwatch',
+              { ...req.params, watchId, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
           case 'ui.getState':
             return replyOk(getPluginUiState(frameKey))
           case 'ui.setState': {
@@ -305,11 +665,13 @@ export function PluginSlotFrame({
       dark,
       effectiveHash,
       frameKey,
+      hostActions,
       model?.bots,
       model?.entries,
       plugin,
       pluginId,
       resolution.status,
+      resolutionEntry,
       sendToFrame,
       store,
     ],
@@ -451,6 +813,20 @@ export function PluginSlotFrame({
       })
     })
   }, [computerId, pluginId, resolution.status, sendToFrame])
+
+  useEffect(() => {
+    if (resolution.status !== 'ready') return
+    return subscribePluginWorkspaceChanged(computerId, pluginId, (payload) => {
+      if (payload.botId !== boundBotId) return
+      if (!watchedTopicsRef.current.has('workspace:changed') && !watchIdsRef.current.has(payload.watchId)) return
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'workspace:changed',
+        payload,
+      })
+    })
+  }, [boundBotId, computerId, pluginId, resolution.status, sendToFrame])
 
   const sendInit = useCallback(() => {
     const win = iframeRef.current?.contentWindow

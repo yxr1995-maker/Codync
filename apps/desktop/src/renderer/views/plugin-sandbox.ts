@@ -17,6 +17,14 @@ export const PLUGIN_API_V2 = 'codync/plugin/v2'
 export const SCOPE_CHAT_DRAFT_WRITE = 'chat:draft:write'
 export const SCOPE_CHAT_CONTEXT_READ = 'chat:context:read'
 export const SCOPE_CHAT_ATTACHMENTS_READ = 'chat:attachments:read'
+export const SCOPE_CHAT_ANNOTATIONS_READ = 'chat:annotations:read'
+export const SCOPE_CHAT_ANNOTATIONS_WRITE = 'chat:annotations:write'
+export const SCOPE_GROUP_READ = 'group:read'
+export const SCOPE_UI_PREVIEW = 'ui:preview'
+export const SCOPE_WORKSPACE_READ = 'workspace:read'
+export const SCOPE_UI_CONTEXT_MENU = 'ui:context-menu'
+export const SCOPE_CLIPBOARD_WRITE = 'clipboard:write'
+export const SCOPE_CHAT_ATTACHMENTS_EXPORT = 'chat:attachments:export'
 /** Legacy v1 draft scope aliases accepted alongside `chat:draft:write`. */
 export const LEGACY_DRAFT_SCOPES = ['chat:draft', 'ui.draftMessage', 'composer:write'] as const
 
@@ -119,6 +127,7 @@ export type BridgeWatchTopic =
   | 'attachment:selected'
   | 'settings:changed'
   | 'command:invoked'
+  | 'workspace:changed'
 
 export function sanitizeWatchTopic(topic: unknown): BridgeWatchTopic | null {
   if (
@@ -130,7 +139,8 @@ export function sanitizeWatchTopic(topic: unknown): BridgeWatchTopic | null {
     topic === 'conversation:changed' ||
     topic === 'attachment:selected' ||
     topic === 'settings:changed' ||
-    topic === 'command:invoked'
+    topic === 'command:invoked' ||
+    topic === 'workspace:changed'
   ) {
     return topic
   }
@@ -179,4 +189,79 @@ export function subscribePluginSettingsChanged(
 
 export function isExternalHttpOrMailto(url: unknown): url is string {
   return typeof url === 'string' && /^(https?|mailto):/i.test(url)
+}
+
+export interface PluginWorkspaceChangedEvent {
+  computerId: string
+  pluginId: string
+  botId: string
+  watchId: string
+  events: Array<{
+    relativePath: string
+    kind: 'file' | 'dir'
+    change: 'created' | 'modified' | 'removed'
+    size?: number
+    modifiedAtMs?: number
+  }>
+  overflow?: boolean
+}
+
+type PluginWorkspaceListener = (payload: PluginWorkspaceChangedEvent) => void
+const workspaceListeners = new Map<string, Set<PluginWorkspaceListener>>()
+
+export function emitPluginWorkspaceChanged(payload: PluginWorkspaceChangedEvent): void {
+  const set = workspaceListeners.get(settingsBusKey(payload.computerId, payload.pluginId))
+  if (!set) return
+  for (const listener of [...set]) {
+    try {
+      listener(payload)
+      // eslint-disable-next-line no-restricted-syntax -- keep dispatching to remaining active frames
+    } catch {}
+  }
+}
+
+export function subscribePluginWorkspaceChanged(
+  computerId: string,
+  pluginId: string,
+  listener: PluginWorkspaceListener,
+): () => void {
+  const key = settingsBusKey(computerId, pluginId)
+  let set = workspaceListeners.get(key)
+  if (!set) {
+    set = new Set()
+    workspaceListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    set!.delete(listener)
+    if (set!.size === 0) workspaceListeners.delete(key)
+  }
+}
+
+export function resolvePluginResourceTarget(
+  pluginId: string,
+  rawResourceUri: unknown,
+  rawEntry: unknown,
+  defaultEntry: string,
+): { ok: true; entry: string } | { ok: false; status: number; message: string } {
+  if (typeof rawResourceUri === 'string' && rawResourceUri.trim()) {
+    const uri = rawResourceUri.trim()
+    const prefix = `ui://${pluginId}/`
+    if (!uri.startsWith(prefix)) {
+      return { ok: false, status: 403, message: 'resourceUri does not belong to this plugin' }
+    }
+    const rel = uri.slice(prefix.length).split('?')[0]!.split('#')[0]!
+    if (!rel || rel.includes('..') || rel.startsWith('/')) {
+      return { ok: false, status: 400, message: 'Invalid resourceUri path' }
+    }
+    return { ok: true, entry: rel }
+  }
+  if (typeof rawEntry === 'string' && rawEntry.trim()) {
+    const clean = rawEntry.trim().replace(/^\/+/, '')
+    if (!clean || clean.includes('..')) {
+      return { ok: false, status: 400, message: 'Invalid entry path' }
+    }
+    return { ok: true, entry: clean }
+  }
+  return { ok: true, entry: defaultEntry }
 }

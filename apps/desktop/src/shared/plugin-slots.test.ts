@@ -11,6 +11,7 @@ import {
   MAX_WHEN_LENGTH,
   extractAttachmentViewers,
   extractChatRightPanelSlots,
+  extractGroupDetailsTabs,
   extractMessageActions,
   extractMessageCardSlots,
   extractPluginCommands,
@@ -454,4 +455,22 @@ test('evaluateWhen fails closed when expression length or nesting depth exceeds 
 
   const tooDeepUnary = `${'!'.repeat(MAX_WHEN_DEPTH + 1)}false`
   assert.equal(evaluateWhen(tooDeepUnary, {}), false)
+})
+
+test('extractGroupDetailsTabs filters by slot and when expression', () => {
+  const grpPlugin = plugin({
+    id: 'group-kanban-ext',
+    name: 'Group Plugin',
+    contributes: {
+      groupDetailsTabs: [
+        { id: 'overview', title: 'Overview', entry: 'tab.html', when: "chatKind == 'group'" },
+        { id: 'hidden', title: 'Hidden', entry: 'hidden.html', when: "chatKind == 'single'" },
+        { id: 'wrong-slot', title: 'Wrong', slot: 'main-nav', entry: 'bad.html' },
+      ],
+    },
+  })
+  const tabs = extractGroupDetailsTabs('c1', [grpPlugin], { chatKind: 'group', botId: 'g1' })
+  assert.equal(tabs.length, 1)
+  assert.equal(tabs[0]?.id, 'overview')
+  assert.equal(tabs[0]?.entry, 'tab.html')
 })

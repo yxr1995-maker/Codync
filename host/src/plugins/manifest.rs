@@ -424,6 +424,9 @@ fn validate_slots(slots: &[Value], strict: bool) -> Result<()> {
                 if let Some(uri) = object.get("uri").or_else(|| object.get("resourceUri")).and_then(Value::as_str) {
                     validate_ui_uri(uri)?;
                 }
+                if let Some(when) = object.get("when").and_then(Value::as_str) {
+                    validate_safe_when(when)?;
+                }
             }
         }
     }
@@ -658,8 +661,25 @@ fn validate_protocol_extensions(manifest: &mut PluginManifest) -> Result<()> {
 
     let Some(contributes) = &mut manifest.contributes else { return Ok(()) };
     validate_slots(&contributes.slots, true)?;
-    for slot in &contributes.group_details_tabs {
-        validate_slots(std::slice::from_ref(slot), true)?;
+    let mut seen_group_tabs = std::collections::HashSet::new();
+    for tab in &mut contributes.group_details_tabs {
+        if let Some(object) = tab.as_object_mut() {
+            object.entry("slot".to_owned()).or_insert_with(|| Value::String("group-details-tab".to_owned()));
+            if let Some(slot_val) = object.get("slot").and_then(Value::as_str) {
+                ensure!(
+                    slot_val == "group-details-tab",
+                    "groupDetailsTabs item must target `group-details-tab`, got `{slot_val}`"
+                );
+            }
+            if let Some(id) = object.get("id").and_then(Value::as_str) {
+                ensure!(COMMAND_RE.is_match(id), "invalid groupDetailsTab id `{id}`");
+                ensure!(seen_group_tabs.insert(id.to_owned()), "duplicate groupDetailsTab id `{id}`");
+            }
+            if let Some(title) = object.get("title").and_then(Value::as_str) {
+                ensure!(!title.trim().is_empty(), "groupDetailsTab title must not be empty");
+            }
+        }
+        validate_slots(std::slice::from_ref(tab), true)?;
     }
     for slot in &contributes.floating_windows {
         validate_slots(std::slice::from_ref(slot), true)?;
@@ -759,6 +779,9 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", canon_manifest.display()))?;
 
     validate_plugin_id(&manifest.id)?;
+    for scope in &manifest.scopes {
+        ensure!(!scope.trim().is_empty(), "plugin scope must not be empty");
+    }
     if let Some(expected) = expected_id {
         ensure!(manifest.id == expected, "manifest id '{}' does not match directory '{expected}'", manifest.id);
     }

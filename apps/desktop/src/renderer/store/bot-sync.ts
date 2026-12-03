@@ -2,6 +2,7 @@ import { isChat, unseen, type AccessRequest, type CloudStatus, type Entry, type 
 import { isOutsideLoadedWindow, snapshotFloors } from '@shared/mirror-window'
 import { clearsOnOpen } from '@shared/dot'
 import { HostClient, HostError, type HostEvent } from '../client/host-client'
+import { emitPluginWorkspaceChanged } from '../views/plugin-sandbox'
 import { fetchWorkflow, fetchWorkflowRun, fetchWorkflowStep, listWorkflows, workflowRuns } from '../views/workflows/api'
 import { undoOnFailure } from '../lib/undo-on-failure'
 import { BotMirror, type Connection } from './bot-mirror'
@@ -329,6 +330,16 @@ export class BotSync extends BotMirror {
         break
       case 'pluginsChanged':
         this.applyPluginsChanged(event)
+        break
+      case 'pluginsWorkspaceChanged':
+        emitPluginWorkspaceChanged({
+          computerId: this.computer.id,
+          pluginId: event.pluginId,
+          botId: event.botId,
+          watchId: event.watchId,
+          events: event.events,
+          overflow: event.overflow,
+        })
         break
       case 'bot':
         this.putHostBot(event.bot)

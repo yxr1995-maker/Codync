@@ -51,6 +51,7 @@ import {
   type PluginUiSlotEntry,
 } from '@shared/plugin-slots'
 import { PluginWorkbenchPanel } from './PluginWorkbenchPanel'
+import { PluginChatHostContext, type PluginPreviewAnchor } from '../plugin-chat-context'
 import {
   fileExtOf,
   readAttachmentViewerPreference,
@@ -155,17 +156,22 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPanelFilled(false)
     setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
   }, [])
-  const openPreviewPath = useCallback((target: string) => {
-    const anchor = parsePreviewAnchor(target)
+  const focusFromAnchor = (relativePath: string, anchor: PluginPreviewAnchor | null | undefined) => {
+    if (!anchor) return null
+    if (anchor.sheet) return { relativePath, sheet: anchor.sheet, row: anchor.row ?? 1, column: anchor.column ?? 1 }
+    if (anchor.page) return { relativePath, page: anchor.page }
+    if (anchor.line) return { relativePath, line: anchor.line }
+    return null
+  }
+  const openPreviewPath = useCallback((target: string, explicitAnchor?: PluginPreviewAnchor) => {
+    const parsed = explicitAnchor ? null : parsePreviewAnchor(target)
+    const anchor = explicitAnchor ?? parsed
+    const relativePath = explicitAnchor ? target : (parsed?.relativePath ?? target)
     setAttachmentTarget(null)
     setPluginTarget(null)
     setVisualTarget(null)
-    setPreviewPath(anchor?.relativePath ?? target)
-    if (!anchor) setPreviewFocus(null)
-    else if (anchor.sheet) setPreviewFocus({ relativePath: anchor.relativePath, sheet: anchor.sheet, row: anchor.row ?? 1, column: anchor.column ?? 1 })
-    else if (anchor.page) setPreviewFocus({ relativePath: anchor.relativePath, page: anchor.page })
-    else if (anchor.line) setPreviewFocus({ relativePath: anchor.relativePath, line: anchor.line })
-    else setPreviewFocus(null)
+    setPreviewPath(relativePath)
+    setPreviewFocus(focusFromAnchor(relativePath, anchor))
     setPanelFilled(false)
     setWorkbenchMode('preview')
   }, [])
@@ -195,10 +201,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setComposerFocus((value) => value + 1)
   }, [store, botId])
   const toggleDetails = useCallback(() => toggleWorkbench('details'), [toggleWorkbench])
-  const openNativeAttachment = useCallback((target: AttachmentPreviewTarget) => {
+  const openNativeAttachment = useCallback((target: AttachmentPreviewTarget, anchor?: PluginPreviewAnchor) => {
     setPreviewPath(null)
-    setPreviewFocus(null)
+    setPreviewFocus(focusFromAnchor(target.name, anchor))
     setPluginTarget(null)
+    setVisualTarget(null)
     setAttachmentTarget(target)
     setPanelFilled(false)
     setWorkbenchMode('preview')
@@ -238,7 +245,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     })
     setWorkbenchMode('plugin')
   }, [openNativeAttachment, store.computer.id])
-  const openAttachment = useCallback((target: AttachmentPreviewTarget) => {
+  const openAttachment = useCallback((target: AttachmentPreviewTarget, anchor?: PluginPreviewAnchor) => {
     const ext = fileExtOf(target.name)
     const pref = readAttachmentViewerPreference(ext)
     const preferNative = pref === 'native'
@@ -249,12 +256,12 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       userPreferencePluginId: preferNative ? null : pref,
       preferNative,
     })
-    if (resolution.kind === 'plugin') {
+    if (resolution.kind === 'plugin' && !anchor) {
       void openPluginAttachment(target, { kind: 'plugin', viewer: resolution.viewer })
       return
     }
-    if (resolution.kind === 'native' || isPreviewableName(target.name)) {
-      openNativeAttachment(target)
+    if (resolution.kind === 'native' || anchor || isPreviewableName(target.name)) {
+      openNativeAttachment(target, anchor)
       return
     }
     // Download-only: leave workbench alone; caller cards keep their download control.
@@ -275,6 +282,32 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     () => extractChatRightPanelSlots(store.computer.id, store.plugins),
     [store.computer.id, store.plugins],
   )
+  const expandPluginPreview = useCallback((args: { pluginId: string; entry: string; title: string; state?: unknown }) => {
+    const plugin = store.plugins.find((p) => p.id === args.pluginId)
+    const bundleHash = plugin?.ui?.bundleHash
+    if (!bundleHash) return
+    setArtifactId(null)
+    setPreviewPath(null)
+    setPreviewFocus(null)
+    setAttachmentTarget(null)
+    setVisualTarget(null)
+    setPanelFilled(false)
+    setPluginTarget({
+      kind: 'chat-right-panel',
+      slot: {
+        key: `plugin-preview:${store.computer.id}:${args.pluginId}:${args.entry}`,
+        computerId: store.computer.id,
+        pluginId: args.pluginId,
+        bundleHash,
+        entry: args.entry,
+        title: args.title,
+        icon: 'doc.text',
+      },
+      remountKey: Date.now(),
+      ...(args.state !== undefined ? { commandContext: { command: 'expand', args: '', botId, pluginId: args.pluginId, state: args.state } as { command: string; args: string; botId: string; pluginId: string } } : {}),
+    })
+    setWorkbenchMode('plugin')
+  }, [botId, store.computer.id, store.plugins])
   const devServers = devServerSummary(bot?.devServers ?? [])
   // The title's port leads to its row, whichever page the inspector was left on.
   const openFromTitle = useCallback(() => {
@@ -322,6 +355,19 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPanelFilled(false)
     setReveal({ taskId })
   }, [panel.beside])
+  const jumpToMessage = useCallback((messageId: string) => {
+    if (!panel.beside) setWorkbenchMode(null)
+    setPanelFilled(false)
+    setReveal({ entryId: messageId })
+  }, [panel.beside])
+  const pluginChatHostActions = useMemo(() => ({
+    botId,
+    expandToPreview: expandPluginPreview,
+    openPreviewPath,
+    openAttachmentTarget: openAttachment,
+    jumpToMessage,
+    focusComposer: () => setComposerFocus((value) => value + 1),
+  }), [botId, expandPluginPreview, jumpToMessage, openAttachment, openPreviewPath])
   const member = editingMember ? store.bots.get(editingMember) : undefined
 
   const shareBot = () => {
@@ -343,6 +389,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   )
 
   return (
+    <PluginChatHostContext.Provider value={pluginChatHostActions}>
     <div className="chat-view" ref={root}>
       {/* The conversation is never unmounted; a maximized details panel or an artifact takes it out of the keyboard's reach. */}
       <div className="conversation" inert={!!artifactId || covered}>
@@ -570,6 +617,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         {member ? <BotEditorView key={member.id} draft={draftOf(member)} /> : null}
       </FormSheet>
     </div>
+    </PluginChatHostContext.Provider>
   )
 })
 
@@ -679,8 +727,8 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
   )
 }
 
-/** Where the chat is brought to: a task's card. */
-type Reveal = { taskId: string }
+/** Where the chat is brought to: a task's card or a specific entry jumped to by a plugin. */
+type Reveal = { taskId: string } | { entryId: string }
 
 /** The chat's messages: every loaded one (`ChatLog`), without what voice calls carried and what waits for the bot. */
 const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: (text: string) => void; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
@@ -700,13 +748,23 @@ const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply,
     if (!reveal) return
     let current = true
     void (async () => {
+      if ('entryId' in reveal) {
+        let found = store.allEntries(botId).some((e) => e.id === reveal.entryId)
+        for (let pages = 0; !found && pages < 20 && store.canLoadOlder(botId); pages += 1) {
+          await store.loadOlder(botId)
+          if (!current) return
+          found = store.allEntries(botId).some((e) => e.id === reveal.entryId)
+        }
+        if (current && found) setRevealed({ entryId: reveal.entryId })
+        return
+      }
       const entryId = (await store.cardOf(botId, reveal.taskId))?.id
       if (current && entryId) setRevealed({ entryId })
     })()
     return () => {
       current = false
     }
-  }, [reveal])
+  }, [botId, reveal, store])
   return (
     <ChatLog
       items={all}

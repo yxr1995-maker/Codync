@@ -268,6 +268,24 @@ impl Store {
         Ok(rows)
     }
 
+    /// Case-insensitive substring search over a single conversation's visible user/agent messages, newest first.
+    /// Excludes removed messages, `/side` asides, tool/permission entries, and non-matching bots.
+    pub fn search_bot_entries(&self, bot_id: &str, query: &str, limit: i64) -> Result<Vec<Entry>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 50);
+        let c = self.db.locked();
+        let mut st = c.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE bot_id = ?1 AND kind IN ('user', 'agent')
+               AND {NOT_REMOVED} AND {NOT_SIDE}
+               AND instr(lower(COALESCE(json_extract(data, '$.text'), '')), lower(?2)) > 0
+             ORDER BY seq DESC LIMIT ?3"
+        ))?;
+        Ok(st.query_map(params![bot_id, trimmed, limit], row_entry)?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A chat's messages with files (shared by a bot, attached by the user), newest first: its Library.
     // ponytail: scans the chat's entries without an index; add one if a long chat's Library gets slow.
     pub fn file_messages(&self, bot_id: &str, limit: i64) -> Result<Vec<Entry>> {

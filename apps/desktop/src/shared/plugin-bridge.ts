@@ -21,6 +21,9 @@ export const PLUGIN_BRIDGE_METHODS = [
   'workspace.readText',
   'workspace.readBinary',
   'workspace.writeText',
+  'workspace.stat',
+  'workspace.watch',
+  'workspace.unwatch',
   'plugin.call',
   'storage.get',
   'storage.set',
@@ -35,8 +38,18 @@ export const PLUGIN_BRIDGE_METHODS = [
   'ui.notify',
   'ui.getState',
   'ui.setState',
+  'ui.expandToPreview',
+  'ui.openPreview',
   'chat.getContext',
   'chat.setDraft',
+  'chat.searchMessages',
+  'chat.jumpToMessage',
+  'chat.annotations.list',
+  'chat.annotations.save',
+  'chat.annotations.delete',
+  'group.getContext',
+  'group.listMembers',
+  'group.listSharedFiles',
   'attachment.listRecent',
   'attachment.getHandle',
   'attachment.issueHandle',
@@ -264,6 +277,7 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
   var UI_HASH = ${hashLit};
   var pending = new Map();
   var watchers = new Map();
+  var workspaceWatchers = new Map();
   var seq = 0;
   var parentOrigin = null;
   var bridgePort = null;
@@ -350,6 +364,14 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
         try {
           window.dispatchEvent(new CustomEvent('codync-settings', { detail: data.payload }));
         } catch (e) {}
+      }
+      if (data.event === 'workspace:changed' && data.payload && typeof data.payload.watchId === 'string') {
+        var wsSet = workspaceWatchers.get(data.payload.watchId);
+        if (wsSet) {
+          wsSet.forEach(function (fn) {
+            try { fn(data.payload); } catch (e) { console.error('[codync bridge] workspace watcher error', e); }
+          });
+        }
       }
       var set = watchers.get(data.event);
       if (set) {
@@ -438,7 +460,40 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       listFiles: function (params) { return call('workspace.listFiles', params || {}); },
       readText: function (params) { return call('workspace.readText', params || {}); },
       readBinary: function (params) { return call('workspace.readBinary', params || {}); },
-      writeText: function (params) { return call('workspace.writeText', params || {}); }
+      writeText: function (params) { return call('workspace.writeText', params || {}); },
+      stat: function (params) {
+        var p = typeof params === 'string' ? { relativePath: params } : (params || {});
+        return call('workspace.stat', p);
+      },
+      watch: function (paramsOrCallback, maybeCallback) {
+        var params = typeof paramsOrCallback === 'function' ? {} : (paramsOrCallback || {});
+        var callback = typeof paramsOrCallback === 'function' ? paramsOrCallback : maybeCallback;
+        return call('workspace.watch', params).then(function (res) {
+          if (typeof callback === 'function' && res && typeof res.watchId === 'string') {
+            var watchId = res.watchId;
+            var set = workspaceWatchers.get(watchId);
+            if (!set) {
+              set = new Set();
+              workspaceWatchers.set(watchId, set);
+            }
+            set.add(callback);
+            return function unwatch() {
+              var cur = workspaceWatchers.get(watchId);
+              if (cur) {
+                cur.delete(callback);
+                if (cur.size === 0) workspaceWatchers.delete(watchId);
+              }
+              return call('workspace.unwatch', { watchId: watchId });
+            };
+          }
+          return res;
+        });
+      },
+      unwatch: function (params) {
+        var p = typeof params === 'string' ? { watchId: params } : (params || {});
+        if (p && typeof p.watchId === 'string') workspaceWatchers.delete(p.watchId);
+        return call('workspace.unwatch', p);
+      }
     }),
     plugin: Object.freeze({
       call: function (method, params) {
@@ -469,11 +524,34 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
         return call('ui.notify', params);
       },
       getState: function () { return call('ui.getState', {}); },
-      setState: function (state) { return call('ui.setState', { state: state }); }
+      setState: function (state) { return call('ui.setState', { state: state }); },
+      expandToPreview: function (params) { return call('ui.expandToPreview', params || {}); },
+      openPreview: function (params) { return call('ui.openPreview', params || {}); }
     }),
     chat: Object.freeze({
       getContext: function (params) { return call('chat.getContext', params || {}); },
-      setDraft: function (params) { return call('chat.setDraft', params || {}); }
+      setDraft: function (params) { return call('chat.setDraft', params || {}); },
+      searchMessages: function (params) {
+        var p = typeof params === 'string' ? { query: params } : (params || {});
+        return call('chat.searchMessages', p);
+      },
+      jumpToMessage: function (params) {
+        var p = typeof params === 'string' ? { messageId: params } : (params || {});
+        return call('chat.jumpToMessage', p);
+      },
+      annotations: Object.freeze({
+        list: function (params) {
+          var p = typeof params === 'string' ? { fileId: params } : (params || {});
+          return call('chat.annotations.list', p);
+        },
+        save: function (params) { return call('chat.annotations.save', params || {}); },
+        delete: function (params) { return call('chat.annotations.delete', params || {}); }
+      })
+    }),
+    group: Object.freeze({
+      getContext: function (params) { return call('group.getContext', params || {}); },
+      listMembers: function (params) { return call('group.listMembers', params || {}); },
+      listSharedFiles: function (params) { return call('group.listSharedFiles', params || {}); }
     }),
     attachment: Object.freeze({
       listRecent: function (params) { return call('attachment.listRecent', params || {}); },

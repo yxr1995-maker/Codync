@@ -9,8 +9,9 @@ pub mod ui;
 
 pub use bridge::{
     ALL_BRIDGE_SCOPES, ATTACHMENT_CHUNK_BYTES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ,
-    SCOPE_CHAT_ATTACHMENTS_READ, SCOPE_PLUGIN_RPC, SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE,
-    SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE, SETTINGS_KV_KEY,
+    SCOPE_CHAT_ANNOTATIONS_READ, SCOPE_CHAT_ANNOTATIONS_WRITE, SCOPE_CHAT_ATTACHMENTS_READ,
+    SCOPE_CHAT_CONTEXT_READ, SCOPE_GROUP_READ, SCOPE_PLUGIN_RPC, SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ,
+    SCOPE_STORAGE_WRITE, SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE, SETTINGS_KV_KEY,
 };
 pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
 pub use ui::{UiAsset, UiAssetError};
@@ -959,12 +960,97 @@ impl PluginManager {
                 let _auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
                 BridgeRegistry::list_workspaces(hub)
             }
+            "chat.annotations.list" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ANNOTATIONS_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                self.bridge.annotations_list(hub, &bot_id, params)
+            }
+            "chat.annotations.save" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ANNOTATIONS_WRITE)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                self.bridge.annotations_save(hub, &auth.plugin_id, &bot_id, params)
+            }
+            "chat.annotations.delete" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ANNOTATIONS_WRITE)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                self.bridge.annotations_delete(hub, &bot_id, params)
+            }
+            "chat.searchMessages" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_CONTEXT_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::chat_search_messages(hub, &bot_id, params)
+            }
+            "chat.jumpToMessage" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_CONTEXT_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::chat_verify_message(hub, &bot_id, params)
+            }
+            "group.getContext" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_GROUP_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::group_get_context(hub, &bot_id)
+            }
+            "group.listMembers" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_GROUP_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::group_list_members(hub, &bot_id)
+            }
+            "group.listSharedFiles" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_GROUP_READ)?;
+                if !auth.granted_scopes.iter().any(|s| s == SCOPE_CHAT_ATTACHMENTS_READ) {
+                    return Err(BridgeError::Forbidden(format!(
+                        "plugin `{}` lacks required bridge scope `{SCOPE_CHAT_ATTACHMENTS_READ}`",
+                        auth.plugin_id
+                    )));
+                }
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::group_list_shared_files(hub, &bot_id)
+            }
+            "workspace.stat" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                let hub_clone = Arc::clone(hub);
+                let params_clone = params.clone();
+                tokio::task::spawn_blocking(move || {
+                    hub_clone.plugins.bridge.workspace_stat(&hub_clone, &bot_id, &params_clone)
+                })
+                .await
+                .map_err(|e| BridgeError::Internal(anyhow::anyhow!("workspace worker failed: {e}")))?
+            }
+            "workspace.watch" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                activate(auth.plugin_id.clone()).await?;
+                self.bridge.workspace_watch(self, hub, &auth, &bot_id, params)
+            }
+            "workspace.unwatch" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
+                let watch_id = params["watchId"]
+                    .as_str()
+                    .ok_or_else(|| BridgeError::BadRequest("`watchId` is required".into()))?;
+                self.bridge.workspace_unwatch(&auth.plugin_id, watch_id)
+            }
             "workspace.listFiles" | "workspace.readText" | "workspace.readBinary" | "workspace.writeText" => {
                 let required_scope =
                     if method == "workspace.writeText" { SCOPE_WORKSPACE_WRITE } else { SCOPE_WORKSPACE_READ };
-                let _auth = self.authenticate_bridge(raw_token, required_scope)?;
+                let auth = self.authenticate_bridge(raw_token, required_scope)?;
+                let mut params_clone = params.clone();
+                if auth.bound_bot_id.is_some() {
+                    let bot_id = bound_bot(&auth, params)?;
+                    if let Some(obj) = params_clone.as_object_mut() {
+                        obj.insert("botId".to_owned(), json!(bot_id));
+                    }
+                }
                 let hub_clone = Arc::clone(hub);
-                let params_clone = params.clone();
                 let method_owned = method.to_owned();
                 tokio::task::spawn_blocking(move || match method_owned.as_str() {
                     "workspace.listFiles" => hub_clone.plugins.bridge.workspace_list_files(&hub_clone, &params_clone),
@@ -1847,4 +1933,258 @@ for line in sys.stdin:
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v21_annotations_search_group_and_workspace_watch_enforce_scopes_and_isolation() {
+        let root = std::env::temp_dir().join(format!("codync-v21-{}", uuid::Uuid::new_v4()));
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        std::fs::create_dir_all(ws_a.join("src")).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::write(ws_a.join("src/app.ts"), "export const x = 1;\n").unwrap();
+        std::fs::create_dir_all(ws_a.join(".git")).unwrap();
+        std::fs::write(ws_a.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let plugin_dir = root.join("v21.test");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "scopes":[
+                "chat:annotations:read",
+                "chat:annotations:write",
+                "chat:context:read",
+                "group:read",
+                "chat:attachments:read",
+                "workspace:read"
+            ]"#,
+        );
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let save_bot = |id: &str, kind: &str, cwd: &Path, members: Vec<&str>| {
+            let cfg: crate::store::BotConfig = serde_json::from_value(json!({
+                "id": id,
+                "name": format!("Bot {id}"),
+                "backend": "claude",
+                "kind": kind,
+                "cwd": cwd.to_string_lossy(),
+                "projects": [cwd.to_string_lossy()],
+                "members": members,
+                "description": "group topic",
+                "env": {"SECRET_API_KEY": "sk-must-not-leak"}
+            }))
+            .unwrap();
+            store.save_bot(&cfg).unwrap();
+        };
+        save_bot("dm_a", "agent", &ws_a, vec![]);
+        save_bot("dm_b", "agent", &ws_b, vec![]);
+        save_bot("grp_1", "group", &ws_a, vec!["dm_a"]);
+
+        let lane_a = crate::store::Lane::main("dm_a");
+        let lane_b = crate::store::Lane::main("dm_b");
+        let msg_a = store
+            .insert_entry(&lane_a, crate::store::EntryKind::Agent, 1, &json!({"text": "Alpha quarterly revenue 42"}))
+            .unwrap();
+        let side_a = store
+            .insert_entry(&lane_a, crate::store::EntryKind::User, 2, &json!({"text": "Alpha secret side ask", "side": true}))
+            .unwrap();
+        let removed_a = store
+            .insert_entry(&lane_a, crate::store::EntryKind::User, 3, &json!({"text": "Alpha deleted message", "removed": true}))
+            .unwrap();
+        let msg_b = store
+            .insert_entry(&lane_b, crate::store::EntryKind::User, 1, &json!({"text": "Alpha on bot b"}))
+            .unwrap();
+
+        let hub = test_hub(store, &root);
+        let mut events_rx = hub.events.subscribe();
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        mgr.ensure_activated(&hub, "v21.test").await.unwrap();
+
+        let dm_token = mgr
+            .issue_bridge_token(
+                "v21.test",
+                "local",
+                &[
+                    SCOPE_CHAT_ANNOTATIONS_READ,
+                    SCOPE_CHAT_ANNOTATIONS_WRITE,
+                    SCOPE_CHAT_CONTEXT_READ,
+                    SCOPE_GROUP_READ,
+                    SCOPE_CHAT_ATTACHMENTS_READ,
+                    SCOPE_WORKSPACE_READ,
+                ],
+                Some("dm_a".into()),
+            )
+            .unwrap();
+
+        // Annotations save/list/delete + cross-bot + size guard
+        let saved = mgr
+            .bridge_call(
+                &hub,
+                &dm_token.token,
+                "chat.annotations.save",
+                &json!({
+                    "fileId": "uploads/report.pdf",
+                    "annotation": {
+                        "id": "ann_1",
+                        "kind": "highlight",
+                        "page": 2,
+                        "quote": "quarterly revenue",
+                        "body": "Check footnote"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["annotation"]["id"], "ann_1");
+
+        let listed = mgr
+            .bridge_call(&hub, &dm_token.token, "chat.annotations.list", &json!({"fileId": "uploads/report.pdf"}))
+            .await
+            .unwrap();
+        assert_eq!(listed["annotations"].as_array().unwrap().len(), 1);
+
+        let err = mgr
+            .bridge_call(&hub, &dm_token.token, "chat.annotations.list", &json!({"botId": "dm_b", "fileId": "uploads/report.pdf"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)));
+
+        let oversized_body = mgr
+            .bridge_call(
+                &hub,
+                &dm_token.token,
+                "chat.annotations.save",
+                &json!({
+                    "fileId": "uploads/report.pdf",
+                    "annotation": {"kind": "note", "body": "x".repeat(5000)}
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(oversized_body, BridgeError::PayloadTooLarge(_)));
+
+        let deleted = mgr
+            .bridge_call(
+                &hub,
+                &dm_token.token,
+                "chat.annotations.delete",
+                &json!({"fileId": "uploads/report.pdf", "annotationId": "ann_1"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], true);
+
+        // Search excludes side/removed/other bot; jump verifies ownership
+        let search = mgr
+            .bridge_call(&hub, &dm_token.token, "chat.searchMessages", &json!({"query": "Alpha"}))
+            .await
+            .unwrap();
+        let matches = search["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["messageId"], msg_a.id);
+
+        assert!(mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": msg_a.id})).await.is_ok());
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": msg_b.id})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": side_a.id})).await,
+            Err(BridgeError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": removed_a.id})).await,
+            Err(BridgeError::NotFound(_))
+        ));
+
+        // Single chat calling group.* is 403
+        for m in ["group.getContext", "group.listMembers", "group.listSharedFiles"] {
+            assert!(matches!(mgr.bridge_call(&hub, &dm_token.token, m, &json!({})).await, Err(BridgeError::Forbidden(_))));
+        }
+
+        // Group token missing chat:attachments:read fails group.listSharedFiles (403) while getContext/listMembers pass
+        let grp_only = mgr
+            .issue_bridge_token("v21.test", "local", &[SCOPE_GROUP_READ], Some("grp_1".into()))
+            .unwrap();
+        let ctx = mgr.bridge_call(&hub, &grp_only.token, "group.getContext", &json!({})).await.unwrap();
+        assert_eq!(ctx["groupId"], "grp_1");
+        assert!(!ctx.to_string().contains("sk-must-not-leak"));
+        let mems = mgr.bridge_call(&hub, &grp_only.token, "group.listMembers", &json!({})).await.unwrap();
+        assert_eq!(mems["members"].as_array().unwrap().len(), 1);
+        assert!(!mems.to_string().contains("sk-must-not-leak"));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &grp_only.token, "group.listSharedFiles", &json!({})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+
+        let grp_full = mgr
+            .issue_bridge_token("v21.test", "local", &[SCOPE_GROUP_READ, SCOPE_CHAT_ATTACHMENTS_READ], Some("grp_1".into()))
+            .unwrap();
+        assert!(mgr.bridge_call(&hub, &grp_full.token, "group.listSharedFiles", &json!({})).await.is_ok());
+
+        // workspace.stat security + exists
+        let stat_ok = mgr
+            .bridge_call(&hub, &dm_token.token, "workspace.stat", &json!({"relativePath": "src/app.ts"}))
+            .await
+            .unwrap();
+        assert_eq!(stat_ok["exists"], true);
+        assert_eq!(stat_ok["kind"], "file");
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "workspace.stat", &json!({"relativePath": "../secret"})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "workspace.stat", &json!({"relativePath": ".git/HEAD"})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+
+        // workspace.watch max 4 quota, change emission, unwatch & revoke cleanup
+        let mut watch_ids = Vec::new();
+        for _ in 0..4 {
+            let w = mgr
+                .bridge_call(&hub, &dm_token.token, "workspace.watch", &json!({"debounceMs": 100}))
+                .await
+                .unwrap();
+            assert_eq!(w["debounceMs"], 250);
+            watch_ids.push(w["watchId"].as_str().unwrap().to_owned());
+        }
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "workspace.watch", &json!({})).await,
+            Err(BridgeError::Conflict(_))
+        ));
+        assert_eq!(mgr.bridge.active_watcher_count("v21.test"), 4);
+
+        // Mutate workspace and verify event arrives (and .git ignored)
+        std::fs::write(ws_a.join("src/new_file.ts"), "export const y = 2;\n").unwrap();
+        std::fs::write(ws_a.join(".git/index"), "ignored").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_new_file = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(400), events_rx.recv()).await {
+                if ev["type"] == "plugins.workspaceChanged" && ev["pluginId"] == "v21.test" {
+                    let text = ev.to_string();
+                    assert!(!text.contains(".git"), ".git must never be emitted: {text}");
+                    if text.contains("src/new_file.ts") {
+                        saw_new_file = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_new_file, "expected plugins.workspaceChanged for src/new_file.ts");
+
+        mgr.bridge_call(&hub, &dm_token.token, "workspace.unwatch", &json!({"watchId": watch_ids[0]})).await.unwrap();
+        assert_eq!(mgr.bridge.active_watcher_count("v21.test"), 3);
+
+        mgr.bridge.revoke_plugin("v21.test");
+        assert_eq!(mgr.bridge.active_watcher_count("v21.test"), 0);
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

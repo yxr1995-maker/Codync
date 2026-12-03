@@ -1,6 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { hasLibrary } from '@shared/artifacts'
 import { selectGroupTab, type KanbanTab } from '@shared/group-kanban'
+import { extractGroupDetailsTabs } from '@shared/plugin-slots'
+import { PluginSlotFrame } from '../PluginSlotFrame'
 import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, threadTab, toggleSplit, type PanelView } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
 import type { WorkTask } from '@shared/work'
@@ -91,6 +93,21 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   const fixed: PaneView[] = [...own, ...(sideChat ? [SIDE_CHAT] : []), ...threads.map((t) => ({ id: threadTab(t.id), label: t.title, icon: 'arrow.triangle.branch', verbatim: true }))]
   const [stored, setStored] = usePref(prefs.panelLayout)
   const [groupTab, setGroupTab] = useState<KanbanTab>('members')
+  const [groupPluginTabKey, setGroupPluginTabKey] = useState<string | null>(null)
+  const groupPluginTabs = useMemo(
+    () =>
+      group
+        ? extractGroupDetailsTabs(store.computer.id, store.plugins, { chatKind: 'group', botId })
+        : [],
+    [botId, group, store.computer.id, store.plugins],
+  )
+  const activeGroupPluginTab = groupPluginTabKey
+    ? groupPluginTabs.find((tab) => tab.key === groupPluginTabKey) ?? null
+    : null
+  useEffect(() => {
+    setGroupPluginTabKey(null)
+    setGroupTab('members')
+  }, [botId])
   const layout = panelLayout(stored, (tab) => fixed.some((v) => v.id === tab))
   // Browsers and terminals open as many tabs as are picked.
   const views = [...fixed, ...multiTabViews(layout.flatMap((p) => p.tabs), own, tr)]
@@ -119,10 +136,55 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
             <div className="details-scroll" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
               <div className="details-segmented" role="tablist" aria-label={tr('Group details tabs')}>
-                <button type="button" role="tab" aria-selected={groupTab === 'members'} className={groupTab === 'members' ? 'selected' : ''} onClick={() => setGroupTab(selectGroupTab(groupTab, 'members'))}>{tr('Members & settings')}</button>
-                <button type="button" role="tab" aria-selected={groupTab === 'board'} className={groupTab === 'board' ? 'selected' : ''} onClick={() => setGroupTab(selectGroupTab(groupTab, 'board'))}>{tr('Project kanban')}</button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!activeGroupPluginTab && groupTab === 'members'}
+                  className={!activeGroupPluginTab && groupTab === 'members' ? 'selected' : ''}
+                  onClick={() => {
+                    setGroupPluginTabKey(null)
+                    setGroupTab(selectGroupTab(groupTab, 'members'))
+                  }}
+                >
+                  {tr('Members & settings')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!activeGroupPluginTab && groupTab === 'board'}
+                  className={!activeGroupPluginTab && groupTab === 'board' ? 'selected' : ''}
+                  onClick={() => {
+                    setGroupPluginTabKey(null)
+                    setGroupTab(selectGroupTab(groupTab, 'board'))
+                  }}
+                >
+                  {tr('Project kanban')}
+                </button>
+                {groupPluginTabs.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeGroupPluginTab?.key === tab.key}
+                    className={activeGroupPluginTab?.key === tab.key ? 'selected' : ''}
+                    onClick={() => setGroupPluginTabKey(tab.key)}
+                  >
+                    {tab.title}
+                  </button>
+                ))}
               </div>
-              {groupTab === 'board' ? (
+              {activeGroupPluginTab ? (
+                <div className="group-details-plugin-tab" key={activeGroupPluginTab.key}>
+                  <PluginSlotFrame
+                    key={activeGroupPluginTab.key}
+                    computerId={activeGroupPluginTab.computerId}
+                    pluginId={activeGroupPluginTab.pluginId}
+                    entry={activeGroupPluginTab.entry}
+                    boundBotId={botId}
+                    store={store}
+                  />
+                </div>
+              ) : groupTab === 'board' ? (
                 <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
               ) : (
                 <div className="group-details-members">

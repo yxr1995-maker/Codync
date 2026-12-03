@@ -864,12 +864,21 @@ export interface PluginMessageActionSpec {
 }
 
 /** Thin declarative shell contributions from a `codync/plugin/v2` manifest (all optional). */
+export interface PluginGroupDetailsTabSpec {
+  id: string
+  title: string
+  icon?: string
+  entry?: string
+  slot?: string
+  when?: string
+}
+
 export interface PluginContributes {
   commands?: PluginCommandSpec[]
   settings?: Record<string, unknown>
   attachmentEditors?: PluginAttachmentEditorSpec[]
   messageActions?: PluginMessageActionSpec[]
-  groupDetailsTabs?: unknown[]
+  groupDetailsTabs?: PluginGroupDetailsTabSpec[]
   floatingWindows?: unknown[]
   slots?: PluginSlot[] | Array<Record<string, unknown>>
 }

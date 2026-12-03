@@ -128,6 +128,14 @@ export type HostEvent =
   | { type: 'hello'; hostId: string; rev: number; pluginsRev?: number; pluginCapabilities?: string[]; usage: Usage; screen: ScreenState | null; network: NetworkView | null; agentSetups: AgentSetup[] | null; icons?: import('@shared/custom-icons').CustomIcons; catchUp: number | null; workflows?: boolean }
   | { type: 'pluginsSnapshot'; rev: number; plugins: PluginSummary[] }
   | { type: 'pluginsChanged'; rev: number; pluginId?: string; state?: PluginSummary['state']; plugin?: PluginSummary }
+  | {
+      type: 'pluginsWorkspaceChanged'
+      pluginId: string
+      botId: string
+      watchId: string
+      events: Array<{ relativePath: string; kind: 'file' | 'dir'; change: 'created' | 'modified' | 'removed'; size?: number; modifiedAtMs?: number }>
+      overflow: boolean
+    }
   | { type: 'bot'; bot: Bot }
   /** Live only: a bot is done, needs you or failed (never replayed in a catch-up). */
   | { type: 'alert'; alert: HostAlert }
@@ -203,6 +211,17 @@ export function parseEvent(line: string): HostEvent | null {
         state: typeof raw.state === 'string' ? (raw.state as PluginSummary['state']) : undefined,
         plugin: raw.plugin && typeof raw.plugin === 'object' ? (raw.plugin as PluginSummary) : undefined,
       }
+    case 'plugins.workspaceChanged':
+      return typeof raw.pluginId === 'string' && typeof raw.botId === 'string' && typeof raw.watchId === 'string' && Array.isArray(raw.events)
+        ? {
+            type: 'pluginsWorkspaceChanged',
+            pluginId: raw.pluginId,
+            botId: raw.botId,
+            watchId: raw.watchId,
+            events: raw.events as Array<{ relativePath: string; kind: 'file' | 'dir'; change: 'created' | 'modified' | 'removed'; size?: number; modifiedAtMs?: number }>,
+            overflow: raw.overflow === true,
+          }
+        : null
     case 'bot': {
       const bot = raw.bot as (Bot & { deleted?: boolean }) | undefined
       if (!bot || typeof bot.id !== 'string') return { type: 'undecodable', kind: 'bot' }

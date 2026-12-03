@@ -51,12 +51,31 @@ pub const SCOPE_CHAT_SEND: &str = "chat:send";
 pub const SCOPE_CHAT_CONTEXT_READ: &str = "chat:context:read";
 pub const SCOPE_CHAT_DRAFT_WRITE: &str = "chat:draft:write";
 pub const SCOPE_CHAT_ATTACHMENTS_READ: &str = "chat:attachments:read";
+pub const SCOPE_CHAT_ANNOTATIONS_READ: &str = "chat:annotations:read";
+pub const SCOPE_CHAT_ANNOTATIONS_WRITE: &str = "chat:annotations:write";
+pub const SCOPE_GROUP_READ: &str = "group:read";
+pub const SCOPE_UI_PREVIEW: &str = "ui:preview";
+pub const SCOPE_UI_CONTEXT_MENU: &str = "ui:context-menu";
+pub const SCOPE_CLIPBOARD_WRITE: &str = "clipboard:write";
+pub const SCOPE_CHAT_ATTACHMENTS_EXPORT: &str = "chat:attachments:export";
 
 /// Largest attachment a plugin bridge may read: protects memory and keeps responses bounded.
 pub const MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// Base64 of one 384 KiB chunk plus a JSON envelope stays below `MAX_WS_MESSAGE` (1 MiB).
 pub const ATTACHMENT_CHUNK_BYTES: usize = 384 * 1024;
 pub const SETTINGS_KV_KEY: &str = "_settings";
+
+pub const ANNOTATIONS_KV_PREFIX: &str = "annotations.v1:";
+pub const MAX_ANNOTATIONS_PER_FILE: usize = 200;
+pub const MAX_ANNOTATION_BYTES: usize = 16 * 1024;
+pub const MAX_ANNOTATION_BODY_BYTES: usize = 4 * 1024;
+pub const MAX_ANNOTATION_QUOTE_BYTES: usize = 2 * 1024;
+pub const MAX_ANNOTATION_NEARBY_BYTES: usize = 512;
+pub const MAX_ANNOTATIONS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
+pub const MAX_WORKSPACE_WATCHES_PER_PLUGIN: usize = 4;
+pub const MIN_WORKSPACE_WATCH_INTERVAL_MS: u64 = 250;
+pub const MAX_WORKSPACE_WATCH_BATCH: usize = 32;
 
 pub const ALL_BRIDGE_SCOPES: &[&str] = &[
     SCOPE_BOTS_READ,
@@ -70,10 +89,21 @@ pub const ALL_BRIDGE_SCOPES: &[&str] = &[
     SCOPE_CHAT_CONTEXT_READ,
     SCOPE_CHAT_DRAFT_WRITE,
     SCOPE_CHAT_ATTACHMENTS_READ,
+    SCOPE_CHAT_ANNOTATIONS_READ,
+    SCOPE_CHAT_ANNOTATIONS_WRITE,
+    SCOPE_GROUP_READ,
+    SCOPE_UI_PREVIEW,
+    SCOPE_UI_CONTEXT_MENU,
+    SCOPE_CLIPBOARD_WRITE,
+    SCOPE_CHAT_ATTACHMENTS_EXPORT,
 ];
 
 static KV_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9._-]{1,64}$").expect("valid kv key regex"));
+static ANNOTATION_FILE_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._:/-]{1,256}$").expect("valid annotation fileId regex"));
+static ANNOTATION_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,128}$").expect("valid annotation id regex"));
 
 #[derive(Debug)]
 pub enum BridgeError {
@@ -144,6 +174,12 @@ pub struct BridgeAuth {
     pub issued_at: i64,
     pub expires_at: i64,
     pub canon_plugin_dir: PathBuf,
+    pub token_hash: [u8; 32],
+}
+
+pub(crate) struct WorkspaceWatchHandle {
+    plugin_id: String,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -151,6 +187,8 @@ pub(crate) struct BridgeRegistry {
     tokens: Mutex<HashMap<[u8; 32], BridgeTokenRecord>>,
     kv_lock: Mutex<()>,
     workspace_lock: Mutex<()>,
+    annotations_lock: Mutex<()>,
+    watchers: Mutex<HashMap<String, WorkspaceWatchHandle>>,
 }
 
 impl BridgeRegistry {
@@ -223,12 +261,55 @@ impl BridgeRegistry {
     }
 
     pub fn revoke_plugin(&self, plugin_id: &str) {
-        let mut tokens = self.tokens.locked();
-        tokens.retain(|_, rec| rec.plugin_id != plugin_id);
+        {
+            let mut tokens = self.tokens.locked();
+            tokens.retain(|_, rec| rec.plugin_id != plugin_id);
+        }
+        let mut watchers = self.watchers.locked();
+        let removed_ids: Vec<String> = watchers
+            .iter()
+            .filter_map(|(id, h)| (h.plugin_id == plugin_id).then(|| id.clone()))
+            .collect();
+        for id in removed_ids {
+            if let Some(handle) = watchers.remove(&id) {
+                let _ = handle.cancel_tx.send(true);
+            }
+        }
     }
 
     pub fn revoke_all(&self) {
         self.tokens.locked().clear();
+        let mut watchers = self.watchers.locked();
+        for (_, handle) in watchers.drain() {
+            let _ = handle.cancel_tx.send(true);
+        }
+    }
+
+    pub(crate) fn is_token_live(&self, manager: &PluginManager, plugin_id: &str, token_hash: &[u8; 32]) -> bool {
+        let now = now_ms();
+        let valid_token = {
+            let mut tokens = self.tokens.locked();
+            match tokens.get(token_hash) {
+                Some(rec) if rec.plugin_id == plugin_id && rec.expires_at > now => true,
+                Some(_) => {
+                    tokens.remove(token_hash);
+                    false
+                }
+                None => false,
+            }
+        };
+        if !valid_token {
+            return false;
+        }
+        let entries = manager.entries.locked();
+        entries
+            .get(plugin_id)
+            .is_some_and(|entry| entry.runtime.locked().state == PluginState::Running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_watcher_count(&self, plugin_id: &str) -> usize {
+        self.watchers.locked().values().filter(|h| h.plugin_id == plugin_id).count()
     }
 
     #[cfg(test)]
@@ -295,6 +376,7 @@ impl BridgeRegistry {
             issued_at: record.issued_at,
             expires_at: record.expires_at,
             canon_plugin_dir,
+            token_hash,
         })
     }
 
@@ -660,6 +742,752 @@ impl BridgeRegistry {
             "ok": true,
         }))
     }
+
+    pub fn annotations_list(&self, hub: &Hub, bot_id: &str, params: &Value) -> Result<Value, BridgeError> {
+        ensure_live_bot(hub, bot_id)?;
+        let file_id = validate_annotation_file_id(params)?;
+        let _guard = self.annotations_lock.locked();
+        let shard_key = annotations_shard_key(bot_id, file_id);
+        let items = read_annotation_shard(hub, &shard_key, bot_id, file_id)?;
+        Ok(json!({
+            "botId": bot_id,
+            "fileId": file_id,
+            "annotations": items,
+        }))
+    }
+
+    pub fn annotations_save(
+        &self,
+        hub: &Hub,
+        plugin_id: &str,
+        bot_id: &str,
+        params: &Value,
+    ) -> Result<Value, BridgeError> {
+        ensure_live_bot(hub, bot_id)?;
+        let payload = params.get("annotation").filter(|v| v.is_object()).unwrap_or(params);
+        let file_id = validate_annotation_file_id(payload).or_else(|_| validate_annotation_file_id(params))?;
+        let body = payload["body"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BridgeError::BadRequest("`body` is required".into()))?;
+        if body.len() > MAX_ANNOTATION_BODY_BYTES {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "annotation `body` exceeds {MAX_ANNOTATION_BODY_BYTES} byte limit"
+            )));
+        }
+        let file_name = match payload.get("fileName").and_then(Value::as_str) {
+            Some(raw) => {
+                let clean = sanitize_plain_text(raw);
+                if clean.is_empty() || clean.chars().count() > 256 {
+                    return Err(BridgeError::BadRequest("invalid `fileName`".into()));
+                }
+                clean
+            }
+            None => file_id.rsplit('/').next().unwrap_or(file_id).chars().take(256).collect(),
+        };
+        let relative_path = match payload.get("relativePath") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 512 || trimmed.contains('\0') || trimmed.contains("..") {
+                    return Err(BridgeError::BadRequest("invalid `relativePath`".into()));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            Some(_) => return Err(BridgeError::BadRequest("`relativePath` must be a string".into())),
+        };
+        let anchor = validate_annotation_anchor(payload.get("anchor"))?;
+
+        let requested_id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = requested_id
+            && !ANNOTATION_ID_RE.is_match(id)
+        {
+            return Err(BridgeError::BadRequest("invalid annotation `id`".into()));
+        }
+
+        let _guard = self.annotations_lock.locked();
+        let shard_key = annotations_shard_key(bot_id, file_id);
+        let mut items = read_annotation_shard(hub, &shard_key, bot_id, file_id)?;
+        let now = now_ms();
+        let existing_idx = requested_id.and_then(|id| items.iter().position(|item| item["id"].as_str() == Some(id)));
+        if existing_idx.is_none() && items.len() >= MAX_ANNOTATIONS_PER_FILE {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "file `{file_id}` reached the {MAX_ANNOTATIONS_PER_FILE} annotation limit"
+            )));
+        }
+
+        let created_at = existing_idx
+            .and_then(|idx| items[idx]["createdAt"].as_i64())
+            .unwrap_or(now);
+        let id = requested_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut record = json!({
+            "id": id,
+            "botId": bot_id,
+            "fileId": file_id,
+            "fileName": file_name,
+            "anchor": anchor,
+            "body": body,
+            "pluginId": plugin_id,
+            "createdAt": created_at,
+            "updatedAt": now,
+        });
+        if let Some(rel) = relative_path {
+            record["relativePath"] = Value::String(rel);
+        }
+        let item_bytes =
+            serde_json::to_vec(&record).map_err(|e| BridgeError::BadRequest(format!("invalid annotation: {e}")))?;
+        if item_bytes.len() > MAX_ANNOTATION_BYTES {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "annotation exceeds {MAX_ANNOTATION_BYTES} byte limit"
+            )));
+        }
+
+        if let Some(idx) = existing_idx {
+            items[idx] = record.clone();
+        } else {
+            items.push(record.clone());
+        }
+
+        let serialized = serde_json::to_string(&items).map_err(|e| BridgeError::Internal(e.into()))?;
+        let mut total_bytes = serialized.len();
+        for key in hub.store.kv_prefix(ANNOTATIONS_KV_PREFIX) {
+            if key == shard_key {
+                continue;
+            }
+            if let Ok(Some(v)) = hub.store.kv_read(&key) {
+                total_bytes = total_bytes.saturating_add(v.len());
+            }
+        }
+        if total_bytes > MAX_ANNOTATIONS_TOTAL_BYTES {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "annotations store exceeds {MAX_ANNOTATIONS_TOTAL_BYTES} byte total quota"
+            )));
+        }
+        hub.store.kv_set(&shard_key, &serialized).map_err(BridgeError::Internal)?;
+        Ok(json!({
+            "ok": true,
+            "botId": bot_id,
+            "fileId": file_id,
+            "annotation": record,
+        }))
+    }
+
+    pub fn annotations_delete(&self, hub: &Hub, bot_id: &str, params: &Value) -> Result<Value, BridgeError> {
+        ensure_live_bot(hub, bot_id)?;
+        let file_id = validate_annotation_file_id(params)?;
+        let id = params["id"]
+            .as_str()
+            .or_else(|| params["annotationId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BridgeError::BadRequest("`id` is required".into()))?;
+        if !ANNOTATION_ID_RE.is_match(id) {
+            return Err(BridgeError::BadRequest("invalid annotation `id`".into()));
+        }
+        let _guard = self.annotations_lock.locked();
+        let shard_key = annotations_shard_key(bot_id, file_id);
+        let mut items = read_annotation_shard(hub, &shard_key, bot_id, file_id)?;
+        let before = items.len();
+        items.retain(|item| item["id"].as_str() != Some(id));
+        let deleted = items.len() != before;
+        if deleted {
+            if items.is_empty() {
+                hub.store.kv_delete(&shard_key).map_err(BridgeError::Internal)?;
+            } else {
+                let serialized = serde_json::to_string(&items).map_err(|e| BridgeError::Internal(e.into()))?;
+                hub.store.kv_set(&shard_key, &serialized).map_err(BridgeError::Internal)?;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "botId": bot_id,
+            "fileId": file_id,
+            "id": id,
+            "deleted": deleted,
+        }))
+    }
+
+    pub fn chat_search_messages(hub: &Hub, bot_id: &str, params: &Value) -> Result<Value, BridgeError> {
+        ensure_live_bot(hub, bot_id)?;
+        let raw_query = params["query"]
+            .as_str()
+            .ok_or_else(|| BridgeError::BadRequest("`query` is required".into()))?;
+        let query = raw_query.trim();
+        if query.is_empty() {
+            return Err(BridgeError::BadRequest("`query` must not be empty".into()));
+        }
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Err(BridgeError::BadRequest(format!(
+                "`query` exceeds {MAX_SEARCH_QUERY_CHARS} character limit"
+            )));
+        }
+        let limit = params["limit"].as_i64().unwrap_or(20).clamp(1, 50);
+        let rows = hub.store.search_bot_entries(bot_id, query, limit).map_err(BridgeError::Internal)?;
+        let matches: Vec<Value> = rows
+            .into_iter()
+            .map(|entry| {
+                let text = entry.data["text"].as_str().unwrap_or_default();
+                let has_attachments = entry.data["attachments"].as_array().is_some_and(|a| !a.is_empty())
+                    || entry.data["files"].as_array().is_some_and(|a| !a.is_empty());
+                json!({
+                    "messageId": entry.id,
+                    "role": entry.kind,
+                    "snippet": build_search_snippet(text, query),
+                    "createdAt": entry.created_at,
+                    "hasAttachments": has_attachments,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "botId": bot_id,
+            "query": query,
+            "matches": matches,
+        }))
+    }
+
+    pub fn chat_verify_message(hub: &Hub, bot_id: &str, params: &Value) -> Result<Value, BridgeError> {
+        ensure_live_bot(hub, bot_id)?;
+        let message_id = params["messageId"]
+            .as_str()
+            .or_else(|| params["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BridgeError::BadRequest("`messageId` is required".into()))?;
+        let Some(entry) = hub.store.entry(message_id) else {
+            return Err(BridgeError::NotFound("message not found".into()));
+        };
+        if entry.bot_id != bot_id {
+            return Err(BridgeError::Forbidden("cross-conversation access denied".into()));
+        }
+        let removed = entry.data["removed"].as_bool().unwrap_or(false);
+        let side = entry.data["side"].as_bool().unwrap_or(false);
+        if removed || side || !matches!(entry.kind.as_str(), "user" | "agent") {
+            return Err(BridgeError::NotFound("message not found".into()));
+        }
+        Ok(json!({
+            "ok": true,
+            "botId": bot_id,
+            "messageId": message_id,
+        }))
+    }
+
+    pub fn group_get_context(hub: &Hub, bot_id: &str) -> Result<Value, BridgeError> {
+        let row = require_group_row(hub, bot_id)?;
+        let cfg = &row.config;
+        let project_path = cfg.projects.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let workspace_label = project_path
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+        let member_count = cfg
+            .members
+            .iter()
+            .filter(|id| {
+                crate::network::is_remote_address(id)
+                    || hub.store.bot(id).ok().flatten().is_some_and(|m| !m.deleted)
+            })
+            .count();
+        Ok(json!({
+            "groupId": cfg.id,
+            "name": cfg.name,
+            "topic": cfg.description,
+            "description": cfg.description,
+            "memberCount": member_count,
+            "hasWorkspace": project_path.is_some(),
+            "workspaceLabel": workspace_label,
+        }))
+    }
+
+    pub fn group_list_members(hub: &Hub, bot_id: &str) -> Result<Value, BridgeError> {
+        let row = require_group_row(hub, bot_id)?;
+        let mut members = Vec::new();
+        for member_id in &row.config.members {
+            if crate::network::is_remote_address(member_id) {
+                let (agent, _) = crate::network::split_address(member_id);
+                let name = hub
+                    .network
+                    .remote_member_info(member_id)
+                    .map(|info| info.name)
+                    .unwrap_or_else(|| agent.to_owned());
+                members.push(json!({
+                    "botId": member_id,
+                    "name": name,
+                    "role": Value::Null,
+                    "backend": "remote",
+                    "state": "remote",
+                }));
+                continue;
+            }
+            if let Ok(Some(member_row)) = hub.store.bot(member_id)
+                && !member_row.deleted
+            {
+                let cfg = &member_row.config;
+                let rt = hub.runtime(&cfg.id);
+                members.push(json!({
+                    "botId": cfg.id,
+                    "name": cfg.name,
+                    "role": if cfg.lead { Value::String("lead".to_owned()) } else { Value::Null },
+                    "backend": cfg.backend,
+                    "state": rt.status,
+                }));
+            }
+        }
+        Ok(json!({
+            "groupId": row.config.id,
+            "members": members,
+        }))
+    }
+
+    pub fn group_list_shared_files(hub: &Hub, bot_id: &str) -> Result<Value, BridgeError> {
+        let row = require_group_row(hub, bot_id)?;
+        let listed = Self::attachments_list(hub, &row.config.id)?;
+        Ok(json!({
+            "groupId": row.config.id,
+            "files": listed["attachments"],
+        }))
+    }
+
+    pub fn workspace_stat(&self, hub: &Hub, bot_id: &str, params: &Value) -> Result<Value, BridgeError> {
+        let _ = self;
+        let raw_rel = params["relativePath"]
+            .as_str()
+            .ok_or_else(|| BridgeError::BadRequest("`relativePath` is required".into()))?;
+        let parts = parse_workspace_rel_parts(raw_rel, true)?;
+        let canon_root = resolve_bot_workspace_root(hub, bot_id)?;
+        let rel_str = parts.join("/");
+
+        let mut cur = canon_root.clone();
+        for part in &parts {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(BridgeError::Forbidden("symlinks are not permitted in workspace access".into()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(json!({
+                        "botId": bot_id,
+                        "relativePath": rel_str,
+                        "exists": false,
+                    }));
+                }
+                Err(e) => return Err(BridgeError::Internal(e.into())),
+            }
+        }
+        let canon = match std::fs::canonicalize(&cur) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({
+                    "botId": bot_id,
+                    "relativePath": rel_str,
+                    "exists": false,
+                }));
+            }
+            Err(e) => return Err(BridgeError::Internal(e.into())),
+        };
+        if !canon.starts_with(&canon_root) {
+            return Err(BridgeError::Forbidden("workspace path escaped project root".into()));
+        }
+        let meta = std::fs::symlink_metadata(&canon).map_err(|e| BridgeError::Internal(e.into()))?;
+        let kind = if meta.is_dir() {
+            "dir"
+        } else if meta.is_file() {
+            "file"
+        } else {
+            return Err(BridgeError::Forbidden("unsupported workspace entry type".into()));
+        };
+        let modified_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
+        Ok(json!({
+            "botId": bot_id,
+            "relativePath": rel_str,
+            "exists": true,
+            "kind": kind,
+            "size": if meta.is_file() { meta.len() } else { 0 },
+            "modifiedAtMs": modified_at,
+        }))
+    }
+
+    pub fn workspace_watch(
+        &self,
+        manager: &std::sync::Arc<PluginManager>,
+        hub: &Hub,
+        auth: &BridgeAuth,
+        bot_id: &str,
+        params: &Value,
+    ) -> Result<Value, BridgeError> {
+        let raw_prefix = params["prefix"].as_str().or_else(|| params["relativePath"].as_str()).unwrap_or("");
+        let prefix_parts = parse_workspace_rel_parts(raw_prefix, true)?;
+        let canon_root = resolve_bot_workspace_root(hub, bot_id)?;
+        let start_dir = resolve_existing_workspace_path(&canon_root, &prefix_parts)?;
+        let start_meta = std::fs::symlink_metadata(&start_dir).map_err(|e| BridgeError::Internal(e.into()))?;
+        if !start_meta.is_dir() {
+            return Err(BridgeError::BadRequest("workspace watch prefix is not a directory".into()));
+        }
+
+        let max_depth = params["maxDepth"]
+            .as_u64()
+            .and_then(|d| usize::try_from(d).ok())
+            .unwrap_or(DEFAULT_WORKSPACE_LIST_DEPTH)
+            .clamp(1, MAX_WORKSPACE_LIST_DEPTH);
+        let debounce_ms = params["debounceMs"]
+            .as_u64()
+            .unwrap_or(350)
+            .clamp(MIN_WORKSPACE_WATCH_INTERVAL_MS, 5_000);
+        let extensions: Vec<String> = params["extensions"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|ext| {
+                        let trimmed = ext.trim().to_ascii_lowercase();
+                        if trimmed.starts_with('.') { trimmed } else { format!(".{trimmed}") }
+                    })
+                    .filter(|s| s.len() > 1)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let watch_id = uuid::Uuid::new_v4().to_string();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut watchers = self.watchers.locked();
+            let count = watchers.values().filter(|h| h.plugin_id == auth.plugin_id).count();
+            if count >= MAX_WORKSPACE_WATCHES_PER_PLUGIN {
+                return Err(BridgeError::Conflict(format!(
+                    "plugin `{}` reached maximum of {MAX_WORKSPACE_WATCHES_PER_PLUGIN} workspace watchers",
+                    auth.plugin_id
+                )));
+            }
+            watchers.insert(
+                watch_id.clone(),
+                WorkspaceWatchHandle { plugin_id: auth.plugin_id.clone(), cancel_tx },
+            );
+        }
+
+        let prefix_joined = prefix_parts.join("/");
+        let initial = snapshot_watch_tree(&start_dir, &prefix_parts, max_depth, &extensions);
+        let weak_mgr = std::sync::Arc::downgrade(manager);
+        let plugin_id = auth.plugin_id.clone();
+        let token_hash = auth.token_hash;
+        let bot_id_owned = bot_id.to_owned();
+        let watch_id_task = watch_id.clone();
+        let events_tx = manager.events.clone();
+
+        tokio::spawn(async move {
+            let mut prev = initial;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)) => {},
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                let Some(mgr) = weak_mgr.upgrade() else {
+                    break;
+                };
+                if !mgr.bridge.is_token_live(&mgr, &plugin_id, &token_hash) {
+                    mgr.bridge.watchers.locked().remove(&watch_id_task);
+                    break;
+                }
+                let next = match tokio::task::spawn_blocking({
+                    let start_dir = start_dir.clone();
+                    let prefix_parts = prefix_parts.clone();
+                    let extensions = extensions.clone();
+                    move || snapshot_watch_tree(&start_dir, &prefix_parts, max_depth, &extensions)
+                })
+                .await
+                {
+                    Ok(snap) => snap,
+                    Err(_) => break,
+                };
+                let (batch, overflow) = diff_watch_trees(&prev, &next);
+                prev = next;
+                if !batch.is_empty() {
+                    let _ = events_tx.send(json!({
+                        "type": "plugins.workspaceChanged",
+                        "pluginId": plugin_id,
+                        "botId": bot_id_owned,
+                        "watchId": watch_id_task,
+                        "events": batch,
+                        "overflow": overflow,
+                    }));
+                }
+            }
+        });
+
+        Ok(json!({
+            "watchId": watch_id,
+            "botId": bot_id,
+            "prefix": prefix_joined,
+            "maxDepth": max_depth,
+            "debounceMs": debounce_ms,
+        }))
+    }
+
+    pub fn workspace_unwatch(&self, plugin_id: &str, watch_id: &str) -> Result<Value, BridgeError> {
+        let trimmed = watch_id.trim();
+        if trimmed.is_empty() {
+            return Err(BridgeError::BadRequest("`watchId` is required".into()));
+        }
+        let mut watchers = self.watchers.locked();
+        let removed = match watchers.get(trimmed) {
+            Some(handle) if handle.plugin_id == plugin_id => {
+                if let Some(h) = watchers.remove(trimmed) {
+                    let _ = h.cancel_tx.send(true);
+                }
+                true
+            }
+            Some(_) => return Err(BridgeError::Forbidden("cannot unwatch another plugin watcher".into())),
+            None => false,
+        };
+        Ok(json!({ "ok": true, "watchId": trimmed, "removed": removed }))
+    }
+}
+
+fn ensure_live_bot(hub: &Hub, bot_id: &str) -> Result<BotRow, BridgeError> {
+    hub.store
+        .bot(bot_id)
+        .map_err(BridgeError::Internal)?
+        .filter(|r| !r.deleted)
+        .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))
+}
+
+fn require_group_row(hub: &Hub, bot_id: &str) -> Result<BotRow, BridgeError> {
+    let row = ensure_live_bot(hub, bot_id)?;
+    if !row.config.is_group() {
+        return Err(BridgeError::Forbidden("current conversation is not a group".into()));
+    }
+    Ok(row)
+}
+
+fn validate_annotation_file_id(params: &Value) -> Result<&str, BridgeError> {
+    let file_id = params["fileId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BridgeError::BadRequest("`fileId` is required".into()))?;
+    if !ANNOTATION_FILE_ID_RE.is_match(file_id) {
+        return Err(BridgeError::BadRequest("invalid `fileId`".into()));
+    }
+    Ok(file_id)
+}
+
+fn annotations_shard_key(bot_id: &str, file_id: &str) -> String {
+    let digest = crypto::sha256(&[bot_id.as_bytes(), b"\0", file_id.as_bytes()]);
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!("{ANNOTATIONS_KV_PREFIX}{hex}")
+}
+
+fn read_annotation_shard(hub: &Hub, shard_key: &str, bot_id: &str, file_id: &str) -> Result<Vec<Value>, BridgeError> {
+    let Some(raw) = hub.store.kv_read(shard_key).map_err(BridgeError::Internal)? else {
+        return Ok(Vec::new());
+    };
+    let arr: Vec<Value> = serde_json::from_str(&raw).map_err(|e| BridgeError::Internal(e.into()))?;
+    Ok(arr
+        .into_iter()
+        .filter(|item| item["botId"].as_str() == Some(bot_id) && item["fileId"].as_str() == Some(file_id))
+        .collect())
+}
+
+fn sanitize_plain_text(raw: &str) -> String {
+    raw.chars().filter(|ch| !ch.is_control()).collect::<String>().trim().to_owned()
+}
+
+fn validate_annotation_anchor(raw: Option<&Value>) -> Result<Value, BridgeError> {
+    let Some(val) = raw else {
+        return Ok(json!({}));
+    };
+    let obj = val.as_object().ok_or_else(|| BridgeError::BadRequest("`anchor` must be an object".into()))?;
+    let mut out = serde_json::Map::new();
+    for key in ["page", "line", "row", "column"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            let num = v.as_u64().ok_or_else(|| BridgeError::BadRequest(format!("`anchor.{key}` must be a number")))?;
+            out.insert(key.to_owned(), json!(num));
+        }
+    }
+    if let Some(sheet) = obj.get("sheet").and_then(Value::as_str) {
+        let clean = sanitize_plain_text(sheet);
+        if clean.chars().count() > 128 {
+            return Err(BridgeError::BadRequest("`anchor.sheet` exceeds 128 chars".into()));
+        }
+        out.insert("sheet".to_owned(), json!(clean));
+    }
+    if let Some(quote) = obj.get("quote").and_then(Value::as_str) {
+        if quote.len() > MAX_ANNOTATION_QUOTE_BYTES {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "`anchor.quote` exceeds {MAX_ANNOTATION_QUOTE_BYTES} byte limit"
+            )));
+        }
+        out.insert("quote".to_owned(), json!(quote));
+    }
+    if let Some(nearby) = obj.get("nearbyText").and_then(Value::as_str) {
+        if nearby.len() > MAX_ANNOTATION_NEARBY_BYTES {
+            return Err(BridgeError::PayloadTooLarge(format!(
+                "`anchor.nearbyText` exceeds {MAX_ANNOTATION_NEARBY_BYTES} byte limit"
+            )));
+        }
+        out.insert("nearbyText".to_owned(), json!(nearby));
+    }
+    if let Some(rect) = obj.get("pageRect")
+        && !rect.is_null()
+    {
+        out.insert("pageRect".to_owned(), validate_rect_obj(rect, "anchor.pageRect")?);
+    }
+    if let Some(rects) = obj.get("selectionRectsPt")
+        && !rects.is_null()
+    {
+        let arr = rects
+            .as_array()
+            .ok_or_else(|| BridgeError::BadRequest("`anchor.selectionRectsPt` must be an array".into()))?;
+        if arr.len() > 64 {
+            return Err(BridgeError::PayloadTooLarge("`anchor.selectionRectsPt` exceeds 64 rect limit".into()));
+        }
+        let mut clean_rects = Vec::with_capacity(arr.len());
+        for rect in arr {
+            clean_rects.push(validate_rect_obj(rect, "anchor.selectionRectsPt[]")?);
+        }
+        out.insert("selectionRectsPt".to_owned(), Value::Array(clean_rects));
+    }
+    Ok(Value::Object(out))
+}
+
+fn validate_rect_obj(rect: &Value, label: &str) -> Result<Value, BridgeError> {
+    let obj = rect.as_object().ok_or_else(|| BridgeError::BadRequest(format!("`{label}` must be an object")))?;
+    let mut out = serde_json::Map::new();
+    for axis in ["x", "y", "w", "h"] {
+        let num = obj
+            .get(axis)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| BridgeError::BadRequest(format!("`{label}.{axis}` must be a finite number")))?;
+        out.insert(axis.to_owned(), json!(num));
+    }
+    Ok(Value::Object(out))
+}
+
+fn build_search_snippet(text: &str, query: &str) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower_clean = clean.to_lowercase();
+    let lower_q = query.to_lowercase();
+    let match_pos = lower_clean.find(&lower_q);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= 200 {
+        return clean;
+    }
+    let start_char = match_pos
+        .map(|byte_idx| clean[..byte_idx].chars().count().saturating_sub(40))
+        .unwrap_or(0);
+    let end_char = (start_char + 200).min(chars.len());
+    let mut snippet: String = chars[start_char..end_char].iter().collect();
+    if start_char > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if end_char < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+type WatchSnapshot = std::collections::BTreeMap<String, (bool, u64, u64)>;
+
+fn snapshot_watch_tree(
+    start_dir: &Path,
+    prefix_parts: &[String],
+    max_depth: usize,
+    extensions: &[String],
+) -> WatchSnapshot {
+    let mut out = WatchSnapshot::new();
+    let mut queue: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
+    queue.push_back((start_dir.to_path_buf(), prefix_parts.to_vec(), 0));
+    while let Some((dir, rel_parts, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for item in entries.flatten() {
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue };
+            if name == ".git" || name == "node_modules" || name == "target" || name.starts_with('.') || is_sensitive_name(&name) {
+                continue;
+            }
+            let path = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mut next_parts = rel_parts.clone();
+            next_parts.push(name.clone());
+            let rel_str = next_parts.join("/");
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            if meta.is_dir() {
+                if extensions.is_empty() {
+                    out.insert(rel_str, (true, 0, modified));
+                }
+                if depth + 1 < max_depth {
+                    queue.push_back((path, next_parts, depth + 1));
+                }
+            } else if meta.is_file() {
+                if !extensions.is_empty() {
+                    let lower = name.to_ascii_lowercase();
+                    if !extensions.iter().any(|ext| lower.ends_with(ext)) {
+                        continue;
+                    }
+                }
+                out.insert(rel_str, (false, meta.len(), modified));
+            }
+        }
+    }
+    out
+}
+
+fn diff_watch_trees(prev: &WatchSnapshot, next: &WatchSnapshot) -> (Vec<Value>, bool) {
+    let mut events = Vec::new();
+    for (path, (is_dir, size, mtime)) in next {
+        match prev.get(path) {
+            None => events.push(json!({ "relativePath": path, "kind": if *is_dir { "dir" } else { "file" }, "change": "created", "size": size, "modifiedAtMs": mtime })),
+            Some((was_dir, old_size, old_mtime)) if was_dir != is_dir || old_size != size || old_mtime != mtime => {
+                events.push(json!({ "relativePath": path, "kind": if *is_dir { "dir" } else { "file" }, "change": "modified", "size": size, "modifiedAtMs": mtime }));
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, (is_dir, _, _)) in prev {
+        if !next.contains_key(path) {
+            events.push(json!({ "relativePath": path, "kind": if *is_dir { "dir" } else { "file" }, "change": "removed" }));
+        }
+    }
+    let overflow = events.len() > MAX_WORKSPACE_WATCH_BATCH;
+    if overflow {
+        events.truncate(MAX_WORKSPACE_WATCH_BATCH);
+    }
+    (events, overflow)
 }
 
 fn sanitized_workspace(row: &BotRow) -> Value {

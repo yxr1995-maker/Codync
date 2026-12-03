@@ -25,6 +25,11 @@ import { useTr } from '../lib/use-language'
 import type { BotRef } from '../store/app-model'
 import type { BotStore } from '../store/bot-store'
 import {
+  enqueueDraftAttachments,
+  validateAndDecodeDraftAttachments,
+  validateDraftTextSize,
+} from './chat/draft-attachments'
+import {
   assertBoundBotId,
   getPluginUiState,
   hasBundleUpdate,
@@ -37,10 +42,15 @@ import {
   pluginFramePool,
   resolvePluginSandboxState,
   sanitizeWatchTopic,
+  SCOPE_CHAT_ANNOTATIONS_READ,
+  SCOPE_CHAT_ANNOTATIONS_WRITE,
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
+  SCOPE_GROUP_READ,
+  SCOPE_WORKSPACE_READ,
   setPluginUiState,
   subscribePluginSettingsChanged,
+  subscribePluginWorkspaceChanged,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
 import { pluginThemeSnapshot } from './plugin-theme'
@@ -256,14 +266,33 @@ export function PluginSandboxView({
             const requested = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
             const bound = assertBoundBotId(activeBotId, requested || activeBotId)
             if (!bound.ok) return replyErr(bound.status, bound.message)
-            const draftText = typeof req.params.text === 'string' ? req.params.text : ''
             if (!store || !model?.bots.has(bound.botId)) return replyErr(404, 'Bot not found')
-            const mode = typeof req.params.mode === 'string' ? req.params.mode : 'replace'
-            const previous = store.composerDrafts.get(bound.botId) ?? ''
-            const nextText = mode === 'append' ? `${previous}${draftText}` : draftText
-            store.composerDrafts.set(bound.botId, nextText)
+            const hasText = typeof req.params.text === 'string'
+            const draftText = hasText ? (req.params.text as string) : ''
+            if (hasText) {
+              const sizeCheck = validateDraftTextSize(draftText)
+              if (!sizeCheck.ok) return replyErr(sizeCheck.status, sizeCheck.message)
+            }
+            const decodedAttachments = validateAndDecodeDraftAttachments(req.params.attachments)
+            if (!decodedAttachments.ok) {
+              return replyErr(decodedAttachments.status, decodedAttachments.message)
+            }
+            if (!hasText && decodedAttachments.files.length === 0 && req.params.attachments === undefined) {
+              return replyErr(400, '`text` or `attachments` is required')
+            }
+            const mode = req.params.mode === 'append' ? 'append' : 'replace'
+            if (hasText) {
+              const previous = store.composerDrafts.get(bound.botId) ?? ''
+              const nextText = mode === 'append' ? `${previous}${draftText}` : draftText
+              const nextSize = validateDraftTextSize(nextText)
+              if (!nextSize.ok) return replyErr(nextSize.status, nextSize.message)
+              store.composerDrafts.set(bound.botId, nextText)
+            }
+            if (decodedAttachments.files.length > 0 || (mode === 'replace' && Array.isArray(req.params.attachments))) {
+              enqueueDraftAttachments(bound.botId, decodedAttachments.files, mode)
+            }
             if (req.params.focus !== false) onOpenBot({ computerId, botId: bound.botId })
-            return replyOk({ ok: true, botId: bound.botId })
+            return replyOk({ ok: true, botId: bound.botId, attachmentCount: decodedAttachments.files.length })
           }
           case 'ui.sendMessage': {
             if (isPluginApiV2(plugin)) {
@@ -358,6 +387,58 @@ export function PluginSandboxView({
             if (!topic) return replyErr(400, 'Unsupported watch topic')
             watchedTopicsRef.current.add(topic)
             return replyOk({ ok: true, topic })
+          }
+          case 'ui.expandToPreview':
+          case 'ui.openPreview':
+          case 'chat.jumpToMessage': {
+            return replyErr(400, 'Method requires an active conversation slot')
+          }
+          case 'chat.searchMessages': {
+            if (!hasScope(plugin, SCOPE_CHAT_CONTEXT_READ)) return replyErr(403, 'Plugin lacks chat:context:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'chat.annotations.list': {
+            if (!hasScope(plugin, SCOPE_CHAT_ANNOTATIONS_READ)) return replyErr(403, 'Plugin lacks chat:annotations:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'chat.annotations.save':
+          case 'chat.annotations.delete': {
+            if (!hasScope(plugin, SCOPE_CHAT_ANNOTATIONS_WRITE)) return replyErr(403, 'Plugin lacks chat:annotations:write scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'group.getContext':
+          case 'group.listMembers': {
+            if (!hasScope(plugin, SCOPE_GROUP_READ)) return replyErr(403, 'Plugin lacks group:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'group.listSharedFiles': {
+            if (!hasScope(plugin, SCOPE_GROUP_READ)) return replyErr(403, 'Plugin lacks group:read scope')
+            if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) return replyErr(403, 'Plugin lacks chat:attachments:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'workspace.stat':
+          case 'workspace.watch':
+          case 'workspace.unwatch': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) return replyErr(403, 'Plugin lacks workspace:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
           }
           case 'ui.openWorkspaceFile': {
             const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
@@ -550,6 +631,19 @@ export function PluginSandboxView({
       })
     })
   }, [computerId, effectiveHash, pluginId, resolution.status, sendToFrame])
+
+  useEffect(() => {
+    if (resolution.status !== 'ready' || !effectiveHash) return
+    return subscribePluginWorkspaceChanged(computerId, pluginId, (payload) => {
+      if (activeBotId && payload.botId !== activeBotId) return
+      sendToFrame({
+        kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+        apiVersion: PLUGIN_BRIDGE_API_VERSION,
+        event: 'workspace:changed',
+        payload,
+      })
+    })
+  }, [activeBotId, computerId, effectiveHash, pluginId, resolution.status, sendToFrame])
 
   const sendInit = useCallback(() => {
     const win = iframeRef.current?.contentWindow

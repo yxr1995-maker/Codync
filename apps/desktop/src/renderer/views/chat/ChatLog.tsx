@@ -92,7 +92,17 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
   useEffect(() => {
     const el = scroller.current
     if (!el || !revealing) return
-    el.querySelector(`[data-entry-id="${CSS.escape(revealing.entryId)}"]`)?.scrollIntoView({ block: 'center' })
+    const target = el.querySelector(`[data-entry-id="${CSS.escape(revealing.entryId)}"]`) as HTMLElement | null
+    if (target) {
+      target.scrollIntoView({ block: 'center' })
+      target.classList.remove('chat-jump-highlight')
+      // Force reflow so consecutive jumps to the same message replay the highlight pulse.
+      void target.offsetWidth
+      target.classList.add('chat-jump-highlight')
+      const timer = window.setTimeout(() => target.classList.remove('chat-jump-highlight'), 1800)
+      if (el.scrollHeight - el.scrollTop - el.clientHeight >= 8) setFollowing(false)
+      return () => window.clearTimeout(timer)
+    }
     if (el.scrollHeight - el.scrollTop - el.clientHeight >= 8) setFollowing(false)
   }, [revealing])
 

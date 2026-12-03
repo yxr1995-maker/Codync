@@ -31,7 +31,10 @@ registerHooks({
 const {
   assertBoundBotId,
   emitPluginSettingsChanged,
+  emitPluginWorkspaceChanged,
+  resolvePluginResourceTarget,
   subscribePluginSettingsChanged,
+  subscribePluginWorkspaceChanged,
   hasBundleUpdate,
   hasDraftWriteScope,
   isExternalHttpOrMailto,
@@ -133,4 +136,34 @@ test('watch topics and event bus support settings:changed and command:invoked', 
   unsub()
   emitPluginSettingsChanged('comp_1', 'org.demo', { limit: 6 })
   assert.deepEqual(seen, [{ computerId: 'comp_1', pluginId: 'org.demo', value: { limit: 5 } }])
+})
+
+test('resolvePluginResourceTarget enforces own plugin ui:// URI and blocks traversal', () => {
+  assert.deepEqual(
+    resolvePluginResourceTarget('my.plugin', 'ui://my.plugin/preview.html?v=1', undefined, 'index.html'),
+    { ok: true, entry: 'preview.html' },
+  )
+  assert.equal(resolvePluginResourceTarget('my.plugin', 'ui://other.plugin/evil.html', undefined, 'index.html').ok, false)
+  assert.equal(resolvePluginResourceTarget('my.plugin', undefined, '../secret.html', 'index.html').ok, false)
+})
+
+test('workspace:changed bus delivers events scoped per computer and plugin', () => {
+  const got: string[] = []
+  const unsub = subscribePluginWorkspaceChanged('comp_1', 'org.demo', (ev) => got.push(`${ev.botId}:${ev.watchId}`))
+  emitPluginWorkspaceChanged({
+    computerId: 'comp_1',
+    pluginId: 'org.demo',
+    botId: 'bot_1',
+    watchId: 'w1',
+    events: [{ relativePath: 'a.txt', kind: 'file', change: 'created' }],
+  })
+  emitPluginWorkspaceChanged({
+    computerId: 'comp_1',
+    pluginId: 'other.plugin',
+    botId: 'bot_1',
+    watchId: 'w2',
+    events: [{ relativePath: 'b.txt', kind: 'file', change: 'created' }],
+  })
+  unsub()
+  assert.deepEqual(got, ['bot_1:w1'])
 })

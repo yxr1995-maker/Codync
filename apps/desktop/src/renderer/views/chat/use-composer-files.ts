@@ -1,9 +1,10 @@
-import { useState, type ClipboardEvent, type DragEvent } from 'react'
+import { useEffect, useState, type ClipboardEvent, type DragEvent } from 'react'
 import type { PickedFile } from '@shared/ipc'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { MAX_FILE_SIZE, type OutgoingFile } from '../../store/outgoing-files'
 import { pastedFiles, readPicked } from './composer-files'
+import { MAX_DRAFT_ATTACHMENTS, subscribeDraftAttachments } from './draft-attachments'
 
 /** The files of boxes that keep theirs beyond the box (`keep`), by key; memory only. */
 const kept = new Map<string, OutgoingFile[]>()
@@ -13,7 +14,7 @@ const kept = new Map<string, OutgoingFile[]>()
  * (`paste`). Nothing is taken while `enabled` is false. A file over 100 MB is left out and says so. With `keep`
  * they are kept by that key beyond the box, so the box mounted again (a new thread's, as its bot changes) has them.
  */
-export function useComposerFiles(enabled: boolean, keep?: string) {
+export function useComposerFiles(enabled: boolean, keep?: string, draftBotId?: string) {
   const store = useStore()
   const tr = useTr()
   const [files, setOwn] = useState<OutgoingFile[]>(() => (keep && kept.get(keep)) || [])
@@ -36,6 +37,17 @@ export function useComposerFiles(enabled: boolean, keep?: string) {
     }
     setFiles((list) => [...list, ...accepted])
   }
+  useEffect(() => {
+    if (!enabled || !draftBotId) return
+    return subscribeDraftAttachments(draftBotId, ({ files: incoming, mode }) => {
+      const nextFiles: OutgoingFile[] = incoming.map((f) => ({
+        id: crypto.randomUUID(),
+        name: f.name,
+        data: f.data,
+      }))
+      setFiles((list) => (mode === 'replace' ? nextFiles : [...list, ...nextFiles].slice(0, MAX_DRAFT_ATTACHMENTS)))
+    })
+  }, [draftBotId, enabled])
   return {
     files,
     clear: () => setFiles(() => []),

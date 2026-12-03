@@ -80,6 +80,16 @@ const CAPABILITIES: Record<string, string> = {
   'plugin:storage:read': 'Read plugin storage',
   'plugin:storage:write': 'Write plugin storage',
   'routines:read': 'Read routines',
+  'chat:context:read': 'Read conversation context',
+  'chat:draft:write': 'Write message drafts',
+  'chat:attachments:read': 'Read chat attachments',
+  'chat:annotations:read': 'Read document annotations',
+  'chat:annotations:write': 'Save document annotations',
+  'group:read': 'Read group context and members',
+  'ui:preview': 'Open workspace and attachment previews',
+  'ui:context-menu': 'Add custom context menu items',
+  'clipboard:write': 'Copy formatted results to clipboard',
+  'chat:attachments:export': 'Export processed attachments',
 }
 
 /** Each scope as one readable capability. Raw codes never leave this function. */

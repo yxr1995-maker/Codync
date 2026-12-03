@@ -171,3 +171,32 @@ test('v2 capability methods are allowlisted for bridge postMessage', () => {
   assert.match(sdk, /getHandle/)
   assert.match(sdk, /getState/)
 })
+
+test('v2.1 capability methods are allowlisted and exposed on window.codync SDK', () => {
+  for (const method of [
+    'ui.expandToPreview',
+    'ui.openPreview',
+    'chat.searchMessages',
+    'chat.jumpToMessage',
+    'chat.annotations.list',
+    'chat.annotations.save',
+    'chat.annotations.delete',
+    'group.getContext',
+    'group.listMembers',
+    'group.listSharedFiles',
+    'workspace.stat',
+    'workspace.watch',
+    'workspace.unwatch',
+  ]) {
+    assert.equal(isAllowedBridgeMethod(method), true, method)
+  }
+  const sdk = generateBridgeSdkJs('pdf-tools', 'cafebabe')
+  assert.match(sdk, /expandToPreview/)
+  assert.match(sdk, /openPreview/)
+  assert.match(sdk, /searchMessages/)
+  assert.match(sdk, /jumpToMessage/)
+  assert.match(sdk, /annotations:/)
+  assert.match(sdk, /group:/)
+  assert.match(sdk, /listSharedFiles/)
+  assert.match(sdk, /unwatch/)
+})

@@ -335,6 +335,22 @@ function mapBridgeMethodToHost(method: string, params: Record<string, unknown>):
         hostParams: params,
         unwrap: (v) => v,
       }
+    case 'workspace.stat':
+    case 'workspace.watch':
+    case 'workspace.unwatch':
+    case 'chat.searchMessages':
+    case 'chat.jumpToMessage':
+    case 'chat.annotations.list':
+    case 'chat.annotations.save':
+    case 'chat.annotations.delete':
+    case 'group.getContext':
+    case 'group.listMembers':
+    case 'group.listSharedFiles':
+      return {
+        hostMethod: method,
+        hostParams: params,
+        unwrap: (v) => v,
+      }
     case 'plugin.call':
       return {
         hostMethod: 'plugin.call',

@@ -1,6 +1,7 @@
 import type {
   PluginAttachmentEditorSpec,
   PluginCommandSpec,
+  PluginGroupDetailsTabSpec,
   PluginMessageActionSpec,
   PluginSlot,
   PluginSummary,
@@ -32,6 +33,18 @@ export interface PluginUiSlotEntry {
   entry: string
   title: string
   icon: string
+}
+
+export interface PluginGroupDetailsTabEntry {
+  key: string
+  id: string
+  computerId: string
+  pluginId: string
+  bundleHash: string
+  entry: string
+  title: string
+  icon?: string
+  when?: string
 }
 
 export interface AttachmentViewerEntry {
@@ -130,6 +143,56 @@ export function extractChatRightPanelSlots(
   plugins: readonly PluginSummary[],
 ): PluginUiSlotEntry[] {
   return extractNamedSlots(computerId, plugins, 'chat-right-panel')
+}
+
+export function extractGroupDetailsTabs(
+  computerId: string,
+  plugins: readonly PluginSummary[],
+  ctx?: WhenContext,
+): PluginGroupDetailsTabEntry[] {
+  const out: PluginGroupDetailsTabEntry[] = []
+  for (const plugin of listV2MountablePlugins(plugins)) {
+    const bundleHash = plugin.ui?.bundleHash
+    if (!bundleHash) continue
+    const defaultEntry = plugin.ui?.entry || 'index.html'
+    const declared: PluginGroupDetailsTabSpec[] = plugin.contributes?.groupDetailsTabs ?? []
+    if (declared.length > 0) {
+      for (const tab of declared) {
+        if (tab.slot && tab.slot !== 'group-details-tab') continue
+        if (!evaluateWhen(tab.when, ctx)) continue
+        const tabId = (tab.id || tab.title || 'tab').trim()
+        const key = `plugin-group-tab:${computerId}:${plugin.id}:${tabId}`
+        if (out.some((row) => row.key === key)) continue
+        out.push({
+          key,
+          id: tabId,
+          computerId,
+          pluginId: plugin.id,
+          bundleHash,
+          entry: tab.entry || defaultEntry,
+          title: tab.title || plugin.name || plugin.id,
+          icon: tab.icon,
+          when: tab.when,
+        })
+      }
+      continue
+    }
+    for (const slot of collectSlotDefs(plugin).filter((s) => s.slot === 'group-details-tab')) {
+      const key = `plugin-group-tab:${computerId}:${plugin.id}:slot`
+      if (out.some((row) => row.key === key)) continue
+      out.push({
+        key,
+        id: plugin.id,
+        computerId,
+        pluginId: plugin.id,
+        bundleHash,
+        entry: slot.entry || defaultEntry,
+        title: slot.title || plugin.name || plugin.id,
+        icon: slot.icon,
+      })
+    }
+  }
+  return out
 }
 
 export function extractAttachmentViewers(

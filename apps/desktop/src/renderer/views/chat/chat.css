@@ -465,3 +465,12 @@
     animation: fade-in 0.12s both;
   }
 }
+
+@keyframes chat-jump-pulse {
+  0% { background-color: color-mix(in srgb, var(--accent) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+.chat-jump-highlight {
+  border-radius: var(--radius-m);
+  animation: chat-jump-pulse 1.8s var(--ease-out) both;
+}
