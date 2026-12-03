@@ -1,4 +1,5 @@
-export const GESTURE_TOKEN_TTL_MS = 2000
+export const NATIVE_GESTURE_TTL_MS = 2000
+export const GESTURE_TOKEN_TTL_MS = NATIVE_GESTURE_TTL_MS
 export const MAX_CONTEXT_MENU_ITEMS = 32
 export const MAX_CONTEXT_MENU_DEPTH = 2
 export const MAX_CONTEXT_MENU_LABEL_LEN = 120
@@ -8,71 +9,177 @@ export const MAX_CLIPBOARD_IMAGE_BYTES = 4 * 1024 * 1024
 export const MAX_EXPORT_BASE64_BYTES = 16 * 1024 * 1024
 export const MAX_EXPORT_FILENAME_LEN = 180
 
-export type GestureKind = 'contextmenu' | 'pointerup' | 'click' | 'keydown'
+export type NativeGestureSlotKind = 'contextmenu' | 'activation'
 
-export interface PluginGestureToken {
-  kind: GestureKind
-  token: string
-  issuedAt: number
+export interface NativeGestureRecord {
+  webContentsId: number
+  kind: NativeGestureSlotKind
+  source: string
+  recordedAt: number
+  remaining: number
+}
+
+export interface NativeGestureConsumption {
+  webContentsId: number
+  kind: NativeGestureSlotKind
+  source: string
+  recordedAt: number
+  ageMs: number
 }
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; status: number; message: string }
 
-const CONTEXT_MENU_GESTURE_KINDS = new Set<GestureKind>(['contextmenu'])
-const INTERACTION_GESTURE_KINDS = new Set<GestureKind>(['pointerup', 'click', 'keydown'])
+export function classifyChromiumInputEvent(inputEvent: {
+  type?: string
+  button?: string
+  modifiers?: readonly string[]
+}): NativeGestureSlotKind[] {
+  const type = inputEvent?.type
+  const modifiers = Array.isArray(inputEvent?.modifiers) ? inputEvent.modifiers : []
+  if (modifiers.includes('isautorepeat')) return []
 
-export class GestureTokenGate {
-  private readonly usedTokens = new Map<string, number>()
+  if (type === 'contextMenu') {
+    return ['contextmenu', 'activation']
+  }
+  if (type === 'mouseDown' || type === 'mouseUp') {
+    const button = inputEvent?.button
+    const ctrlLeft = button === 'left' && (modifiers.includes('control') || modifiers.includes('ctrl'))
+    if (button === 'right' || ctrlLeft) {
+      return ['contextmenu', 'activation']
+    }
+    if (button === 'left' || button === 'middle' || button === undefined) {
+      return ['activation']
+    }
+    return []
+  }
+  if (type === 'rawKeyDown' || type === 'keyDown' || type === 'keyUp' || type === 'char') {
+    return ['activation']
+  }
+  return []
+}
+
+export function classifyChromiumBeforeInputEvent(input: {
+  type?: string
+  key?: string
+  shift?: boolean
+  isAutoRepeat?: boolean
+}): NativeGestureSlotKind[] {
+  if (!input || input.isAutoRepeat) return []
+  if (input.type === 'keyDown') {
+    if (input.key === 'ContextMenu' || (input.key === 'F10' && input.shift === true)) {
+      return ['contextmenu', 'activation']
+    }
+    return ['activation']
+  }
+  if (input.type === 'keyUp') {
+    return ['activation']
+  }
+  return []
+}
+
+/**
+ * Unforgeable Main-process gesture ledger keyed by `(webContentsId, kind)`.
+ * Populated exclusively by Chromium native `input-event` / `before-input-event` / `context-menu`
+ * listeners in Electron Main. Never trusts client-supplied `issuedAt` timestamps or tokens.
+ */
+export class NativeGestureLedger {
+  private readonly records = new Map<string, NativeGestureRecord>()
+  readonly ttlMs: number
+
+  constructor(ttlMs = NATIVE_GESTURE_TTL_MS) {
+    this.ttlMs = Math.max(1, ttlMs)
+  }
+
+  private key(webContentsId: number, kind: NativeGestureSlotKind): string {
+    return `${webContentsId}:${kind}`
+  }
 
   private prune(now: number): void {
-    const cutoff = now - GESTURE_TOKEN_TTL_MS * 2
-    for (const [token, ts] of this.usedTokens) {
-      if (ts < cutoff) this.usedTokens.delete(token)
+    const expiryCutoff = now - this.ttlMs * 2
+    for (const [key, rec] of this.records) {
+      if (rec.recordedAt < expiryCutoff) {
+        this.records.delete(key)
+      }
     }
+  }
+
+  record(
+    webContentsId: number,
+    kind: NativeGestureSlotKind,
+    source = 'native',
+    now = Date.now(),
+  ): NativeGestureRecord | null {
+    if (!Number.isSafeInteger(webContentsId) || webContentsId < 0 || !Number.isFinite(now)) {
+      return null
+    }
+    this.prune(now)
+    const entry: NativeGestureRecord = {
+      webContentsId,
+      kind,
+      source,
+      recordedAt: now,
+      remaining: 1,
+    }
+    this.records.set(this.key(webContentsId, kind), entry)
+    return entry
+  }
+
+  clearWebContents(webContentsId: number): void {
+    this.records.delete(this.key(webContentsId, 'contextmenu'))
+    this.records.delete(this.key(webContentsId, 'activation'))
+  }
+
+  clear(): void {
+    this.records.clear()
   }
 
   consume(
-    raw: unknown,
-    allowedKinds: ReadonlySet<GestureKind>,
-    errorMessage: string,
+    webContentsId: number,
+    kind: NativeGestureSlotKind,
+    _untrustedClientGesture?: unknown,
     now = Date.now(),
-  ): ValidationResult<PluginGestureToken> {
+  ): ValidationResult<NativeGestureConsumption> {
     this.prune(now)
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { ok: false, status: 403, message: errorMessage }
+    const label = kind === 'contextmenu' ? 'contextmenu' : 'user activation'
+    if (!Number.isSafeInteger(webContentsId) || webContentsId < 0 || !Number.isFinite(now)) {
+      return { ok: false, status: 403, message: `Native Chromium ${label} gesture required` }
     }
-    const rec = raw as Record<string, unknown>
-    const kind = rec.kind
-    const token = typeof rec.token === 'string' ? rec.token.trim() : ''
-    const issuedAt = typeof rec.issuedAt === 'number' && Number.isFinite(rec.issuedAt) ? rec.issuedAt : NaN
-
-    if (typeof kind !== 'string' || !allowedKinds.has(kind as GestureKind)) {
-      return { ok: false, status: 403, message: errorMessage }
+    const key = this.key(webContentsId, kind)
+    const rec = this.records.get(key)
+    if (!rec) {
+      return { ok: false, status: 403, message: `Native Chromium ${label} gesture required` }
     }
-    if (!token || token.length < 4 || token.length > 128) {
-      return { ok: false, status: 403, message: errorMessage }
+    const ageMs = now - rec.recordedAt
+    if (ageMs < -5000 || ageMs > this.ttlMs) {
+      this.records.delete(key)
+      return { ok: false, status: 403, message: `Native Chromium ${label} gesture expired` }
     }
-    if (!Number.isFinite(issuedAt) || now - issuedAt > GESTURE_TOKEN_TTL_MS || issuedAt > now + 5000) {
-      return { ok: false, status: 403, message: errorMessage }
+    if (rec.remaining <= 0) {
+      return { ok: false, status: 403, message: `Native Chromium ${label} gesture already consumed` }
     }
-    if (this.usedTokens.has(token)) {
-      return { ok: false, status: 403, message: `${errorMessage} (token already used)` }
-    }
-    this.usedTokens.set(token, now)
+    // Never trust client-supplied issuedAt/token; consume only Main's single-use native record.
+    void _untrustedClientGesture
+    rec.remaining -= 1
     return {
       ok: true,
-      value: { kind: kind as GestureKind, token, issuedAt },
+      value: {
+        webContentsId: rec.webContentsId,
+        kind: rec.kind,
+        source: rec.source,
+        recordedAt: rec.recordedAt,
+        ageMs: Math.max(0, ageMs),
+      },
     }
   }
 
-  consumeContextMenuGesture(raw: unknown, now = Date.now()): ValidationResult<PluginGestureToken> {
-    return this.consume(raw, CONTEXT_MENU_GESTURE_KINDS, 'User contextmenu gesture required', now)
+  consumeContextMenu(webContentsId: number, untrustedClientGesture?: unknown, now = Date.now()): ValidationResult<NativeGestureConsumption> {
+    return this.consume(webContentsId, 'contextmenu', untrustedClientGesture, now)
   }
 
-  consumeInteractionGesture(raw: unknown, now = Date.now()): ValidationResult<PluginGestureToken> {
-    return this.consume(raw, INTERACTION_GESTURE_KINDS, 'User interaction gesture required', now)
+  consumeActivation(webContentsId: number, untrustedClientGesture?: unknown, now = Date.now()): ValidationResult<NativeGestureConsumption> {
+    return this.consume(webContentsId, 'activation', untrustedClientGesture, now)
   }
 }
 

@@ -311,17 +311,31 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
   var lastContextMenuGesture = null;
   var lastInteractionGesture = null;
 
-  function makeGestureToken(kind) {
-    var issuedAt = Date.now();
-    var rand = Math.random().toString(36).slice(2, 10);
-    return { kind: kind, token: kind + '_' + issuedAt + '_' + (++seq) + '_' + rand, issuedAt: issuedAt };
+  function captureTrustedGesture(slot, kind, ev) {
+    // First fast-fail layer only; Main enforces the unforgeable Chromium input-event ledger.
+    if (!ev || ev.isTrusted !== true) return;
+    var hint = { kind: kind, trusted: true, capturedAt: Date.now() };
+    if (slot === 'contextmenu') {
+      lastContextMenuGesture = hint;
+      lastInteractionGesture = hint;
+    } else {
+      lastInteractionGesture = hint;
+    }
   }
 
-  function takeGesture(kind) {
+  function takeTrustedGesture(kind) {
     var g = kind === 'contextmenu' ? lastContextMenuGesture : lastInteractionGesture;
     if (kind === 'contextmenu') lastContextMenuGesture = null;
     else lastInteractionGesture = null;
+    if (!g || g.trusted !== true) return null;
+    if (Date.now() - g.capturedAt > 2000) return null;
     return g;
+  }
+
+  function rejectUntrustedGesture(msg) {
+    var err = new Error(msg);
+    err.status = 403;
+    return Promise.reject(err);
   }
   var parentOrigin = null;
   var bridgePort = null;
@@ -439,16 +453,12 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
   }
 
   window.addEventListener('contextmenu', function (ev) {
-    if (ev && ev.isTrusted === false) return;
-    var tok = makeGestureToken('contextmenu');
-    lastContextMenuGesture = tok;
-    lastInteractionGesture = tok;
+    captureTrustedGesture('contextmenu', 'contextmenu', ev);
   }, true);
 
   ['pointerup', 'click', 'keydown'].forEach(function (evName) {
     window.addEventListener(evName, function (ev) {
-      if (ev && ev.isTrusted === false) return;
-      lastInteractionGesture = makeGestureToken(evName);
+      captureTrustedGesture('interaction', evName, ev);
     }, true);
   });
 
@@ -592,19 +602,25 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       expandToPreview: function (params) { return call('ui.expandToPreview', params || {}); },
       openPreview: function (params) { return call('ui.openPreview', params || {}); },
       showContextMenu: function (items, point) {
-        return call('ui.showContextMenu', { items: items, point: point, gesture: takeGesture('contextmenu') });
+        var gesture = takeTrustedGesture('contextmenu');
+        if (!gesture) return rejectUntrustedGesture('Trusted contextmenu gesture required');
+        return call('ui.showContextMenu', { items: items, point: point, gesture: gesture });
       },
       openSlot: function (params) { return call('ui.openSlot', params || {}); },
       closeSlot: function (params) { return call('ui.closeSlot', params || {}); }
     }),
     clipboard: Object.freeze({
       writeText: function (text) {
+        var gesture = takeTrustedGesture('interaction');
+        if (!gesture) return rejectUntrustedGesture('Trusted user activation required');
         var value = typeof text === 'object' && text !== null ? text.text : text;
-        return call('clipboard.writeText', { text: value, gesture: takeGesture('interaction') });
+        return call('clipboard.writeText', { text: value, gesture: gesture });
       },
       writeImage: function (pngBase64) {
+        var gesture = takeTrustedGesture('interaction');
+        if (!gesture) return rejectUntrustedGesture('Trusted user activation required');
         var value = typeof pngBase64 === 'object' && pngBase64 !== null ? pngBase64.pngBase64 : pngBase64;
-        return call('clipboard.writeImage', { pngBase64: value, gesture: takeGesture('interaction') });
+        return call('clipboard.writeImage', { pngBase64: value, gesture: gesture });
       }
     }),
     chat: Object.freeze({

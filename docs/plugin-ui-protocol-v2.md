@@ -14,8 +14,10 @@ shipping Desktop + Host behavior across Wave 4 (Slices 4-1 … 4-3b) and Wave 5
 - Never put plugin icons in `NavRail`. Never Base64 large files through
   `postMessage`. Never silently send chat messages from v2 plugins (`ui.sendMessage`
   always returns `403` for v2).
-- Enforce strict per-conversation `boundBotId` isolation, native OS gesture
-  verification (`<= 2000ms`, single-use), payload caps, and regular-file export safety.
+- Enforce strict per-conversation `boundBotId` isolation, Electron Main native
+  Chromium gesture verification (`input-event` / `before-input-event` / `context-menu`,
+  `<= 2000ms`, single-use `remaining = 1`, ignoring iframe-supplied `issuedAt`/`token`),
+  payload caps, and regular-file export safety.
 - Keep `codync/plugin/v1` and iOS (`apps/ios/`) unchanged.
 
 ## Manifest
@@ -209,10 +211,10 @@ Supported JSON-RPC methods:
 | --- | --- | --- | --- |
 | 1 | `codync.ui.expandToPreview(params)` | `ui:preview` | Resolves `ui://<pluginId>/...` or `entry` (≤ same plugin); optionally persists `state` (≤ 64 KiB); opens target entry inside `RightWorkbenchPane`. |
 | 2 | `codync.ui.openPreview(params)` | `ui:preview` + (`chat:attachments:read` or `workspace:read`) | Opens attachment (`attachmentId`/`sharedFileId`) or workspace file (`path`) inside native `PreviewPanel` with optional anchor (`line`, `sheet`, `row`, `column`, `page`). Rejects directories (`400`) and non-existent paths (`404`). |
-| 3 | `codync.ui.showContextMenu(items, point?)` | `ui:context-menu` | Requires trusted `contextmenu` gesture token (TTL `<= 2000ms`, single-use replay gate in Main). Total items `<= 32` across all levels, submenu depth `<= 2`, types `'normal' \| 'separator' \| 'checkbox'`, labels stripped of control chars (`1..120` chars). Optional iframe-relative `point { x, y }` translated by `getBoundingClientRect()`. Returns `{ clicked: true, itemId }` or `{ clicked: false, cancelled: true }`. Never exposes Electron `Menu` objects. |
+| 3 | `codync.ui.showContextMenu(items, point?)` | `ui:context-menu` | Requires unforgeable Main native Chromium `contextmenu` gesture recorded on `webContents.id` via `input-event` / `before-input-event` / `context-menu` (TTL `<= 2000ms`, single-use `remaining = 1`; Main ignores iframe `issuedAt`/`token`, with `event.isTrusted` as first-line fast-fail). Total items `<= 32` across all levels, submenu depth `<= 2`, types `normal \| separator \| checkbox`, labels stripped of control chars (`1..120` chars). Optional iframe-relative `point { x, y }` translated by `getBoundingClientRect()`. Returns `{ clicked: true, itemId }` or `{ clicked: false, cancelled: true }`. Never exposes Electron `Menu` objects. |
 | 4 | `codync.ui.openSlot(params)` / `codync.ui.closeSlot(params)` | Declared slot in manifest | `openSlot({ slot, entry?, resourceUri?, title?, width?, height?, state?, toolContext? })` opens `'floating-window' \| 'fullscreen' \| 'pip' \| 'chat-right-panel'` (`403` if slot not declared in manifest); `closeSlot({ slot? })` closes matching slot(s). |
-| 5 | `codync.clipboard.writeText(text)` | `clipboard:write` | Requires trusted `pointerup` / `click` / `keydown` gesture token (`<= 2000ms`, single-use). UTF-8 string `<= 256 KiB` (`413` if exceeded). |
-| 6 | `codync.clipboard.writeImage(pngBase64)` | `clipboard:write` | Requires trusted interaction gesture (`<= 2000ms`, single-use). Accepts raw base64 or `data:image/png;base64,`; decoded `<= 4 MiB` (`413`); validates 8-byte PNG magic (`89 50 4E 47 0D 0A 1A 0A`), non-empty `nativeImage`, dimensions `<= 16384`. |
+| 5 | `codync.clipboard.writeText(text)` | `clipboard:write` | Requires unforgeable Main native Chromium `activation` gesture recorded on `webContents.id` via `input-event` / `before-input-event` / `context-menu` (TTL `<= 2000ms`, single-use `remaining = 1`; Main ignores iframe `issuedAt`/`token`, with `event.isTrusted` fast-fail). UTF-8 string `<= 256 KiB` (`413` if exceeded). |
+| 6 | `codync.clipboard.writeImage(pngBase64)` | `clipboard:write` | Requires unforgeable Main native Chromium `activation` gesture recorded on `webContents.id` via `input-event` / `before-input-event` / `context-menu` (TTL `<= 2000ms`, single-use `remaining = 1`; Main ignores iframe `issuedAt`/`token`, with `event.isTrusted` fast-fail). Accepts raw base64 or `data:image/png;base64,`; decoded `<= 4 MiB` (`413`); validates 8-byte PNG magic (`89 50 4E 47 0D 0A 1A 0A`), non-empty `nativeImage`, dimensions `<= 16384`. |
 | 7 | `codync.chat.searchMessages(params)` | `chat:context:read` | Searches bound conversation (`query`, `limit`, `beforeTs`, `afterTs`). Excludes `side`, `removed`, system, and non-matching bots. |
 | 8 | `codync.chat.jumpToMessage(params)` | `chat:context:read` | Verifies `messageId` belongs to bound `botId` (`403`/`404` otherwise), then scrolls transcript (loading older pages as needed). |
 | 9 | `codync.chat.annotations.{list,save,delete}` | `chat:annotations:read` / `write` | Conversation-scoped PDF/preview annotation persistence keyed by `(botId, fileId)`. |

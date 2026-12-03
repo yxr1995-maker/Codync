@@ -53,6 +53,7 @@ import {
   SCOPE_UI_PREVIEW,
   SCOPE_WORKSPACE_READ,
   setPluginUiState,
+  shouldDeliverWorkspaceChangedEvent,
   subscribePluginSettingsChanged,
   subscribePluginWorkspaceChanged,
   type BridgeWatchTopic,
@@ -957,8 +958,7 @@ export function PluginSlotFrame({
   useEffect(() => {
     if (resolution.status !== 'ready') return
     return subscribePluginWorkspaceChanged(computerId, pluginId, (payload) => {
-      if (payload.botId !== boundBotId) return
-      if (!watchedTopicsRef.current.has('workspace:changed') && !watchIdsRef.current.has(payload.watchId)) return
+      if (!shouldDeliverWorkspaceChangedEvent(boundBotId, watchIdsRef.current, payload)) return
       sendToFrame({
         kind: PLUGIN_BRIDGE_MESSAGE_KIND,
         apiVersion: PLUGIN_BRIDGE_API_VERSION,

@@ -208,6 +208,9 @@ test('PluginSandboxView tracks watchIdsRef, cleans up watchers, and validates SS
   assert.match(src, /watchIdsRef\s*=\s*useRef\(new Set<string>\(\)\)/)
   assert.match(src, /unwatchAllActive/)
   assert.match(src, /shouldDeliverWorkspaceChangedEvent\(activeBotId,\s*watchIdsRef\.current,\s*payload\)/)
+  const slotSrc = readFileSync(new URL('./PluginSlotFrame.tsx', import.meta.url), 'utf8')
+  assert.match(slotSrc, /watchIdsRef\s*=\s*useRef\(new Set<string>\(\)\)/)
+  assert.match(slotSrc, /shouldDeliverWorkspaceChangedEvent\(boundBotId,\s*watchIdsRef\.current,\s*payload\)/)
 })
 
 test('Slice 5-5B scopes and PluginSlotFrame/PluginSandboxView handlers are wired cleanly', () => {

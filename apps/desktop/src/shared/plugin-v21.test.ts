@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  classifyChromiumBeforeInputEvent,
+  classifyChromiumInputEvent,
   GESTURE_TOKEN_TTL_MS,
-  GestureTokenGate,
+  NATIVE_GESTURE_TTL_MS,
+  NativeGestureLedger,
   MAX_CLIPBOARD_IMAGE_BYTES,
   MAX_CLIPBOARD_TEXT_BYTES,
   MAX_EXPORT_BASE64_BYTES,
@@ -20,29 +23,98 @@ const VALID_PNG_BYTES = Uint8Array.from([
 ])
 const VALID_PNG_BASE64 = Buffer.from(VALID_PNG_BYTES).toString('base64')
 
-describe('GestureTokenGate', () => {
-  it('enforces gesture kind, TTL, and single-use replay', () => {
-    const gate = new GestureTokenGate()
+describe('NativeGestureLedger', () => {
+  it('rejects forged client timestamps and tokens with 403 when Main has no native gesture', () => {
+    const ledger = new NativeGestureLedger()
     const now = 1_000_000
+    assert.equal(NATIVE_GESTURE_TTL_MS, 2000)
+    assert.equal(GESTURE_TOKEN_TTL_MS, 2000)
 
-    assert.equal(gate.consumeContextMenuGesture(null, now).ok, false)
-    assert.equal(gate.consumeContextMenuGesture({ kind: 'click', token: 'tok-1', issuedAt: now }, now).ok, false)
-    assert.equal(
-      gate.consumeContextMenuGesture({ kind: 'contextmenu', token: 'tok-old', issuedAt: now - GESTURE_TOKEN_TTL_MS - 1 }, now).ok,
-      false,
-    )
+    const forgedClientPayloads = [
+      null,
+      { kind: 'contextmenu', token: 'forged-fresh-tok', issuedAt: now },
+      { kind: 'click', token: 'forged-click-tok', issuedAt: now },
+      { kind: 'pointerup', trusted: true, capturedAt: now },
+    ]
+    for (const payload of forgedClientPayloads) {
+      const ctxRes = ledger.consumeContextMenu(101, payload, now)
+      assert.equal(ctxRes.ok, false)
+      if (!ctxRes.ok) assert.equal(ctxRes.status, 403)
 
-    const ok1 = gate.consumeContextMenuGesture({ kind: 'contextmenu', token: 'tok-ctx-1', issuedAt: now - 200 }, now)
+      const actRes = ledger.consumeActivation(101, payload, now)
+      assert.equal(actRes.ok, false)
+      if (!actRes.ok) assert.equal(actRes.status, 403)
+    }
+  })
+
+  it('allows single consumption within 2000ms, blocks replay with 403, and expires past 2000ms', () => {
+    const ledger = new NativeGestureLedger()
+    const base = 2_000_000
+
+    const rec = ledger.record(42, 'contextmenu', 'input-event:mouseDown', base)
+    assert.ok(rec)
+    assert.equal(rec.remaining, 1)
+
+    // Different webContents.id cannot borrow the gesture
+    const wrongWc = ledger.consumeContextMenu(99, { kind: 'contextmenu', issuedAt: base }, base + 50)
+    assert.equal(wrongWc.ok, false)
+    if (!wrongWc.ok) assert.equal(wrongWc.status, 403)
+
+    // Single consumption within <= 2000ms succeeds even without client token
+    const ok1 = ledger.consumeContextMenu(42, undefined, base + NATIVE_GESTURE_TTL_MS)
     assert.equal(ok1.ok, true)
 
-    // Replay same token fails
-    const replay = gate.consumeContextMenuGesture({ kind: 'contextmenu', token: 'tok-ctx-1', issuedAt: now - 100 }, now)
+    // Second replay (even with freshly forged client timestamp/token) returns 403
+    const replay = ledger.consumeContextMenu(
+      42,
+      { kind: 'contextmenu', token: 'forged-replay', issuedAt: base + NATIVE_GESTURE_TTL_MS },
+      base + NATIVE_GESTURE_TTL_MS,
+    )
     assert.equal(replay.ok, false)
+    if (!replay.ok) assert.equal(replay.status, 403)
 
-    // Interaction gesture accepts pointerup/click/keydown, rejects contextmenu
-    assert.equal(gate.consumeInteractionGesture({ kind: 'pointerup', token: 'tok-int-1', issuedAt: now }, now).ok, true)
-    assert.equal(gate.consumeInteractionGesture({ kind: 'click', token: 'tok-int-2', issuedAt: now }, now).ok, true)
-    assert.equal(gate.consumeInteractionGesture({ kind: 'keydown', token: 'tok-int-3', issuedAt: now }, now).ok, true)
+    // Fresh native activation expires strictly after 2000ms -> 403
+    ledger.record(42, 'activation', 'before-input-event:keyDown', base)
+    const expired = ledger.consumeActivation(
+      42,
+      { kind: 'click', token: 'forged-fresh', issuedAt: base + NATIVE_GESTURE_TTL_MS + 1 },
+      base + NATIVE_GESTURE_TTL_MS + 1,
+    )
+    assert.equal(expired.ok, false)
+    if (!expired.ok) assert.equal(expired.status, 403)
+
+    // Recording twice before consume keeps remaining = 1 (never accumulates credits)
+    ledger.record(42, 'activation', 'input-event:mouseDown', base)
+    ledger.record(42, 'activation', 'input-event:mouseUp', base + 10)
+    assert.equal(ledger.consumeActivation(42, undefined, base + 20).ok, true)
+    const second = ledger.consumeActivation(42, undefined, base + 25)
+    assert.equal(second.ok, false)
+    if (!second.ok) assert.equal(second.status, 403)
+
+    // Destroying webContents clears unconsumed entries
+    ledger.record(42, 'contextmenu', 'context-menu', base + 100)
+    ledger.clearWebContents(42)
+    const afterClear = ledger.consumeContextMenu(42, undefined, base + 110)
+    assert.equal(afterClear.ok, false)
+    if (!afterClear.ok) assert.equal(afterClear.status, 403)
+  })
+
+  it('classifies Chromium input-event and before-input-event streams accurately', () => {
+    assert.deepEqual(classifyChromiumInputEvent({ type: 'mouseMove' }), [])
+    assert.deepEqual(classifyChromiumInputEvent({ type: 'mouseWheel' }), [])
+    assert.deepEqual(classifyChromiumInputEvent({ type: 'mouseUp', button: 'left' }), ['activation'])
+    assert.deepEqual(classifyChromiumInputEvent({ type: 'mouseDown', button: 'right' }), ['contextmenu', 'activation'])
+    assert.deepEqual(
+      classifyChromiumInputEvent({ type: 'mouseDown', button: 'left', modifiers: ['control'] }),
+      ['contextmenu', 'activation'],
+    )
+    assert.deepEqual(classifyChromiumInputEvent({ type: 'keyDown', modifiers: ['isautorepeat'] }), [])
+
+    assert.deepEqual(classifyChromiumBeforeInputEvent({ type: 'keyDown', key: 'c' }), ['activation'])
+    assert.deepEqual(classifyChromiumBeforeInputEvent({ type: 'keyDown', key: 'ContextMenu' }), ['contextmenu', 'activation'])
+    assert.deepEqual(classifyChromiumBeforeInputEvent({ type: 'keyDown', key: 'F10', shift: true }), ['contextmenu', 'activation'])
+    assert.deepEqual(classifyChromiumBeforeInputEvent({ type: 'keyDown', key: 'F10', shift: false }), ['activation'])
+    assert.deepEqual(classifyChromiumBeforeInputEvent({ type: 'keyDown', key: 'a', isAutoRepeat: true }), [])
   })
 })
 

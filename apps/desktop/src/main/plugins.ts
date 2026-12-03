@@ -1,7 +1,7 @@
 import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { app, BrowserWindow, clipboard, ClipboardItem as ElectronClipboardItem, dialog, ipcMain, Menu, nativeImage, protocol, shell, type MenuItemConstructorOptions, type WebContents } from 'electron'
+import { app, BrowserWindow, clipboard, ClipboardItem as ElectronClipboardItem, dialog, ipcMain, Menu, nativeImage, protocol, shell, webContents, type MenuItemConstructorOptions, type WebContents } from 'electron'
 import type { CallError, PluginHostTarget } from '../shared/ipc'
 import type { AttachmentHandle, PluginSummary, PluginsSnapshot } from '../shared/models'
 import {
@@ -32,7 +32,9 @@ import {
 } from '../shared/plugin-bridge'
 import { generatePluginBaseCss } from '../shared/plugin-base-css'
 import {
-  GestureTokenGate,
+  classifyChromiumBeforeInputEvent,
+  classifyChromiumInputEvent,
+  NativeGestureLedger,
   sanitizeContextMenuItems,
   sanitizeContextMenuPoint,
   sanitizeExportFilename,
@@ -66,7 +68,8 @@ const activeFrames = new Map<string, { computerId: string; bundleHash: string }>
 const assetCache = new Map<string, CachedAsset>() // `${computerId}:${pluginId}:${bundleHash}:${path}`
 const bridgeSessions = new Map<string, BridgeSession>() // `${computerId}:${pluginId}:${botId ?? ''}`
 const attachmentHandles = new Map<string, AttachmentHandleRecord>()
-const gestureGate = new GestureTokenGate()
+const nativeGestureLedger = new NativeGestureLedger()
+const gestureTrackedWebContents = new WeakSet<WebContents>()
 
 function isLoopback(url: string): boolean {
   try {
@@ -613,6 +616,13 @@ export function registerPluginScheme() {
  * Bridge Tokens are held exclusively inside main process `bridgeSessions` and never sent to renderer JS or plugin JS.
  */
 export function registerPlugins(account: AccountService) {
+  for (const existing of webContents.getAllWebContents()) {
+    attachNativePluginGestureLedger(existing)
+  }
+  app.on('web-contents-created', (_event, created) => {
+    attachNativePluginGestureLedger(created)
+  })
+
   protocol.handle(PLUGIN_SCHEME, async (request) => {
     let url: URL
     try {
@@ -875,7 +885,7 @@ export function registerPlugins(account: AccountService) {
       },
     ) => {
       try {
-        const gesture = gestureGate.consumeContextMenuGesture(params?.gesture)
+        const gesture = nativeGestureLedger.consumeContextMenu(event.sender.id, params?.gesture)
         if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
         const itemsRes = sanitizeContextMenuItems(params?.items)
         if (!itemsRes.ok) throw { status: itemsRes.status, message: itemsRes.message } satisfies CallError
@@ -922,9 +932,9 @@ export function registerPlugins(account: AccountService) {
     },
   )
 
-  ipcMain.handle('plugins:clipboardWriteText', async (_e, params: { text?: unknown; gesture?: unknown }) => {
+  ipcMain.handle('plugins:clipboardWriteText', async (event, params: { text?: unknown; gesture?: unknown }) => {
     try {
-      const gesture = gestureGate.consumeInteractionGesture(params?.gesture)
+      const gesture = nativeGestureLedger.consumeActivation(event.sender.id, params?.gesture)
       if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
       const textRes = validateClipboardText(params?.text)
       if (!textRes.ok) throw { status: textRes.status, message: textRes.message } satisfies CallError
@@ -939,9 +949,9 @@ export function registerPlugins(account: AccountService) {
     }
   })
 
-  ipcMain.handle('plugins:clipboardWriteImage', async (_e, params: { pngBase64?: unknown; gesture?: unknown }) => {
+  ipcMain.handle('plugins:clipboardWriteImage', async (event, params: { pngBase64?: unknown; gesture?: unknown }) => {
     try {
-      const gesture = gestureGate.consumeInteractionGesture(params?.gesture)
+      const gesture = nativeGestureLedger.consumeActivation(event.sender.id, params?.gesture)
       if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
       const imgRes = validateAndDecodePngBase64(params?.pngBase64)
       if (!imgRes.ok) throw { status: imgRes.status, message: imgRes.message } satisfies CallError
@@ -1104,6 +1114,7 @@ export function registerPlugins(account: AccountService) {
     bridgeSessions.clear()
     attachmentHandles.clear()
     assetCache.clear()
+    nativeGestureLedger.clear()
   })
 }
 
@@ -1112,7 +1123,47 @@ export function registerPlugins(account: AccountService) {
  * blocks navigation into `/_codync/` virtual routes (attachments are fetch-only), and prevents top-level
  * window navigation to `codync-plugin://`.
  */
+/**
+ * Attaches Chromium native `input-event`, `before-input-event`, and `context-menu` listeners to a
+ * WebContents so only genuine OS/Chromium input grants single-use (`<= 2000ms`) plugin UI gestures.
+ */
+export function attachNativePluginGestureLedger(contents: WebContents) {
+  if (contents.isDestroyed() || gestureTrackedWebContents.has(contents)) return
+  gestureTrackedWebContents.add(contents)
+  const webContentsId = contents.id
+
+  contents.on('input-event', (_event, inputEvent) => {
+    const raw = inputEvent as { type?: string; button?: string; modifiers?: readonly string[] }
+    const slots = classifyChromiumInputEvent(raw)
+    if (!slots.length) return
+    const now = Date.now()
+    for (const slot of slots) {
+      nativeGestureLedger.record(webContentsId, slot, `input-event:${raw.type ?? 'unknown'}`, now)
+    }
+  })
+
+  contents.on('before-input-event', (_event, input) => {
+    const slots = classifyChromiumBeforeInputEvent(input)
+    if (!slots.length) return
+    const now = Date.now()
+    for (const slot of slots) {
+      nativeGestureLedger.record(webContentsId, slot, `before-input-event:${input.type}`, now)
+    }
+  })
+
+  contents.on('context-menu', () => {
+    const now = Date.now()
+    nativeGestureLedger.record(webContentsId, 'contextmenu', 'context-menu', now)
+    nativeGestureLedger.record(webContentsId, 'activation', 'context-menu', now)
+  })
+
+  contents.once('destroyed', () => {
+    nativeGestureLedger.clearWebContents(webContentsId)
+  })
+}
+
 export function keepPluginsInFrame(contents: WebContents) {
+  attachNativePluginGestureLedger(contents)
   contents.on('will-navigate', (event, url) => {
     if (isPluginURL(url)) event.preventDefault()
   })

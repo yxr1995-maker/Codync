@@ -227,6 +227,8 @@ test('Slice 5-5B v2.1 methods and escape bridge helpers work cleanly', () => {
   assert.match(sdk, /routines:/)
   assert.match(sdk, /getLastRun/)
   assert.match(sdk, /ui:escape/)
+  assert.match(sdk, /ev\.isTrusted !== true/)
+  assert.match(sdk, /rejectUntrustedGesture/)
 
   const frameWin = { id: 'f1' }
   const origin = pluginOrigin('v21-extra')
