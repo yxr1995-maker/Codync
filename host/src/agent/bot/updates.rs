@@ -336,6 +336,7 @@ impl Actor {
     pub(super) fn send_to_user(&mut self, text: String, quote: Option<Value>) -> anyhow::Result<()> {
         let mut data = crate::chat::replies::with_quote(json!({"text": text, "final": true}), quote);
         crate::chat::visuals::apply_to_entry_data(&mut data);
+        crate::chat::file_refs::apply_for_bot(&self.hub, &self.cfg.id, &mut data);
         let text = data["text"].as_str().unwrap_or(&text).to_owned();
         let Some(turn) = self.turn else { return self.send_between_turns(&text, data) };
         // A background result can't be told from this turn's own send (no session in the call): it may try again later.

@@ -92,6 +92,30 @@ pub fn extract_verified_workspace_files(markdown: &str, workspace_root: &Path) -
     results
 }
 
+/// Attaches verified workspace file references (`verifiedFiles`) onto an agent message payload when
+/// `workspace_root` is present and at least one file reference resolves safely inside it.
+pub fn apply_to_entry_data(data: &mut serde_json::Value, workspace_root: Option<&Path>) {
+    let Some(root) = workspace_root else {
+        return;
+    };
+    let Some(text) = data.get("text").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let hits = extract_verified_workspace_files(text, root);
+    if hits.is_empty() {
+        return;
+    }
+    if let Ok(value) = serde_json::to_value(&hits) {
+        data["verifiedFiles"] = value;
+    }
+}
+
+/// Resolves `bot_id` workspace root (including group threads) and attaches `verifiedFiles` if any.
+pub fn apply_for_bot(hub: &crate::hub::Hub, bot_id: &str, data: &mut serde_json::Value) {
+    let root = crate::plugins::bridge::resolve_bot_workspace_root(hub, bot_id).ok();
+    apply_to_entry_data(data, root.as_deref());
+}
+
 /// Classifies a verified filename into one of `pdf`, `docx`, `sheet`, `image`, `document`, or `code`.
 pub fn classify_file_kind(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
@@ -837,5 +861,30 @@ Only `real.rs` outside fences and HTML is verified.
         assert_eq!(hits.len(), MAX_VERIFIED_FILE_REFS);
         assert_eq!(hits[0].relative_path, "files/f00.txt");
         assert_eq!(hits[31].relative_path, "files/f31.txt");
+    }
+
+    #[test]
+    fn apply_to_entry_data_skips_missing_workspace_or_empty_hits_and_attaches_valid_refs() {
+        let ws = TempWorkspace::new("apply");
+        ws.write("docs/summary.pdf", b"%PDF-1.4\n");
+        let mut data = serde_json::json!({
+            "text": "See `docs/summary.pdf#page=2` and `../secret.txt`.",
+            "final": true
+        });
+
+        let mut no_ws = data.clone();
+        apply_to_entry_data(&mut no_ws, None);
+        assert!(no_ws.get("verifiedFiles").is_none());
+
+        let mut empty_hits = serde_json::json!({"text": "No workspace files here."});
+        apply_to_entry_data(&mut empty_hits, Some(&ws.root));
+        assert!(empty_hits.get("verifiedFiles").is_none());
+
+        apply_to_entry_data(&mut data, Some(&ws.root));
+        let verified = data["verifiedFiles"].as_array().unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0]["relativePath"], "docs/summary.pdf");
+        assert_eq!(verified[0]["page"], 2);
+        assert_eq!(verified[0]["kind"], "pdf");
     }
 }

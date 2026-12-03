@@ -1331,6 +1331,17 @@ fn validate_annotation_anchor(raw: Option<&Value>) -> Result<Value, BridgeError>
             out.insert(key.to_owned(), json!(num));
         }
     }
+    for axis in ["pageWidthPt", "pageHeightPt"] {
+        if let Some(v) = obj.get(axis)
+            && !v.is_null()
+        {
+            let num = v
+                .as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| BridgeError::BadRequest(format!("`anchor.{axis}` must be a positive number")))?;
+            out.insert(axis.to_owned(), json!(num));
+        }
+    }
     if let Some(sheet) = obj.get("sheet").and_then(Value::as_str) {
         let clean = sanitize_plain_text(sheet);
         if clean.chars().count() > 128 {
@@ -1338,13 +1349,15 @@ fn validate_annotation_anchor(raw: Option<&Value>) -> Result<Value, BridgeError>
         }
         out.insert("sheet".to_owned(), json!(clean));
     }
-    if let Some(quote) = obj.get("quote").and_then(Value::as_str) {
-        if quote.len() > MAX_ANNOTATION_QUOTE_BYTES {
-            return Err(BridgeError::PayloadTooLarge(format!(
-                "`anchor.quote` exceeds {MAX_ANNOTATION_QUOTE_BYTES} byte limit"
-            )));
+    for text_key in ["quote", "excerpt", "selectedText", "header", "value"] {
+        if let Some(val_str) = obj.get(text_key).and_then(Value::as_str) {
+            if val_str.len() > MAX_ANNOTATION_QUOTE_BYTES {
+                return Err(BridgeError::PayloadTooLarge(format!(
+                    "`anchor.{text_key}` exceeds {MAX_ANNOTATION_QUOTE_BYTES} byte limit"
+                )));
+            }
+            out.insert(text_key.to_owned(), json!(val_str));
         }
-        out.insert("quote".to_owned(), json!(quote));
     }
     if let Some(nearby) = obj.get("nearbyText").and_then(Value::as_str) {
         if nearby.len() > MAX_ANNOTATION_NEARBY_BYTES {
@@ -1380,13 +1393,29 @@ fn validate_annotation_anchor(raw: Option<&Value>) -> Result<Value, BridgeError>
 fn validate_rect_obj(rect: &Value, label: &str) -> Result<Value, BridgeError> {
     let obj = rect.as_object().ok_or_else(|| BridgeError::BadRequest(format!("`{label}` must be an object")))?;
     let mut out = serde_json::Map::new();
-    for axis in ["x", "y", "w", "h"] {
+    for axis in ["x", "y"] {
         let num = obj
             .get(axis)
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
             .ok_or_else(|| BridgeError::BadRequest(format!("`{label}.{axis}` must be a finite number")))?;
         out.insert(axis.to_owned(), json!(num));
+    }
+    for (short_key, long_key) in [("w", "width"), ("h", "height")] {
+        let (used_key, val) = if let Some(v) = obj.get(short_key) {
+            (short_key, v)
+        } else if let Some(v) = obj.get(long_key) {
+            (long_key, v)
+        } else {
+            return Err(BridgeError::BadRequest(format!(
+                "`{label}.{short_key}` (or `{long_key}`) must be a finite number"
+            )));
+        };
+        let num = val
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| BridgeError::BadRequest(format!("`{label}.{used_key}` must be a finite number")))?;
+        out.insert(used_key.to_owned(), json!(num));
     }
     Ok(Value::Object(out))
 }

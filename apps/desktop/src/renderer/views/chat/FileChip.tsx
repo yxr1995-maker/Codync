@@ -1,6 +1,7 @@
+import type { DragEvent } from 'react'
 import './file-chip.css'
 
-export type FileChipKind = 'pdf' | 'docx' | 'sheet' | 'image' | 'document' | 'code'
+export type FileChipKind = 'pdf' | 'docx' | 'sheet' | 'image' | 'document' | 'code' | 'html'
 
 export interface FileChipTarget {
   relativePath: string
@@ -15,12 +16,14 @@ export interface FileChipTarget {
 export interface FileChipProps {
   file: FileChipTarget
   onOpen?: (file: FileChipTarget) => void
+  onDragStart?: (file: FileChipTarget, event: DragEvent<HTMLButtonElement>) => void
+  draggable?: boolean
   title?: string
   className?: string
 }
 
 function normalizeChipKind(kind: string): FileChipKind {
-  if (kind === 'pdf' || kind === 'docx' || kind === 'sheet' || kind === 'image' || kind === 'code') {
+  if (kind === 'pdf' || kind === 'docx' || kind === 'sheet' || kind === 'image' || kind === 'code' || kind === 'html') {
     return kind
   }
   return 'document'
@@ -51,6 +54,7 @@ function KindGlyph({ kind }: { kind: FileChipKind }) {
         </svg>
       )
     case 'code':
+    case 'html':
       return (
         <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
           <path d="M5.5 4.8L2.5 8L5.5 11.2M10.5 4.8L13.5 8L10.5 11.2M8.8 3.5L7.2 12.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
@@ -72,7 +76,7 @@ function KindGlyph({ kind }: { kind: FileChipKind }) {
 /**
  * Codex-style inline rounded pill chip for verified workspace file references.
  */
-export function FileChip({ file, onOpen, title, className }: FileChipProps) {
+export function FileChip({ file, onOpen, onDragStart, draggable = false, title, className }: FileChipProps) {
   const kind = normalizeChipKind(file.kind)
   const anchor = formatAnchor(file)
   const classes = className ? `md-file-chip ${className}` : 'md-file-chip'
@@ -82,8 +86,10 @@ export function FileChip({ file, onOpen, title, className }: FileChipProps) {
       type="button"
       className={classes}
       data-kind={kind}
+      draggable={draggable || Boolean(onDragStart)}
       title={title ?? file.relativePath}
       onClick={() => onOpen?.(file)}
+      onDragStart={onDragStart ? (event) => onDragStart(file, event) : undefined}
     >
       <span className="md-file-chip-badge" aria-hidden="true">
         <KindGlyph kind={kind} />

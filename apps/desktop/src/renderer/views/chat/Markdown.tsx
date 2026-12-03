@@ -1,31 +1,50 @@
-import { memo, type ReactNode } from 'react'
+import { memo, type DragEvent, type ReactNode } from 'react'
+import type { VerifiedWorkspaceFile } from '@shared/models'
 import { parseMarkdown, type Block } from './markdown-blocks.ts'
 import { inline as parseInline, type Inline } from './markdown-inline.ts'
+import { findVerifiedFileForToken } from './drag-out.ts'
+import { FileChip } from './FileChip'
 import { Hairline } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import './markdown.css'
 
-// The Mac's Markdown for messages: the blocks from `markdown-blocks.ts`, with inline styling like
-// `AttributedString(markdown:)`. The inline rules live in `markdown-inline.ts` (pure, so they're unit-tested);
-// this file only draws them.
-
-/** Inline Markdown: `code` (tinted), **bold**, *italic*, ~~strike~~, [links](url). */
-export function inline(text: string, key = 'i'): ReactNode[] {
-  return parseInline(text).map((token, i) => draw(token, `${key}${i}`))
+export interface MarkdownRenderContext {
+  verifiedFiles?: readonly VerifiedWorkspaceFile[]
+  onOpenPreview?: (target: string) => void
+  onOpenVerifiedFile?: (file: VerifiedWorkspaceFile) => void
+  onDragVerifiedFile?: (file: VerifiedWorkspaceFile, event: DragEvent<HTMLButtonElement>) => void
 }
 
-function draw(token: Inline, key: string): ReactNode {
-  const inner = (tokens: Inline[]) => tokens.map((t, i) => draw(t, `${key}-${i}`))
+/** Inline Markdown: `code` (tinted or verified `<FileChip>`), **bold**, *italic*, ~~strike~~, [links](url). */
+export function inline(text: string, key = 'i', ctx?: MarkdownRenderContext): ReactNode[] {
+  return parseInline(text).map((token, i) => draw(token, `${key}${i}`, ctx))
+}
+
+function draw(token: Inline, key: string, ctx?: MarkdownRenderContext): ReactNode {
+  const inner = (tokens: Inline[]) => tokens.map((t, i) => draw(t, `${key}-${i}`, ctx))
   switch (token.kind) {
     case 'text':
       return token.text
-    case 'code':
+    case 'code': {
+      const hit = findVerifiedFileForToken(token.text, ctx?.verifiedFiles)
+      if (hit) {
+        return (
+          <FileChip
+            key={key}
+            file={hit}
+            draggable={Boolean(ctx?.onDragVerifiedFile)}
+            onOpen={() => ctx?.onOpenVerifiedFile?.(hit)}
+            onDragStart={ctx?.onDragVerifiedFile ? (_f, event) => ctx.onDragVerifiedFile?.(hit, event) : undefined}
+          />
+        )
+      }
       return (
         <code key={key} className="md-code-span">
           {token.text}
         </code>
       )
+    }
     case 'strong':
       return (
         <strong key={key} className="md-strong">
@@ -38,30 +57,59 @@ function draw(token: Inline, key: string): ReactNode {
       )
     case 'strike':
       return <s key={key}>{inner(token.inner)}</s>
-    case 'link':
+    case 'link': {
+      if (token.url.startsWith('codync-preview:') && ctx?.onOpenPreview) {
+        return (
+          <a
+            key={key}
+            href={token.url}
+            title={token.url}
+            className="md-link"
+            onClick={(e) => {
+              e.preventDefault()
+              ctx.onOpenPreview?.(token.url)
+            }}
+          >
+            {inner(token.inner)}
+          </a>
+        )
+      }
+      const hit = findVerifiedFileForToken(token.url, ctx?.verifiedFiles)
+      if (hit && ctx?.onOpenVerifiedFile) {
+        return (
+          <FileChip
+            key={key}
+            file={hit}
+            draggable={Boolean(ctx?.onDragVerifiedFile)}
+            onOpen={() => ctx.onOpenVerifiedFile?.(hit)}
+            onDragStart={ctx.onDragVerifiedFile ? (_f, event) => ctx.onDragVerifiedFile?.(hit, event) : undefined}
+          />
+        )
+      }
       return (
         <a key={key} href={token.url} title={token.url} className="md-link" onClick={(e) => { e.preventDefault(); window.codync.app.openExternal(token.url) }}>
           {inner(token.inner)}
         </a>
       )
+    }
   }
 }
 
-const MarkdownBlock = memo(function MarkdownBlock({ block }: { block: Block }) {
+const MarkdownBlock = memo(function MarkdownBlock({ block, ctx }: { block: Block; ctx?: MarkdownRenderContext }) {
   switch (block.kind) {
     case 'paragraph':
-      return <div className="md-text md-spaced md-body">{inline(block.text)}</div>
+      return <div className="md-text md-spaced md-body">{inline(block.text, 'p', ctx)}</div>
     case 'heading':
       return (
         <div className={`md-text md-spaced md-heading-${Math.min(block.level, 3)}`}>
-          {inline(block.text)}
+          {inline(block.text, 'h', ctx)}
         </div>
       )
     case 'bullet':
       return (
         <HStack align="baseline" gap={6} className="md-spaced md-body" style={{ paddingLeft: block.depth * 16 }}>
           <Text tone="secondary" className="md-marker">{block.marker}</Text>
-          <span className="md-text md-bullet-text">{inline(block.text)}</span>
+          <span className="md-text md-bullet-text">{inline(block.text, 'b', ctx)}</span>
         </HStack>
       )
     case 'rule':
@@ -74,18 +122,18 @@ const MarkdownBlock = memo(function MarkdownBlock({ block }: { block: Block }) {
           {/* Each cell is its own block to find in: a match never runs from one cell into the next. */}
           <div className="md-table md-body" style={{ gridTemplateColumns: `repeat(${columns}, max-content)` }}>
             {cols.map((i) => (
-              <Text key={`h${i}`} weight="semibold" data-find-block>{inline(block.header[i] ?? '', `h${i}`)}</Text>
+              <Text key={`h${i}`} weight="semibold" data-find-block>{inline(block.header[i] ?? '', `h${i}`, ctx)}</Text>
             ))}
             {block.rows.map((row, r) => [
               <Hairline key={`l${r}`} style={{ gridColumn: `1 / span ${columns}` }} />,
-              ...cols.map((i) => <span key={`${r}-${i}`} data-find-block>{inline(row[i] ?? '', `${r}-${i}`)}</span>),
+              ...cols.map((i) => <span key={`${r}-${i}`} data-find-block>{inline(row[i] ?? '', `${r}-${i}`, ctx)}</span>),
             ])}
           </div>
         </div>
       )
     }
     case 'quote':
-      return <div className="md-text md-spaced md-body md-quote">{inline(block.text)}</div>
+      return <div className="md-text md-spaced md-body md-quote">{inline(block.text, 'q', ctx)}</div>
     case 'code':
       return (
         <div className="md-code">
@@ -93,16 +141,33 @@ const MarkdownBlock = memo(function MarkdownBlock({ block }: { block: Block }) {
         </div>
       )
   }
-}, (a, b) => JSON.stringify(a.block) === JSON.stringify(b.block))
+}, (a, b) => JSON.stringify(a.block) === JSON.stringify(b.block) && a.ctx === b.ctx)
 
 /** The desktop's Markdown for messages; a block that didn't change keeps its rendering. */
 /** `findable`: a message's text, which find in the conversation searches. */
-export const MarkdownText = memo(function MarkdownText({ text, findable = false }: { text: string; findable?: boolean }) {
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  findable = false,
+  verifiedFiles,
+  onOpenPreview,
+  onOpenVerifiedFile,
+  onDragVerifiedFile,
+}: {
+  text: string
+  findable?: boolean
+  verifiedFiles?: readonly VerifiedWorkspaceFile[]
+  onOpenPreview?: (target: string) => void
+  onOpenVerifiedFile?: (file: VerifiedWorkspaceFile) => void
+  onDragVerifiedFile?: (file: VerifiedWorkspaceFile, event: DragEvent<HTMLButtonElement>) => void
+}) {
   const blocks = parseMarkdown(text)
+  const ctx: MarkdownRenderContext | undefined = (verifiedFiles?.length || onOpenPreview || onOpenVerifiedFile || onDragVerifiedFile)
+    ? { verifiedFiles, onOpenPreview, onOpenVerifiedFile, onDragVerifiedFile }
+    : undefined
   return (
     <VStack gap={10} shrink className="markdown selectable" data-find-text={findable || undefined}>
       {blocks.map((b, i) => (
-        <MarkdownBlock key={i} block={b} />
+        <MarkdownBlock key={i} block={b} ctx={ctx} />
       ))}
     </VStack>
   )

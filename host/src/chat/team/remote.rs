@@ -1293,6 +1293,7 @@ fn replied(
                     let text = truncate(body, MAX_MESSAGE_BYTES);
                     let mut data = json!({"text": text, "author": member_id, "final": true});
                     crate::chat::visuals::apply_to_entry_data(&mut data);
+                    crate::chat::file_refs::apply_for_bot(hub, &lane.chat, &mut data);
                     let reply_text = data["text"].as_str().unwrap_or(&text).to_owned();
                     hub.add_entry(
                         &lane,

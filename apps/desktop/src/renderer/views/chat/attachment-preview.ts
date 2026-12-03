@@ -8,7 +8,7 @@ export const ATTACHMENT_UNCOMPRESSED_LIMIT = 32 * 1024 * 1024
 export const SHEET_MAX_ROWS = 500
 export const SHEET_MAX_COLUMNS = 64
 
-export type AttachmentKind = 'pdf' | 'document' | 'sheet' | 'docx'
+export type AttachmentKind = 'pdf' | 'document' | 'sheet' | 'docx' | 'html'
 
 function extensionOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? ''
@@ -19,6 +19,7 @@ export function attachmentPreviewKind(name: string): AttachmentKind | null {
   const extension = extensionOf(name)
   if (extension === 'pdf') return 'pdf'
   if (extension === 'docx') return 'docx'
+  if (extension === 'html' || extension === 'htm') return 'html'
   if (['md', 'markdown', 'txt'].includes(extension)) return 'document'
   if (['csv', 'tsv', 'xlsx', 'xls'].includes(extension)) return 'sheet'
   return null
@@ -67,9 +68,9 @@ export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array
     if (bytes.length > ATTACHMENT_PDF_LIMIT) throw new Error('This PDF is larger than the 16 MB preview limit.')
     return { relativePath: name, kind: 'pdf', encoding: 'base64', data: base64Of(bytes) }
   }
-  if (kind === 'document') {
+  if (kind === 'document' || kind === 'html') {
     if (bytes.length > ATTACHMENT_TEXT_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
-    return { relativePath: name, kind: 'document', content: new TextDecoder().decode(bytes) }
+    return { relativePath: name, kind, content: new TextDecoder().decode(bytes) }
   }
   if (bytes.length > ATTACHMENT_SHEET_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
   if (kind === 'docx') {

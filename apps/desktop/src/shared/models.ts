@@ -544,6 +544,19 @@ export interface EntryData {
   visuals?: BubbleVisualCard[]
   /** agent: true when `text` holds only plain-text fallback for `visuals` (desktop hides duplicate prose). */
   visualFallbackOnly?: boolean
+  /** agent: workspace files referenced in `text` and verified on disk by the host. */
+  verifiedFiles?: VerifiedWorkspaceFile[]
+}
+
+export interface VerifiedWorkspaceFile {
+  raw: string
+  relativePath: string
+  name: string
+  kind: string
+  size: number
+  line?: number
+  sheet?: string
+  page?: number
 }
 
 export interface Entry {

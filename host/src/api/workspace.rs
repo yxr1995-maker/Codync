@@ -25,6 +25,7 @@ use zip::ZipArchive;
 pub(super) const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_DOCX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_RAW_BYTES: usize = 90 * 1024 * 1024;
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREVIEW_SHEETS: usize = 32;
 const MAX_PREVIEW_ROWS: usize = 500;
@@ -40,6 +41,7 @@ pub fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, body: &Value) -> Resu
     match method {
         "previewFiles" => Ok(list_files(hub, body).map(Some)?),
         "previewRead" => Ok(read_preview(hub, body).map(Some)?),
+        "previewRaw" => Ok(read_raw_preview(hub, body).map(Some)?),
         _ => Ok(None),
     }
 }
@@ -51,9 +53,18 @@ pub(super) fn text_kind(name: &str) -> Option<&'static str> {
         Some("document")
     } else if matches!(extension.as_str(), "csv" | "tsv") {
         Some("sheet")
+    } else if matches!(extension.as_str(), "html" | "htm") {
+        Some("html")
     } else {
         None
     }
+}
+
+pub(super) fn is_html(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "html" | "htm"))
 }
 
 pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
@@ -68,6 +79,10 @@ pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
     } else {
         text_kind(name)
     }
+}
+
+fn is_verified_code_or_doc_text(name: &str) -> bool {
+    matches!(crate::chat::file_refs::classify_file_kind(name), "code" | "document")
 }
 
 pub(super) fn is_pdf(name: &str) -> bool {
@@ -268,7 +283,35 @@ fn read_preview(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeErr
             "sheets": sheets,
         }));
     }
+    if is_verified_code_or_doc_text(&name) {
+        let bytes = guarded_read(&path, MAX_WORKSPACE_TEXT_BYTES, "text file")?;
+        let content =
+            String::from_utf8(bytes).map_err(|_| BridgeError::BadRequest("file is not valid UTF-8 text".into()))?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "document",
+            "content": content,
+        }));
+    }
     Err(BridgeError::BadRequest("unsupported preview file type".into()))
+}
+
+fn read_raw_preview(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
+    use std::fmt::Write as _;
+    let (path, parts, _name) = local_target(hub, body)?;
+    let relative_path = parts.join("/");
+    let bytes = guarded_read(&path, MAX_PREVIEW_RAW_BYTES, "workspace file")?;
+    let digest = crate::remote::crypto::sha256(&[&bytes]);
+    let mut sha256 = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(sha256, "{b:02x}");
+    }
+    Ok(json!({
+        "relativePath": relative_path,
+        "sha256": sha256,
+        "encoding": "base64",
+        "data": STANDARD.encode(bytes),
+    }))
 }
 
 fn cell_text(value: calamine::Data) -> String {
@@ -502,5 +545,33 @@ mod tests {
         std::fs::create_dir_all(fixture.dir.join("outside")).unwrap();
         std::fs::write(fixture.dir.join("outside/secret.docx"), &docx_bytes).unwrap();
         assert!(matches!(fixture.read("../outside/secret.docx"), Err(BridgeError::Forbidden(_))));
+    }
+
+    #[test]
+    fn html_and_raw_previews_work_and_enforce_bounds() {
+        let fixture = Fixture::new("html_raw");
+        std::fs::write(fixture.workspace.join("dashboard.html"), "<html><body><h1>Hi</h1></body></html>").unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
+        std::fs::write(fixture.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let html = fixture.read("dashboard.html").unwrap();
+        assert_eq!(html["kind"], "html");
+        assert!(html["content"].as_str().unwrap().contains("<h1>Hi</h1>"));
+
+        let code = fixture.read("src/main.rs").unwrap();
+        assert_eq!(code["kind"], "document");
+        assert_eq!(code["content"], "fn main() {}\n");
+
+        let raw = read_raw_preview(&fixture.hub, &json!({"botId": "b1", "relativePath": "dashboard.html"})).unwrap();
+        assert_eq!(raw["encoding"], "base64");
+        assert_eq!(
+            STANDARD.decode(raw["data"].as_str().unwrap()).unwrap(),
+            b"<html><body><h1>Hi</h1></body></html>"
+        );
+        assert!(raw["sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(matches!(
+            read_raw_preview(&fixture.hub, &json!({"botId": "b1", "relativePath": "../outside"})),
+            Err(BridgeError::Forbidden(_))
+        ));
     }
 }

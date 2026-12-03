@@ -321,6 +321,33 @@ export class HostClient {
     return this.call('previewAttachment', { botId, uploadId, ...(taskId ? { taskId } : {}), ...(entryId ? { entryId } : {}) }, 60_000)
   }
 
+  /** Controlled raw file read (base64 + sha256) for native OS drag-out of verified workspace files. */
+  previewRaw(botId: string, relativePath: string): Promise<{ relativePath: string; sha256: string; encoding: 'base64'; data: string }> {
+    return this.call('previewRaw', { botId, relativePath }, 60_000)
+  }
+
+  /** Lists persisted preview annotations for one file in a bot conversation. */
+  chatAnnotationsList(botId: string, fileId: string): Promise<{ annotations: Array<Record<string, unknown>> }> {
+    return this.call('chat.annotations.list', { botId, fileId })
+  }
+
+  /** Creates or updates a persisted preview annotation for one file in a bot conversation. */
+  chatAnnotationsSave(botId: string, params: {
+    fileId: string
+    id?: string
+    fileName?: string
+    relativePath?: string
+    anchor?: Record<string, unknown>
+    body: string
+  }): Promise<{ ok: boolean; annotation: Record<string, unknown> }> {
+    return this.call('chat.annotations.save', { botId, ...params })
+  }
+
+  /** Deletes one persisted preview annotation for a file in a bot conversation. */
+  chatAnnotationsDelete(botId: string, fileId: string, id: string): Promise<{ ok: boolean; deleted?: boolean }> {
+    return this.call('chat.annotations.delete', { botId, fileId, id })
+  }
+
   /** The group-details board, keyed by the current group and stored in the host's kv table. */
   groupKanbanGet(groupId: string): Promise<{ board: KanbanBoard }> {
     return this.call('groupKanbanGet', { groupId })

@@ -343,7 +343,9 @@ fn routine_result(hub: &Hub, bot: &str, task: &Task, run: &str) -> Result<()> {
     if let Some(text) = &text {
         let line = hub.store.entry(&routines::notice_id(run));
         let turn = line.map_or_else(|| hub.store.max_turn(bot), |line| line.turn);
-        let data = json!({"text": text, "final": true, "author": bot});
+        let mut data = json!({"text": text, "final": true, "author": bot});
+        crate::chat::visuals::apply_to_entry_data(&mut data);
+        crate::chat::file_refs::apply_for_bot(hub, bot, &mut data);
         // Once: a host restart between this and the run's saved outcome sends the result again.
         hub.add_entry_once(&routines::reply_id(run), &Lane::main(bot), EntryKind::Agent, turn, &data)?;
     }

@@ -1,4 +1,5 @@
-import { rectPxToPt, unionPtRects, type PreviewPageAnchor, type PreviewPtRect } from '../../../shared/preview-annotations.ts'
+import { unionPtRects, type PreviewPageAnchor, type PreviewPtRect } from '../../../shared/preview-annotations.ts'
+import { extractNearbyText, normalizeClientRectsToPt } from './selection-rects.ts'
 
 export const MIN_PREVIEW_ZOOM = 0.4
 export const MAX_PREVIEW_ZOOM = 2.5
@@ -136,23 +137,21 @@ export function clientRectsToPageAnchor(params: {
   nearbyText?: string
 }): PreviewPageAnchor | null {
   const { page, pagePt, pageRectPx, clientRects, selectedText, nearbyText } = params
-  const ptRects = mergeLineRectsPt(
-    clientRects
-      .filter((r) => r.width > 0.5 && r.height > 0.5)
-      .map((r) =>
-        rectPxToPt(
-          {
-            x: r.left - pageRectPx.left,
-            y: r.top - pageRectPx.top,
-            width: r.width,
-            height: r.height,
-          },
-          { width: pageRectPx.width, height: pageRectPx.height },
-          pagePt,
-        ),
-      ),
+  const normalized = normalizeClientRectsToPt(
+    clientRects.filter((r) => r.width > 0.5 && r.height > 0.5),
+    pageRectPx,
+    pagePt.width,
+    pagePt.height,
   )
+  const round2 = (n: number) => Math.round(n * 100) / 100
+  const ptRects: PreviewPtRect[] = normalized.map((r) => ({
+    x: round2(r.left),
+    y: round2(r.top),
+    width: round2(r.width),
+    height: round2(r.height),
+  }))
   const cleanText = selectedText.replace(/\s+/g, ' ').trim()
+  const boundedNearby = nearbyText ? extractNearbyText(nearbyText, cleanText || nearbyText) : ''
   if (!ptRects.length && !cleanText) return null
   return {
     page,
@@ -161,7 +160,7 @@ export function clientRectsToPageAnchor(params: {
     pageHeightPt: Math.round(pagePt.height * 100) / 100,
     ...(ptRects.length ? { selectionRectsPt: ptRects } : {}),
     ...(cleanText ? { selectedText: cleanText } : {}),
-    ...(nearbyText ? { nearbyText } : {}),
+    ...(boundedNearby ? { nearbyText: boundedNearby } : {}),
   }
 }
 

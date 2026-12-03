@@ -2,7 +2,7 @@
 export interface PreviewFile {
   name: string
   relativePath: string
-  kind: 'document' | 'sheet' | 'pdf' | 'docx'
+  kind: 'document' | 'sheet' | 'pdf' | 'docx' | 'html'
   size: number
 }
 
@@ -22,7 +22,7 @@ export interface PreviewDocxComment {
 
 /** Host & fallback preview payloads: text is UTF-8, sheets are paged rows, PDF and DOCX pass raw base64 bytes. */
 export type PreviewContent =
-  | { relativePath: string; kind: 'document' | 'sheet'; content: string }
+  | { relativePath: string; kind: 'document' | 'sheet' | 'html'; content: string }
   | { relativePath: string; kind: 'sheet'; sheets: PreviewSheet[] }
   | { relativePath: string; kind: 'pdf'; encoding: 'base64'; data: string }
   | { relativePath: string; kind: 'docx'; encoding: 'base64'; data: string; comments?: PreviewDocxComment[] }
@@ -81,7 +81,7 @@ export function isTextTab(file: PreviewFile): boolean {
 
 /** The chat attachment types that open straight into the right-hand preview and annotation view. */
 export function isPreviewableName(name: string): boolean {
-  return /\.(pdf|docx|md|markdown|txt|csv|tsv|xlsx|xls)$/i.test(name)
+  return /\.(pdf|docx|html|htm|md|markdown|txt|csv|tsv|xlsx|xls)$/i.test(name)
 }
 
 /** A Word document the preview renders as white-paper pages via docx-preview. */

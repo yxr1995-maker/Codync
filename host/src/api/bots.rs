@@ -443,7 +443,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         // snapshot, so a format only the host can read (a legacy `.xls`) previews for a shared file too.
         "previewAttachment" => {
             use crate::api::workspace::{
-                MAX_PREVIEW_PDF_BYTES, is_pdf, is_xls, is_xlsx, parse_xls, parse_xlsx, text_kind,
+                MAX_PREVIEW_DOCX_BYTES, MAX_PREVIEW_PDF_BYTES, is_docx, is_html, is_pdf, is_xls, is_xlsx, parse_xls,
+                parse_xlsx, text_kind,
             };
             use base64::Engine as _;
             let (bytes, name) = if let Some(entry_id) = b["entryId"].as_str() {
@@ -498,12 +499,33 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 json!({"relativePath": name, "kind": kind, "content": content})
             } else if is_pdf(&name) {
                 json!({"relativePath": name, "kind": "pdf", "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+            } else if is_html(&name) {
+                let content = String::from_utf8(bytes).map_err(|_| anyhow!("HTML preview is not valid UTF-8"))?;
+                json!({"relativePath": name, "kind": "html", "content": content})
+            } else if is_docx(&name) {
+                ensure!(bytes.len() <= MAX_PREVIEW_DOCX_BYTES, "DOCX exceeds the preview limit");
+                json!({"relativePath": name, "kind": "docx", "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
             } else if is_xlsx(&name) || is_xls(&name) {
                 let sheets = if is_xlsx(&name) { parse_xlsx(&bytes)? } else { parse_xls(&bytes)? };
                 json!({"relativePath": name, "kind": "sheet", "sheets": sheets})
             } else {
                 bail!("unsupported preview file type")
             }
+        }
+        "chat.annotations.list" => {
+            ensure!(matches!(caller, Caller::Local), "annotations can only be read locally");
+            let bot_id = str_arg(&b, "botId")?;
+            hub.plugins.bridge.annotations_list(hub, bot_id, &b).map_err(anyhow::Error::new)?
+        }
+        "chat.annotations.save" => {
+            ensure!(matches!(caller, Caller::Local), "annotations can only be saved locally");
+            let bot_id = str_arg(&b, "botId")?;
+            hub.plugins.bridge.annotations_save(hub, "native.preview", bot_id, &b).map_err(anyhow::Error::new)?
+        }
+        "chat.annotations.delete" => {
+            ensure!(matches!(caller, Caller::Local), "annotations can only be deleted locally");
+            let bot_id = str_arg(&b, "botId")?;
+            hub.plugins.bridge.annotations_delete(hub, bot_id, &b).map_err(anyhow::Error::new)?
         }
         "send" => {
             let bot = str_arg(&b, "botId")?;
@@ -1008,5 +1030,90 @@ mod tests {
             )
             .unwrap();
         assert!(fixture.read_shared(&entry.id, &file).await.is_err(), "a shared PDF over 16 MiB is refused");
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_supports_docx_and_html_and_chat_annotations_crud() {
+        let fixture = Fixture::new();
+        let docx_bytes = zip_bytes(&[
+            ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#.to_vec()),
+            ("word/document.xml", br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#.to_vec()),
+        ]);
+        let docx = fixture.read(&fixture.upload("brief.docx", &docx_bytes)).await.unwrap();
+        assert_eq!(docx["kind"], "docx");
+        assert_eq!(docx["encoding"], "base64");
+
+        let html = fixture.read(&fixture.upload("chart.html", b"<html><body><h1>Chart</h1></body></html>")).await.unwrap();
+        assert_eq!(html["kind"], "html");
+        assert!(html["content"].as_str().unwrap().contains("<h1>Chart</h1>"));
+
+        let unwrap_cf = |res: ControlFlow<Value, Value>| -> Value {
+            match res {
+                ControlFlow::Break(v) | ControlFlow::Continue(v) => v,
+            }
+        };
+
+        let saved = unwrap_cf(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "chat.annotations.save",
+                json!({
+                    "botId": "b1",
+                    "fileId": "brief.docx",
+                    "relativePath": "brief.docx",
+                    "fileName": "brief.docx",
+                    "body": "Check paragraph 2",
+                    "anchor": {
+                        "page": 1,
+                        "pageWidthPt": 595.28,
+                        "pageHeightPt": 841.89,
+                        "selectedText": "Hello",
+                        "selectionRectsPt": [{ "x": 10.0, "y": 20.0, "width": 80.0, "height": 14.0 }]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        let ann_id = saved["annotation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(saved["annotation"]["anchor"]["selectionRectsPt"][0]["width"], 80.0);
+
+        let listed = unwrap_cf(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "chat.annotations.list",
+                json!({ "botId": "b1", "fileId": "brief.docx" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(listed["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["annotations"][0]["body"], "Check paragraph 2");
+
+        let deleted = unwrap_cf(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "chat.annotations.delete",
+                json!({ "botId": "b1", "fileId": "brief.docx", "id": ann_id }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(deleted["deleted"], true);
+
+        let listed_after = unwrap_cf(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "chat.annotations.list",
+                json!({ "botId": "b1", "fileId": "brief.docx" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(listed_after["annotations"].as_array().unwrap().len(), 0);
     }
 }

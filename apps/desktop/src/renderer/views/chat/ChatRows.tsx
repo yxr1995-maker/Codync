@@ -32,6 +32,14 @@ import type { AttachmentPreviewTarget } from '@shared/preview'
 import { copyMessageText, messageCopyItems, type MessageMenu } from './use-image-actions'
 import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
+import type { VerifiedWorkspaceFile } from '@shared/models'
+import { FileChip } from './FileChip'
+import {
+  buildVerifiedFilePreviewTarget,
+  prepareAndStartFileDrag,
+  prepareWorkspaceDragSource,
+  unrenderedVerifiedFiles,
+} from './drag-out.ts'
 import { MarkdownText } from './Markdown'
 import { VisualCard } from './VisualCard'
 import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard, type PickSendFn } from './visual-cards'
@@ -368,6 +376,28 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
       source: 'shared-files',
     })
   }
+  const verifiedFiles = entry.data.verifiedFiles
+  const leftoverFiles = useMemo(
+    () => unrenderedVerifiedFiles(displayText, verifiedFiles),
+    [displayText, verifiedFiles],
+  )
+  const openVerifiedFile = (file: VerifiedWorkspaceFile) => {
+    openPreview?.(buildVerifiedFilePreviewTarget(file))
+  }
+  const dragVerifiedFile = (file: VerifiedWorkspaceFile, event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault()
+    event.dataTransfer.effectAllowed = 'copy'
+    const targetBotId = entry.data.author || entry.botId
+    void prepareAndStartFileDrag(`ws:${targetBotId}:${file.relativePath}`, async () => {
+      const client = await store.ready()
+      return prepareWorkspaceDragSource(
+        (bId, rel) => client.previewRaw(bId, rel),
+        targetBotId,
+        file.relativePath,
+        file.name,
+      )
+    }).catch(() => undefined)
+  }
   return (
     <div className="message agent" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
       {/* The message the bot answers (`reply_to`), above its bubble. */}
@@ -404,7 +434,29 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
             ))}</div>
           ) : (
             <>
-              {displayText ? <MarkdownText text={displayText} findable /> : null}
+              {displayText ? (
+                <MarkdownText
+                  text={displayText}
+                  findable
+                  verifiedFiles={verifiedFiles}
+                  onOpenPreview={openPreview}
+                  onOpenVerifiedFile={openPreview ? openVerifiedFile : undefined}
+                  onDragVerifiedFile={dragVerifiedFile}
+                />
+              ) : null}
+              {leftoverFiles.length ? (
+                <div className="agent-verified-files">
+                  {leftoverFiles.map((file) => (
+                    <FileChip
+                      key={`${file.relativePath}:${file.line ?? file.page ?? file.sheet ?? ""}`}
+                      file={file}
+                      draggable
+                      onOpen={() => openVerifiedFile(file)}
+                      onDragStart={(_f, event) => dragVerifiedFile(file, event)}
+                    />
+                  ))}
+                </div>
+              ) : null}
               {visualCards.length ? (
                 <div className="visual-card-stack">
                   {visualCards.map((card, index) => {

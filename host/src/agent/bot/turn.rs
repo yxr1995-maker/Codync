@@ -492,6 +492,8 @@ impl Actor {
                 if !delegated {
                     e.data["final"] = true.into();
                     crate::chat::visuals::apply_to_entry_data(&mut e.data);
+                    let ws_bot_id = self.active_group.as_ref().map_or(self.cfg.id.as_str(), |g| g.lane.chat.as_str());
+                    crate::chat::file_refs::apply_for_bot(&self.hub, ws_bot_id, &mut e.data);
                     self.hub.set_entry(&id, &e.data);
                 }
                 final_text = e.data["text"].as_str().map(str::to_owned).or(text);

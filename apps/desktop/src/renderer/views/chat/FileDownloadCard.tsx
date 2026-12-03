@@ -10,6 +10,7 @@ import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { AttachmentImage, AttachmentViewer, attachmentSymbol, type ImageSource } from './Attachments'
 import { cardActions, cardDetail, cardKeyAction, clickRunsFirstAction, downloadAction, downloadDetail } from './file-card'
+import { prepareAndStartFileDrag, prepareSharedDragSource } from './drag-out.ts'
 import { ImageContextMenu } from './ImageContextMenu'
 import { imageCopyItems, type MessageMenu } from './use-image-actions'
 import { analytics } from '../../store/analytics'
@@ -173,6 +174,14 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
     props: {
       role: 'button',
       tabIndex: 0,
+      draggable: true,
+      onDragStart: (e: React.DragEvent<HTMLDivElement>) => {
+        e.preventDefault()
+        e.dataTransfer.effectAllowed = 'copy'
+        void prepareAndStartFileDrag(`shared:${file.sha256}`, () =>
+          prepareSharedDragSource((f, eid) => store.sharedFileData(f, eid), file, entry.id),
+        ).catch(() => undefined)
+      },
       onClick: (e: React.MouseEvent) => clickRunsFirstAction(e.target as Element) && actions()[0].action?.(),
       onKeyDown,
       onContextMenu: menu.onContextMenu,
