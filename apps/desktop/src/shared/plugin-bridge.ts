@@ -40,6 +40,8 @@ export const PLUGIN_BRIDGE_METHODS = [
   'attachment.listRecent',
   'attachment.getHandle',
   'attachment.issueHandle',
+  'settings.get',
+  'settings.set',
   'events.on',
 ] as const
 

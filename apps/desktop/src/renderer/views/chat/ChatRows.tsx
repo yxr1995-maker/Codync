@@ -1,7 +1,16 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
-import { memo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import { groupBotReactions, isGroup, isReplyable, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
+import {
+  detectMcpAppsUiResource,
+  evaluateWhen,
+  extractChatRightPanelSlots,
+  extractMessageActions,
+  extractMessageCardSlots,
+  type PluginUiSlotEntry,
+} from '@shared/plugin-slots'
+import { isPreviewableName } from '@shared/preview'
 import { BotAvatar } from '../../components/Avatar'
 import { Button, IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -26,13 +35,15 @@ import { DecisionCard } from './DecisionCard'
 import { PermissionCard, ThreadLine } from './PermissionCard'
 import { ConnectionRequestCard } from '../marketplace/ConnectionRequestCard'
 import { AgentSwitchNotice, HandoffNotice, UserSwitchNotice } from './HandoffNotice'
+import { PluginSlotFrame } from '../PluginSlotFrame'
+import './plugin-message-card.css'
 
 export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
   return { emoji: QUICK_REACTIONS, chosen: entry.data.reactions ?? [], toggle: (e) => store.react(entry, e) }
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -48,6 +59,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openArtifact?: (artifactId: string) => void
   openPreview?: (path: string) => void
   openAttachmentPreview?: (target: AttachmentPreviewTarget) => void
+  openPluginSlot?: (slot: PluginUiSlotEntry) => void
+  onComposerDraft?: (text: string) => void
 }) {
   const store = useStore()
   const selected = useSelectedPart()
@@ -61,11 +74,36 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
     .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
     .concat(localPaths.map((target) => ({ target, label: target })))
     .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
+  const pluginActions = useMemo(() => {
+    const whenCtx = {
+      chatKind: chat?.kind,
+      messageRole: entry.kind,
+      hasSelection: false,
+      fileExt: '',
+      botId: entry.botId,
+      platform: 'desktop',
+    }
+    return extractMessageActions(store.plugins).filter((row) => evaluateWhen(row.action.when, whenCtx))
+  }, [chat?.kind, entry.botId, entry.kind, store.plugins])
+  const pluginMenuItems = (): MenuItem[] =>
+    pluginActions.map((row) => ({
+      title: row.action.title,
+      icon: row.action.icon || 'puzzlepiece',
+      action: () => {
+        if (row.action.targetSlot && openPluginSlot) {
+          const slots = extractChatRightPanelSlots(store.computer.id, store.plugins)
+          const match = slots.find((slot) => slot.pluginId === row.pluginId) ?? slots[0]
+          if (match) openPluginSlot(match)
+          return
+        }
+        onComposerDraft?.(`/${row.action.id} ${row.action.title}`)
+      },
+    }))
   switch (entry.kind) {
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} openAttachmentPreview={openAttachmentPreview} />
+          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <ReactionsRow entry={entry} />
         </VStack>
@@ -74,7 +112,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       return (
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
-          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} />
+          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
@@ -204,16 +242,22 @@ export function TimeSeparator({ date }: { date: number }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void }) {
+export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview, pluginMenuItems }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
   // A picture here has the same menu as the bubble: reactions and Reply, its own copy items in place of Copy.
-  const menu: MessageMenu = { items: () => (reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []), reactions: reactionPick(store, entry) }
+  const menu: MessageMenu = {
+    items: () => [
+      ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+      ...(pluginMenuItems?.() ?? []),
+    ],
+    reactions: reactionPick(store, entry),
+  }
   return (
     <div className="message user" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
       <div className="message-body">
-          {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} onPreview={openAttachmentPreview ? (file) => openAttachmentPreview({ botId: entry.botId, uploadId: file.id, name: file.name }) : undefined} /> : null}
+          {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} onPreview={openAttachmentPreview ? (file) => openAttachmentPreview({ botId: entry.botId, uploadId: file.id, name: file.name, entryId: entry.id, source: 'uploads' }) : undefined} /> : null}
         {entry.data.text || entry.data.replyTo ? (
           <Bubble
             className="bubble user selectable"
@@ -222,15 +266,17 @@ export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview }
               { title: 'Copy', icon: 'square.on.square', action: () => copyMessageText(entry) },
               ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
               ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
+              ...(pluginMenuItems?.() ?? []),
             ]}
           >
             {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps /> : null}
             <span data-find-text>{entry.data.text}</span>
           </Bubble>
         ) : null}
+        <PluginMessageCard entry={entry} />
         {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}
         {/* Beside the bubble, inside its hover region: showing them never changes the height. */}
-        <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} copy={messageCopyItems(store, entry)} />
+        <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
       </div>
     </div>
   )
@@ -259,7 +305,7 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; plain?: boolean }) {
+export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)
@@ -267,11 +313,21 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
   const rest = (): MenuItem[] => [
     ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
     ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
+    ...(pluginMenuItems?.() ?? []),
   ]
   // A shared picture has the same menu as the bubble: reactions, Reply and what it did, its own items in place of Copy.
   // A voice note's player keeps the message's Copy (its text), as on the phones.
   const menu: MessageMenu = { items: rest, reactions }
   const download = (file: SharedFile) => downloadItem(store.fileDownloads.states.get(file.id), () => store.fileDownloads.toggle(store.client, entry.id, file))
+  const previewFile = (file: SharedFile) => {
+    openAttachmentPreview?.({
+      botId: entry.botId,
+      uploadId: file.id,
+      name: file.name,
+      entryId: entry.id,
+      source: 'shared-files',
+    })
+  }
   return (
     <div className="message agent" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
       {/* The message the bot answers (`reply_to`), above its bubble. */}
@@ -286,6 +342,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
             ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
             ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
             ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
+            ...(pluginMenuItems?.() ?? []),
           ]}
         >
           {entry.data.artifact ? (
@@ -296,14 +353,60 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
               <MarkdownText text={entry.data.text ?? ''} findable />
             </>
           ) : entry.data.files?.length ? (
-            <div className="file-message-cards">{entry.data.files.map((file) => <FileDownloadCard key={file.id} entry={entry} file={file} menu={menu} />)}</div>
+            <div className="file-message-cards">{entry.data.files.map((file) => (
+              <FileDownloadCard
+                key={file.id}
+                entry={entry}
+                file={file}
+                menu={menu}
+                onPreview={openAttachmentPreview && isPreviewableName(file.name) ? previewFile : undefined}
+              />
+            ))}</div>
           ) : (
             <MarkdownText text={entry.data.text ?? ''} findable />
           )}
         </Bubble>
-        {reactions ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={messageCopyItems(store, entry)} /> : null}
+        <PluginMessageCard entry={entry} />
+        {reactions ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} /> : null}
       </div>
       <ThreadLine entry={entry} />
+    </div>
+  )
+}
+
+function PluginMessageCard({ entry }: { entry: Entry }) {
+  const tr = useTr()
+  const store = useLiveStore()
+  const resourceUri = detectMcpAppsUiResource(entry.data) ?? detectMcpAppsUiResource((entry.data as { toolResult?: unknown }).toolResult)
+  const slots = useMemo(
+    () => extractMessageCardSlots(store.computer.id, store.plugins),
+    [store.computer.id, store.plugins],
+  )
+  const slot = slots[0]
+  const [expanded, setExpanded] = useState(false)
+  if (!resourceUri || !slot) return null
+  return (
+    <div className="plugin-message-card" data-resource-uri={resourceUri}>
+      <button
+        type="button"
+        className="plugin-message-card-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        <Icon name={slot.icon || 'puzzlepiece'} size={12} />
+        <Text size="caption" tone="secondary">{tr(expanded ? 'Hide plugin card' : 'Show plugin card')}</Text>
+      </button>
+      {expanded ? (
+        <PluginSlotFrame
+          computerId={store.computer.id}
+          pluginId={slot.pluginId}
+          entry={slot.entry}
+          boundBotId={entry.botId}
+          store={store}
+          toolContext={{ resourceUri, entryId: entry.id, botId: entry.botId }}
+          className="plugin-message-card-frame"
+        />
+      ) : null}
     </div>
   )
 }

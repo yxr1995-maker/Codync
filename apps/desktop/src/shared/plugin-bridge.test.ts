@@ -157,6 +157,8 @@ test('v2 capability methods are allowlisted for bridge postMessage', () => {
     'chat.setDraft',
     'attachment.listRecent',
     'attachment.getHandle',
+    'settings.get',
+    'settings.set',
     'ui.getState',
     'ui.setState',
     'events.on',

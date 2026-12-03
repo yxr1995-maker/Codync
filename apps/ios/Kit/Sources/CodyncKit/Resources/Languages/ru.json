@@ -2728,5 +2728,18 @@
   "Drag to resize": "Перетащите, чтобы изменить размер",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "Для побочного вопроса нужна точка доступа без инструментов. Запустите Magpie или задайте CODYNC_SIDE_FALLBACK_URL.",
   "PDF could not be loaded in this window.": "Не удалось загрузить PDF в этом окне.",
-  "Ask a question about this conversation…": "Задайте вопрос об этом разговоре…"
+  "Ask a question about this conversation…": "Задайте вопрос об этом разговоре…",
+  "Couldn't load plugin view": "Не удалось загрузить вид плагина",
+  "Use built-in preview": "Использовать встроенный просмотр",
+  "Plugin view": "Вид плагина",
+  "Built-in preview": "Встроенный просмотр",
+  "Viewer": "Просмотрщик",
+  "Plugin settings": "Настройки плагина",
+  "Plugin paused to free memory": "Плагин приостановлен для освобождения памяти",
+  "Reactivate": "Активировать снова",
+  "Invalid value": "Недопустимое значение",
+  "Required": "Обязательно",
+  "Hide plugin card": "Скрыть карточку плагина",
+  "Show plugin card": "Показать карточку плагина",
+  "Only {count} plugin views stay active. Reactivate to continue.": "Активными остаются только {count} вида плагинов. Активируйте снова, чтобы продолжить."
 }

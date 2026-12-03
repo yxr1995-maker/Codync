@@ -2728,5 +2728,18 @@
   "Drag to resize": "ドラッグしてサイズ変更",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "サイド質問にはツール不要のエンドポイントが必要です。Magpie を起動するか CODYNC_SIDE_FALLBACK_URL を設定してください。",
   "PDF could not be loaded in this window.": "このウィンドウで PDF を読み込めませんでした。",
-  "Ask a question about this conversation…": "この会話について質問する…"
+  "Ask a question about this conversation…": "この会話について質問する…",
+  "Couldn't load plugin view": "プラグイン表示を読み込めませんでした",
+  "Use built-in preview": "内蔵プレビューを使う",
+  "Plugin view": "プラグイン表示",
+  "Built-in preview": "内蔵プレビュー",
+  "Viewer": "ビューア",
+  "Plugin settings": "プラグイン設定",
+  "Plugin paused to free memory": "メモリ解放のためプラグインを一時停止しました",
+  "Reactivate": "再アクティブ化",
+  "Invalid value": "無効な値",
+  "Required": "必須",
+  "Hide plugin card": "プラグインカードを隠す",
+  "Show plugin card": "プラグインカードを表示",
+  "Only {count} plugin views stay active. Reactivate to continue.": "同時にアクティブなプラグイン表示は {count} 件までです。続行するには再アクティブ化してください。"
 }

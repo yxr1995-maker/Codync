@@ -123,6 +123,27 @@ test('plugin frame navigation rejects /_codync/attachment and other /_codync/ ro
   assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/deadbeef/index.html'), false)
 })
 
+test('isCodyncVirtualNavigation blocks uppercase and percent-encoded _codync paths (N-1)', () => {
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_CODYNC/attachment/tok'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_Codync/base.css'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/%5Fcodync/attachment/tok'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/%5FCODYNC/attachment/tok'), true)
+  assert.equal(
+    shouldAllowPluginFrameNavigation(
+      'codync-plugin://data-charts/deadbeef/index.html',
+      'codync-plugin://data-charts/_CODYNC/attachment/tok',
+    ),
+    false,
+  )
+  assert.equal(
+    shouldAllowPluginFrameNavigation(
+      'codync-plugin://data-charts/deadbeef/index.html',
+      'codync-plugin://data-charts/%5Fcodync/base.css',
+    ),
+    false,
+  )
+})
+
 test('advanceAttachmentStream ignores negative host length and stops on zero-byte non-progress', () => {
   const first = advanceAttachmentStream({
     offset: 10,

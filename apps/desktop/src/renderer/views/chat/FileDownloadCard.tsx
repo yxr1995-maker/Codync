@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { showsAsImage, showsAsVideo, type Entry, type SharedFile } from '@shared/models'
+import { isPreviewableName } from '@shared/preview'
 import { useStore } from '../../store/context'
 import { Icon } from '../../components/Icon'
 import { Button, Spinner } from '../../components/Controls'
@@ -19,9 +20,11 @@ import { useVideoPreview } from './use-video-preview'
 import { useTr } from '../../lib/use-language'
 import './attachments.css'
 
-export function FileDownloadCard({ entry, file, menu }: { entry: Entry; file: SharedFile; menu: MessageMenu }) {
+export function FileDownloadCard({ entry, file, menu, onPreview }: { entry: Entry; file: SharedFile; menu: MessageMenu; onPreview?: (file: SharedFile) => void }) {
   if (showsAsVideo(file)) return <VideoFileCard entry={entry} file={file} menu={menu} />
-  return file.playsInChat ? <AudioFileCard entry={entry} file={file} menu={menu} /> : <FileCard entry={entry} file={file} menu={menu} />
+  return file.playsInChat
+    ? <AudioFileCard entry={entry} file={file} menu={menu} />
+    : <FileCard entry={entry} file={file} menu={menu} onPreview={onPreview} />
 }
 
 /** A small video's card: the file stays downloadable beside a native player that loads on demand. */
@@ -106,10 +109,10 @@ export function VoiceNotePlayer({ entry, file, menu }: { entry: Entry; file: Sha
  * VoiceOver's Show menu) offers all of them, then the message's own (Reply, Copy, reactions).
  * The buttons and bar inside are for the pointer only.
  */
-function FileCard({ entry, file, menu, audio, toggle, seek, icon }: {
-  entry: Entry; file: SharedFile; menu: MessageMenu; audio?: AudioSnapshot; toggle?: () => void; seek?: (seconds: number) => void; icon?: React.ReactNode
+function FileCard({ entry, file, menu, audio, toggle, seek, icon, onPreview }: {
+  entry: Entry; file: SharedFile; menu: MessageMenu; audio?: AudioSnapshot; toggle?: () => void; seek?: (seconds: number) => void; icon?: React.ReactNode; onPreview?: (file: SharedFile) => void
 }) {
-  const stop = useFileStop(entry, file, menu, audio, toggle, seek)
+  const stop = useFileStop(entry, file, menu, audio, toggle, seek, onPreview)
   return <>
     <div className="file-card" {...stop.props} aria-label={`${file.name}, ${stop.detail}`}>
       <VStack gap={12} aria-hidden>
@@ -125,7 +128,16 @@ function FileCard({ entry, file, menu, audio, toggle, seek, icon }: {
             <Text as="div" size="caption2" tone={stop.failed ? 'danger' : 'secondary'} className="file-card-detail">{stop.detail}</Text>
             {audio && seek ? <AudioProgress snapshot={audio} seek={seek} /> : null}
           </VStack>
-          <IconButtonBase title={downloadAction(stop.state)} icon={stop.busy ? 'xmark' : 'arrow.down.to.line'} size={36} tabIndex={-1} onClick={stop.download} />
+          <IconButtonBase
+            title={downloadAction(stop.state)}
+            icon={stop.busy ? 'xmark' : 'arrow.down.to.line'}
+            size={36}
+            tabIndex={-1}
+            onClick={(event) => {
+              event.stopPropagation()
+              stop.download()
+            }}
+          />
         </HStack>
       </VStack>
     </div>
@@ -134,7 +146,7 @@ function FileCard({ entry, file, menu, audio, toggle, seek, icon }: {
 }
 
 /** A shared file's keyboard and screen-reader stop: its caption, its actions with their menu, and the picture viewer. */
-function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio?: AudioSnapshot, toggle?: () => void, seek?: (seconds: number) => void) {
+function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio?: AudioSnapshot, toggle?: () => void, seek?: (seconds: number) => void, onPreview?: (file: SharedFile) => void) {
   const store = useStore()
   const tr = useTr()
   const state = store.fileDownloads.states.get(file.id)
@@ -144,7 +156,14 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
   const image: ImageSource = { file, entryId: entry.id }
   const view = () => setViewing(true)
   const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
-  const actions = () => cardActions({ state, audio, toggle, view: showsAsImage(file) ? view : undefined, download })
+  const preview = onPreview && isPreviewableName(file.name) ? () => onPreview(file) : undefined
+  const actions = () => cardActions({
+    state,
+    audio,
+    toggle,
+    view: showsAsImage(file) ? view : preview,
+    download,
+  })
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return
     const action = cardKeyAction(e, menu.open, seek ? audio : undefined)

@@ -356,6 +356,18 @@ function mapBridgeMethodToHost(method: string, params: Record<string, unknown>):
         hostParams: params,
         unwrap: (v) => v.attachments ?? [],
       }
+    case 'settings.get':
+      return {
+        hostMethod: 'settings.get',
+        hostParams: params,
+        unwrap: (v) => ('value' in v ? v.value : v),
+      }
+    case 'settings.set':
+      return {
+        hostMethod: 'settings.set',
+        hostParams: params,
+        unwrap: (v) => v,
+      }
     default:
       throw { status: 400, message: `Unsupported bridge method: ${method}` } satisfies CallError
   }

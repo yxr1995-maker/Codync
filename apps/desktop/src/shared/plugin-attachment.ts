@@ -167,7 +167,13 @@ export function attachmentProxyResponseHeaders(_mimeType?: string): Record<strin
 /** True when a URL path targets any `/_codync/...` virtual route (must not be navigated). */
 export function isCodyncVirtualNavigation(url: string): boolean {
   try {
-    const path = new URL(url).pathname.replace(/^\/+/, '')
+    const raw = new URL(url).pathname.replace(/^\/+/, '')
+    let path = raw
+    try {
+      path = decodeURIComponent(raw)
+      // eslint-disable-next-line no-restricted-syntax -- keep the undecoded path when percent-encoding is malformed
+    } catch {}
+    path = path.toLowerCase()
     return path === '_codync' || path.startsWith('_codync/')
   } catch {
     return false

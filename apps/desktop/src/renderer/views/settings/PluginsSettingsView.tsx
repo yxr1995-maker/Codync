@@ -10,12 +10,14 @@ import { useApp } from '../../store/context'
 import type { BotStore } from '../../store/bot-store'
 import { errorText, isMac, thisMac } from './parts'
 import { pluginMountIcon, pluginRowFacts, runningPluginCount } from './plugin-settings'
+import { PluginSettingsForm } from './PluginSettingsForm'
 import './plugins-settings.css'
 
 function PluginRow({
   plugin,
   busy,
   expanded,
+  store,
   onToggleDetails,
   onEnable,
   onDisable,
@@ -24,6 +26,7 @@ function PluginRow({
   plugin: PluginSummary
   busy: boolean
   expanded: boolean
+  store: BotStore
   onToggleDetails: () => void
   onEnable: () => void
   onDisable: () => void
@@ -79,6 +82,7 @@ function PluginRow({
                 : tr('No extra permissions')}
             </Text>
           </div>
+          {plugin.contributes?.settings ? <PluginSettingsForm plugin={plugin} store={store} /> : null}
           <Button kind="secondary" disabled={busy} onClick={onReload} label="Reload plugin">
             {tr('Reload plugin')}
           </Button>
@@ -183,6 +187,7 @@ export function PluginsSettingsView() {
             plugin={plugin}
             busy={busyId === plugin.id}
             expanded={expanded.has(plugin.id)}
+            store={local}
             onToggleDetails={() => toggleDetails(plugin.id)}
             onEnable={() => void runAction(plugin.id, () => local.enablePlugin(plugin.id))}
             onDisable={() => void runAction(plugin.id, () => local.disablePlugin(plugin.id))}

@@ -1,0 +1,66 @@
+.plugin-workbench-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.plugin-workbench-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(var(--text-rgb), 0.08);
+  background: var(--surface);
+  min-height: 40px;
+}
+
+.plugin-workbench-viewer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plugin-workbench-viewer select {
+  max-width: 160px;
+  border-radius: var(--radius-s);
+  border: 1px solid rgba(var(--text-rgb), 0.12);
+  background: var(--background);
+  color: var(--text);
+  padding: 2px 6px;
+  font: inherit;
+}
+
+.plugin-workbench-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.plugin-workbench-icon-btn:hover {
+  background: rgba(var(--text-rgb), 0.06);
+  color: var(--text);
+}
+
+.plugin-workbench-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(var(--text-rgb), 0.08);
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+}
+
+.plugin-workbench-frame {
+  flex: 1;
+  min-height: 0;
+}

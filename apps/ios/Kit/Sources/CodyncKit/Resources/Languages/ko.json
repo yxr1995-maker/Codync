@@ -2728,5 +2728,18 @@
   "Drag to resize": "드래그하여 크기 조절",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "곁질문에는 도구 없는 엔드포인트가 필요합니다. Magpie를 시작하거나 CODYNC_SIDE_FALLBACK_URL을 설정하세요.",
   "PDF could not be loaded in this window.": "이 창에서 PDF를 불러올 수 없습니다.",
-  "Ask a question about this conversation…": "이 대화에 대해 질문하기…"
+  "Ask a question about this conversation…": "이 대화에 대해 질문하기…",
+  "Couldn't load plugin view": "플러그인 보기를 불러오지 못했습니다",
+  "Use built-in preview": "기본 미리보기 사용",
+  "Plugin view": "플러그인 보기",
+  "Built-in preview": "기본 미리보기",
+  "Viewer": "뷰어",
+  "Plugin settings": "플러그인 설정",
+  "Plugin paused to free memory": "메모리 확보를 위해 플러그인을 일시 중지했습니다",
+  "Reactivate": "다시 활성화",
+  "Invalid value": "잘못된 값",
+  "Required": "필수",
+  "Hide plugin card": "플러그인 카드 숨기기",
+  "Show plugin card": "플러그인 카드 표시",
+  "Only {count} plugin views stay active. Reactivate to continue.": "활성 플러그인 보기는 최대 {count}개입니다. 계속하려면 다시 활성화하세요."
 }

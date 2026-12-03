@@ -53,7 +53,7 @@ export interface ThreadBox {
  * the same box, writing there: text, dictation and files where the thread takes them, without what only the chat takes
  * (replies, calls, Fast).
  */
-export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0 }: {
+export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0, onPluginSlash }: {
   botId: string
   reply?: ReplyQuote | null
   about?: Artifact | null
@@ -67,15 +67,17 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   onInterrupt?: (() => void) | null
   /** A rising number asks the box to take the focus (the side conversation brought a conclusion back). */
   focusRequest?: number
+  /** Opens a plugin slot when a slash command names `slotTarget`. */
+  onPluginSlash?: (pluginId: string, slotTarget?: string) => void
 }) {
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
   return <DestinationComposer key={JSON.stringify([store.contextId, store.computer.id, botId, about?.id, thread?.draftKey])}
-    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} />
+    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} onPluginSlash={onPluginSlash} />
 }
 
-function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number
+function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash }: {
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (pluginId: string, slotTarget?: string) => void
 }) {
   const store = useStore()
   const tr = useTr()
@@ -136,8 +138,11 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const mentionMenu = useComposerMenu(draft, suggestions, mention, returnMentions)
 
   const slash = slashQuery(draft)
-  // Fast mode is the bot's own, set from its chat.
-  const commands = slash === null ? [] : slashCommands(bot, slash, plugins.installedSkills, members, store.hostVersion?.version).filter((c) => !thread || (c.action.kind !== 'fast' && c.action.kind !== 'side'))
+  // Fast mode is the bot's own, set from its chat. Plugin commands follow built-ins and never collide.
+  const commands = slash === null
+    ? []
+    : slashCommands(bot, slash, plugins.installedSkills, members, store.hostVersion?.version, store.plugins)
+        .filter((c) => !thread || (c.action.kind !== 'fast' && c.action.kind !== 'side'))
 
   const run = (command: SlashCommand) => {
     if (!bot) return
@@ -164,6 +169,13 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       case 'agent':
         setDraft(`/${command.name} `)
         break
+      case 'plugin': {
+        const action = command.action
+        if (action.slotTarget) onPluginSlash?.(action.pluginId, action.slotTarget)
+        else onPluginSlash?.(action.pluginId)
+        setDraft(`/${action.command} `)
+        break
+      }
     }
     field.current?.focus()
   }

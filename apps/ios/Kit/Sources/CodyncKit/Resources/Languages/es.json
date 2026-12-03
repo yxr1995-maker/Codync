@@ -2728,5 +2728,18 @@
   "Drag to resize": "Arrastrar para redimensionar",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "La pregunta aparte necesita un endpoint sin herramientas. Inicia Magpie o configura CODYNC_SIDE_FALLBACK_URL.",
   "PDF could not be loaded in this window.": "No se pudo cargar el PDF en esta ventana.",
-  "Ask a question about this conversation…": "Haz una pregunta sobre esta conversación…"
+  "Ask a question about this conversation…": "Haz una pregunta sobre esta conversación…",
+  "Couldn't load plugin view": "No se pudo cargar la vista del complemento",
+  "Use built-in preview": "Usar vista previa integrada",
+  "Plugin view": "Vista del complemento",
+  "Built-in preview": "Vista previa integrada",
+  "Viewer": "Visor",
+  "Plugin settings": "Ajustes del complemento",
+  "Plugin paused to free memory": "Complemento en pausa para liberar memoria",
+  "Reactivate": "Reactivar",
+  "Invalid value": "Valor no válido",
+  "Required": "Obligatorio",
+  "Hide plugin card": "Ocultar tarjeta del complemento",
+  "Show plugin card": "Mostrar tarjeta del complemento",
+  "Only {count} plugin views stay active. Reactivate to continue.": "Solo {count} vistas de complemento permanecen activas. Reactiva para continuar."
 }

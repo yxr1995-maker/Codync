@@ -907,6 +907,29 @@ export class BotStore extends BotSync {
     await this.syncPlugins(true)
   }
 
+  /** Reads a plugin's settings object via the host bridge (`settings.get`). */
+  async getPluginSettings(pluginId: string): Promise<Record<string, unknown>> {
+    const plugin = this.plugins.find((row) => row.id === pluginId)
+    const uiHash = plugin?.ui?.bundleHash
+    if (!uiHash) return {}
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    const value = await api.bridgeCall(this.computer.id, pluginId, uiHash, 'settings.get', {})
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+  }
+
+  /** Writes a plugin's settings object via the host bridge (`settings.set`). */
+  async setPluginSettings(pluginId: string, value: Record<string, unknown>): Promise<void> {
+    const plugin = this.plugins.find((row) => row.id === pluginId)
+    const uiHash = plugin?.ui?.bundleHash
+    if (!uiHash) throw { status: 404, message: 'Plugin UI is unavailable' }
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.bridgeCall(this.computer.id, pluginId, uiHash, 'settings.set', { value })
+  }
+
   setSelection(id: string | null) {
     this.selection = id
     this.changed()

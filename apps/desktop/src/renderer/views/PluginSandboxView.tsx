@@ -601,10 +601,10 @@ export function PluginSandboxView({
       <div className="plugin-sandbox-shell" data-plugin-sandbox={pluginId} data-plugin-suspended="true">
         <div className="plugin-sandbox-fallback">
           <Text as="div" size="title2" weight="semibold">
-            Plugin paused to free memory
+            {tr('Plugin paused to free memory')}
           </Text>
           <Text as="div" tone="secondary" className="plugin-sandbox-fallback-reason">
-            {`Only ${MAX_ACTIVE_FRAMES} plugin views stay active. Reactivate to continue.`}
+            {tr('Only {count} plugin views stay active. Reactivate to continue.').replaceAll('{count}', String(MAX_ACTIVE_FRAMES))}
           </Text>
           <Button
             kind="primary"
@@ -614,7 +614,7 @@ export function PluginSandboxView({
               setReloadNonce((n) => n + 1)
             }}
           >
-            Reactivate
+            {tr('Reactivate')}
           </Button>
         </div>
       </div>

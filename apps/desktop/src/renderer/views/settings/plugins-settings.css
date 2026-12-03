@@ -136,3 +136,28 @@
   padding: 12px 0;
 }
 
+
+.plugin-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(var(--text-rgb), 0.08);
+}
+
+.plugin-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plugin-settings-field input,
+.plugin-settings-field select {
+  border-radius: var(--radius-s);
+  border: 1px solid rgba(var(--text-rgb), 0.12);
+  background: var(--background);
+  color: var(--text);
+  padding: 6px 8px;
+  font: inherit;
+}

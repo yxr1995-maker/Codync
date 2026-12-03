@@ -2728,5 +2728,18 @@
   "Drag to resize": "拖动以调整大小",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "旁问需要无工具端点。请启动 Magpie 或设置 CODYNC_SIDE_FALLBACK_URL。",
   "PDF could not be loaded in this window.": "此窗口无法加载 PDF。",
-  "Ask a question about this conversation…": "问一个与当前对话相关的问题…"
+  "Ask a question about this conversation…": "问一个与当前对话相关的问题…",
+  "Couldn't load plugin view": "无法加载插件视图",
+  "Use built-in preview": "使用内置预览",
+  "Plugin view": "插件视图",
+  "Built-in preview": "内置预览",
+  "Viewer": "查看器",
+  "Plugin settings": "插件设置",
+  "Plugin paused to free memory": "插件已暂停以释放内存",
+  "Reactivate": "重新激活",
+  "Invalid value": "无效的值",
+  "Required": "必填",
+  "Hide plugin card": "隐藏插件卡片",
+  "Show plugin card": "显示插件卡片",
+  "Only {count} plugin views stay active. Reactivate to continue.": "最多同时保留 {count} 个插件视图。重新激活以继续。"
 }

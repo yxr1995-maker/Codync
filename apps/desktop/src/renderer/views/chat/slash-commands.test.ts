@@ -1,8 +1,25 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { groupFastMode } from '../../../shared/fast-mode.ts'
-import { normalizeBot } from '../../../shared/models.ts'
-import { builtInCommand, returnRuns, sideCommandQuestion, slashCommands, slashQuery } from './slash-commands.ts'
+import { normalizeBot, type PluginSummary } from '../../../shared/models.ts'
+import { builtInCommand, pluginSlashCommands, returnRuns, sideCommandQuestion, slashCommands, slashQuery } from './slash-commands.ts'
+
+function pluginWithCommand(command: string, overrides: Partial<PluginSummary> = {}): PluginSummary {
+  return {
+    id: 'demo.plugin',
+    name: 'Demo',
+    version: '1.0.0',
+    apiVersion: 'codync/plugin/v2',
+    state: 'running',
+    enabled: true,
+    crashCount: 0,
+    ui: { bundleHash: 'hash', entry: 'index.html', slots: ['chat-right-panel'] },
+    contributes: {
+      commands: [{ command, title: 'Demo command', detail: 'from plugin', slotTarget: 'chat-right-panel' }],
+    },
+    ...overrides,
+  }
+}
 
 const installed = [
   { id: 'pdf', name: 'PDF', description: 'PDFs' },
@@ -105,4 +122,23 @@ test('a typed /side command carries its question, and nothing else counts as one
   assert.equal(sideCommandQuestion('/sidecar x'), null)
   assert.equal(sideCommandQuestion('hello /side x'), null)
   assert.equal(sideCommandQuestion(''), null)
+})
+
+test('plugin slash commands inject after built-ins and never collide with reserved names', () => {
+  const bot = normalizeBot({ id: 'b', skills: ['pdf'], fastModeSupport: 'offered' })
+  const plugins = [
+    pluginWithCommand('sheet'),
+    pluginWithCommand('fast', { id: 'collide.fast', name: 'Collide' }),
+    pluginWithCommand('pdf', { id: 'collide.pdf', name: 'Collide PDF' }),
+  ]
+  const listed = slashCommands(bot, '', installed, [], undefined, plugins)
+  assert.ok(listed.some((command) => command.name === 'sheet' && command.action.kind === 'plugin'))
+  assert.equal(listed.filter((command) => command.name === 'fast').length, 1)
+  assert.equal(listed.filter((command) => command.name === 'pdf').length, 1)
+  assert.equal(listed.find((command) => command.name === 'fast')?.action.kind, 'fast')
+  assert.equal(listed.find((command) => command.name === 'pdf')?.action.kind, 'skill')
+  const alone = pluginSlashCommands(plugins, 'sheet')
+  assert.equal(alone[0]?.action.kind, 'plugin')
+  assert.equal(returnRuns(alone[0]!, '/sheet'), true)
+})
 })

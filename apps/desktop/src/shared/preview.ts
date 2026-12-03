@@ -31,6 +31,9 @@ export interface AttachmentPreviewTarget {
   uploadId: string
   name: string
   taskId?: string
+  /** Message / tool entry that owns the attachment (required to issue a plugin handle). */
+  entryId?: string
+  source?: 'uploads' | 'shared-files' | string
 }
 
 export function isTextTab(file: PreviewFile): boolean {

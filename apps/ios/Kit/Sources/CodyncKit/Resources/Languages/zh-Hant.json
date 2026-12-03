@@ -2728,5 +2728,18 @@
   "Drag to resize": "拖曳以調整大小",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "旁問需要無工具端點。請啟動 Magpie 或設定 CODYNC_SIDE_FALLBACK_URL。",
   "PDF could not be loaded in this window.": "此視窗無法載入 PDF。",
-  "Ask a question about this conversation…": "問一個與目前對話相關的問題…"
+  "Ask a question about this conversation…": "問一個與目前對話相關的問題…",
+  "Couldn't load plugin view": "無法載入外掛檢視",
+  "Use built-in preview": "使用內建預覽",
+  "Plugin view": "外掛檢視",
+  "Built-in preview": "內建預覽",
+  "Viewer": "檢視器",
+  "Plugin settings": "外掛設定",
+  "Plugin paused to free memory": "外掛已暫停以釋放記憶體",
+  "Reactivate": "重新啟用",
+  "Invalid value": "無效的值",
+  "Required": "必填",
+  "Hide plugin card": "隱藏外掛卡片",
+  "Show plugin card": "顯示外掛卡片",
+  "Only {count} plugin views stay active. Reactivate to continue.": "最多同時保留 {count} 個外掛檢視。重新啟用以繼續。"
 }

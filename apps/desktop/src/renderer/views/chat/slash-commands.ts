@@ -5,9 +5,15 @@
 // which fill in `/<name> ` and reach the agent as typed. docs/features/marketplace.md, "Commands".
 import { fastModeDetail, fastModeShown, fastModeState, groupFastMode, type FastModeState } from '../../../shared/fast-mode.ts'
 import { runningAgent } from '../../../shared/fallbacks.ts'
-import type { Bot } from '../../../shared/models.ts'
+import type { Bot, PluginSummary } from '../../../shared/models.ts'
+import { extractPluginCommands, mergeSlashPluginCommands } from '../../../shared/plugin-slots.ts'
 
-export type SlashAction = { kind: 'fast' } | { kind: 'side' } | { kind: 'skill'; id: string } | { kind: 'agent'; agent: string }
+export type SlashAction =
+  | { kind: 'fast' }
+  | { kind: 'side' }
+  | { kind: 'skill'; id: string }
+  | { kind: 'agent'; agent: string }
+  | { kind: 'plugin'; pluginId: string; command: string; slotTarget?: string }
 
 export interface SlashCommand {
   /** What follows the `/`. */
@@ -57,8 +63,16 @@ function agentCommands(bot: Bot): SlashCommand[] {
 /**
  * Built-in commands, then the bot's skills (ids in `bot.skills`; a group's `members` have them), then a bot's
  * agent's own commands, whose name (or, for Codync's, title) holds `query`. `hostVersion` is the computer's host's.
+ * Plugin commands are merged after built-ins and never override reserved names (fast/side/skills).
  */
-export function slashCommands(bot: Bot | null, query: string, installedSkills: { id: string; name: string; description: string }[], members: Bot[] = [], hostVersion?: string): SlashCommand[] {
+export function slashCommands(
+  bot: Bot | null,
+  query: string,
+  installedSkills: { id: string; name: string; description: string }[],
+  members: Bot[] = [],
+  hostVersion?: string,
+  plugins: readonly PluginSummary[] = [],
+): SlashCommand[] {
   if (!bot) return []
   const enabled = bot.kind === 'group' ? members.flatMap((m) => m.skills) : bot.skills
   const skills = installedSkills
@@ -66,7 +80,51 @@ export function slashCommands(bot: Bot | null, query: string, installedSkills: {
     .map((s): SlashCommand => ({ name: s.id, icon: 'book.pages', title: s.name, detail: s.description, warning: false, action: { kind: 'skill', id: s.id } }))
   const q = query.toLowerCase()
   const own = [...builtIn(bot, members, hostVersion), ...skills].filter((c) => c.name.includes(q) || c.title.toLowerCase().includes(q))
-  return bot.kind === 'group' ? own : [...own, ...agentCommands(bot).filter((c) => c.name.toLowerCase().includes(q))]
+  const base = bot.kind === 'group' ? own : [...own, ...agentCommands(bot).filter((c) => c.name.toLowerCase().includes(q))]
+  return [...base, ...pluginSlashCommands(plugins, query, reservedSlashNames(base, skills))]
+}
+
+/** Reserved command names that plugin slash commands must not collide with. */
+export function reservedSlashNames(base: SlashCommand[], skills: SlashCommand[] = []): Set<string> {
+  const reserved = new Set<string>(['fast', 'side', 'skills'])
+  for (const command of [...base, ...skills]) {
+    reserved.add(command.name.toLowerCase())
+  }
+  return reserved
+}
+
+/** Plugin slash commands filtered by query and reserved names. */
+export function pluginSlashCommands(
+  plugins: readonly PluginSummary[],
+  query: string,
+  reserved: Set<string> = new Set(['fast', 'side', 'skills']),
+): SlashCommand[] {
+  const extracted = extractPluginCommands(plugins).map((row) => ({
+    command: row.command.command.replace(/^\//, ''),
+    title: row.command.title || row.command.command,
+    detail: row.command.detail,
+    pluginId: row.pluginId,
+    pluginName: row.pluginName,
+    when: row.command.when,
+    slotTarget: row.command.slotTarget,
+    icon: row.command.icon,
+  }))
+  return mergeSlashPluginCommands(reserved, extracted, query).map((command) => {
+    const source = extracted.find((row) => row.pluginId === command.pluginId && row.command === command.command)
+    return {
+      name: command.command.replace(/^\//, ''),
+      icon: source?.icon || 'puzzlepiece',
+      title: command.title,
+      detail: command.detail || command.pluginName,
+      warning: false,
+      action: {
+        kind: 'plugin' as const,
+        pluginId: command.pluginId,
+        command: command.command.replace(/^\//, ''),
+        slotTarget: source?.slotTarget,
+      },
+    }
+  })
 }
 
 /** A draft that is just a built-in command (`/fast`): sending it runs the command. */
@@ -80,5 +138,5 @@ export function builtInCommand(bot: Bot | null, draft: string, members: Bot[] = 
  * is already typed out, which sends.
  */
 export function returnRuns(picked: SlashCommand, draft: string): boolean {
-  return picked.action.kind === 'fast' || picked.action.kind === 'side' || draft !== `/${picked.name}`
+  return picked.action.kind === 'fast' || picked.action.kind === 'side' || picked.action.kind === 'plugin' || draft !== `/${picked.name}`
 }
