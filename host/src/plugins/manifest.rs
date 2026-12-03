@@ -45,8 +45,8 @@ const KNOWN_SLOTS: &[&str] = &[
     "fullscreen",
     "pip",
 ];
-const COMMAND_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "draft", "rpc"];
-const MESSAGE_ACTION_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "mcp-ui"];
+const COMMAND_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "fullscreen", "pip", "draft", "rpc"];
+const MESSAGE_ACTION_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "fullscreen", "pip", "mcp-ui"];
 const SAFE_WHEN_IDENTIFIERS: &[&str] = &[
     "chatKind",
     "messageRole",

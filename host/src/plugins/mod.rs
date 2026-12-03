@@ -715,8 +715,20 @@ impl PluginManager {
         raw_token: &str,
         bot_id: Option<&str>,
     ) -> std::result::Result<Value, BridgeError> {
-        let _auth = self.authenticate_bridge(raw_token, SCOPE_ROUTINES_READ)?;
-        Ok(BridgeRegistry::read_routines(hub, bot_id))
+        let auth = self.authenticate_bridge(raw_token, SCOPE_ROUTINES_READ)?;
+        let requested = bot_id.map(str::trim).filter(|s| !s.is_empty());
+        let effective_bot_id = match auth.bound_bot_id.as_deref() {
+            Some(bound) => {
+                if let Some(req) = requested
+                    && req != bound
+                {
+                    return Err(BridgeError::Forbidden("botId does not match token binding".into()));
+                }
+                Some(bound)
+            }
+            None => requested,
+        };
+        Ok(BridgeRegistry::read_routines(hub, effective_bot_id))
     }
 
     pub fn bridge_kv_list(&self, raw_token: &str) -> std::result::Result<Value, BridgeError> {
@@ -911,6 +923,25 @@ impl PluginManager {
             "routines.list" => {
                 let bot_id = params["botId"].as_str().or_else(|| params["bot_id"].as_str());
                 self.bridge_routines(hub, raw_token, bot_id)
+            }
+            "routines.getLastRun" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_ROUTINES_READ)?;
+                let bot_id = bound_bot(&auth, params)?;
+                let routine_id = params["routineId"]
+                    .as_str()
+                    .or_else(|| params["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| BridgeError::BadRequest("`routineId` is required".into()))?;
+                match hub.routines.last_run_public(&bot_id, routine_id) {
+                    Ok(run) => Ok(json!({ "run": run })),
+                    Err(crate::routines::LastRunLookupError::NotFound) => {
+                        Err(BridgeError::NotFound(format!("unknown routine `{routine_id}`")))
+                    }
+                    Err(crate::routines::LastRunLookupError::Forbidden) => {
+                        Err(BridgeError::Forbidden("cross-bot routine access denied".into()))
+                    }
+                }
             }
             "storage.list" => self.bridge_kv_list(raw_token),
             "storage.get" => {
@@ -1958,7 +1989,8 @@ for line in sys.stdin:
                 "chat:context:read",
                 "group:read",
                 "chat:attachments:read",
-                "workspace:read"
+                "workspace:read",
+                "routines:read"
             ]"#,
         );
 
@@ -2179,6 +2211,92 @@ for line in sys.stdin:
 
         mgr.bridge_call(&hub, &dm_token.token, "workspace.unwatch", &json!({"watchId": watch_ids[0]})).await.unwrap();
         assert_eq!(mgr.bridge.active_watcher_count("v21.test"), 3);
+
+        // routines.list & routines.getLastRun: boundBotId isolation, scope, deleted exclusion, detail redaction
+        let r_dm_a = crate::routines::Routine {
+            id: "rt_a".into(),
+            bot_id: "dm_a".into(),
+            name: "Daily Check".into(),
+            instruction: "check".into(),
+            triggers: vec![crate::routines::Trigger::Interval { seconds: 60 }],
+            enabled: true,
+            created_at: 1000,
+            updated_at: 1000,
+            next_runs: vec![Some(2000)],
+            webhook_key: "whk_bridge_secret_a".into(),
+            deleted: false,
+            timeout_seconds: 600,
+            last_error: None,
+            progress: None,
+            folder: None,
+        };
+        let mut r_dm_b = r_dm_a.clone();
+        r_dm_b.id = "rt_b".into();
+        r_dm_b.bot_id = "dm_b".into();
+        r_dm_b.webhook_key = "whk_bridge_secret_b".into();
+        let mut r_dm_del = r_dm_a.clone();
+        r_dm_del.id = "rt_del".into();
+        r_dm_del.deleted = true;
+
+        let mut run_a = crate::routines::Routines::new_run_for_test(
+            &r_dm_a,
+            json!({"webhook": "raw_event_must_not_leak"}),
+            Some("deliv-x".into()),
+        );
+        run_a.id = "run_a_1".into();
+        run_a.created_at = 3000;
+        run_a.started_at = Some(3001);
+        run_a.finished_at = Some(3050);
+        run_a.status = crate::routines::Status::Succeeded;
+        run_a.detail = Some("ok bearer tok_secret_12345 api_key=key_987654".into());
+
+        hub.routines.seed_for_test(vec![r_dm_a, r_dm_b, r_dm_del], vec![run_a]);
+
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "routines.list", &json!({})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &dm_token.token, "routines.getLastRun", &json!({"routineId": "rt_a"})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+
+        let rt_token = mgr
+            .issue_bridge_token("v21.test", "local", &[SCOPE_ROUTINES_READ], Some("dm_a".into()))
+            .unwrap();
+        let listed = mgr.bridge_call(&hub, &rt_token.token, "routines.list", &json!({})).await.unwrap();
+        let arr = listed["routines"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "rt_a");
+        assert!(!listed.to_string().contains("whk_bridge_secret_a"));
+
+        assert!(matches!(
+            mgr.bridge_call(&hub, &rt_token.token, "routines.list", &json!({"botId": "dm_b"})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({"routineId": "rt_b"})).await,
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({"routineId": "rt_del"})).await,
+            Err(BridgeError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({})).await,
+            Err(BridgeError::BadRequest(_))
+        ));
+
+        let last_run = mgr
+            .bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({"routineId": "rt_a"}))
+            .await
+            .unwrap();
+        assert_eq!(last_run["run"]["runId"], "run_a_1");
+        assert!(last_run["run"].get("event").is_none());
+        let det = last_run["run"]["detail"].as_str().unwrap();
+        assert!(!det.contains("tok_secret_12345"));
+        assert!(!det.contains("key_987654"));
+        assert!(!last_run.to_string().contains("raw_event_must_not_leak"));
 
         mgr.bridge.revoke_plugin("v21.test");
         assert_eq!(mgr.bridge.active_watcher_count("v21.test"), 0);

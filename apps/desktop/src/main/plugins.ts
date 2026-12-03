@@ -1,4 +1,7 @@
-import { app, ipcMain, protocol, shell, type WebContents } from 'electron'
+import { constants as fsConstants } from 'node:fs'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { app, BrowserWindow, clipboard, ClipboardItem as ElectronClipboardItem, dialog, ipcMain, Menu, nativeImage, protocol, shell, type MenuItemConstructorOptions, type WebContents } from 'electron'
 import type { CallError, PluginHostTarget } from '../shared/ipc'
 import type { AttachmentHandle, PluginSummary, PluginsSnapshot } from '../shared/models'
 import {
@@ -28,6 +31,16 @@ import {
   PLUGIN_SCHEME,
 } from '../shared/plugin-bridge'
 import { generatePluginBaseCss } from '../shared/plugin-base-css'
+import {
+  GestureTokenGate,
+  sanitizeContextMenuItems,
+  sanitizeContextMenuPoint,
+  sanitizeExportFilename,
+  validateAndDecodeExportBase64,
+  validateAndDecodePngBase64,
+  validateClipboardText,
+  type SanitizedContextMenuItem,
+} from '../shared/plugin-v21'
 import type { AccountService } from './account'
 import { callChannel } from './channel'
 
@@ -53,6 +66,7 @@ const activeFrames = new Map<string, { computerId: string; bundleHash: string }>
 const assetCache = new Map<string, CachedAsset>() // `${computerId}:${pluginId}:${bundleHash}:${path}`
 const bridgeSessions = new Map<string, BridgeSession>() // `${computerId}:${pluginId}:${botId ?? ''}`
 const attachmentHandles = new Map<string, AttachmentHandleRecord>()
+const gestureGate = new GestureTokenGate()
 
 function isLoopback(url: string): boolean {
   try {
@@ -346,6 +360,8 @@ function mapBridgeMethodToHost(method: string, params: Record<string, unknown>):
     case 'group.getContext':
     case 'group.listMembers':
     case 'group.listSharedFiles':
+    case 'routines.list':
+    case 'routines.getLastRun':
       return {
         hostMethod: method,
         hostParams: params,
@@ -798,6 +814,283 @@ export function registerPlugins(account: AccountService) {
         return {
           ok: false,
           error: { status: err.status ?? 500, message: err.message ?? 'Could not issue attachment handle' } satisfies CallError,
+        }
+      }
+    },
+  )
+
+  function buildElectronMenuTemplate(
+    items: readonly SanitizedContextMenuItem[],
+    onPick: (itemId: string) => void,
+  ): MenuItemConstructorOptions[] {
+    return items.map((item): MenuItemConstructorOptions => {
+      if (item.type === 'separator') return { type: 'separator' }
+      return {
+        type: item.type === 'checkbox' ? 'checkbox' : item.submenu ? 'submenu' : 'normal',
+        label: item.label,
+        enabled: item.enabled,
+        ...(item.type === 'checkbox' ? { checked: Boolean(item.checked) } : {}),
+        ...(item.submenu
+          ? { submenu: buildElectronMenuTemplate(item.submenu, onPick) }
+          : { click: () => onPick(item.id) }),
+      }
+    })
+  }
+
+  async function writeRegularExportFile(
+    targetPath: string,
+    writeBody: (fh: fs.FileHandle) => Promise<number>,
+  ): Promise<number> {
+    const stat = await fs.lstat(targetPath).catch(() => null)
+    if (stat?.isSymbolicLink()) {
+      throw { status: 403, message: 'Refusing to write to a symbolic link' } satisfies CallError
+    }
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_TRUNC |
+      (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+    const fh = await fs.open(targetPath, flags, 0o644)
+    try {
+      return await writeBody(fh)
+    } catch (error) {
+      // eslint-disable-next-line no-restricted-syntax -- best-effort removal of incomplete export file before rethrowing
+      await fs.unlink(targetPath).catch(() => {})
+      throw error
+    } finally {
+      // eslint-disable-next-line no-restricted-syntax -- handle close failure cannot override write outcome
+      await fh.close().catch(() => {})
+    }
+  }
+
+  ipcMain.handle(
+    'plugins:showContextMenu',
+    async (
+      event,
+      params: {
+        items?: unknown
+        point?: unknown
+        frameBounds?: { left: number; top: number; width?: number; height?: number }
+        gesture?: unknown
+      },
+    ) => {
+      try {
+        const gesture = gestureGate.consumeContextMenuGesture(params?.gesture)
+        if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
+        const itemsRes = sanitizeContextMenuItems(params?.items)
+        if (!itemsRes.ok) throw { status: itemsRes.status, message: itemsRes.message } satisfies CallError
+        const pointRes = sanitizeContextMenuPoint(params?.point, params?.frameBounds)
+        if (!pointRes.ok) throw { status: pointRes.status, message: pointRes.message } satisfies CallError
+
+        const win = BrowserWindow.fromWebContents(event.sender)
+        if (!win || win.isDestroyed() || event.sender.isDestroyed()) {
+          return { ok: true, value: { clicked: false, cancelled: true } }
+        }
+
+        const value = await new Promise<{ clicked: boolean; itemId?: string; cancelled?: boolean }>((resolve) => {
+          let settled = false
+          let cancelTimer: ReturnType<typeof setTimeout> | null = null
+          const finish = (res: { clicked: boolean; itemId?: string; cancelled?: boolean }) => {
+            if (settled) return
+            settled = true
+            if (cancelTimer) clearTimeout(cancelTimer)
+            resolve(res)
+          }
+          const menu = Menu.buildFromTemplate(
+            buildElectronMenuTemplate(itemsRes.value, (itemId) => {
+              finish({ clicked: true, itemId })
+            }),
+          )
+          menu.popup({
+            window: win,
+            ...(pointRes.value ? { x: pointRes.value.x, y: pointRes.value.y } : {}),
+            callback: () => {
+              if (!settled) {
+                cancelTimer = setTimeout(() => finish({ clicked: false, cancelled: true }), 50)
+              }
+            },
+          })
+        })
+        return { ok: true, value }
+      } catch (error) {
+        const err = error as Partial<CallError>
+        return {
+          ok: false,
+          error: { status: err.status ?? 500, message: err.message ?? 'Context menu failed' } satisfies CallError,
+        }
+      }
+    },
+  )
+
+  ipcMain.handle('plugins:clipboardWriteText', async (_e, params: { text?: unknown; gesture?: unknown }) => {
+    try {
+      const gesture = gestureGate.consumeInteractionGesture(params?.gesture)
+      if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
+      const textRes = validateClipboardText(params?.text)
+      if (!textRes.ok) throw { status: textRes.status, message: textRes.message } satisfies CallError
+      await clipboard.writeText(textRes.value)
+      return { ok: true, value: { ok: true } }
+    } catch (error) {
+      const err = error as Partial<CallError>
+      return {
+        ok: false,
+        error: { status: err.status ?? 500, message: err.message ?? 'Clipboard writeText failed' } satisfies CallError,
+      }
+    }
+  })
+
+  ipcMain.handle('plugins:clipboardWriteImage', async (_e, params: { pngBase64?: unknown; gesture?: unknown }) => {
+    try {
+      const gesture = gestureGate.consumeInteractionGesture(params?.gesture)
+      if (!gesture.ok) throw { status: gesture.status, message: gesture.message } satisfies CallError
+      const imgRes = validateAndDecodePngBase64(params?.pngBase64)
+      if (!imgRes.ok) throw { status: imgRes.status, message: imgRes.message } satisfies CallError
+      const image = nativeImage.createFromBuffer(Buffer.from(imgRes.value))
+      if (image.isEmpty()) {
+        throw { status: 400, message: 'Invalid or corrupted PNG image' } satisfies CallError
+      }
+      const size = image.getSize()
+      if (size.width <= 0 || size.height <= 0 || size.width > 16384 || size.height > 16384) {
+        throw { status: 400, message: 'PNG dimensions out of range' } satisfies CallError
+      }
+      const pngBytes = new Uint8Array(image.toPNG())
+      await clipboard.write([new ElectronClipboardItem({ 'image/png': new Blob([pngBytes], { type: 'image/png' }) })])
+      return { ok: true, value: { ok: true } }
+    } catch (error) {
+      const err = error as Partial<CallError>
+      return {
+        ok: false,
+        error: { status: err.status ?? 500, message: err.message ?? 'Clipboard writeImage failed' } satisfies CallError,
+      }
+    }
+  })
+
+  ipcMain.handle(
+    'plugins:exportAttachmentFile',
+    async (
+      event,
+      computerId: string,
+      pluginId: string,
+      uiHash: string,
+      params: { filename?: unknown; handleUrl?: unknown; bytesBase64?: unknown },
+      boundBotId?: string | null,
+    ) => {
+      try {
+        if (!isValidPluginId(pluginId)) {
+          throw { status: 400, message: 'Invalid plugin id' } satisfies CallError
+        }
+        const botId = resolveBridgeBotId(params as Record<string, unknown>, boundBotId)
+        if (!botId) {
+          throw { status: 403, message: 'Cross-conversation access denied' } satisfies CallError
+        }
+        const session = await getBridgeSession(account, computerId, pluginId, uiHash, botId)
+        if (!session.scopes.includes('chat:attachments:export')) {
+          throw { status: 403, message: 'Plugin lacks chat:attachments:export scope' } satisfies CallError
+        }
+
+        const handleUrlRaw = typeof params?.handleUrl === 'string' && params.handleUrl.trim() ? params.handleUrl.trim() : null
+        const hasBytes = typeof params?.bytesBase64 === 'string' && params.bytesBase64.trim().length > 0
+        if (!handleUrlRaw && !hasBytes) {
+          throw { status: 400, message: '`handleUrl` or `bytesBase64` is required' } satisfies CallError
+        }
+
+        let handleRecord: AttachmentHandleRecord | null = null
+        let inlineBytes: Uint8Array | null = null
+
+        if (handleUrlRaw) {
+          if (!session.scopes.includes('chat:attachments:read')) {
+            throw { status: 403, message: 'Plugin lacks chat:attachments:read scope for handle export' } satisfies CallError
+          }
+          let parsed: URL
+          try {
+            parsed = new URL(handleUrlRaw)
+          } catch {
+            throw { status: 400, message: 'Invalid `handleUrl`' } satisfies CallError
+          }
+          if (parsed.protocol !== `${PLUGIN_SCHEME}:` || parsed.hostname !== pluginId) {
+            throw { status: 403, message: 'handleUrl does not belong to this plugin' } satisfies CallError
+          }
+          const virtual = parseCodyncVirtualPath(parsed.pathname)
+          if (!virtual || virtual.kind !== 'attachment') {
+            throw { status: 400, message: 'handleUrl is not an attachment handle' } satisfies CallError
+          }
+          const access = assertAttachmentHandleAccess(attachmentHandles.get(virtual.token), pluginId)
+          if (!access.ok) {
+            throw { status: access.status, message: access.message } satisfies CallError
+          }
+          if (access.record.computerId !== computerId || access.record.botId !== botId) {
+            throw { status: 403, message: 'Attachment handle does not match current conversation' } satisfies CallError
+          }
+          handleRecord = access.record
+        } else {
+          const decoded = validateAndDecodeExportBase64(params.bytesBase64)
+          if (!decoded.ok) throw { status: decoded.status, message: decoded.message } satisfies CallError
+          inlineBytes = decoded.value
+        }
+
+        const defaultName = sanitizeExportFilename(params?.filename ?? handleRecord?.name ?? 'export')
+        const win = BrowserWindow.fromWebContents(event.sender)
+        if (!win || win.isDestroyed() || event.sender.isDestroyed()) {
+          return { ok: true, value: { saved: false, cancelled: true } }
+        }
+        const picked = await dialog.showSaveDialog(win, { defaultPath: defaultName, buttonLabel: 'Save' })
+        if (picked.canceled || !picked.filePath || event.sender.isDestroyed()) {
+          return { ok: true, value: { saved: false, cancelled: true } }
+        }
+
+        const totalWritten = await writeRegularExportFile(picked.filePath, async (fh) => {
+          if (inlineBytes) {
+            await fh.write(inlineBytes, 0, inlineBytes.byteLength, 0)
+            return inlineBytes.byteLength
+          }
+          const rec = handleRecord!
+          let offset = 0
+          let totalBytes = 0
+          while (offset < rec.size && totalBytes < MAX_ATTACHMENT_BYTES) {
+            const length = Math.min(ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_BYTES - totalBytes, Math.max(rec.size - offset, 1))
+            const chunk = await invokeBridgeHostMethod(account, rec.computerId, session, 'attachment.readChunk', {
+              botId: rec.botId,
+              source: rec.source,
+              id: rec.id,
+              entryId: rec.entryId,
+              offset,
+              length,
+            })
+            const data = typeof chunk.data === 'string' ? chunk.data : ''
+            const bytes = data ? new Uint8Array(Buffer.from(data, 'base64')) : new Uint8Array()
+            const advance = advanceAttachmentStream({
+              offset,
+              totalBytes,
+              decoded: bytes,
+              recordSize: rec.size,
+              reportedLength: typeof chunk.length === 'number' ? chunk.length : undefined,
+              eof: chunk.eof === true,
+            })
+            if (advance.kind === 'error') {
+              throw { status: 502, message: advance.message } satisfies CallError
+            }
+            if (advance.kind === 'done') break
+            await fh.write(bytes, 0, bytes.byteLength, totalBytes)
+            offset = advance.nextOffset
+            totalBytes = advance.totalBytes
+            if (advance.done) break
+          }
+          return totalBytes
+        })
+
+        return {
+          ok: true,
+          value: {
+            saved: true,
+            filename: path.basename(picked.filePath),
+            bytes: totalWritten,
+          },
+        }
+      } catch (error) {
+        const err = error as Partial<CallError>
+        return {
+          ok: false,
+          error: { status: err.status ?? 500, message: err.message ?? 'Attachment export failed' } satisfies CallError,
         }
       }
     },

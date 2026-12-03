@@ -11,7 +11,11 @@ import {
   MAX_WHEN_LENGTH,
   extractAttachmentViewers,
   extractChatRightPanelSlots,
+  extractFloatingWindowSlots,
+  extractFullscreenSlots,
   extractGroupDetailsTabs,
+  extractPipSlots,
+  pluginSupportsSlot,
   extractMessageActions,
   extractMessageCardSlots,
   extractPluginCommands,
@@ -473,4 +477,35 @@ test('extractGroupDetailsTabs filters by slot and when expression', () => {
   assert.equal(tabs.length, 1)
   assert.equal(tabs[0]?.id, 'overview')
   assert.equal(tabs[0]?.entry, 'tab.html')
+})
+
+test('extractFloatingWindowSlots, extractFullscreenSlots, extractPipSlots & pluginSupportsSlot work', () => {
+  const advPlugin = plugin({
+    id: 'floating-tool',
+    name: 'Floating Tool',
+    ui: { bundleHash: 'h1', entry: 'index.html', slots: ['fullscreen', 'pip'] },
+    slots: [{ slot: 'floating-window', title: 'Float Pad', entry: 'float.html', icon: 'macwindow' }],
+    contributes: {
+      floatingWindows: [
+        { id: 'win-1', title: 'Win One', entry: 'win1.html', width: 420, height: 360, when: "chatKind == 'group'" },
+      ],
+    },
+  })
+
+  const groupFloats = extractFloatingWindowSlots('c1', [advPlugin], { chatKind: 'group' })
+  assert.equal(groupFloats.length, 1)
+  assert.equal(groupFloats[0]?.entry, 'win1.html')
+  assert.equal(groupFloats[0]?.width, 420)
+
+  // When when fails for floatingWindows, falls back to declared slot
+  const singleFloats = extractFloatingWindowSlots('c1', [advPlugin], { chatKind: 'single' })
+  assert.equal(singleFloats.length, 1)
+  assert.equal(singleFloats[0]?.entry, 'float.html')
+
+  assert.equal(extractFullscreenSlots('c1', [advPlugin]).length, 1)
+  assert.equal(extractPipSlots('c1', [advPlugin]).length, 1)
+  assert.equal(pluginSupportsSlot(advPlugin, 'floating-window'), true)
+  assert.equal(pluginSupportsSlot(advPlugin, 'fullscreen'), true)
+  assert.equal(pluginSupportsSlot(advPlugin, 'pip'), true)
+  assert.equal(pluginSupportsSlot(advPlugin, 'chat-right-panel'), false)
 })

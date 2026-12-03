@@ -46,12 +46,25 @@ import { isPreviewableName } from '@shared/preview'
 import { parsePreviewAnchor } from '@shared/preview-annotations'
 import {
   extractChatRightPanelSlots,
+  extractFloatingWindowSlots,
+  extractFullscreenSlots,
+  extractPipSlots,
+  pluginSupportsSlot,
   resolveAttachmentViewer,
   type AttachmentViewerChoice,
   type PluginUiSlotEntry,
 } from '@shared/plugin-slots'
+import { PluginFloatingHost } from './PluginFloatingHost'
+import { PluginFullscreenOverlay } from './PluginFullscreenOverlay'
+import {
+  removeFloatingOrPipById,
+  removeFloatingOrPipByPlugin,
+  upsertFloatingOrPipSlot,
+  type PluginFloatingWindowItem,
+  type PluginFullscreenItem,
+} from './plugin-floating-state'
 import { PluginWorkbenchPanel } from './PluginWorkbenchPanel'
-import { PluginChatHostContext, type PluginPreviewAnchor } from '../plugin-chat-context'
+import { PluginChatHostContext, type PluginPreviewAnchor, type PluginSlotOpenTarget } from '../plugin-chat-context'
 import {
   fileExtOf,
   readAttachmentViewerPreference,
@@ -97,6 +110,8 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const [previewPath, setPreviewPath] = useState<string | null>(null)
   const [attachmentTarget, setAttachmentTarget] = useState<AttachmentPreviewTarget | null>(null)
   const [pluginTarget, setPluginTarget] = useState<PluginWorkbenchTarget | null>(null)
+  const [floatingSlots, setFloatingSlots] = useState<PluginFloatingWindowItem[]>([])
+  const [fullscreenSlot, setFullscreenSlot] = useState<PluginFullscreenItem | null>(null)
   const [previewFocus, setPreviewFocus] = useState<import('@shared/preview').PreviewFocus | null>(null)
   const [visualTarget, setVisualTarget] = useState<{ card: BubbleVisualCard; entryId: string; index: number } | null>(null)
   const [sentPickCards, setSentPickCards] = useState<Set<string>>(() => new Set())
@@ -358,14 +373,100 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPanelFilled(false)
     setReveal({ entryId: messageId })
   }, [panel.beside])
+  useEffect(() => {
+    setFloatingSlots([])
+    setFullscreenSlot(null)
+  }, [botId])
+
+  const openPluginSlotTarget = useCallback((args: {
+    slot: PluginSlotOpenTarget
+    pluginId: string
+    entry: string
+    title: string
+    icon?: string
+    width?: number
+    height?: number
+    state?: unknown
+    toolContext?: unknown
+  }) => {
+    const plugin = store.plugins.find((p) => p.id === args.pluginId)
+    if (!plugin?.ui?.bundleHash) return
+    if (args.slot === 'chat-right-panel') {
+      openRightPanelPlugin(
+        {
+          key: `plugin:${store.computer.id}:${args.pluginId}:chat-right-panel`,
+          computerId: store.computer.id,
+          pluginId: args.pluginId,
+          bundleHash: plugin.ui.bundleHash,
+          entry: args.entry || plugin.ui?.entry || 'index.html',
+          title: args.title || plugin.name || args.pluginId,
+          icon: args.icon || 'puzzlepiece',
+        },
+        args.toolContext as { command: string; args: string; botId: string; pluginId: string; slotTarget?: string } | undefined,
+      )
+      return
+    }
+    if (args.slot === 'fullscreen') {
+      setFullscreenSlot({
+        id: `fullscreen:${args.pluginId}:${args.entry || 'index.html'}`,
+        pluginId: args.pluginId,
+        entry: args.entry || plugin.ui?.entry || 'index.html',
+        title: args.title || plugin.name || args.pluginId,
+        icon: args.icon || 'puzzlepiece',
+        toolContext: args.toolContext,
+      })
+      return
+    }
+    setFloatingSlots((prev) =>
+      upsertFloatingOrPipSlot(prev, {
+        slot: args.slot === 'pip' ? 'pip' : 'floating-window',
+        pluginId: args.pluginId,
+        entry: args.entry || plugin.ui?.entry || 'index.html',
+        title: args.title || plugin.name || args.pluginId,
+        icon: args.icon || 'puzzlepiece',
+        width: args.width,
+        height: args.height,
+        toolContext: args.toolContext,
+      }),
+    )
+  }, [openRightPanelPlugin, store.computer.id, store.plugins])
+
+  const closePluginSlotTarget = useCallback((args: { pluginId: string; slot?: PluginSlotOpenTarget }) => {
+    if (!args.slot || args.slot === 'fullscreen') {
+      setFullscreenSlot((prev) => (prev?.pluginId === args.pluginId ? null : prev))
+    }
+    if (!args.slot || args.slot === 'floating-window' || args.slot === 'pip') {
+      setFloatingSlots((prev) =>
+        removeFloatingOrPipByPlugin(
+          prev,
+          args.pluginId,
+          args.slot === 'floating-window' || args.slot === 'pip' ? args.slot : undefined,
+        ),
+      )
+    }
+    if (!args.slot || args.slot === 'chat-right-panel') {
+      setPluginTarget((prev) => {
+        const prevId =
+          prev?.kind === 'attachment-viewer' ? prev.viewer.pluginId : prev?.slot.pluginId
+        if (prevId === args.pluginId) {
+          setWorkbenchMode((mode) => (mode === 'plugin' ? null : mode))
+          return null
+        }
+        return prev
+      })
+    }
+  }, [])
+
   const pluginChatHostActions = useMemo(() => ({
     botId,
+    openSlot: openPluginSlotTarget,
+    closeSlot: closePluginSlotTarget,
     expandToPreview: expandPluginPreview,
     openPreviewPath,
     openAttachmentTarget: openAttachment,
     jumpToMessage,
     focusComposer: () => setComposerFocus((value) => value + 1),
-  }), [botId, expandPluginPreview, jumpToMessage, openAttachment, openPreviewPath])
+  }), [botId, closePluginSlotTarget, expandPluginPreview, jumpToMessage, openAttachment, openPluginSlotTarget, openPreviewPath])
   const member = editingMember ? store.bots.get(editingMember) : undefined
 
   const shareBot = () => {
@@ -443,8 +544,32 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                 onSideAsk={openSideAsk}
                 focusRequest={composerFocus}
                 onPluginSlash={(invocation) => {
+                  const slotTarget = invocation.slotTarget
+                  if (slotTarget === 'floating-window' || slotTarget === 'pip' || slotTarget === 'fullscreen') {
+                    const plugin = store.plugins.find((row) => row.id === invocation.pluginId)
+                    if (pluginSupportsSlot(plugin, slotTarget)) {
+                      const ctx = { chatKind: group ? 'group' : 'single', botId, platform: 'desktop' }
+                      const match =
+                        slotTarget === 'floating-window'
+                          ? extractFloatingWindowSlots(store.computer.id, store.plugins, ctx).find((s) => s.pluginId === invocation.pluginId)
+                          : slotTarget === 'pip'
+                            ? extractPipSlots(store.computer.id, store.plugins, ctx).find((s) => s.pluginId === invocation.pluginId)
+                            : extractFullscreenSlots(store.computer.id, store.plugins, ctx).find((s) => s.pluginId === invocation.pluginId)
+                      openPluginSlotTarget({
+                        slot: slotTarget,
+                        pluginId: invocation.pluginId,
+                        entry: match?.entry || plugin?.ui?.entry || 'index.html',
+                        title: match?.title || plugin?.name || invocation.pluginId,
+                        icon: match?.icon,
+                        width: match?.width,
+                        height: match?.height,
+                        toolContext: invocation,
+                      })
+                      return
+                    }
+                  }
                   const panelSlot = rightPanelSlots.find((slot) => slot.pluginId === invocation.pluginId)
-                  if (panelSlot && (!invocation.slotTarget || invocation.slotTarget === 'chat-right-panel')) {
+                  if (panelSlot && (!slotTarget || slotTarget === 'chat-right-panel')) {
                     openRightPanelPlugin(panelSlot, invocation)
                     return
                   }
@@ -579,6 +704,32 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           />
         ) : workbenchMode === 'details' ? details : null}
       </RightWorkbenchPane>
+      <PluginFloatingHost
+        computerId={store.computer.id}
+        botId={botId}
+        store={store}
+        items={floatingSlots}
+        escapeDisabled={fullscreenSlot !== null}
+        onClose={(id) => setFloatingSlots((prev) => removeFloatingOrPipById(prev, id))}
+        onExpandFullscreen={(item) => {
+          setFullscreenSlot({
+            id: `fullscreen:${item.pluginId}:${item.entry}`,
+            pluginId: item.pluginId,
+            entry: item.entry,
+            title: item.title,
+            icon: item.icon,
+            toolContext: item.toolContext,
+          })
+          setFloatingSlots((prev) => removeFloatingOrPipById(prev, item.id))
+        }}
+      />
+      <PluginFullscreenOverlay
+        computerId={store.computer.id}
+        botId={botId}
+        store={store}
+        item={fullscreenSlot}
+        onClose={() => setFullscreenSlot(null)}
+      />
       <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk}>
         <FloatingSideAskContent
           name={bot?.name ?? ''}

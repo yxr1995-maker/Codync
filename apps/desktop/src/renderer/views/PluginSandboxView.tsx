@@ -44,9 +44,13 @@ import {
   sanitizeWatchTopic,
   SCOPE_CHAT_ANNOTATIONS_READ,
   SCOPE_CHAT_ANNOTATIONS_WRITE,
+  SCOPE_CHAT_ATTACHMENTS_EXPORT,
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
+  SCOPE_CLIPBOARD_WRITE,
   SCOPE_GROUP_READ,
+  SCOPE_ROUTINES_READ,
+  SCOPE_UI_CONTEXT_MENU,
   SCOPE_WORKSPACE_READ,
   setPluginUiState,
   shouldDeliverWorkspaceChangedEvent,
@@ -487,6 +491,83 @@ export function PluginSandboxView({
               bound.botId,
             )
             return replyOk(result)
+          }
+          case 'ui.showContextMenu': {
+            if (!hasScope(plugin, SCOPE_UI_CONTEXT_MENU)) {
+              return replyErr(403, 'Plugin lacks ui:context-menu scope')
+            }
+            const rect = iframeRef.current?.getBoundingClientRect()
+            const frameBounds = rect
+              ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+              : undefined
+            const result = await window.codync.plugins.showContextMenu({
+              items: req.params.items,
+              point: req.params.point,
+              frameBounds,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'clipboard.writeText': {
+            if (!hasScope(plugin, SCOPE_CLIPBOARD_WRITE)) {
+              return replyErr(403, 'Plugin lacks clipboard:write scope')
+            }
+            const result = await window.codync.plugins.clipboardWriteText({
+              text: req.params.text,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'clipboard.writeImage': {
+            if (!hasScope(plugin, SCOPE_CLIPBOARD_WRITE)) {
+              return replyErr(403, 'Plugin lacks clipboard:write scope')
+            }
+            const result = await window.codync.plugins.clipboardWriteImage({
+              pngBase64: req.params.pngBase64,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'attachment.exportFile': {
+            if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_EXPORT)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:export scope')
+            }
+            if (typeof req.params.handleUrl === 'string' && req.params.handleUrl.trim() && !hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:read scope for handleUrl export')
+            }
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.exportAttachmentFile(
+              computerId,
+              pluginId,
+              effectiveHash,
+              {
+                filename: req.params.filename,
+                handleUrl: req.params.handleUrl,
+                bytesBase64: req.params.bytesBase64,
+              },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'routines.list':
+          case 'routines.getLastRun': {
+            if (!hasScope(plugin, SCOPE_ROUTINES_READ)) return replyErr(403, 'Plugin lacks routines:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method,
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'ui.openSlot':
+          case 'ui.closeSlot': {
+            return replyErr(400, 'Method requires an active conversation slot')
           }
           case 'ui.openWorkspaceFile': {
             const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''

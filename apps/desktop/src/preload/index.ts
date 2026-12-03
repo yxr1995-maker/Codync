@@ -205,6 +205,41 @@ const bridge: CodyncBridge = {
       if (!result.ok) throw result.error
       return result.value
     },
+    async showContextMenu(params) {
+      const result = (await ipcRenderer.invoke('plugins:showContextMenu', params)) as
+        | { ok: true; value: { clicked: boolean; itemId?: string; cancelled?: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async clipboardWriteText(params) {
+      const result = (await ipcRenderer.invoke('plugins:clipboardWriteText', params)) as
+        | { ok: true; value: { ok: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async clipboardWriteImage(params) {
+      const result = (await ipcRenderer.invoke('plugins:clipboardWriteImage', params)) as
+        | { ok: true; value: { ok: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async exportAttachmentFile(computerId, pluginId, uiHash, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:exportAttachmentFile',
+        computerId,
+        pluginId,
+        uiHash,
+        params,
+        boundBotId,
+      )) as
+        | { ok: true; value: { saved: boolean; cancelled?: boolean; filename?: string; bytes?: number } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
     openExternal: (url) => ipcRenderer.send('plugins:openExternal', url),
   },
   files: {

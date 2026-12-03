@@ -221,3 +221,63 @@ async fn a_routine_run_cannot_add_task_to_the_bots_box() {
     assert_eq!(add().await.unwrap_err().to_string(), refusal);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+
+#[test]
+fn last_run_public_enforces_ownership_excludes_deleted_and_sanitizes_detail() {
+    let routines = Routines::default();
+    let mut r_a = routine();
+    r_a.id = "r_a".into();
+    r_a.bot_id = "bot_a".into();
+    r_a.webhook_key = "whk_super_secret".into();
+
+    let mut r_deleted = routine();
+    r_deleted.id = "r_del".into();
+    r_deleted.bot_id = "bot_a".into();
+    r_deleted.deleted = true;
+
+    let mut run_old = new_run(&r_a, json!({"payload": "secret_event_body"}), Some("deliv-1".into()));
+    run_old.id = "run_old".into();
+    run_old.created_at = 1000;
+    run_old.status = Status::Failed;
+
+    let mut run_new = new_run(&r_a, json!({"webhook": "must_never_leak", "headers": {"x-secret": "123"}}), Some("deliv-2".into()));
+    run_new.id = "run_new".into();
+    run_new.created_at = 2000;
+    run_new.started_at = Some(2005);
+    run_new.finished_at = Some(2099);
+    run_new.attempt = 2;
+    run_new.status = Status::Succeeded;
+    let long_tail = "a".repeat(1200);
+    run_new.detail = Some(format!("Authorization: Bearer secret_tok_12345 sk-secretkey99999 {long_tail}"));
+
+    {
+        let mut s = routines.state.locked();
+        s.routines.push(r_a);
+        s.routines.push(r_deleted);
+        s.runs.push(run_old);
+        s.runs.push(run_new);
+    }
+
+    assert_eq!(routines.last_run_public("bot_b", "r_a"), Err(LastRunLookupError::Forbidden));
+    assert_eq!(routines.last_run_public("bot_a", "r_del"), Err(LastRunLookupError::NotFound));
+    assert_eq!(routines.last_run_public("bot_a", "missing"), Err(LastRunLookupError::NotFound));
+
+    let summary = routines.last_run_public("bot_a", "r_a").unwrap().unwrap();
+    assert_eq!(summary["runId"], "run_new");
+    assert_eq!(summary["routineId"], "r_a");
+    assert_eq!(summary["botId"], "bot_a");
+    assert_eq!(summary["status"], "succeeded");
+    assert_eq!(summary["createdAt"], 2000);
+    assert_eq!(summary["startedAt"], 2005);
+    assert_eq!(summary["finishedAt"], 2099);
+    assert_eq!(summary["attempt"], 2);
+    assert!(summary.get("event").is_none());
+    assert!(summary.get("deliveryId").is_none());
+    let detail = summary["detail"].as_str().unwrap();
+    assert!(detail.chars().count() <= 1024);
+    assert!(!detail.contains("secret_tok_12345"));
+    assert!(!detail.contains("sk-secretkey99999"));
+    assert!(!summary.to_string().contains("must_never_leak"));
+    assert!(!summary.to_string().contains("whk_super_secret"));
+}

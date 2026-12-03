@@ -45,6 +45,10 @@ const {
   pluginPageKey,
   resolvePluginSandboxState,
   sanitizeWatchTopic,
+  SCOPE_CHAT_ATTACHMENTS_EXPORT,
+  SCOPE_CLIPBOARD_WRITE,
+  SCOPE_ROUTINES_READ,
+  SCOPE_UI_CONTEXT_MENU,
   shouldDeliverWorkspaceChangedEvent,
 } = await import('./plugin-sandbox.ts')
 
@@ -204,4 +208,29 @@ test('PluginSandboxView tracks watchIdsRef, cleans up watchers, and validates SS
   assert.match(src, /watchIdsRef\s*=\s*useRef\(new Set<string>\(\)\)/)
   assert.match(src, /unwatchAllActive/)
   assert.match(src, /shouldDeliverWorkspaceChangedEvent\(activeBotId,\s*watchIdsRef\.current,\s*payload\)/)
+})
+
+test('Slice 5-5B scopes and PluginSlotFrame/PluginSandboxView handlers are wired cleanly', () => {
+  assert.equal(SCOPE_UI_CONTEXT_MENU, 'ui:context-menu')
+  assert.equal(SCOPE_CLIPBOARD_WRITE, 'clipboard:write')
+  assert.equal(SCOPE_CHAT_ATTACHMENTS_EXPORT, 'chat:attachments:export')
+  assert.equal(SCOPE_ROUTINES_READ, 'routines:read')
+
+  const slotSrc = readFileSync(new URL('./PluginSlotFrame.tsx', import.meta.url), 'utf8')
+  const sandboxSrc = readFileSync(new URL('./PluginSandboxView.tsx', import.meta.url), 'utf8')
+  for (const method of [
+    'ui.showContextMenu',
+    'clipboard.writeText',
+    'clipboard.writeImage',
+    'attachment.exportFile',
+    'routines.list',
+    'routines.getLastRun',
+  ]) {
+    assert.match(slotSrc, new RegExp(method.replace('.', '\\.')))
+    assert.match(sandboxSrc, new RegExp(method.replace('.', '\\.')))
+  }
+  assert.match(slotSrc, /ui\.openSlot/)
+  assert.match(slotSrc, /ui\.closeSlot/)
+  assert.match(slotSrc, /isBridgeEscapePayload/)
+  assert.match(slotSrc, /validateBridgeEscapeMessage/)
 })

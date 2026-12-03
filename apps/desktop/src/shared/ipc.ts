@@ -326,6 +326,21 @@ export interface CodyncBridge {
     action(computerId: string, pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall'): Promise<unknown>
     bridgeCall(computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<unknown>
     issueAttachmentHandle(computerId: string, pluginId: string, uiHash: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<import('./models').AttachmentHandle>
+    showContextMenu(params: {
+      items: unknown
+      point?: unknown
+      frameBounds?: { left: number; top: number; width?: number; height?: number }
+      gesture?: unknown
+    }): Promise<{ clicked: boolean; itemId?: string; cancelled?: boolean }>
+    clipboardWriteText(params: { text: unknown; gesture?: unknown }): Promise<{ ok: boolean }>
+    clipboardWriteImage(params: { pngBase64: unknown; gesture?: unknown }): Promise<{ ok: boolean }>
+    exportAttachmentFile(
+      computerId: string,
+      pluginId: string,
+      uiHash: string,
+      params: { filename?: unknown; handleUrl?: unknown; bytesBase64?: unknown },
+      boundBotId?: string | null,
+    ): Promise<{ saved: boolean; cancelled?: boolean; filename?: string; bytes?: number }>
     openExternal(url: string): void
   }
   files: {

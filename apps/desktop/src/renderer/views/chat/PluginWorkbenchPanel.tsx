@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS,
   listAttachmentViewerChoices,
+  pluginSupportsSlot,
   type AttachmentViewerChoice,
 } from '@shared/plugin-slots'
 import { Button } from '../../components/Controls'
@@ -10,6 +11,7 @@ import { HStack, Spacer } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
+import { PluginChatHostContext } from '../plugin-chat-context'
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import {
   fileExtOf,
@@ -31,6 +33,7 @@ interface Props {
 export function PluginWorkbenchPanel({ botId, target, onClose, onUseNativePreview, onDownload, onSelectViewer }: Props) {
   const tr = useTr()
   const store = useStore()
+  const hostActions = useContext(PluginChatHostContext)
   const [ready, setReady] = useState(false)
   const [timedOut, setTimedOut] = useState(false)
   const [startedAt, setStartedAt] = useState(() => Date.now())
@@ -133,6 +136,54 @@ export function PluginWorkbenchPanel({ botId, target, onClose, onUseNativePrevie
             </select>
           </label>
         ) : null}
+        {(() => {
+          const plugin = store.plugins.find((p) => p.id === pluginId)
+          if (!hostActions?.openSlot || !plugin) return null
+          return (
+            <>
+              {pluginSupportsSlot(plugin, 'floating-window') ? (
+                <button
+                  type="button"
+                  className="plugin-workbench-icon-btn"
+                  title={tr('Window')}
+                  aria-label={tr('Window')}
+                  onClick={() => {
+                    hostActions.openSlot?.({
+                      slot: 'floating-window',
+                      pluginId,
+                      entry,
+                      title,
+                      toolContext,
+                    })
+                    onClose()
+                  }}
+                >
+                  <Icon name="arrow.up.right.square" size={14} />
+                </button>
+              ) : null}
+              {pluginSupportsSlot(plugin, 'fullscreen') ? (
+                <button
+                  type="button"
+                  className="plugin-workbench-icon-btn"
+                  title={tr('Expand')}
+                  aria-label={tr('Expand')}
+                  onClick={() => {
+                    hostActions.openSlot?.({
+                      slot: 'fullscreen',
+                      pluginId,
+                      entry,
+                      title,
+                      toolContext,
+                    })
+                    onClose()
+                  }}
+                >
+                  <Icon name="arrow.up.left.and.arrow.down.right" size={14} />
+                </button>
+              ) : null}
+            </>
+          )
+        })()}
         {onDownload ? (
           <button type="button" className="plugin-workbench-icon-btn" title={tr('Download')} aria-label={tr('Download')} onClick={onDownload}>
             <Icon name="arrow.down.to.line" size={14} />

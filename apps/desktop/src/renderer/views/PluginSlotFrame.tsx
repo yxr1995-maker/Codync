@@ -1,11 +1,13 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
   buildPluginFrameURL,
+  isBridgeEscapePayload,
   PLUGIN_BRIDGE_API_VERSION,
   PLUGIN_BRIDGE_MESSAGE_KIND,
   PLUGIN_MCP_APPS_PROTOCOL_VERSION,
   pluginOrigin,
   validateBridgePayload,
+  validateBridgeEscapeMessage,
   validateBridgePostMessage,
   validateMcpAppsPayload,
   validateMcpAppsPostMessage,
@@ -14,6 +16,7 @@ import {
   type ValidatedBridgeRequest,
   type ValidatedMcpAppsRequest,
 } from '@shared/plugin-bridge'
+import { pluginSupportsSlot } from '@shared/plugin-slots'
 import type { AttachmentPreviewTarget } from '@shared/preview'
 import { Text } from '../components/Text'
 import { useModel } from '../lib/observable'
@@ -40,9 +43,13 @@ import {
   sanitizeWatchTopic,
   SCOPE_CHAT_ANNOTATIONS_READ,
   SCOPE_CHAT_ANNOTATIONS_WRITE,
+  SCOPE_CHAT_ATTACHMENTS_EXPORT,
   SCOPE_CHAT_ATTACHMENTS_READ,
   SCOPE_CHAT_CONTEXT_READ,
+  SCOPE_CLIPBOARD_WRITE,
   SCOPE_GROUP_READ,
+  SCOPE_ROUTINES_READ,
+  SCOPE_UI_CONTEXT_MENU,
   SCOPE_UI_PREVIEW,
   SCOPE_WORKSPACE_READ,
   setPluginUiState,
@@ -61,6 +68,7 @@ export interface PluginSlotFrameProps {
   store: BotStore | null
   onReady?: () => void
   onError?: (reason: string) => void
+  onEscape?: () => void
   className?: string
   toolContext?: unknown
 }
@@ -74,6 +82,7 @@ export function PluginSlotFrame({
   store,
   onReady,
   onError,
+  onEscape,
   className,
   toolContext,
 }: PluginSlotFrameProps) {
@@ -91,8 +100,10 @@ export function PluginSlotFrame({
   const watchIdsRef = useRef(new Set<string>())
   const onReadyRef = useRef(onReady)
   const onErrorRef = useRef(onError)
+  const onEscapeRef = useRef(onEscape)
   onReadyRef.current = onReady
   onErrorRef.current = onError
+  onEscapeRef.current = onEscape
 
   const frameKey = pluginFrameKey(computerId, boundBotId, pluginId, entry || 'default')
   const expectedOrigin = pluginOrigin(pluginId)
@@ -616,6 +627,131 @@ export function PluginSlotFrame({
             )
             return replyOk(result)
           }
+          case 'ui.showContextMenu': {
+            if (!hasScope(plugin, SCOPE_UI_CONTEXT_MENU)) {
+              return replyErr(403, 'Plugin lacks ui:context-menu scope')
+            }
+            const rect = iframeRef.current?.getBoundingClientRect()
+            const frameBounds = rect
+              ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+              : undefined
+            const result = await window.codync.plugins.showContextMenu({
+              items: req.params.items,
+              point: req.params.point,
+              frameBounds,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'clipboard.writeText': {
+            if (!hasScope(plugin, SCOPE_CLIPBOARD_WRITE)) {
+              return replyErr(403, 'Plugin lacks clipboard:write scope')
+            }
+            const result = await window.codync.plugins.clipboardWriteText({
+              text: req.params.text,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'clipboard.writeImage': {
+            if (!hasScope(plugin, SCOPE_CLIPBOARD_WRITE)) {
+              return replyErr(403, 'Plugin lacks clipboard:write scope')
+            }
+            const result = await window.codync.plugins.clipboardWriteImage({
+              pngBase64: req.params.pngBase64,
+              gesture: req.params.gesture,
+            })
+            return replyOk(result)
+          }
+          case 'attachment.exportFile': {
+            if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_EXPORT)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:export scope')
+            }
+            if (typeof req.params.handleUrl === 'string' && req.params.handleUrl.trim() && !hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:read scope for handleUrl export')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.exportAttachmentFile(
+              computerId,
+              pluginId,
+              effectiveHash,
+              {
+                filename: req.params.filename,
+                handleUrl: req.params.handleUrl,
+                bytesBase64: req.params.bytesBase64,
+              },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'routines.list':
+          case 'routines.getLastRun': {
+            if (!hasScope(plugin, SCOPE_ROUTINES_READ)) {
+              return replyErr(403, 'Plugin lacks routines:read scope')
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method,
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'ui.openSlot': {
+            const slotRaw = typeof req.params.slot === 'string' ? req.params.slot.trim() : ''
+            if (slotRaw !== 'floating-window' && slotRaw !== 'fullscreen' && slotRaw !== 'pip' && slotRaw !== 'chat-right-panel') {
+              return replyErr(400, '`slot` must be one of floating-window, fullscreen, pip, chat-right-panel')
+            }
+            if (!pluginSupportsSlot(plugin, slotRaw)) {
+              return replyErr(403, `Plugin does not declare slot \`${slotRaw}\``)
+            }
+            const bound = assertBoundBotId(boundBotId, typeof req.params.botId === 'string' ? req.params.botId : boundBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const target = resolvePluginResourceTarget(
+              pluginId,
+              req.params.resourceUri,
+              req.params.entry,
+              resolution.entry,
+            )
+            if (!target.ok) return replyErr(target.status, target.message)
+            if (!hostActions?.openSlot || hostActions.botId !== bound.botId) {
+              return replyErr(400, 'Slot host is unavailable in this view')
+            }
+            const title = (typeof req.params.title === 'string' ? req.params.title.trim() : '') || plugin?.name || pluginId
+            if ('state' in req.params && req.params.state !== undefined) {
+              const targetFrameKey = pluginFrameKey(computerId, bound.botId, pluginId, target.entry || 'default')
+              setPluginUiState(targetFrameKey, req.params.state)
+            }
+            hostActions.openSlot({
+              slot: slotRaw,
+              pluginId,
+              entry: target.entry,
+              title: title.slice(0, 80),
+              width: typeof req.params.width === 'number' && Number.isFinite(req.params.width) ? req.params.width : undefined,
+              height: typeof req.params.height === 'number' && Number.isFinite(req.params.height) ? req.params.height : undefined,
+              state: req.params.state,
+              toolContext: req.params.toolContext,
+            })
+            return replyOk({ ok: true, slot: slotRaw, entry: target.entry })
+          }
+          case 'ui.closeSlot': {
+            const slotRaw = typeof req.params.slot === 'string' ? req.params.slot.trim() : ''
+            if (slotRaw && slotRaw !== 'floating-window' && slotRaw !== 'fullscreen' && slotRaw !== 'pip' && slotRaw !== 'chat-right-panel') {
+              return replyErr(400, '`slot` must be one of floating-window, fullscreen, pip, chat-right-panel')
+            }
+            if (hostActions?.botId === boundBotId) {
+              hostActions.closeSlot?.({
+                pluginId,
+                slot: slotRaw ? (slotRaw as 'floating-window' | 'fullscreen' | 'pip' | 'chat-right-panel') : undefined,
+              })
+            }
+            return replyOk({ ok: true })
+          }
           case 'ui.getState':
             return replyOk(getPluginUiState(frameKey))
           case 'ui.setState': {
@@ -747,6 +883,10 @@ export function PluginSlotFrame({
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>) => {
+      if (validateBridgeEscapeMessage(event, iframeRef.current?.contentWindow, expectedOrigin)) {
+        onEscapeRef.current?.()
+        return
+      }
       const bridgeReq = validateBridgePostMessage(event, iframeRef.current?.contentWindow, expectedOrigin)
       if (bridgeReq) {
         void handleBridgeRequest(bridgeReq)
@@ -834,6 +974,10 @@ export function PluginSlotFrame({
     closePort()
     const channel = new MessageChannel()
     channel.port1.onmessage = (ev: MessageEvent<unknown>) => {
+      if (isBridgeEscapePayload(ev.data)) {
+        onEscapeRef.current?.()
+        return
+      }
       const req = validateBridgePayload(ev.data)
       if (req) {
         void handleBridgeRequest(req)

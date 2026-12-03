@@ -283,6 +283,38 @@ impl Routines {
         json!({ "routines": routines })
     }
 
+    /// Returns a single sanitized summary of the most recent run for `routine_id`, enforcing ownership by `bot_id`
+    /// and excluding deleted routines, raw `event` payloads, and webhook secrets.
+    pub fn last_run_public(&self, bot_id: &str, routine_id: &str) -> std::result::Result<Option<Value>, LastRunLookupError> {
+        let state = self.state.locked();
+        let Some(routine) = state.routines.iter().find(|r| r.id == routine_id && !r.deleted) else {
+            return Err(LastRunLookupError::NotFound);
+        };
+        if routine.bot_id != bot_id {
+            return Err(LastRunLookupError::Forbidden);
+        }
+        let latest = state
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.routine_id == routine_id && run.bot_id == routine.bot_id)
+            .max_by_key(|(idx, run)| (run.created_at, *idx))
+            .map(|(_, run)| public_run_summary(run));
+        Ok(latest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, routines: Vec<Routine>, runs: Vec<Run>) {
+        let mut s = self.state.locked();
+        s.routines.extend(routines);
+        s.runs.extend(runs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_run_for_test(r: &Routine, event: Value, delivery_id: Option<String>) -> Run {
+        new_run(r, event, delivery_id)
+    }
+
     pub fn owns(&self, bot: &str, id: &str) -> bool {
         self.state.locked().routines.iter().any(|r| r.is(bot, id))
     }
@@ -499,6 +531,58 @@ fn public(r: &Routine) -> Value {
     json!({"id":r.id,"botId":r.bot_id,"name":r.name,"instruction":r.instruction,"triggers":r.triggers,"enabled":r.enabled,"createdAt":r.created_at,"updatedAt":r.updated_at,
         "timeoutSeconds":r.timeout_seconds,"lastError":r.last_error,"folder":r.folder,
         "triggerDescriptions":r.triggers.iter().map(Trigger::description).collect::<Vec<_>>(),"nextRunAt": if r.enabled {r.next_runs.iter().flatten().min().copied()} else {None}})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastRunLookupError {
+    NotFound,
+    Forbidden,
+}
+
+const MAX_PUBLIC_RUN_DETAIL_CHARS: usize = 1024;
+
+static SECRET_HEADER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}").expect("valid bearer regex")
+});
+static SECRET_PARAM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(token|key|secret|password|api_key|apikey|webhook_key|authorization)\s*([=:])\s*([^\s&;,]+)")
+        .expect("valid secret param regex")
+});
+static SECRET_PREFIX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\b(?:sk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{8,}").expect("valid secret prefix regex")
+});
+
+fn sanitize_run_detail(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    let step1 = SECRET_HEADER_RE.replace_all(&cleaned, "$1 [redacted]");
+    let step2 = SECRET_PARAM_RE.replace_all(&step1, "$1$2[redacted]");
+    let redacted = SECRET_PREFIX_RE.replace_all(&step2, "[redacted]");
+    let mut chars = redacted.chars();
+    let prefix: String = chars.by_ref().take(MAX_PUBLIC_RUN_DETAIL_CHARS - 1).collect();
+    if chars.next().is_some() {
+        let mut out = prefix;
+        out.push('…');
+        out
+    } else {
+        redacted.into_owned()
+    }
+}
+
+fn public_run_summary(run: &Run) -> Value {
+    json!({
+        "runId": run.id,
+        "routineId": run.routine_id,
+        "botId": run.bot_id,
+        "status": run.status,
+        "createdAt": run.created_at,
+        "startedAt": run.started_at,
+        "finishedAt": run.finished_at,
+        "attempt": run.attempt,
+        "detail": run.detail.as_deref().map(sanitize_run_detail),
+    })
 }
 fn new_run(r: &Routine, event: Value, delivery_id: Option<String>) -> Run {
     Run {

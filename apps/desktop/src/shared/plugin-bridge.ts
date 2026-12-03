@@ -40,6 +40,11 @@ export const PLUGIN_BRIDGE_METHODS = [
   'ui.setState',
   'ui.expandToPreview',
   'ui.openPreview',
+  'ui.showContextMenu',
+  'ui.openSlot',
+  'ui.closeSlot',
+  'clipboard.writeText',
+  'clipboard.writeImage',
   'chat.getContext',
   'chat.setDraft',
   'chat.searchMessages',
@@ -53,6 +58,9 @@ export const PLUGIN_BRIDGE_METHODS = [
   'attachment.listRecent',
   'attachment.getHandle',
   'attachment.issueHandle',
+  'attachment.exportFile',
+  'routines.list',
+  'routines.getLastRun',
   'settings.get',
   'settings.set',
   'events.on',
@@ -196,6 +204,27 @@ export function validateBridgePayload(data: unknown): ValidatedBridgeRequest | n
  * rejects mismatched `event.source`, mismatched `event.origin` (against exact `codync-plugin://<id>`),
  * wrong API version, or any method outside the `PLUGIN_BRIDGE_METHODS` allowlist.
  */
+export function isBridgeEscapePayload(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false
+  const msg = data as Record<string, unknown>
+  return (
+    msg.kind === PLUGIN_BRIDGE_MESSAGE_KIND &&
+    msg.apiVersion === PLUGIN_BRIDGE_API_VERSION &&
+    msg.type === 'ui:escape' &&
+    msg.isComposing !== true
+  )
+}
+
+export function validateBridgeEscapeMessage(
+  event: { source: unknown; origin: string; data: unknown },
+  expectedSource: unknown,
+  expectedPluginOrigin: string,
+): boolean {
+  if (!expectedSource || event.source !== expectedSource) return false
+  if (event.origin !== expectedPluginOrigin) return false
+  return isBridgeEscapePayload(event.data)
+}
+
 export function validateBridgePostMessage(
   event: { source: unknown; origin: string; data: unknown },
   expectedSource: unknown,
@@ -279,6 +308,21 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
   var watchers = new Map();
   var workspaceWatchers = new Map();
   var seq = 0;
+  var lastContextMenuGesture = null;
+  var lastInteractionGesture = null;
+
+  function makeGestureToken(kind) {
+    var issuedAt = Date.now();
+    var rand = Math.random().toString(36).slice(2, 10);
+    return { kind: kind, token: kind + '_' + issuedAt + '_' + (++seq) + '_' + rand, issuedAt: issuedAt };
+  }
+
+  function takeGesture(kind) {
+    var g = kind === 'contextmenu' ? lastContextMenuGesture : lastInteractionGesture;
+    if (kind === 'contextmenu') lastContextMenuGesture = null;
+    else lastInteractionGesture = null;
+    return g;
+  }
   var parentOrigin = null;
   var bridgePort = null;
   var THEME_TOKEN = /^--[A-Za-z0-9-]+$/;
@@ -393,6 +437,26 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       }
     }
   }
+
+  window.addEventListener('contextmenu', function (ev) {
+    if (ev && ev.isTrusted === false) return;
+    var tok = makeGestureToken('contextmenu');
+    lastContextMenuGesture = tok;
+    lastInteractionGesture = tok;
+  }, true);
+
+  ['pointerup', 'click', 'keydown'].forEach(function (evName) {
+    window.addEventListener(evName, function (ev) {
+      if (ev && ev.isTrusted === false) return;
+      lastInteractionGesture = makeGestureToken(evName);
+    }, true);
+  });
+
+  window.addEventListener('keydown', function (ev) {
+    if (ev && ev.key === 'Escape' && !ev.isComposing) {
+      postToHost({ kind: KIND, apiVersion: API_VERSION, type: 'ui:escape', isComposing: false });
+    }
+  });
 
   window.addEventListener('message', function (event) {
     if (event.source !== window.parent) return;
@@ -526,7 +590,22 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       getState: function () { return call('ui.getState', {}); },
       setState: function (state) { return call('ui.setState', { state: state }); },
       expandToPreview: function (params) { return call('ui.expandToPreview', params || {}); },
-      openPreview: function (params) { return call('ui.openPreview', params || {}); }
+      openPreview: function (params) { return call('ui.openPreview', params || {}); },
+      showContextMenu: function (items, point) {
+        return call('ui.showContextMenu', { items: items, point: point, gesture: takeGesture('contextmenu') });
+      },
+      openSlot: function (params) { return call('ui.openSlot', params || {}); },
+      closeSlot: function (params) { return call('ui.closeSlot', params || {}); }
+    }),
+    clipboard: Object.freeze({
+      writeText: function (text) {
+        var value = typeof text === 'object' && text !== null ? text.text : text;
+        return call('clipboard.writeText', { text: value, gesture: takeGesture('interaction') });
+      },
+      writeImage: function (pngBase64) {
+        var value = typeof pngBase64 === 'object' && pngBase64 !== null ? pngBase64.pngBase64 : pngBase64;
+        return call('clipboard.writeImage', { pngBase64: value, gesture: takeGesture('interaction') });
+      }
     }),
     chat: Object.freeze({
       getContext: function (params) { return call('chat.getContext', params || {}); },
@@ -555,7 +634,18 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
     }),
     attachment: Object.freeze({
       listRecent: function (params) { return call('attachment.listRecent', params || {}); },
-      getHandle: function (params) { return call('attachment.getHandle', params || {}); }
+      getHandle: function (params) { return call('attachment.getHandle', params || {}); },
+      exportFile: function (params) { return call('attachment.exportFile', params || {}); }
+    }),
+    routines: Object.freeze({
+      list: function (params) {
+        var p = typeof params === 'string' ? { botId: params } : (params || {});
+        return call('routines.list', p);
+      },
+      getLastRun: function (params) {
+        var p = typeof params === 'string' ? { routineId: params } : (params || {});
+        return call('routines.getLastRun', p);
+      }
     }),
     settings: Object.freeze({
       get: function () { return call('settings.get', {}); },

@@ -35,6 +35,14 @@ export interface PluginUiSlotEntry {
   icon: string
 }
 
+export type PluginAdvancedSlotKind = 'floating-window' | 'fullscreen' | 'pip'
+
+export interface PluginAdvancedSlotEntry extends PluginUiSlotEntry {
+  slot: PluginAdvancedSlotKind
+  width?: number
+  height?: number
+}
+
 export interface PluginGroupDetailsTabEntry {
   key: string
   id: string
@@ -143,6 +151,39 @@ export function extractChatRightPanelSlots(
   plugins: readonly PluginSummary[],
 ): PluginUiSlotEntry[] {
   return extractNamedSlots(computerId, plugins, 'chat-right-panel')
+}
+
+export function extractFloatingWindowSlots(
+  computerId: string,
+  plugins: readonly PluginSummary[],
+  ctx?: WhenContext,
+): PluginAdvancedSlotEntry[] {
+  return extractAdvancedSlots(computerId, plugins, 'floating-window', ctx)
+}
+
+export function extractFullscreenSlots(
+  computerId: string,
+  plugins: readonly PluginSummary[],
+  ctx?: WhenContext,
+): PluginAdvancedSlotEntry[] {
+  return extractAdvancedSlots(computerId, plugins, 'fullscreen', ctx)
+}
+
+export function extractPipSlots(
+  computerId: string,
+  plugins: readonly PluginSummary[],
+  ctx?: WhenContext,
+): PluginAdvancedSlotEntry[] {
+  return extractAdvancedSlots(computerId, plugins, 'pip', ctx)
+}
+
+export function pluginSupportsSlot(plugin: PluginSummary | null | undefined, slotName: string): boolean {
+  if (!plugin || !isPluginSlotMountable(plugin)) return false
+  if (collectSlotDefs(plugin).some((s) => s.slot === slotName)) return true
+  if (plugin.ui?.slots?.includes(slotName)) return true
+  if (slotName === 'floating-window' && (plugin.contributes?.floatingWindows?.length ?? 0) > 0) return true
+  if (slotName === 'group-details-tab' && (plugin.contributes?.groupDetailsTabs?.length ?? 0) > 0) return true
+  return false
 }
 
 export function extractGroupDetailsTabs(
@@ -479,6 +520,71 @@ export function validateSettingsValue(
     }
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors }
+}
+
+function extractAdvancedSlots(
+  computerId: string,
+  plugins: readonly PluginSummary[],
+  slotName: PluginAdvancedSlotKind,
+  ctx?: WhenContext,
+): PluginAdvancedSlotEntry[] {
+  const out: PluginAdvancedSlotEntry[] = []
+  for (const plugin of listV2MountablePlugins(plugins)) {
+    const bundleHash = plugin.ui?.bundleHash
+    if (!bundleHash) continue
+    const defaultEntry = plugin.ui?.entry || 'index.html'
+    let matched = false
+    if (slotName === 'floating-window') {
+      for (const raw of plugin.contributes?.floatingWindows ?? []) {
+        if (!raw || typeof raw !== 'object') continue
+        const spec = raw as Record<string, unknown>
+        if (typeof spec.when === 'string' && !evaluateWhen(spec.when, ctx)) continue
+        matched = true
+        out.push({
+          key: `plugin:${computerId}:${plugin.id}:${slotName}:${typeof spec.id === 'string' && spec.id ? spec.id : 'default'}`,
+          computerId,
+          pluginId: plugin.id,
+          bundleHash,
+          slot: slotName,
+          entry: (typeof spec.entry === 'string' && spec.entry) || defaultEntry,
+          title: (typeof spec.title === 'string' && spec.title) || plugin.name || plugin.id,
+          icon: (typeof spec.icon === 'string' && spec.icon) || 'puzzlepiece',
+          width: typeof spec.width === 'number' && Number.isFinite(spec.width) ? spec.width : undefined,
+          height: typeof spec.height === 'number' && Number.isFinite(spec.height) ? spec.height : undefined,
+        })
+      }
+    }
+    if (matched) continue
+    const explicit = collectSlotDefs(plugin).filter((slot) => slot.slot === slotName)
+    if (explicit.length > 0) {
+      for (const slot of explicit) {
+        out.push({
+          key: `plugin:${computerId}:${plugin.id}:${slotName}`,
+          computerId,
+          pluginId: plugin.id,
+          bundleHash,
+          slot: slotName,
+          entry: slot.entry || defaultEntry,
+          title: slot.title || plugin.name || plugin.id,
+          icon: slot.icon || 'puzzlepiece',
+        })
+      }
+      continue
+    }
+    if (plugin.ui?.slots?.includes(slotName)) {
+      out.push({
+        key: `plugin:${computerId}:${plugin.id}:${slotName}`,
+        computerId,
+        pluginId: plugin.id,
+        bundleHash,
+        slot: slotName,
+        entry: defaultEntry,
+        title: plugin.name || plugin.id,
+        icon: 'puzzlepiece',
+      })
+    }
+  }
+  return out
 }
 
 function extractNamedSlots(

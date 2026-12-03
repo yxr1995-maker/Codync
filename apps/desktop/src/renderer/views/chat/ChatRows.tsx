@@ -1,11 +1,14 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
-import { memo, useMemo, useRef, useState } from 'react'
+import { memo, useContext, useMemo, useRef, useState } from 'react'
 import { groupBotReactions, isGroup, isReplyable, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
 import {
   detectMcpAppsUiResource,
   evaluateWhen,
   extractChatRightPanelSlots,
+  extractFloatingWindowSlots,
+  extractFullscreenSlots,
+  extractPipSlots,
   extractMessageActions,
   extractMessageCardSlots,
   type PluginUiSlotEntry,
@@ -38,6 +41,7 @@ import { DecisionCard } from './DecisionCard'
 import { PermissionCard, ThreadLine } from './PermissionCard'
 import { ConnectionRequestCard } from '../marketplace/ConnectionRequestCard'
 import { AgentSwitchNotice, HandoffNotice, UserSwitchNotice } from './HandoffNotice'
+import { PluginChatHostContext } from '../plugin-chat-context'
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import './plugin-message-card.css'
 
@@ -70,6 +74,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   onMarkPickSent?: (key: string) => void
 }) {
   const store = useStore()
+  const hostActions = useContext(PluginChatHostContext)
   const selected = useSelectedPart()
   const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
   const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
@@ -91,7 +96,31 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       title: row.action.title,
       icon: row.action.icon || 'puzzlepiece',
       action: () => {
-        if (row.action.targetSlot && openPluginSlot) {
+        const targetSlot = row.action.targetSlot
+        if ((targetSlot === 'floating-window' || targetSlot === 'fullscreen' || targetSlot === 'pip') && hostActions?.openSlot) {
+          const advSlots =
+            targetSlot === 'floating-window'
+              ? extractFloatingWindowSlots(store.computer.id, store.plugins, whenCtx)
+              : targetSlot === 'pip'
+                ? extractPipSlots(store.computer.id, store.plugins, whenCtx)
+                : extractFullscreenSlots(store.computer.id, store.plugins, whenCtx)
+          const match = advSlots.find((s) => s.pluginId === row.pluginId)
+          const pluginRow = store.plugins.find((p) => p.id === row.pluginId)
+          if (match || pluginRow?.ui?.bundleHash) {
+            hostActions.openSlot({
+              slot: targetSlot,
+              pluginId: row.pluginId,
+              entry: match?.entry || pluginRow?.ui?.entry || 'index.html',
+              title: match?.title || row.action.title || pluginRow?.name || row.pluginId,
+              icon: match?.icon || row.action.icon,
+              width: match?.width,
+              height: match?.height,
+              toolContext: { entryId: entry.id, botId: entry.botId, actionId: row.action.id },
+            })
+            return
+          }
+        }
+        if (targetSlot && openPluginSlot) {
           const slots = extractChatRightPanelSlots(store.computer.id, store.plugins)
           const match = slots.find((slot) => slot.pluginId === row.pluginId)
           if (match) {

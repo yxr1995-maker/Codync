@@ -6,6 +6,8 @@ import {
   generateBridgeSdkJs,
   injectBridgeScriptTag,
   isAllowedBridgeMethod,
+  isBridgeEscapePayload,
+  validateBridgeEscapeMessage,
   PLUGIN_BRIDGE_API_VERSION,
   PLUGIN_BRIDGE_MESSAGE_KIND,
   PLUGIN_FRAME_CSP,
@@ -199,4 +201,46 @@ test('v2.1 capability methods are allowlisted and exposed on window.codync SDK',
   assert.match(sdk, /group:/)
   assert.match(sdk, /listSharedFiles/)
   assert.match(sdk, /unwatch/)
+})
+
+test('Slice 5-5B v2.1 methods and escape bridge helpers work cleanly', () => {
+  for (const method of [
+    'ui.showContextMenu',
+    'ui.openSlot',
+    'ui.closeSlot',
+    'clipboard.writeText',
+    'clipboard.writeImage',
+    'attachment.exportFile',
+    'routines.list',
+    'routines.getLastRun',
+  ]) {
+    assert.equal(isAllowedBridgeMethod(method), true, method)
+  }
+
+  const sdk = generateBridgeSdkJs('v21-extra', 'deadbeef')
+  assert.match(sdk, /showContextMenu/)
+  assert.match(sdk, /openSlot/)
+  assert.match(sdk, /closeSlot/)
+  assert.match(sdk, /clipboard:/)
+  assert.match(sdk, /writeImage/)
+  assert.match(sdk, /exportFile/)
+  assert.match(sdk, /routines:/)
+  assert.match(sdk, /getLastRun/)
+  assert.match(sdk, /ui:escape/)
+
+  const frameWin = { id: 'f1' }
+  const origin = pluginOrigin('v21-extra')
+  const esc = {
+    kind: PLUGIN_BRIDGE_MESSAGE_KIND,
+    apiVersion: PLUGIN_BRIDGE_API_VERSION,
+    type: 'ui:escape',
+    isComposing: false,
+  }
+  assert.equal(isBridgeEscapePayload(esc), true)
+  assert.equal(validateBridgeEscapeMessage({ source: frameWin, origin, data: esc }, frameWin, origin), true)
+  assert.equal(
+    validateBridgeEscapeMessage({ source: frameWin, origin, data: { ...esc, isComposing: true } }, frameWin, origin),
+    false,
+  )
+  assert.equal(validateBridgeEscapeMessage({ source: { id: 'other' }, origin, data: esc }, frameWin, origin), false)
 })

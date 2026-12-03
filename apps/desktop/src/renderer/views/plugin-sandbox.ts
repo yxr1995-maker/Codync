@@ -25,6 +25,7 @@ export const SCOPE_WORKSPACE_READ = 'workspace:read'
 export const SCOPE_UI_CONTEXT_MENU = 'ui:context-menu'
 export const SCOPE_CLIPBOARD_WRITE = 'clipboard:write'
 export const SCOPE_CHAT_ATTACHMENTS_EXPORT = 'chat:attachments:export'
+export const SCOPE_ROUTINES_READ = 'routines:read'
 /** Legacy v1 draft scope aliases accepted alongside `chat:draft:write`. */
 export const LEGACY_DRAFT_SCOPES = ['chat:draft', 'ui.draftMessage', 'composer:write'] as const
 

@@ -9,8 +9,22 @@ export interface PluginPreviewAnchor {
   page?: number
 }
 
+export type PluginSlotOpenTarget = 'chat-right-panel' | 'floating-window' | 'fullscreen' | 'pip'
+
 export interface PluginChatHostActions {
   botId: string
+  openSlot?: (args: {
+    slot: PluginSlotOpenTarget
+    pluginId: string
+    entry: string
+    title: string
+    icon?: string
+    width?: number
+    height?: number
+    state?: unknown
+    toolContext?: unknown
+  }) => void
+  closeSlot?: (args: { pluginId: string; slot?: PluginSlotOpenTarget }) => void
   expandToPreview?: (args: {
     pluginId: string
     entry: string
