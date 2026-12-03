@@ -4,6 +4,7 @@
   var DEFAULT_MAX_ROWS = 5000;
   var MAX_XLSX_ENTRIES = 512;
   var MAX_UNCOMPRESSED_ENTRY = 32 * 1024 * 1024;
+  var MAX_UNCOMPRESSED_TOTAL = 64 * 1024 * 1024;
 
   function toUint8Array(input) {
     if (input instanceof Uint8Array) return input;
@@ -142,19 +143,65 @@
     return { columns: columns, rows: rows, totalRows: totalRows, truncated: truncated };
   }
 
-  async function inflateRaw(bytes) {
+  async function inflateRaw(bytes, maxBytes) {
+    var limit = Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.min(MAX_UNCOMPRESSED_ENTRY, maxBytes)
+      : MAX_UNCOMPRESSED_ENTRY;
     if (typeof DecompressionStream === 'function') {
       var ds = new DecompressionStream('deflate-raw');
-      var stream = new Blob([bytes]).stream().pipeThrough(ds);
-      var outBuf = await new Response(stream).arrayBuffer();
-      if (outBuf.byteLength > MAX_UNCOMPRESSED_ENTRY) {
-        throw new Error('解压后的表格条目过大');
+      var writer = ds.writable.getWriter();
+      var reader = ds.readable.getReader();
+      var chunks = [];
+      var total = 0;
+      var aborted = false;
+
+      var writePromise = (async function () {
+        try {
+          var CHUNK_SIZE = 65536;
+          for (var off = 0; off < bytes.length && !aborted; off += CHUNK_SIZE) {
+            await writer.write(bytes.subarray(off, Math.min(bytes.length, off + CHUNK_SIZE)));
+          }
+          if (!aborted) await writer.close();
+        } catch (wErr) {
+          if (!aborted) throw wErr;
+        }
+      })();
+      writePromise.catch(function () {});
+
+      try {
+        while (true) {
+          var step = await reader.read();
+          if (step.done) break;
+          var chunk = step.value;
+          if (!chunk || !chunk.byteLength) continue;
+          total += chunk.byteLength;
+          if (total > limit) {
+            aborted = true;
+            await reader.cancel().catch(function () {});
+            await writer.abort().catch(function () {});
+            throw new Error('解压后的表格条目超过大小限制');
+          }
+          chunks.push(chunk);
+        }
+        await writePromise;
+      } catch (err) {
+        aborted = true;
+        await reader.cancel().catch(function () {});
+        await writer.abort().catch(function () {});
+        throw err;
       }
-      return new Uint8Array(outBuf);
+
+      var out = new Uint8Array(total);
+      var pos = 0;
+      for (var i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], pos);
+        pos += chunks[i].byteLength;
+      }
+      return out;
     }
     if (typeof require === 'function') {
       var zlib = require('zlib');
-      var buf = zlib.inflateRawSync(bytes, { maxOutputLength: MAX_UNCOMPRESSED_ENTRY });
+      var buf = zlib.inflateRawSync(bytes, { maxOutputLength: limit });
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     }
     throw new Error('当前环境缺少 deflate-raw 解压能力');
@@ -222,6 +269,7 @@
       }
     }
 
+    var cumulativeBytes = 0;
     for (var i = 0; i < entries.length; i++) {
       var ent = entries[i];
       if (!ent.name || ent.name.endsWith('/')) continue;
@@ -235,9 +283,22 @@
       if (dataEnd > bytes.length) continue;
       var slice = bytes.subarray(dataStart, dataEnd);
       if (ent.method === 0) {
+        cumulativeBytes += slice.byteLength;
+        if (slice.byteLength > MAX_UNCOMPRESSED_ENTRY || cumulativeBytes > MAX_UNCOMPRESSED_TOTAL) {
+          throw new Error('压缩包解压总大小超过 64 MiB 限制');
+        }
         files[ent.name] = slice;
       } else if (ent.method === 8) {
-        files[ent.name] = await inflateRaw(slice);
+        var remainingBudget = MAX_UNCOMPRESSED_TOTAL - cumulativeBytes;
+        if (remainingBudget <= 0) {
+          throw new Error('压缩包解压总大小超过 64 MiB 限制');
+        }
+        var inflated = await inflateRaw(slice, Math.min(MAX_UNCOMPRESSED_ENTRY, remainingBudget));
+        cumulativeBytes += inflated.byteLength;
+        if (cumulativeBytes > MAX_UNCOMPRESSED_TOTAL) {
+          throw new Error('压缩包解压总大小超过 64 MiB 限制');
+        }
+        files[ent.name] = inflated;
       }
     }
     return files;

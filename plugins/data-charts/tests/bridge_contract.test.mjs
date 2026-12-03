@@ -730,3 +730,93 @@ test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings,
   assert.equal(extracted.id, 'rev-card');
   assert.equal(extracted.dataRows[0].v, 120);
 });
+function buildForgedSizeZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const { name, rawBuf, declaredUncompSize } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034B50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(declaredUncompSize, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, compBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014B50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(compBuf.length, 20);
+    cd.writeUInt32LE(declaredUncompSize, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+
+    offset += lfh.length + nameBuf.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054B50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test('xlsx.js: DecompressionStream streaming guard aborts forged-header zip bombs early without arrayBuffer materialization', async () => {
+  assert.equal(typeof globalThis.DecompressionStream, 'function', 'Node 20+ DecompressionStream must exist');
+
+  // Verify Response.prototype.arrayBuffer is not used for DecompressionStream inflation
+  const origResponseArrayBuffer = globalThis.Response?.prototype?.arrayBuffer;
+  let responseArrayBufferCalls = 0;
+  if (origResponseArrayBuffer) {
+    globalThis.Response.prototype.arrayBuffer = function (...args) {
+      responseArrayBufferCalls += 1;
+      return origResponseArrayBuffer.apply(this, args);
+    };
+  }
+
+  try {
+    // 1. Single entry: header falsely declares 128 bytes, actual deflate stream expands to 33 MiB (> 32 MiB cap)
+    const bomb33MiB = Buffer.alloc(33 * 1024 * 1024, 0x41);
+    const forgedSingleZip = buildForgedSizeZip([
+      { name: 'xl/worksheets/sheet1.xml', rawBuf: bomb33MiB, declaredUncompSize: 128 },
+    ]);
+    await assert.rejects(
+      () => xlsxModel.parseSpreadsheetBuffer(forgedSingleZip, 'bomb.xlsx'),
+      /超过大小限制|超过 32 MiB/,
+    );
+    assert.equal(responseArrayBufferCalls, 0, 'DecompressionStream must stream via reader.read(), never Response.arrayBuffer()');
+
+    // 2. Cumulative multi-entry bomb: 3 entries each 24 MiB (each <= 32 MiB, total 72 MiB > 64 MiB cap), forged small headers
+    const chunk24MiB = Buffer.alloc(24 * 1024 * 1024, 0x42);
+    const forgedMultiZip = buildForgedSizeZip([
+      { name: 'xl/worksheets/sheet1.xml', rawBuf: chunk24MiB, declaredUncompSize: 64 },
+      { name: 'xl/worksheets/sheet2.xml', rawBuf: chunk24MiB, declaredUncompSize: 64 },
+      { name: 'xl/worksheets/sheet3.xml', rawBuf: chunk24MiB, declaredUncompSize: 64 },
+    ]);
+    await assert.rejects(
+      () => xlsxModel.parseSpreadsheetBuffer(forgedMultiZip, 'multi-bomb.xlsx'),
+      /超过大小限制|64 MiB/,
+    );
+    assert.equal(responseArrayBufferCalls, 0);
+  } finally {
+    if (origResponseArrayBuffer) {
+      globalThis.Response.prototype.arrayBuffer = origResponseArrayBuffer;
+    }
+  }
+});
