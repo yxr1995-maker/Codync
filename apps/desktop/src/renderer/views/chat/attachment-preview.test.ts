@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   ATTACHMENT_PDF_LIMIT,
   attachmentPreviewFromBytes,
+  shouldFallbackAttachmentPreview,
   loadAttachmentPreview,
   parseXlsx,
   pdfBlobUrl,
@@ -86,7 +87,71 @@ test('a zip bomb cannot expand past the 32 MB sheet budget', async () => {
   await assert.rejects(parseXlsx(bomb), /32 MB preview limit/)
 })
 
-function zip(files: Map<string, Uint8Array>): Uint8Array {
+test('only compatibility and routing misses fall back to the raw attachment bytes', async () => {
+  for (const error of [{ status: 404 }, new Error('Unknown method'), new Error('UNKNOWN BOT')]) {
+    assert.equal(shouldFallbackAttachmentPreview(error), true)
+    const content = await loadAttachmentPreview(
+      'a.md',
+      () => Promise.reject(error),
+      () => Promise.resolve(bytes('# fallback')),
+    )
+    assert.equal(content.kind, 'document')
+  }
+  for (const error of [{ status: 500 }, { status: 403 }, new Error('network timeout')]) {
+    assert.equal(shouldFallbackAttachmentPreview(error), false)
+    let fetched = false
+    await assert.rejects(
+      loadAttachmentPreview('a.md', () => Promise.reject(error), () => {
+        fetched = true
+        return Promise.resolve(bytes('must not be read'))
+      }),
+      (reason: unknown) => reason === error,
+    )
+    assert.equal(fetched, false, 'a real host failure is never hidden as a legacy-host miss')
+  }
+})
+
+test('a header-spoofed deflate bomb is cancelled at the 32 MB budget', async () => {
+  const inflated = new Uint8Array(33 * 1024 * 1024)
+  const compressed = new Uint8Array(
+    await new Response(
+      new Blob([inflated]).stream().pipeThrough(new CompressionStream('deflate-raw')),
+    ).arrayBuffer(),
+  )
+  assert.ok(compressed.length < 1024 * 1024, 'the payload is tiny but expands past the cap')
+  const bomb = zip(new Map([
+    ['xl/workbook.xml', bytes('<workbook><sheets><sheet name="Data" r:id="rId1"/></sheets></workbook>')],
+    ['xl/_rels/workbook.xml.rels', bytes('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')],
+    ['xl/worksheets/sheet1.xml', compressed],
+  ]), 1, new Set(['xl/worksheets/sheet1.xml']))
+  const started = Date.now()
+  await assert.rejects(parseXlsx(bomb), /32 MB preview limit/)
+  assert.ok(Date.now() - started < 30_000, 'the stream is cancelled, not drained')
+})
+
+test('truncated and Zip64-sentinel headers fail as a controlled invalid workbook', async () => {
+  await assert.rejects(parseXlsx(new Uint8Array([0x50, 0x4b])), /invalid workbook/)
+  const zip64 = zip(new Map([['xl/workbook.xml', bytes('<workbook/>')]]))
+  const view = new DataView(zip64.buffer, zip64.byteOffset, zip64.byteLength)
+  const end = zip64.length - 22
+  view.setUint16(end + 10, 0xffff, true)
+  await assert.rejects(parseXlsx(zip64), /invalid workbook/)
+  view.setUint16(end + 10, 1, true)
+  view.setUint32(end + 16, 0xffffffff, true)
+  await assert.rejects(parseXlsx(zip64), /invalid workbook/)
+})
+
+test('malformed XML numeric entities stay literal instead of throwing', async () => {
+  const sheet = await parseXlsx(zip(new Map([
+    ['xl/workbook.xml', bytes('<workbook><sheets><sheet name="&#x99999999;" r:id="rId1"/></sheets></workbook>')],
+    ['xl/_rels/workbook.xml.rels', bytes('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')],
+    ['xl/worksheets/sheet1.xml', bytes('<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&#x99999999;</t></is></c></row></sheetData></worksheet>')],
+  ])))
+  assert.equal(sheet[0]?.name, '&#x99999999;')
+  assert.deepEqual(sheet[0]?.rows, [['&#x99999999;']])
+})
+
+function zip(files: Map<string, Uint8Array>, spoofedPlainSize?: number, deflated = new Set<string>()): Uint8Array {
   const chunks: Uint8Array[] = []
   const central: Uint8Array[] = []
   let offset = 0
@@ -97,9 +162,9 @@ function zip(files: Map<string, Uint8Array>): Uint8Array {
     view.setUint32(0, 0x04034b50, true)
     view.setUint16(4, 20, true)
     view.setUint16(6, 0, true)
-    view.setUint16(8, 0, true)
+    view.setUint16(8, deflated.has(name) ? 8 : 0, true)
     view.setUint32(18, body.length, true)
-    view.setUint32(22, body.length, true)
+    view.setUint32(22, spoofedPlainSize ?? body.length, true)
     view.setUint16(26, nameBytes.length, true)
     local.set(nameBytes, 30)
     local.set(body, 30 + nameBytes.length)
@@ -109,8 +174,9 @@ function zip(files: Map<string, Uint8Array>): Uint8Array {
     entryView.setUint32(0, 0x02014b50, true)
     entryView.setUint16(4, 20, true)
     entryView.setUint16(6, 20, true)
+    entryView.setUint16(10, deflated.has(name) ? 8 : 0, true)
     entryView.setUint32(20, body.length, true)
-    entryView.setUint32(24, body.length, true)
+    entryView.setUint32(24, spoofedPlainSize ?? body.length, true)
     entryView.setUint16(28, nameBytes.length, true)
     entryView.setUint32(42, offset, true)
     entry.set(nameBytes, 46)

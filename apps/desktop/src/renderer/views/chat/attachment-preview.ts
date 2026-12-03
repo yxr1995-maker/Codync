@@ -82,10 +82,18 @@ export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array
   throw new Error('Update that computer to preview .xls files here.')
 }
 
+/** Only a host that doesn't know this method or doesn't own this bot is a reason to read the raw upload bytes. */
+export function shouldFallbackAttachmentPreview(error: unknown): boolean {
+  const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null
+  if (status === 404) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /unknown method|unknown bot/i.test(message)
+}
+
 /**
  * The right pane's attachment read: the host's own parser first, then the universal upload bytes (`readUpload`
- * already serves local, SSH-managed and network chats) parsed in this window. Any host error falls through, so a
- * 2.55 host that answers `unknown method`, or a local host that doesn't own a network bot, still opens the file.
+ * already serves local, SSH-managed and network chats) parsed in this window. A compatibility or routing miss
+ * falls through; a real failure (permissions, server error, timeout) reaches the user instead of being hidden.
  */
 export async function loadAttachmentPreview(
   name: string,
@@ -94,8 +102,8 @@ export async function loadAttachmentPreview(
 ): Promise<PreviewContent> {
   try {
     return await attempt()
-  } catch (error) { // -- the host's failure is expected: an older computer answers unknown method, and a network bot isn't local
-    void error
+  } catch (error) {
+    if (!shouldFallbackAttachmentPreview(error)) throw error
   }
   const data = await bytes()
   if (!data) throw new Error('Could not read this attachment from its computer.')
@@ -107,41 +115,91 @@ export async function loadAttachmentPreview(
 const EOCD = 0x06054b50
 const CENTRAL = 0x02014b50
 const LOCAL = 0x04034b50
+const ZIP64_U16 = 0xffff
+const ZIP64_U32 = 0xffffffff
+
+/** A controlled error for a malformed or over-budget workbook, never a raw `RangeError`. */
+function invalidWorkbook(): Error {
+  return new Error('invalid workbook')
+}
+
+function overBudget(): Error {
+  return new Error('This workbook expands beyond the 32 MB preview limit.')
+}
 
 function u16(view: DataView, at: number): number {
+  if (at < 0 || at + 2 > view.byteLength) throw invalidWorkbook()
   return view.getUint16(at, true)
 }
 
 function u32(view: DataView, at: number): number {
+  if (at < 0 || at + 4 > view.byteLength) throw invalidWorkbook()
   return view.getUint32(at, true)
 }
 
-async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
+/**
+ * Inflates one entry while counting the bytes that actually come out. The declared size in a zip header is
+ * untrusted: the readable stream is cancelled as soon as the next chunk would cross the remaining budget, so a
+ * spoofed one-byte header cannot grow a workbook past the cap.
+ */
+async function inflateRaw(data: Uint8Array, remainingBudget: number): Promise<Uint8Array> {
   const copy = new ArrayBuffer(data.byteLength)
   new Uint8Array(copy).set(data)
-  const body = new Response(copy).body
-  if (!body) throw new Error('invalid workbook')
-  const stream = body.pipeThrough(new DecompressionStream('deflate-raw'))
-  return new Uint8Array(await new Response(stream).arrayBuffer())
+  const source = new Response(copy).body
+  if (!source) throw invalidWorkbook()
+  const reader = source.pipeThrough(new DecompressionStream('deflate-raw')).getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let over = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      if (total + value.byteLength > remainingBudget) {
+        over = true
+        break
+      }
+      chunks.push(value)
+      total += value.byteLength
+    }
+  } catch (error) {
+    // A stream that errored because it was cancelled mid-read, or a corrupt payload.
+    if (over) throw overBudget()
+    throw invalidWorkbook()
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  if (over) throw overBudget()
+  const output = new Uint8Array(total)
+  let at = 0
+  for (const chunk of chunks) {
+    output.set(chunk, at)
+    at += chunk.byteLength
+  }
+  return output
 }
 
 /** The entries of a stored or deflated zip, refusing anything past the 32 MiB inflated budget. */
 async function unzip(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let end = -1
-  for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 22 - 0xffff); at -= 1) {
-    if (u32(view, at) === EOCD) {
+  for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 22 - ZIP64_U16); at -= 1) {
+    if (at + 22 <= bytes.length && u32(view, at) === EOCD) {
       end = at
       break
     }
   }
-  if (end < 0) throw new Error('invalid workbook')
+  if (end < 0) throw invalidWorkbook()
   const count = u16(view, end + 10)
-  let offset = u32(view, end + 16)
+  const centralSize = u32(view, end + 12)
+  const centralOffset = u32(view, end + 16)
+  if (count === ZIP64_U16 || centralSize === ZIP64_U32 || centralOffset === ZIP64_U32) throw invalidWorkbook()
+  let offset = centralOffset
   const files = new Map<string, Uint8Array>()
-  let inflated = 0
+  let actualTotal = 0
   for (let index = 0; index < count; index += 1) {
-    if (u32(view, offset) !== CENTRAL) throw new Error('invalid workbook')
+    if (u32(view, offset) !== CENTRAL) throw invalidWorkbook()
     const method = u16(view, offset + 10)
     const compressed = u32(view, offset + 20)
     const plain = u32(view, offset + 24)
@@ -149,15 +207,29 @@ async function unzip(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
     const extraLength = u16(view, offset + 30)
     const commentLength = u16(view, offset + 32)
     const localAt = u32(view, offset + 42)
+    if (
+      compressed === ZIP64_U32 || plain === ZIP64_U32 || localAt === ZIP64_U32 ||
+      offset + 46 + nameLength + extraLength + commentLength > bytes.length
+    ) throw invalidWorkbook()
     const name = new TextDecoder().decode(bytes.subarray(offset + 46, offset + 46 + nameLength))
-    if (u32(view, localAt) !== LOCAL) throw new Error('invalid workbook')
-    const dataAt = localAt + 30 + u16(view, localAt + 26) + u16(view, localAt + 28)
+    if (u32(view, localAt) !== LOCAL) throw invalidWorkbook()
+    const localName = u16(view, localAt + 26)
+    const localExtra = u16(view, localAt + 28)
+    const dataAt = localAt + 30 + localName + localExtra
+    if (localAt + 30 > bytes.length || dataAt + compressed > bytes.length) throw invalidWorkbook()
     const data = bytes.subarray(dataAt, dataAt + compressed)
-    inflated += plain
-    if (inflated > ATTACHMENT_UNCOMPRESSED_LIMIT) throw new Error('This workbook expands beyond the 32 MB preview limit.')
-    if (method === 0) files.set(name, data)
-    else if (method === 8) files.set(name, await inflateRaw(data))
-    else throw new Error('invalid workbook')
+    // Declared sizes are a fast rejection only; the real count below decides, for stored and deflated entries.
+    if (plain > ATTACHMENT_UNCOMPRESSED_LIMIT - actualTotal) throw overBudget()
+    const remaining = ATTACHMENT_UNCOMPRESSED_LIMIT - actualTotal
+    if (method === 0) {
+      if (compressed > remaining) throw overBudget()
+      files.set(name, data)
+      actualTotal += compressed
+    } else if (method === 8) {
+      const inflated = await inflateRaw(data, remaining)
+      actualTotal += inflated.byteLength
+      files.set(name, inflated)
+    } else throw invalidWorkbook()
     offset += 46 + nameLength + extraLength + commentLength
   }
   return files
@@ -167,10 +239,17 @@ function attribute(attrs: string, name: string): string | undefined {
   return new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attrs)?.[1]
 }
 
+/** A numeric entity becomes a character only when it is a valid Unicode scalar; otherwise it stays literal. */
+function numericEntity(source: string, codePoint: number): string {
+  return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)
+    ? String.fromCodePoint(codePoint)
+    : source
+}
+
 function decodeXml(text: string): string {
   return text
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, digits: string) => String.fromCodePoint(Number.parseInt(digits, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (source, hex: string) => numericEntity(source, Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (source, digits: string) => numericEntity(source, Number.parseInt(digits, 10)))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
