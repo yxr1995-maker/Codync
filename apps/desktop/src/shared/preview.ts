@@ -25,8 +25,21 @@ export type PreviewFocus =
   | { relativePath: string; sheet: string; row: number; column: number }
   | { relativePath: string; page: number }
 
+/** A chat attachment opened directly in the right-hand preview, without a file-list detour. */
+export interface AttachmentPreviewTarget {
+  botId: string
+  uploadId: string
+  name: string
+  taskId?: string
+}
+
 export function isTextTab(file: PreviewFile): boolean {
   return file.kind === 'document' || /\.(tsv|csv)$/i.test(file.name)
+}
+
+/** The chat attachment types that open straight into the right-hand preview and annotation view. */
+export function isPreviewableName(name: string): boolean {
+  return /\.(pdf|md|markdown|txt|csv|tsv|xlsx|xls)$/i.test(name)
 }
 
 /** CSV/TSV with quoted cells, doubled quotes and CRLF; blank lines are dropped. */

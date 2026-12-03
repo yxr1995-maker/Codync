@@ -127,6 +127,6 @@ export function sideErrorKind(error: unknown): SideAskFailure {
   const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null
   if (status === 404) return 'unsupported-host'
   const message = error instanceof Error ? error.message : String(error)
-  if (/Claude Code or CodeBuddy|without tools|cannot run without tools/i.test(message)) return 'unsupported-agent'
+  if (/tool-free endpoint|Claude Code or CodeBuddy|without tools|cannot run without tools/i.test(message)) return 'unsupported-agent'
   return 'failed'
 }

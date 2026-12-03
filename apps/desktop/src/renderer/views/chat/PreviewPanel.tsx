@@ -4,7 +4,7 @@ import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import type { PreviewContent, PreviewFile, PreviewFocus, PreviewSheet } from '@shared/preview'
-import { isTextTab, parseDelimited } from '@shared/preview'
+import { isTextTab, parseDelimited, type AttachmentPreviewTarget } from '@shared/preview'
 import {
   addAnnotation,
   annotationLocation,
@@ -17,6 +17,7 @@ interface PreviewPanelProps {
   botId: string
   initialPath?: string | null
   focus?: PreviewFocus | null
+  attachment?: AttachmentPreviewTarget | null
   onClose: () => void
   onDraft: (text: string) => void
 }
@@ -46,7 +47,7 @@ function cellName(column: number, row: number): string {
 }
 
 /** The one right-hand preview workbench: files, three native views, inline notes and a chat hand-off. */
-export function PreviewPanel({ botId, initialPath = null, focus = null, onClose, onDraft }: PreviewPanelProps) {
+export function PreviewPanel({ botId, initialPath = null, focus = null, attachment = null, onClose, onDraft }: PreviewPanelProps) {
   const tr = useTr()
   const store = useStore()
   const [files, setFiles] = useState<PreviewFile[]>([])
@@ -60,6 +61,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
   const [focused, setFocused] = useState<PreviewFocus | null>(focus)
   const [pdfUrl, setPdfUrl] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
+  const [attachmentContent, setAttachmentContent] = useState<{ target: AttachmentPreviewTarget; content: PreviewContent } | null>(null)
 
   useEffect(() => {
     if (!focus) return
@@ -97,20 +99,43 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
     return () => { alive = false }
   }, [activePath, botId, store])
 
+  // A chat attachment bypasses the workspace file list: its bytes come from the upload store, which the host
+  // serves for local and remote chats alike. The host applies the same size, UTF-8 and 32 MiB zip-bomb guards.
   useEffect(() => {
-    const url = content?.kind === 'pdf' ? previewUrl(content.data) : null
+    if (!attachment) {
+      setAttachmentContent(null)
+      return
+    }
+    let alive = true
+    setError('')
+    setPending(null)
+    store.ready().then((client) => client.previewAttachment(attachment.botId, attachment.uploadId, attachment.taskId)).then((result) => {
+      if (alive) setAttachmentContent({ target: attachment, content: result })
+    }).catch((reason: unknown) => {
+      if (alive) setError(String(reason))
+    })
+    return () => { alive = false }
+  }, [attachment, store])
+
+  useEffect(() => {
+    const source = attachmentContent?.content ?? content
+    const url = source?.kind === 'pdf' ? previewUrl(source.data) : null
     setPdfUrl(url)
     return () => {
       if (url) URL.revokeObjectURL(url)
     }
-  }, [content])
+  }, [content, attachmentContent])
 
-  const activeFile = useMemo(
+  const workspaceFile = useMemo(
     () => files.find((file) => file.relativePath === activePath) ?? (
       activePath ? { name: activePath.split('/').at(-1) ?? activePath, relativePath: activePath, kind: 'document' as const, size: 0 } : undefined
     ),
     [activePath, files],
   )
+  const shown = attachmentContent?.content ?? content
+  const shownFile: PreviewFile | undefined = attachmentContent
+    ? { name: attachmentContent.target.name, relativePath: attachmentContent.target.name, kind: attachmentContent.content.kind, size: 0 }
+    : workspaceFile
   const openFile = useCallback((path: string) => setActivePath(path), [])
 
   useEffect(() => {
@@ -119,7 +144,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
     if ('line' in focused) {
       target = document.querySelector(`[data-preview-line="${focused.line}"]`)
     } else if ('sheet' in focused) {
-      const index = ('sheets' in (content ?? {}) ? (content as { sheets?: PreviewSheet[] }).sheets ?? [] : [])
+      const index = ('sheets' in (shown ?? {}) ? (shown as { sheets?: PreviewSheet[] }).sheets ?? [] : [])
         .findIndex((sheet) => sheet.name === focused.sheet)
       if (index >= 0 && index !== sheetIndex) {
         setSheetIndex(index)
@@ -132,7 +157,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
     if (!target) return
     target.scrollIntoView({ block: 'center' })
     setFocused(null)
-  }, [activePath, content, focused, sheetIndex])
+  }, [activePath, shown, focused, sheetIndex])
 
   const saveAnnotation = useCallback(() => {
     if (!pending?.body.trim()) return
@@ -156,14 +181,14 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
   }, [annotations, botId, onDraft, store, tr])
 
   const renderDocument = () => {
-    if (content?.kind !== 'document') return null
-    const excerpt = content.content.slice(0, 80)
-    const rows = content.content.split('\n')
+    if (shown?.kind !== 'document') return null
+    const excerpt = shown.content.slice(0, 80)
+    const rows = shown.content.split('\n')
     return (
       <div className="preview-card">
         <div className="preview-card-header">
-          <span className="preview-card-title">{activeFile?.name ?? ''}</span>
-          <span className="preview-card-meta">{tr('{count} lines · {bytes} bytes').replace('{count}', String(rows.length)).replace('{bytes}', String(content.content.length))}</span>
+          <span className="preview-card-title">{shownFile?.name ?? ''}</span>
+          <span className="preview-card-meta">{tr('{count} lines · {bytes} bytes').replace('{count}', String(rows.length)).replace('{bytes}', String(shown.content.length))}</span>
         </div>
         <div className="preview-document">
           {rows.map((line, index) => {
@@ -176,7 +201,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
                 data-preview-line={lineNumber}
                 className={`preview-line ${notes.length ? 'annotated' : ''}`}
                 onClick={() => setPending({
-                  file: activeFile!,
+                  file: shownFile!,
                   body: '',
                   anchor: { line: lineNumber, excerpt: line.slice(0, 80) || excerpt },
                 })}
@@ -195,11 +220,11 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
   const renderSheet = () => {
     let rows: string[][] = []
     let sheets: PreviewSheet[] = []
-    let name = activeFile?.name ?? ''
-    if (content?.kind === 'sheet' && 'sheets' in content) {
-      sheets = content.sheets
-    } else if (content && 'content' in content && isTextTab(activeFile ?? { name: '', relativePath: '', kind: 'document', size: 0 })) {
-      rows = parseDelimited(content.content, activeFile?.name.toLowerCase().endsWith('.tsv') ? '\t' : ',')
+    let name = shownFile?.name ?? ''
+    if (shown?.kind === 'sheet' && 'sheets' in shown) {
+      sheets = shown.sheets
+    } else if (shown && 'content' in shown && isTextTab(shownFile ?? { name: '', relativePath: '', kind: 'document', size: 0 })) {
+      rows = parseDelimited(shown.content, shownFile?.name.toLowerCase().endsWith('.tsv') ? '\t' : ',')
     }
     const sheet = sheets[sheetIndex]
     if (sheet) {
@@ -234,7 +259,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
                           data-preview-cell={`${rowIndex + 1}-${columnIndex + 1}`}
                           className="preview-cell"
                           onClick={() => setPending({
-                            file: activeFile!,
+                            file: shownFile!,
                             body: '',
                             anchor: {
                               sheet: name,
@@ -260,14 +285,18 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
   const renderPdf = () => (
     <div className="preview-card">
       <div className="preview-card-header">
-        <span className="preview-card-title">{activeFile?.name ?? ''}</span>
+        <span className="preview-card-title">{shownFile?.name ?? ''}</span>
         <span className="preview-card-meta">{tr('Page annotation')}</span>
       </div>
-      {pdfUrl ? <object className="preview-pdf" data={pdfUrl} type="application/pdf" /> : null}
+      {pdfUrl ? (
+        <iframe className="preview-pdf" src={pdfUrl} title={shownFile?.name ?? 'PDF'} />
+      ) : (
+        <div className="preview-pdf-fallback">{tr('PDF could not be loaded in this window.')}</div>
+      )}
       <button
         type="button"
         className="preview-page-annotate"
-        onClick={() => setPending({ file: activeFile!, body: '', anchor: { page: 1, excerpt: activeFile?.name ?? '' } })}
+        onClick={() => setPending({ file: shownFile!, body: '', anchor: { page: 1, excerpt: shownFile?.name ?? '' } })}
       >{tr('Add page annotation')}</button>
     </div>
   )
@@ -302,10 +331,10 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, onClose,
       </div>
       {error ? <div className="preview-error">{error}</div> : null}
       <div className="preview-scroll">
-        {activePath === null ? <div className="preview-empty">{tr('No previewable files in this workspace')}</div> : null}
-        {activeFile && isTextTab(activeFile) && !(content && 'content' in content && /\.(csv|tsv)$/i.test(activeFile.name)) ? renderDocument() : null}
-        {activeFile && (isTextTab(activeFile) && content && 'content' in content && /\.(csv|tsv)$/i.test(activeFile.name) || activeFile.kind === 'sheet') ? renderSheet() : null}
-        {activeFile?.kind === 'pdf' ? renderPdf() : null}
+        {!shownFile ? <div className="preview-empty">{tr('No previewable files in this workspace')}</div> : null}
+        {shownFile && isTextTab(shownFile) && !(shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) ? renderDocument() : null}
+        {shownFile && (isTextTab(shownFile) && shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name) || shownFile.kind === 'sheet') ? renderSheet() : null}
+        {shownFile?.kind === 'pdf' ? renderPdf() : null}
       </div>
       {pending ? (
         <div className="preview-popover">

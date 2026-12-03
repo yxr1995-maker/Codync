@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { isAudioName, isImageName, type Attachment, type SharedFile } from '@shared/models'
+import { isPreviewableName } from '@shared/preview'
 import { Icon } from '../../components/Icon'
 import { IconButtonBase, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
@@ -26,7 +27,7 @@ export function attachmentSymbol(name: string) {
 }
 
 /** Files sent with a message: images as pictures (click for full size), other files as cards. */
-export function AttachmentList({ attachments, botId, menu }: { attachments: Attachment[]; botId: string; menu?: MessageMenu }) {
+export function AttachmentList({ attachments, botId, menu, onPreview }: { attachments: Attachment[]; botId: string; menu?: MessageMenu; onPreview?: (file: Attachment) => void }) {
   const [viewing, setViewing] = useState<Attachment | null>(null)
   return (
     <VStack align="flex-end" gap={4}>
@@ -37,6 +38,21 @@ export function AttachmentList({ attachments, botId, menu }: { attachments: Atta
               <AttachmentImage source={{ file, botId }} fit="thumbnail" />
             </button>
           </ImageContextMenu>
+        ) : isPreviewableName(file.name) && onPreview ? (
+          <button
+            key={file.id}
+            type="button"
+            className="attachment-file attachment-file-preview"
+            title={file.name}
+            aria-label={file.name}
+            onClick={() => onPreview(file)}
+          >
+            <Icon name={attachmentSymbol(file.name)} size={16} color="var(--secondary)" />
+            <VStack gap={1} shrink>
+              <Text size="subheadline" tone="text" truncate className="attachment-file-name">{file.name}</Text>
+              <Text size="caption2" tone="tertiary">{byteCount(file.size)}</Text>
+            </VStack>
+          </button>
         ) : (
           <HStack key={file.id} gap={8} className="attachment-file">
             <Icon name={attachmentSymbol(file.name)} size={16} color="var(--secondary)" />

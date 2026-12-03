@@ -39,6 +39,17 @@
   background: var(--bubble-user);
   border-radius: var(--radius-l);
 }
+
+.attachment-file-preview {
+  cursor: pointer;
+  border-radius: var(--radius-s);
+  padding: 4px 6px;
+  text-align: left;
+}
+
+.attachment-file-preview:hover {
+  background: var(--surface-container-high, var(--chat-agent));
+}
 .attachment-file-name {
   max-width: 200px;
 }

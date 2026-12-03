@@ -5,8 +5,8 @@ import type { WorkbenchMode } from './workbench'
 
 /**
  * The right-hand workbench shared by a bot's chat and a group's: one split panel whose content is picked by mode.
- * `side-ask` and `details` live here today; Wave 3-3's preview and Wave 3-4's kanban join the switch without
- * another drawer or another z-index. Its width is clamped here, not only by the drag handle: a stored preference or
+ * `details` and the preview live here; the side question is a floating window over the chat instead. Its width is
+ * clamped here, not only by the drag handle: a stored preference or
  * a narrow window can never squeeze the conversation below its minimum.
  */
 export function RightWorkbenchPane({ open, filled, width, max, mode, onResize, children }: {

@@ -11,45 +11,40 @@ import './side-ask.css'
  * The right workbench's side conversation: a title, what it is reading, its own turns and message box, and the
  * action that puts its newest conclusion back into the main composer for the user to send.
  */
-export function SideAskPanel({ name, contextCount, group, session, onClose, onBringBack, onClear }: {
+export function SideAskPanel({ name, contextCount, session, onClose, onBringBack, onClear, floating = false }: {
   name: string
   contextCount: number
-  group: boolean
   session: SideAskSession
   onClose: () => void
   onBringBack: () => void
   onClear: () => void
+  floating?: boolean
 }) {
   const tr = useTr()
   const turns = useRef<HTMLDivElement>(null)
   const submitting = session.asking
-  const disabled = group || submitting
+  const disabled = submitting
   useEffect(() => {
     const el = turns.current
     if (el) el.scrollTop = el.scrollHeight
   }, [session.turns, session.asking])
   return (
     <section className="side-ask" aria-label={tr('Side question')}>
-      <header className="side-ask-header">
-        <div className="side-ask-heading">
-          <h2 className="side-ask-title">{tr('Side question')}</h2>
-          <span className="side-ask-subtitle">{tr('Based on the current context · Not written to the main chat')}</span>
-        </div>
-        <IconButton title="Close side question" icon="xmark" size={26} onClick={onClose} />
-      </header>
+      {floating ? null : (
+        <header className="side-ask-header">
+          <div className="side-ask-heading">
+            <h2 className="side-ask-title">{tr('Side question')}</h2>
+            <span className="side-ask-subtitle">{tr('Based on the current context · Not written to the main chat')}</span>
+          </div>
+          <IconButton title="Close side question" icon="xmark" size={26} onClick={onClose} />
+        </header>
+      )}
       <div className="side-ask-context">
         <span className="side-ask-context-chip">
           {fill(tr('Referenced {count} messages · {name}'), { count: String(contextCount), name })}
         </span>
       </div>
       <div className="side-ask-turns" ref={turns} aria-live="polite">
-        {group ? (
-          <div className="side-ask-turn">
-            <div className="side-ask-bubble answer error">
-              <p className="side-ask-text">{failureText('group', tr)}</p>
-            </div>
-          </div>
-        ) : null}
         {session.turns.map((turn) => (
           <div className="side-ask-turn" key={turn.id}>
             <div className="side-ask-bubble question">
@@ -101,11 +96,11 @@ export function SideAskPanel({ name, contextCount, group, session, onClose, onBr
 function failureText(failure: SideAskFailure, tr: (text: string) => string): string {
   switch (failure) {
     case 'group':
-      return tr("Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.")
+      return tr('The side question failed. Try again.')
     case 'unsupported-host':
       return tr("This computer doesn't support side questions yet. Update Codync and try again.")
     case 'unsupported-agent':
-      return tr("Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.")
+      return tr('Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.')
     case 'failed':
       return tr('The side question failed. Try again.')
   }

@@ -2,19 +2,19 @@
 //!
 //! The bot's room may be busy for an hour on the user's last request, and a question about what it has found so far
 //! shouldn't wait in that queue or talk the bot into a new turn. `/side` takes the chat's recent messages as a
-//! snapshot and asks a throwaway agent of the bot's harness (see [`crate::chat::oneshot`]) — its own session, no
-//! tools, nothing kept: the answer lands in the chat as a notice, and the bot's own turn, session and memory never
-//! see it. Only Claude Code and `CodeBuddy` Code bots can run this way — their sessions can be opened with no tools
-//! at all — so a bot on another harness says so instead of answering with tools it can't put down. The same text
-//! without the command is an ordinary message, and a group has no single bot to ask.
+//! snapshot. `/side` asks a throwaway agent of the bot's harness (see [`crate::chat::oneshot`]) when that harness
+//! can open without tools; every other harness uses a tool-free OpenAI-compatible endpoint (configured fallback or
+//! the local Magpie gateway). Nothing is kept: the bot's own turn, session and memory never see it. The same text
+//! without the command is an ordinary message. The read-only API used by the apps takes the chat snapshot from the
+//! caller, so it answers about a group, a remote bot, or any other harness without writing to the main chat.
 
-mod fallback;
+pub(crate) mod fallback;
 
 use crate::LockExt;
 use crate::agent::bot::NoticeStyle;
 use crate::hub::Hub;
 use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,7 +193,9 @@ fn side_chat_prompt(snapshot: &str, question: &str, history: &[HistoryTurn]) -> 
 
 /// Answers one question beside the chat without saving anything: no user entry, no notice, no turn. The app keeps
 /// the side conversation and sends the main chat's recent messages as `context`; a follow-up includes the side
-/// questions it already answered in `history`.
+/// questions it already answered in `history`. The caller's snapshot is authoritative: the bot need not be local
+/// (it may live on another computer), and a group has no single bot to ask, so the answer comes from the tool-free
+/// fallback whenever a native tool-free session isn't available.
 pub async fn ask_read_only(
     hub: &Arc<Hub>,
     bot_id: &str,
@@ -201,54 +203,83 @@ pub async fn ask_read_only(
     context: &[ContextLine],
     history: &[HistoryTurn],
 ) -> Result<String> {
-    let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
-    if row.config.is_group() {
-        bail!("Side questions work in a bot's own chat, not in a group.");
-    }
+    ask_read_only_with(hub, bot_id, question, context, history, None).await
+}
+
+/// [`ask_read_only`], with an explicit fallback for tests (and any caller that already resolved one). `None`
+/// resolves the configured endpoint or the local Magpie gateway.
+pub(crate) async fn ask_read_only_with(
+    hub: &Arc<Hub>,
+    bot_id: &str,
+    question: &str,
+    context: &[ContextLine],
+    history: &[HistoryTurn],
+    fallback: Option<fallback::SideFallbackConfig>,
+) -> Result<String> {
     let question = codync_agent::acp::truncate(question.trim(), LINE_CHARS);
     if question.is_empty() {
         bail!("Write a question.");
     }
+    let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted);
+    let backend = row.as_ref().map_or("", |row| row.config.backend.as_str());
+    let native = row.as_ref().filter(|row| !row.config.is_group()).is_some_and(|row| {
+        crate::chat::oneshot::tool_suppression(&row.config) != crate::chat::oneshot::ToolSuppression::Refuse
+    });
     let started = std::time::Instant::now();
-    crate::analytics::panel_side_asked(hub, &row.config.backend);
+    crate::analytics::panel_side_asked(hub, backend);
     let result = async {
         let from_app = context_text(context);
-        let snapshot = if from_app.is_empty() { snapshot(&hub.store, bot_id, SNAPSHOT_LINES)? } else { from_app };
-        let tools = crate::chat::oneshot::Tools::Off;
-        crate::chat::oneshot::one_shot_with(
-            hub,
-            &row.config,
-            SYSTEM,
-            &side_chat_prompt(&snapshot, &question, history),
-            tools,
-        )
-        .await
+        let snapshot =
+            if from_app.is_empty() && row.is_some() { snapshot(&hub.store, bot_id, SNAPSHOT_LINES)? } else { from_app };
+        let user_prompt = side_chat_prompt(&snapshot, &question, history);
+        if native {
+            let config = &row.as_ref().expect("native requires a local bot").config;
+            match crate::chat::oneshot::one_shot_with(
+                hub,
+                config,
+                SYSTEM,
+                &user_prompt,
+                crate::chat::oneshot::Tools::Off,
+            )
+            .await
+            {
+                Ok(answer) if !answer.trim().is_empty() => return Ok(answer),
+                Ok(_) => bail!("The side question got no answer."),
+                Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_none() => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        match fallback::resolve_read_only_with(fallback, &mut cancel_rx, SYSTEM, &user_prompt).await {
+            Ok(answer) if !answer.trim().is_empty() => Ok(answer),
+            Ok(_) => bail!("The side question got no answer."),
+            Err(error) => Err(error),
+        }
     }
     .await;
     let (outcome, ms) = (outcome_of(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    crate::analytics::panel_side_answered(hub, &row.config.backend, outcome, ms);
+    crate::analytics::panel_side_answered(hub, backend, outcome, ms);
     result
 }
 
 fn outcome_of(result: &Result<String>) -> crate::analytics::SideOutcome {
     match result {
         Ok(answer) if !answer.trim().is_empty() => crate::analytics::SideOutcome::Answered,
-        Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
+        Err(error) if error.to_string().contains("side question needs a tool-free endpoint") => {
             crate::analytics::SideOutcome::Unsupported
         }
         Err(_) | Ok(_) => crate::analytics::SideOutcome::Failed,
     }
 }
 
-/// What the user is told when the bot's harness can't open a session without tools.
-const UNSUPPORTED: &str =
-    "Side questions need a bot on Claude Code or CodeBuddy Code: other agents can't open a session without tools.";
-
 fn unsupported_for_backend(backend: &str) -> String {
     let name = codync_agent::backends::harness_of(backend).map_or(backend, |h| h.name);
     format!(
-        "Side questions without tools aren't supported natively by {name} (only Claude Code and CodeBuddy Code can open tool-free sessions). Set {} to configure an OpenAI-compatible tool-free fallback endpoint.",
-        fallback::ENV_URL
+        "Side questions without tools aren't supported natively by {name} (only Claude Code and CodeBuddy Code can open tool-free sessions). Set {} to configure an OpenAI-compatible tool-free endpoint, or start Magpie on {}.",
+        fallback::ENV_URL,
+        fallback::MAGPIE_ENDPOINT
     )
 }
 
@@ -352,14 +383,11 @@ fn start_with_fallback(
                                         }
                                     }
                                 }
-                                Ok(None) => {
-                                    let message = if crate::chat::oneshot::has_custom_command(&cfg_task) {
-                                        UNSUPPORTED.to_owned()
-                                    } else {
-                                        unsupported_for_backend(&cfg_task.backend)
-                                    };
-                                    (message, NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
-                                }
+                                Ok(None) => (
+                                    unsupported_for_backend(&cfg_task.backend),
+                                    NoticeStyle::Info,
+                                    crate::analytics::SideOutcome::Unsupported,
+                                ),
                                 Err(err) => {
                                     tracing::warn!(
                                         bot = %cfg_task.id,

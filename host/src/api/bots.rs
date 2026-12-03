@@ -437,6 +437,39 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                     .await??;
             json!({"data": base64::engine::general_purpose::STANDARD.encode(data), "size": size})
         }
+        // A chat attachment opened straight into the right-hand preview: the same controlled text/PDF/spreadsheet
+        // shape as a workspace file, read from the upload store that already serves local and remote chats.
+        "previewAttachment" => {
+            use crate::api::workspace::{
+                MAX_PREVIEW_PDF_BYTES, is_pdf, is_xls, is_xlsx, parse_xls, parse_xlsx, text_kind,
+            };
+            use base64::Engine as _;
+            let root = uploads_root(hub, str_arg(&b, "botId")?, b["taskId"].as_str())?;
+            let id = str_arg(&b, "uploadId")?.to_owned();
+            let (bytes, name) = tokio::task::spawn_blocking(move || {
+                let (path, meta) = crate::chat::uploads::resolve(&root, &id)?;
+                let name = meta["name"].as_str().unwrap_or_default().to_owned();
+                let limit = if is_pdf(&name) { MAX_PREVIEW_PDF_BYTES } else { 16 * 1024 * 1024 };
+                std::fs::metadata(&path)?
+                    .len()
+                    .le(&(limit as u64))
+                    .then_some(())
+                    .ok_or_else(|| anyhow!("file exceeds the preview limit"))?;
+                Ok::<_, anyhow::Error>((std::fs::read(path)?, name))
+            })
+            .await??;
+            if let Some(kind) = text_kind(&name) {
+                let content = String::from_utf8(bytes).context("file is not valid UTF-8 text")?;
+                json!({"relativePath": name, "kind": kind, "content": content})
+            } else if is_pdf(&name) {
+                json!({"relativePath": name, "kind": "pdf", "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+            } else if is_xlsx(&name) || is_xls(&name) {
+                let sheets = if is_xlsx(&name) { parse_xlsx(&bytes)? } else { parse_xls(&bytes)? };
+                json!({"relativePath": name, "kind": "sheet", "sheets": sheets})
+            } else {
+                bail!("unsupported preview file type")
+            }
+        }
         "send" => {
             let bot = str_arg(&b, "botId")?;
             let text = b["text"].as_str().unwrap_or_default().trim();

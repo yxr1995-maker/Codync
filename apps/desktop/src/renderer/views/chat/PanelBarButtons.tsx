@@ -27,9 +27,9 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
   return (
     <>
       {detailsOpen && share ? <IconButton title="Create template" icon="square.and.arrow.up" size={28} onClick={share} /> : null}
-      {open && maximize && mode !== 'side-ask' && mode !== 'preview' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
+      {open && maximize && mode !== 'preview' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
       {detailsOpen && share ? <IconButton title="Split panel" icon="rectangle.split.1x2" size={28} onClick={splitPanel} /> : null}
-      {toggleSideAsk ? <IconButton title="Side question" icon="bubble.left.and.bubble.right" size={28} selected={open && mode === 'side-ask'} onClick={toggleSideAsk} /> : null}
+      {toggleSideAsk ? <IconButton title="Side question" icon="bubble.left.and.bubble.right" size={28} onClick={toggleSideAsk} /> : null}
       {togglePreview ? <IconButton title="Preview and annotate" icon="doc.text" size={28} selected={open && mode === 'preview'} onClick={togglePreview} /> : null}
       <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={mode !== null && open && mode === 'details'} onClick={toggle} />
     </>

@@ -1,7 +1,8 @@
 import { useCallback, useReducer, useRef } from 'react'
 import { EMPTY_SIDE_ASK, latestConclusion, sideAskReducer, sideErrorKind, sideHistory, type SideAskTurn, type SideContextLine } from '@shared/side-ask'
+import { shouldRetryLocally, sideAskFallbackBody } from '@shared/side-ask-route'
 import { analytics } from '../../store/analytics'
-import { useStore } from '../../store/context'
+import { useApp, useStore } from '../../store/context'
 
 export interface SideAskSession {
   turns: SideAskTurn[]
@@ -20,6 +21,7 @@ export interface SideAskSession {
  */
 export function useSideAsk(botId: string, context: SideContextLine[], group: boolean): SideAskSession {
   const store = useStore()
+  const app = useApp()
   const [state, dispatch] = useReducer(sideAskReducer, EMPTY_SIDE_ASK)
   // Clear or close starts a new run: an answer that lands late must not reopen an old conversation.
   const run = useRef(0)
@@ -30,18 +32,28 @@ export function useSideAsk(botId: string, context: SideContextLine[], group: boo
     if (!question || busy.current) return
     busy.current = true
     const id = crypto.randomUUID()
-    if (group) {
-      dispatch({ type: 'group', id, question })
-      analytics.track({ event: 'side_question_answered', outcome: 'failed' })
-      busy.current = false
-      return
-    }
     const current = ++run.current
     dispatch({ type: 'ask', id, question })
     analytics.track({ event: 'side_question_asked' })
     try {
       const client = await store.ready()
-      const answer = (await client.sideAsk(botId, question, context, sideHistory(state.turns))).answer.trim()
+      const history = sideHistory(state.turns)
+      let answer = ''
+      try {
+        answer = (await client.sideAsk(botId, question, context, history)).answer.trim()
+      } catch (error) {
+        const remote = !store.bots.has(botId) && !!store.remoteMember(botId)
+        const local = app.local
+        if (!local || !shouldRetryLocally(error, { botId, remote, group })) throw error
+        // The snapshot is already in the app: ask this computer's host with it, so a remote node that doesn't
+        // implement `sideAsk` (and a group with no bot of its own) still gets a tool-free answer.
+        const localClient = await local.ready()
+        answer = (await localClient.call<{ answer: string }>(
+          'sideAsk',
+          sideAskFallbackBody(botId, question, context, history),
+          240_000,
+        )).answer.trim()
+      }
       if (run.current !== current) return
       if (!answer) {
         dispatch({ type: 'error', id, failure: 'failed' })
@@ -59,7 +71,7 @@ export function useSideAsk(botId: string, context: SideContextLine[], group: boo
       // Clear increments `run` and resets `busy`; an older answer landing later must not re-enable this box.
       if (run.current === current) busy.current = false
     }
-  }, [botId, context, group, state.draft, state.turns, store])
+  }, [app, botId, context, group, state.draft, state.turns, store])
 
   const clear = useCallback(() => {
     run.current += 1

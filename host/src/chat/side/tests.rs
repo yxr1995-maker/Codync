@@ -92,6 +92,74 @@ async fn a_snapshot_shows_recent_messages_and_skips_side_lines_and_steps() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A group has no bot of its own, so a read-only side question uses the caller's snapshot and the tool-free
+/// fallback; it still writes no entry to the group's chat.
+#[tokio::test]
+async fn a_group_side_question_answers_from_the_app_snapshot_without_writing_entries() {
+    use axum::{Router, routing::post};
+
+    async fn completions() -> axum::Json<Value> {
+        axum::Json(json!({"choices": [{"message": {"content": "The group agreed on Friday."}}]}))
+    }
+
+    let app = Router::new().route("/v1/chat/completions", post(completions));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = temp();
+    let cwd = dir.join("g");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "g", "name": "Crew", "kind": "group", "members": [], "backend": "codex", "cwd": cwd,
+    }))
+    .unwrap();
+    let hub = hub(&dir, &group);
+    let before = hub.store.history("g", i64::MAX, 100).unwrap().len();
+    let context = [ContextLine { who: "User".into(), text: "when do we ship?".into() }];
+    let fb = fallback::SideFallbackConfig::from_vars(Some(&format!("http://{addr}")), Some("group/fast"), None)
+        .unwrap()
+        .unwrap();
+    let answer = ask_read_only_with(&hub, "g", "when?", &context, &[], Some(fb)).await.unwrap();
+    assert_eq!(answer, "The group agreed on Friday.");
+    assert_eq!(hub.store.history("g", i64::MAX, 100).unwrap().len(), before, "no entry written");
+    server.abort();
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A remote bot isn't in this host's store: the app's snapshot still answers, so Mac clients can ask Oracle bots.
+#[tokio::test]
+async fn a_remote_bot_side_question_answers_from_the_app_snapshot() {
+    use axum::{Router, routing::post};
+
+    async fn completions() -> axum::Json<Value> {
+        axum::Json(json!({"choices": [{"message": {"content": "It runs on Oracle."}}]}))
+    }
+
+    let app = Router::new().route("/v1/chat/completions", post(completions));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = temp();
+    let cfg = bot(&dir.join("a"), "a");
+    let hub = hub(&dir, &cfg);
+    let context = [ContextLine { who: "User".into(), text: "where does it run?".into() }];
+    let fb = fallback::SideFallbackConfig::from_vars(Some(&format!("http://{addr}")), Some("group/fast"), None)
+        .unwrap()
+        .unwrap();
+    let answer = ask_read_only_with(&hub, "chief@oracle", "where?", &context, &[], Some(fb)).await.unwrap();
+    assert_eq!(answer, "It runs on Oracle.");
+    server.abort();
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn an_empty_chat_asks_from_an_empty_snapshot() {
     let dir = temp();
@@ -197,7 +265,9 @@ async fn a_bot_that_cannot_run_without_tools_is_told_so() {
         .unwrap();
 
     let answer = side_notice(&hub, "a").await.data["text"].as_str().unwrap().to_owned();
-    assert_eq!(answer, UNSUPPORTED);
+    assert!(answer.contains("fixture"), "expected backend name in notice: {answer}");
+    assert!(answer.contains(fallback::ENV_URL), "expected fallback hint: {answer}");
+    assert!(answer.contains(fallback::MAGPIE_ENDPOINT), "expected Magpie hint: {answer}");
     assert!(!cwd.join("prompts.jsonl").exists(), "no session ran, so there was no tool to use");
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();

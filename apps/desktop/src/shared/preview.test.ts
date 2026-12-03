@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseDelimited } from './preview.ts'
+import { isPreviewableName, parseDelimited } from './preview.ts'
+
+test('chat attachments that can be previewed are recognized by extension', () => {
+  for (const name of ['report.PDF', 'notes.md', 'notes.markdown', 'log.txt', 'data.csv', 'data.tsv', 'book.xlsx', 'old.xls']) {
+    assert.equal(isPreviewableName(name), true, name)
+  }
+  for (const name of ['photo.png', 'archive.zip', 'song.mp3', 'notes']) {
+    assert.equal(isPreviewableName(name), false, name)
+  }
+})
 
 test('CSV keeps quoted commas, doubled quotes and CRLF without adding blank rows', () => {
   assert.deepEqual(

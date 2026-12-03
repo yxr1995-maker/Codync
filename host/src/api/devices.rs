@@ -48,6 +48,7 @@ const LOCAL_ONLY: &[&str] = &[
     "previewImport",
     "previewFiles",
     "previewRead",
+    "previewAttachment",
     "groupKanbanGet",
     "groupKanbanSave",
     "importBots",

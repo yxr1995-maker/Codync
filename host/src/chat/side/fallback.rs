@@ -11,8 +11,14 @@ pub(super) const ENV_MODEL: &str = "CODYNC_SIDE_FALLBACK_MODEL";
 pub(super) const ENV_API_KEY: &str = "CODYNC_SIDE_FALLBACK_API_KEY";
 
 const DEFAULT_MODEL: &str = "default";
-const SIDE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
+const SIDE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const ENV_MAGPIE_URL: &str = "CODYNC_MAGPIE_URL";
+pub(super) const ENV_MAGPIE_MODEL: &str = "CODYNC_MAGPIE_MODEL";
+pub(super) const ENV_MAGPIE_KEY: &str = "CODYNC_MAGPIE_API_KEY";
+pub(super) const MAGPIE_ENDPOINT: &str = "http://127.0.0.1:3425/v1/chat/completions";
+const MAGPIE_FAST_MODEL: &str = "group/fast";
+const MAGPIE_FLASH_MODEL: &str = "group/flash";
 
 #[derive(Debug)]
 pub(super) struct Cancelled;
@@ -26,7 +32,7 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SideFallbackConfig {
+pub(crate) struct SideFallbackConfig {
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -51,6 +57,79 @@ impl SideFallbackConfig {
         let api_key = api_key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         Ok(Some(Self { endpoint, model, api_key }))
     }
+
+    /// Configured tool-free endpoint, then the local Magpie gateway. An explicit Magpie URL or model wins over
+    /// the defaults; Magpie is loopback-only, so it never sends a chat snapshot off this computer silently.
+    pub(super) fn resolve() -> Result<Option<Self>> {
+        if let Some(configured) = Self::from_env()? {
+            return Ok(Some(configured));
+        }
+        let url = std::env::var(ENV_MAGPIE_URL).ok().filter(|value| !value.trim().is_empty());
+        let model = std::env::var(ENV_MAGPIE_MODEL).ok().filter(|value| !value.trim().is_empty());
+        let key = std::env::var(ENV_MAGPIE_KEY).ok().filter(|value| !value.trim().is_empty());
+        let endpoint = match url {
+            Some(url) => validate_and_normalize_url(&url)?,
+            None => MAGPIE_ENDPOINT.to_owned(),
+        };
+        if !is_loopback(&reqwest::Url::parse(&endpoint)?) {
+            bail!("{ENV_MAGPIE_URL} must use HTTPS, or HTTP on a loopback address");
+        }
+        let model = model.unwrap_or_else(|| MAGPIE_FAST_MODEL.to_owned());
+        Ok(Some(Self { endpoint, model, api_key: key }))
+    }
+
+    /// Magpie models to try in order when the preferred one is not installed on this machine.
+    pub(super) fn alternatives(&self) -> Vec<Self> {
+        let mut models = vec![self.model.clone()];
+        for model in [MAGPIE_FAST_MODEL, MAGPIE_FLASH_MODEL, DEFAULT_MODEL] {
+            if !models.iter().any(|candidate| candidate == model) {
+                models.push(model.to_owned());
+            }
+        }
+        models
+            .into_iter()
+            .map(|model| Self { endpoint: self.endpoint.clone(), model, api_key: self.api_key.clone() })
+            .collect()
+    }
+}
+
+/// The read-only side question uses the configured endpoint, or the local Magpie gateway, trying its fast models
+/// in order. Every candidate sends no tools, functions or stream. An endpoint that answers a model-not-found
+/// error moves on to the next model; connection failures keep the last error so the caller gets a concrete reason.
+pub(super) async fn resolve_read_only_with(
+    fallback: Option<SideFallbackConfig>,
+    cancel: &mut watch::Receiver<bool>,
+    system: &str,
+    user: &str,
+) -> Result<String> {
+    let resolved = match fallback {
+        Some(config) => Some(config),
+        None => SideFallbackConfig::resolve()?,
+    };
+    let Some(config) = resolved else {
+        bail!(
+            "This side question needs a tool-free endpoint: set {ENV_URL} (and {ENV_MODEL}) to an OpenAI-compatible URL, or start Magpie on {MAGPIE_ENDPOINT}"
+        );
+    };
+    let alternatives = config.alternatives();
+    let mut last_error = None;
+    for candidate in alternatives {
+        match ask_openai_compatible(&candidate, system, user, cancel).await {
+            Ok(answer) if !answer.trim().is_empty() => return Ok(answer),
+            Ok(_) => return Ok(String::new()),
+            Err(error) => {
+                let message = error.to_string();
+                if !message.contains("404") && !message.contains("model") && !message.contains("not found") {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    let reason = last_error.map_or_else(|| "no model is available".to_owned(), |error| error.to_string());
+    bail!(
+        "This side question needs a tool-free endpoint: set {ENV_URL} (and {ENV_MODEL}) to an OpenAI-compatible URL, or start Magpie on {MAGPIE_ENDPOINT}. Last attempt: {reason}"
+    )
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {

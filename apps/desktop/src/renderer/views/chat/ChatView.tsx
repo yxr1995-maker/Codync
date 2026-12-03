@@ -37,9 +37,10 @@ import { WindowBarSlots } from '../WindowBar'
 import { DetailsPanel, showPanelView, type DetailsTab } from './DetailsPanel'
 import { PanelBarButtons } from './PanelBarButtons'
 import { RightWorkbenchPane } from './RightWorkbenchPane'
-import { SideAskPanel } from './SideAskPanel'
+import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAskWindow'
 import { useSideAsk } from './use-side-ask'
 import { PreviewPanel } from './PreviewPanel'
+import type { AttachmentPreviewTarget } from '@shared/preview'
 import { parsePreviewAnchor } from '@shared/preview-annotations'
 import { toggleWorkbenchMode, type WorkbenchMode } from './workbench'
 import { TraceView } from './TraceView'
@@ -79,6 +80,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   // The right workbench: details today, side conversation as its own mode.
   const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode | null>(null)
   const [previewPath, setPreviewPath] = useState<string | null>(null)
+  const [attachmentTarget, setAttachmentTarget] = useState<AttachmentPreviewTarget | null>(null)
   const [previewFocus, setPreviewFocus] = useState<import('@shared/preview').PreviewFocus | null>(null)
   const [composerFocus, setComposerFocus] = useState(0)
   const [panelFilled, setPanelFilled] = useState(false)
@@ -94,10 +96,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const root = useRef<HTMLDivElement>(null)
   const dock = useRef<HTMLDivElement>(null)
   const [detailsWidth, setDetailsWidth] = usePref(prefs.detailsPanelWidth)
-  const [sideAskWidth, setSideAskWidth] = usePref(prefs.sideAskWidth)
   // Beside the conversation whenever both fit; otherwise the conversation keeps its width and the panel sits over its
   // trailing edge, never taking the whole window.
-  const panel = useSidePanelWidth(root, CONVERSATION_MIN, workbenchMode === 'side-ask' ? sideAskWidth : detailsWidth)
+  const panel = useSidePanelWidth(root, CONVERSATION_MIN, detailsWidth)
+  const [floatingSideAsk, setFloatingSideAsk] = useState(false)
   // The chat window remounts this per conversation (`key`), so each one opened counts.
   useScreenViewed('chat')
 
@@ -119,11 +121,19 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
   }, [])
   const toggleDetails = useCallback(() => toggleWorkbench('details'), [toggleWorkbench])
-  const toggleSideAsk = useCallback(() => toggleWorkbench('side-ask'), [toggleWorkbench])
+  const toggleSideAsk = useCallback(() => setFloatingSideAsk((open) => !open), [])
   const togglePreview = useCallback(() => {
     setPreviewFocus(null)
+    setAttachmentTarget(null)
     toggleWorkbench('preview')
   }, [toggleWorkbench])
+  const openAttachment = useCallback((target: AttachmentPreviewTarget) => {
+    setPreviewPath(null)
+    setPreviewFocus(null)
+    setAttachmentTarget(target)
+    setPanelFilled(false)
+    setWorkbenchMode('preview')
+  }, [])
   const devServers = devServerSummary(bot?.devServers ?? [])
   // The title's port leads to its row, whichever page the inspector was left on.
   const openFromTitle = useCallback(() => {
@@ -225,8 +235,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           </>, bar.title) : null}
         </div>
         {/* An update card takes the composer's place, so there's nothing to reply with. */}
-        <Transcript botId={botId} reveal={reveal} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} openRoutine={presentRoutine} openAgent={presentAgent} openBotChat={setBotChat} openArtifact={openArtifact} openCall={setCallLine} openPreview={(target) => {
+        <Transcript botId={botId} reveal={reveal} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} openRoutine={presentRoutine} openAgent={presentAgent} openBotChat={setBotChat} openArtifact={openArtifact} openCall={setCallLine} openAttachmentPreview={openAttachment} openPreview={(target) => {
           const anchor = parsePreviewAnchor(target)
+          setAttachmentTarget(null)
           setPreviewPath(anchor?.relativePath ?? target)
           if (!anchor) setPreviewFocus(null)
           else if (anchor.sheet) setPreviewFocus({ relativePath: anchor.relativePath, sheet: anchor.sheet, row: anchor.row ?? 1, column: anchor.column ?? 1 })
@@ -271,27 +282,14 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         width={panel.width}
         max={panel.max}
         mode={workbenchMode}
-        onResize={(w) => (workbenchMode === 'side-ask' ? setSideAskWidth : setDetailsWidth)(panel.fit(w))}
+        onResize={(w) => setDetailsWidth(panel.fit(w))}
       >
-        {workbenchMode === 'side-ask' ? (
-          <SideAskPanel
-            name={bot?.name ?? ''}
-            contextCount={sideContextLines.length}
-            group={group}
-            session={sideAsk}
-            onClose={() => setWorkbenchMode(null)}
-            onBringBack={() => {
-              if (!sideAsk.conclusion) return
-              store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
-              setComposerFocus((n) => n + 1)
-            }}
-            onClear={sideAsk.clear}
-          />
-        ) : workbenchMode === 'preview' ? (
+        {workbenchMode === 'preview' ? (
           <PreviewPanel
             botId={botId}
             initialPath={previewPath}
             focus={previewFocus}
+            attachment={attachmentTarget}
             onClose={() => setWorkbenchMode(null)}
             onDraft={(text) => {
               store.composerDrafts.set(botId, text)
@@ -300,6 +298,20 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           />
         ) : workbenchMode === 'details' ? details : null}
       </RightWorkbenchPane>
+      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} onClose={() => setFloatingSideAsk(false)}>
+        <FloatingSideAskContent
+          name={bot?.name ?? ''}
+          contextCount={sideContextLines.length}
+          session={sideAsk}
+          onClose={() => setFloatingSideAsk(false)}
+          onBringBack={() => {
+            if (!sideAsk.conclusion) return
+            store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
+            setComposerFocus((n) => n + 1)
+          }}
+          onClear={sideAsk.clear}
+        />
+      </FloatingSideAskWindow>
       <Sheet open={botChat !== null} onClose={() => setBotChat(null)} width={620} height={560}>
         {botChat ? <BotConversationView botId={botId} peerId={botChat} /> : null}
       </Sheet>
@@ -401,7 +413,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
 type Reveal = { taskId: string }
 
 /** The chat's messages: every loaded one (`ChatLog`), without what voice calls carried and what waits for the bot. */
-const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void }) {
+const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void }) {
   const store = useStore()
   const bot = store.bots.get(botId) ?? null
   const live = !!bot && isWorkingIn(bot, botId) && !store.isOffline
@@ -433,13 +445,13 @@ const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply,
       loadOlder={() => store.loadOlder(botId)}
       revealed={revealed}
       intro={bot ? isGroup(bot) ? <GroupIntroCard group={bot} /> : <IntroCard bot={bot} /> : null}
-      row={(item) => <Row item={item} chat={bot} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} openRoutine={openRoutine} openAgent={openAgent} openBotChat={openBotChat} openArtifact={openArtifact} openCall={openCall} openPreview={openPreview} />}
+      row={(item) => <Row item={item} chat={bot} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} openRoutine={openRoutine} openAgent={openAgent} openBotChat={openBotChat} openArtifact={openArtifact} openCall={openCall} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} />}
       working={bot ? <WorkingTransition bot={bot} visible={live} steps={steps} /> : null}
     />
   )
 })
 
-function Row({ item, chat, openTrace, onReply, onSideQuestion, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview }: { item: ChatItem; chat: Bot | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void }) {
+function Row({ item, chat, openTrace, onReply, onSideQuestion, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview }: { item: ChatItem; chat: Bot | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void }) {
   if (item.kind === 'separator') {
     return <TimeSeparator date={item.date} />
   }
@@ -449,7 +461,7 @@ function Row({ item, chat, openTrace, onReply, onSideQuestion, openRoutine, open
   if (e.kind === 'notice' && e.data.routineId) return <RoutineNotice entry={e} open={() => openRoutine(e.data.routineId!)} />
   if (e.kind === 'notice' && e.data.call) return <div className="chat-row notice"><CallLineRow entry={e} open={() => openCall(e.id)} /></div>
 
-  return <ChatRow entry={e} groupStart={item.groupStart} chat={chat} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} openAgent={openAgent} openArtifact={openArtifact} openPreview={openPreview} />
+  return <ChatRow entry={e} groupStart={item.groupStart} chat={chat} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} openAgent={openAgent} openArtifact={openArtifact} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} />
 }
 
 /** The start of an empty group chat: who's in it and how the room works. */

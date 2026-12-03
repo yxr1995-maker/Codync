@@ -2723,5 +2723,9 @@
   "Priority": "Приоритет",
   "Unassigned": "Не назначено",
   "Unknown member": "Неизвестный участник",
-  "Move card to column": "Переместить в колонку"
+  "Move card to column": "Переместить в колонку",
+  "Drag to move": "Перетащите, чтобы переместить",
+  "Drag to resize": "Перетащите, чтобы изменить размер",
+  "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "Для побочного вопроса нужна точка доступа без инструментов. Запустите Magpie или задайте CODYNC_SIDE_FALLBACK_URL.",
+  "PDF could not be loaded in this window.": "Не удалось загрузить PDF в этом окне."
 }

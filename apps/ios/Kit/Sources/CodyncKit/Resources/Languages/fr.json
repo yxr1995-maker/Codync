@@ -2723,5 +2723,9 @@
   "Priority": "Priorité",
   "Unassigned": "Non attribué",
   "Unknown member": "Membre inconnu",
-  "Move card to column": "Déplacer vers la colonne"
+  "Move card to column": "Déplacer vers la colonne",
+  "Drag to move": "Glisser pour déplacer",
+  "Drag to resize": "Glisser pour redimensionner",
+  "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "La question latérale nécessite un point d’accès sans outils. Démarrez Magpie ou définissez CODYNC_SIDE_FALLBACK_URL.",
+  "PDF could not be loaded in this window.": "Le PDF n’a pas pu être chargé dans cette fenêtre."
 }

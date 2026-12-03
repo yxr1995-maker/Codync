@@ -2723,5 +2723,9 @@
   "Priority": "优先级",
   "Unassigned": "未分配",
   "Unknown member": "未知成员",
-  "Move card to column": "移动到状态列"
+  "Move card to column": "移动到状态列",
+  "Drag to move": "拖动以移动",
+  "Drag to resize": "拖动以调整大小",
+  "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "旁问需要无工具端点。请启动 Magpie 或设置 CODYNC_SIDE_FALLBACK_URL。",
+  "PDF could not be loaded in this window.": "此窗口无法加载 PDF。"
 }

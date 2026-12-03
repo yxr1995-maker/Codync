@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zip::ZipArchive;
 
-const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREVIEW_SHEETS: usize = 32;
 const MAX_PREVIEW_ROWS: usize = 500;
@@ -43,7 +43,7 @@ pub fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, body: &Value) -> Resu
     }
 }
 
-fn text_kind(name: &str) -> Option<&'static str> {
+pub(super) fn text_kind(name: &str) -> Option<&'static str> {
     let extension =
         Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
     if matches!(extension.as_str(), "md" | "markdown" | "txt") {
@@ -55,7 +55,7 @@ fn text_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-fn preview_kind(name: &str) -> Option<&'static str> {
+pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
     let extension =
         Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
     if matches!(extension.as_str(), "xlsx" | "xls") {
@@ -67,21 +67,21 @@ fn preview_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-fn is_pdf(name: &str) -> bool {
+pub(super) fn is_pdf(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
-fn is_xlsx(name: &str) -> bool {
+pub(super) fn is_xlsx(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
 }
 
-fn is_xls(name: &str) -> bool {
+pub(super) fn is_xls(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
@@ -275,7 +275,7 @@ fn sheet_json(name: &str, range: &calamine::Range<calamine::Data>) -> Value {
     })
 }
 
-fn parse_xlsx(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
+pub(super) fn parse_xlsx(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
@@ -304,7 +304,7 @@ fn parse_xlsx(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
         .collect())
 }
 
-fn parse_xls(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
+pub(super) fn parse_xls(bytes: &[u8]) -> std::result::Result<Vec<Value>, BridgeError> {
     let mut reader = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| BridgeError::BadRequest(format!("invalid Excel workbook: {e}")))?;
     Ok(reader
@@ -405,8 +405,12 @@ mod tests {
             "sheet.xml",
             vec![b'x'; usize::try_from(MAX_PREVIEW_UNCOMPRESSED_BYTES + 1).expect("test limit fits usize")],
         )]);
-        std::fs::write(fixture.workspace.join("bomb.xlsx"), bomb).unwrap();
+        std::fs::write(fixture.workspace.join("bomb.xlsx"), &bomb).unwrap();
         assert!(matches!(fixture.read("bomb.xlsx"), Err(BridgeError::PayloadTooLarge(_))));
+        assert!(
+            matches!(parse_xlsx(&bomb), Err(BridgeError::PayloadTooLarge(_))),
+            "chat attachments reuse the same guarded parser"
+        );
     }
 
     #[test]

@@ -241,6 +241,17 @@
   background: var(--window-chrome);
 }
 
+.preview-pdf-fallback {
+  height: 420px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  background: var(--window-chrome);
+  color: var(--tertiary);
+  font-size: var(--text-caption);
+}
+
 .preview-page-annotate {
   margin-top: 10px;
   height: 28px;

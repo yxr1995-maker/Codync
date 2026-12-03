@@ -2723,5 +2723,9 @@
   "Priority": "우선순위",
   "Unassigned": "미할당",
   "Unknown member": "알 수 없는 멤버",
-  "Move card to column": "열로 이동"
+  "Move card to column": "열로 이동",
+  "Drag to move": "드래그하여 이동",
+  "Drag to resize": "드래그하여 크기 조절",
+  "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "곁질문에는 도구 없는 엔드포인트가 필요합니다. Magpie를 시작하거나 CODYNC_SIDE_FALLBACK_URL을 설정하세요.",
+  "PDF could not be loaded in this window.": "이 창에서 PDF를 불러올 수 없습니다."
 }

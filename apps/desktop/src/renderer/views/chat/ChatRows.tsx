@@ -16,6 +16,7 @@ import { avatarColor } from '../../lib/theme'
 import { useStore as useLiveStore, useStoreRef as useStore } from '../../store/context'
 import { QUICK_REACTIONS, type BotStore } from '../../store/bot-store'
 import { AttachmentList } from './Attachments'
+import type { AttachmentPreviewTarget } from '@shared/preview'
 import { copyMessageText, messageCopyItems, type MessageMenu } from './use-image-actions'
 import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
@@ -31,7 +32,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -46,6 +47,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   /** Opens an artifact card's artifact over the chat. */
   openArtifact?: (artifactId: string) => void
   openPreview?: (path: string) => void
+  openAttachmentPreview?: (target: AttachmentPreviewTarget) => void
 }) {
   const store = useStore()
   const selected = useSelectedPart()
@@ -63,7 +65,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} />
+          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} openAttachmentPreview={openAttachmentPreview} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <ReactionsRow entry={entry} />
         </VStack>
@@ -202,7 +204,7 @@ export function TimeSeparator({ date }: { date: number }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply, sideQuestion }: { entry: Entry; reply?: () => void; sideQuestion?: () => void }) {
+export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
@@ -211,7 +213,7 @@ export function UserBubble({ entry, reply, sideQuestion }: { entry: Entry; reply
   return (
     <div className="message user" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
       <div className="message-body">
-        {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} /> : null}
+          {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} onPreview={openAttachmentPreview ? (file) => openAttachmentPreview({ botId: entry.botId, uploadId: file.id, name: file.name }) : undefined} /> : null}
         {entry.data.text || entry.data.replyTo ? (
           <Bubble
             className="bubble user selectable"
