@@ -723,17 +723,22 @@ impl PluginManager {
         self.bridge.kv_list(&auth.canon_plugin_dir)
     }
 
+    // Every storage route — the RPC dispatch and the REST `/api/plugins/bridge/storage/<key>` handlers alike —
+    // goes through these, so the host-managed `_settings` namespace is refused in one place.
     pub fn bridge_kv_get(&self, raw_token: &str, key: &str) -> std::result::Result<Value, BridgeError> {
+        validate_user_kv_key(key)?;
         let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_READ)?;
         self.bridge.kv_get(&auth.canon_plugin_dir, key)
     }
 
     pub fn bridge_kv_set(&self, raw_token: &str, key: &str, value: &Value) -> std::result::Result<Value, BridgeError> {
+        validate_user_kv_key(key)?;
         let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
         self.bridge.kv_set(&auth.canon_plugin_dir, key, value)
     }
 
     pub fn bridge_kv_remove(&self, raw_token: &str, key: &str) -> std::result::Result<Value, BridgeError> {
+        validate_user_kv_key(key)?;
         let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
         self.bridge.kv_remove(&auth.canon_plugin_dir, key)
     }
@@ -909,18 +914,15 @@ impl PluginManager {
             "storage.list" => self.bridge_kv_list(raw_token),
             "storage.get" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
-                validate_user_kv_key(key)?;
                 self.bridge_kv_get(raw_token, key)
             }
             "storage.set" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
-                validate_user_kv_key(key)?;
                 let value = params.get("value").ok_or_else(|| BridgeError::BadRequest("`value` is required".into()))?;
                 self.bridge_kv_set(raw_token, key, value)
             }
             "storage.remove" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
-                validate_user_kv_key(key)?;
                 self.bridge_kv_remove(raw_token, key)
             }
             "settings.get" => self.bridge_settings_get(raw_token),
@@ -1778,6 +1780,14 @@ for line in sys.stdin:
                 .await
                 .unwrap_err();
             assert!(matches!(err, BridgeError::BadRequest(_)), "reserved key rejected by {method}: {err:?}");
+        }
+        // The REST storage handlers call these directly, bypassing the RPC dispatch above.
+        for (name, result) in [
+            ("bridge_kv_get", mgr.bridge_kv_get(&token.token, "_settings")),
+            ("bridge_kv_set", mgr.bridge_kv_set(&token.token, "_settings", &json!({}))),
+            ("bridge_kv_remove", mgr.bridge_kv_remove(&token.token, "_settings")),
+        ] {
+            assert!(matches!(result, Err(BridgeError::BadRequest(_))), "reserved key rejected by {name}: {result:?}");
         }
         let ok = mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 5}})).await.unwrap();
         assert_eq!(ok["ok"], true);
