@@ -55,5 +55,7 @@ export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentP
       }
     }
   }
-  return targets.reverse()
+  // Newest first, and one row per name: a bot that shares the same file in two messages is still one file to open.
+  const seen = new Set<string>()
+  return targets.reverse().filter((target) => !seen.has(target.name) && seen.add(target.name))
 }

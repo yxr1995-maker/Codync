@@ -63,16 +63,17 @@ test('an older host answers unknown method, and only that falls back to the chat
   assert.equal(isUnknownMethodError({ status: 500 }), false)
 })
 
-test('the chat list is every file the chat can open, newest first, sharing each file is asked from', () => {
+test('the chat list is every file the chat can open, newest first, one row per name, sharing each file is asked from', () => {
   const entries = [
     entryOf('user', 'u1', { attachments: [{ id: 'a1', name: 'lease.pdf', size: 4 }, { id: 'a2', name: 'photo.png', size: 9 }] }),
     entryOf('agent', 'g1', { files: [{ id: 'f1', name: 'contract.docx', size: 7, sha256: 'ab' }] }),
     entryOf('agent', 'g2', { files: [{ id: 'f2', name: 'table.xls', size: 3, sha256: 'cd' }] }),
+    entryOf('agent', 'g3', { files: [{ id: 'f3', name: 'contract.docx', size: 8, sha256: 'ef' }] }),
     entryOf('notice', 'n1', {}),
   ]
   assert.deepEqual(chatPreviewTargets(entries, 'b1'), [
+    { botId: 'b1', uploadId: 'f3', name: 'contract.docx', shared: { entryId: 'g3', size: 8, sha256: 'ef' } },
     { botId: 'b1', uploadId: 'f2', name: 'table.xls', shared: { entryId: 'g2', size: 3, sha256: 'cd' } },
-    { botId: 'b1', uploadId: 'f1', name: 'contract.docx', shared: { entryId: 'g1', size: 7, sha256: 'ab' } },
     { botId: 'b1', uploadId: 'a1', name: 'lease.pdf' },
   ])
 })
