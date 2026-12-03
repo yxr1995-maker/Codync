@@ -158,7 +158,10 @@ export function extractAttachmentViewers(
     }
     const slotDefs = collectSlotDefs(plugin).filter((slot) => slot.slot === 'attachment-viewer')
     const uiDeclares = plugin.ui?.slots?.includes('attachment-viewer') === true
-    if (slotDefs.length > 0) {
+    // The generic slot declaration is only a fallback for a plugin that names no file types. When the plugin also
+    // declares `contributes.attachmentEditors`, those editors carry the filters, and a filter-less slot entry on
+    // top of them would claim every attachment (a chart plugin opening PDFs, say).
+    if (slotDefs.length > 0 && editors.length === 0) {
       for (const slot of slotDefs) {
         const id = `slot:${plugin.id}:attachment-viewer`
         if (out.some((row) => row.id === id && row.pluginId === plugin.id)) continue

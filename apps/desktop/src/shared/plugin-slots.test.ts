@@ -242,6 +242,34 @@ test('attachment viewer arbitrator prefers user pref, then priority, ignores v1,
   assert.equal(attachmentViewerPreferenceKey('.CSV'), 'attachmentViewer:csv')
 })
 
+test('a plugin with typed attachment editors does not also claim every other file through its slot', () => {
+  // The shape data-charts ships: a slot declaration for the frame plus typed editors for csv/tsv/xlsx.
+  const charts = plugin({
+    id: 'data-charts',
+    slots: [{ slot: 'attachment-viewer', title: 'Chart viewer', entry: 'viewer.html' }],
+    contributes: {
+      attachmentEditors: [
+        { id: 'tabular-chart-viewer', title: 'Chart viewer', extensions: ['csv', 'tsv', 'xlsx', 'xls'] },
+      ],
+    },
+    ui: { bundleHash: 'hash-charts', entry: 'index.html', slots: ['attachment-viewer'] },
+  })
+
+  const viewers = extractAttachmentViewers('c1', [charts])
+  assert.equal(viewers.length, 1)
+  assert.equal(viewers[0]?.id, 'tabular-chart-viewer')
+
+  for (const fileName of ['lease.docx', 'sample.pdf', 'archive.bin']) {
+    assert.deepEqual(
+      resolveAttachmentViewer({ plugins: [charts], computerId: 'c1', fileName }),
+      fileName.endsWith('.bin') ? { kind: 'download' } : { kind: 'native' },
+      fileName,
+    )
+  }
+  const csv = resolveAttachmentViewer({ plugins: [charts], computerId: 'c1', fileName: 'sales.csv' })
+  assert.equal(csv.kind, 'plugin')
+})
+
 test('slash command merge skips reserved names, filters query, and honors when', () => {
   const reserved = new Set(['help', 'clear'])
   const merged = mergeSlashPluginCommands(
