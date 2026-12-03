@@ -34,7 +34,7 @@ export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet 
 export function isUnknownMethodError(reason: unknown): boolean {
   const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null
   if (status === 404) return true
-  return /unknown method|not found/i.test(reason instanceof Error ? reason.message : String(reason))
+  return /unknown method|unknown bot/i.test(reason instanceof Error ? reason.message : String(reason))
 }
 
 /**

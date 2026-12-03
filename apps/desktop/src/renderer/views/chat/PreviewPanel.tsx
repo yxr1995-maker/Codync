@@ -126,7 +126,17 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     store.ready().then((client) => client.previewRead(botId, activePath)).then((result) => {
       if (alive) setContent(result)
     }).catch((reason: unknown) => {
-      if (alive) setError(String(reason))
+      if (!alive) return
+      // The file may have been opened from a link while the host has no workspace view at all: its `unknown method`
+      // is answered the same way the file list's is, with this chat's files, never with the raw error.
+      if (!isUnknownMethodError(reason)) {
+        setError(String(reason))
+        return
+      }
+      setError('')
+      setActivePath(null)
+      setContent(null)
+      setChatTargets((current) => current ?? chatPreviewTargets(store.allEntries(botId), botId))
     })
     return () => { alive = false }
   }, [shownTarget, activePath, botId, store])
@@ -498,15 +508,18 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
           </div>
         </div>
       ) : null}
-      {annotations.length ? (
+      {annotations.length || notice ? (
         <div className="preview-footer">
           <span>{notice || tr('{count} review notes ready to send').replace('{count}', String(annotations.length))}</span>
-          <div className="preview-footer-actions">
-            <button type="button" onClick={() => setCollapsed((value) => !value)}>{collapsed ? tr('Expand all') : tr('Collapse all')}</button>
-            <button type="button" className="primary" onClick={sendToChat}>
-              {tr('Send {count} review notes to chat').replace('{count}', String(annotations.length))}
-            </button>
-          </div>
+          {/* Sending empties the notes; its one confirmation line must stay on screen, without the empty actions. */}
+          {annotations.length ? (
+            <div className="preview-footer-actions">
+              <button type="button" onClick={() => setCollapsed((value) => !value)}>{collapsed ? tr('Expand all') : tr('Collapse all')}</button>
+              <button type="button" className="primary" onClick={sendToChat}>
+                {tr('Send {count} review notes to chat').replace('{count}', String(annotations.length))}
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {collapsed && annotations.length ? (

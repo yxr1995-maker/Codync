@@ -61,6 +61,7 @@ test('an older host answers unknown method, and only that falls back to the chat
   assert.equal(isUnknownMethodError({ status: 404, message: 'nope' }), true)
   assert.equal(isUnknownMethodError(new Error('timeout after 60s')), false)
   assert.equal(isUnknownMethodError({ status: 500 }), false)
+  assert.equal(isUnknownMethodError(new Error('file not found')), false)
 })
 
 test('the chat list is every file the chat can open, newest first, one row per name, sharing each file is asked from', () => {
