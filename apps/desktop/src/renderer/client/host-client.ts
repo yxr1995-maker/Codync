@@ -294,9 +294,12 @@ export class HostClient {
     return this.call('previewRead', { botId, relativePath })
   }
 
-  /** Read a chat attachment's bytes as a controlled text, spreadsheet or PDF preview. */
-  previewAttachment(botId: string, uploadId: string, taskId?: string): Promise<PreviewContent> {
-    return this.call('previewAttachment', { botId, uploadId, ...(taskId ? { taskId } : {}) }, 60_000)
+  /**
+   * Read a chat attachment's bytes as a controlled text, spreadsheet or PDF preview: a user's upload, or — with
+   * `entryId` — a file a bot shared in that message, so a legacy `.xls` is parsed by the host rather than here.
+   */
+  previewAttachment(botId: string, uploadId: string, taskId?: string, entryId?: string): Promise<PreviewContent> {
+    return this.call('previewAttachment', { botId, uploadId, ...(taskId ? { taskId } : {}), ...(entryId ? { entryId } : {}) }, 60_000)
   }
 
   /** The group-details board, keyed by the current group and stored in the host's kv table. */

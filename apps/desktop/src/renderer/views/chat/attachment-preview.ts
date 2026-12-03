@@ -129,7 +129,7 @@ function invalidWorkbook(): Error {
 }
 
 function overBudget(): Error {
-  return new Error('This workbook expands beyond the 32 MB preview limit.')
+  return new Error('This file expands beyond the 32 MB preview limit.')
 }
 
 function u16(view: DataView, at: number): number {

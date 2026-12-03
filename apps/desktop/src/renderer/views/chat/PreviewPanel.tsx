@@ -13,6 +13,7 @@ import {
   type PreviewAnnotation,
 } from '@shared/preview-annotations'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
+import { attachmentKeyOf, shownPreview } from './preview-panel'
 import './preview-panel.css'
 
 interface PreviewPanelProps {
@@ -63,10 +64,11 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   const [focused, setFocused] = useState<PreviewFocus | null>(focus)
   const [pdfUrl, setPdfUrl] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
-  const [attachmentContent, setAttachmentContent] = useState<{ target: AttachmentPreviewTarget; content: PreviewContent } | null>(null)
-  const [attachmentLoading, setAttachmentLoading] = useState(false)
+  /** Read for one attachment, tagged with that attachment's key: a previous file never shows under a new one. */
+  const [attachmentContent, setAttachmentContent] = useState<{ key: string; content: PreviewContent } | null>(null)
   /** The docx comment whose text is open below the document. */
   const [selectedComment, setSelectedComment] = useState<string | null>(null)
+  const attachmentKey = attachmentKeyOf(attachment)
 
   useEffect(() => {
     if (!focus) return
@@ -109,31 +111,40 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
 
   // A chat attachment bypasses the workspace file list. The current host parses it; an older computer, or a
   // network bot this host doesn't own, falls back to the universal bytes path the image viewer uses. A file a bot
-  // shared, and a `.docx`, are always read as bytes here: their two channels are `readFile` for a shared file and
-  // `readUpload` for a user's own, and Word is parsed in this window.
+  // shared, and a `.docx`, are read as bytes here: their two channels are `readFile` for a shared file and
+  // `readUpload` for a user's own, and Word is parsed in this window. A shared legacy `.xls` asks the host, which
+  // can read that format; only a host that can't falls back to the bytes path.
   useEffect(() => {
     if (!attachment) {
       setAttachmentContent(null)
-      setAttachmentLoading(false)
       return
     }
     let alive = true
+    const target = attachment
+    const key = attachmentKey
     setError('')
     setPending(null)
     setSelectedComment(null)
-    setAttachmentLoading(true)
-    const target = attachment
     const bytes = async () => {
       if (!target.shared) return store.attachmentData(target.uploadId, target.botId)
       const file: SharedFile = { id: target.uploadId, name: target.name, size: target.shared.size, sha256: target.shared.sha256 }
       return store.sharedFileData(file, target.shared.entryId)
     }
+    const bytesPreview = async () => {
+      const data = await bytes()
+      if (!data) throw new Error('Could not read this attachment from its computer.')
+      return attachmentPreviewFromBytes(target.name, data)
+    }
     void (async () => {
-      if (target.shared || isDocxName(target.name)) {
-        const data = await bytes()
-        if (!data) throw new Error('Could not read this attachment from its computer.')
-        return attachmentPreviewFromBytes(target.name, data)
+      if (target.shared && /\.xls$/i.test(target.name)) {
+        const client = await store.ready()
+        try {
+          return await client.previewAttachment(target.botId, target.uploadId, target.taskId, target.shared.entryId)
+        } catch {
+          return bytesPreview()
+        }
       }
+      if (target.shared || isDocxName(target.name)) return bytesPreview()
       const client = await store.ready()
       return loadAttachmentPreview(
         target.name,
@@ -141,23 +152,12 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
         bytes,
       )
     })().then((result) => {
-      if (alive) setAttachmentContent({ target, content: result })
+      if (alive) setAttachmentContent({ key, content: result })
     }).catch((reason: unknown) => {
       if (alive) setError(String(reason))
-    }).finally(() => {
-      if (alive) setAttachmentLoading(false)
     })
     return () => { alive = false }
-  }, [attachment, store])
-
-  useEffect(() => {
-    const source = attachmentContent?.content ?? content
-    const url = source?.kind === 'pdf' ? previewUrl(source.data) : null
-    setPdfUrl(url)
-    return () => {
-      if (url) URL.revokeObjectURL(url)
-    }
-  }, [content, attachmentContent])
+  }, [attachment, attachmentKey, store])
 
   const workspaceFile = useMemo(
     () => files.find((file) => file.relativePath === activePath) ?? (
@@ -165,11 +165,21 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     ),
     [activePath, files],
   )
-  const shown = attachmentContent?.content ?? content
-  const shownFile: PreviewFile | undefined = attachmentContent
-    ? { name: attachmentContent.target.name, relativePath: attachmentContent.target.name, kind: attachmentContent.content.kind, size: 0 }
+  // A chat attachment owns the body: until *its* bytes arrive nothing else is drawn, so a workspace document or a
+  // previously opened attachment never appears under the new file's title.
+  const shown = shownPreview(attachment, attachmentKey, attachmentContent, content)
+  const shownFile: PreviewFile | undefined = attachment
+    ? (shown ? { name: attachment.name, relativePath: attachment.name, kind: shown.kind, size: 0 } : undefined)
     : workspaceFile
   const openFile = useCallback((path: string) => setActivePath(path), [])
+
+  useEffect(() => {
+    const url = shown?.kind === 'pdf' ? previewUrl(shown.data) : null
+    setPdfUrl(url)
+    return () => {
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [shown])
 
   useEffect(() => {
     if (!focused || focused.relativePath !== activePath) return
@@ -226,7 +236,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
         <div className="preview-document">
           {rows.map((line, index) => {
             const lineNumber = index + 1
-            const notes = annotations.filter((note) => note.fileId === activePath && 'line' in note.anchor && note.anchor.line === lineNumber)
+            const notes = annotations.filter((note) => note.fileId === shownFile?.relativePath && 'line' in note.anchor && note.anchor.line === lineNumber)
             return (
               <button
                 key={lineNumber}
@@ -284,7 +294,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
               {rows.map((row, rowIndex) => (
                 <tr key={rowIndex}>
                   {row.map((value, columnIndex) => {
-                    const annotated = annotations.some((note) => note.fileId === activePath && 'sheet' in note.anchor && note.anchor.sheet === name && note.anchor.row === rowIndex + 1 && note.anchor.column === columnIndex + 1)
+                    const annotated = annotations.some((note) => note.fileId === shownFile?.relativePath && 'sheet' in note.anchor && note.anchor.sheet === name && note.anchor.row === rowIndex + 1 && note.anchor.column === columnIndex + 1)
                     return (
                       <td key={columnIndex} className={`${rowIndex === 0 ? 'header' : ''} ${annotated ? 'annotated' : ''}`}>
                         <button
@@ -388,17 +398,21 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     anchor: pending.anchor,
   }) : ''
 
-  const attachmentName = attachmentContent?.target.name ?? attachment?.name ?? ''
-  const commentCount = shown?.kind === 'docx' ? shown.comments.length : 0
+  const attachmentName = attachment?.name ?? ''
+  const comments = shown?.kind === 'docx' ? shown.comments.length : 0
   const openComment = selectedComment && shown?.kind === 'docx' ? shown.comments.find((comment) => comment.id === selectedComment) : undefined
   return (
     <div className="preview-panel">
       <div className="preview-header">
         <div className="preview-heading">
           <span className="preview-title">{attachment ? attachmentName : tr('Preview and annotate')}</span>
-          <span className="preview-subtitle">{attachment
-            ? tr('{count} comments').replace('{count}', String(commentCount))
-            : `${tr('{count} files').replace('{count}', String(files.length))} · ${tr('{count} annotations').replace('{count}', String(annotations.length))}`}</span>
+          {attachment ? (
+            shown?.kind === 'docx'
+              ? <span className="preview-subtitle">{tr('{count} comments').replace('{count}', String(comments))}</span>
+              : null
+          ) : (
+            <span className="preview-subtitle">{`${tr('{count} files').replace('{count}', String(files.length))} · ${tr('{count} annotations').replace('{count}', String(annotations.length))}`}</span>
+          )}
         </div>
         <IconButton title={tr('Close preview')} icon="xmark" size={28} onClick={onClose} />
       </div>
@@ -417,7 +431,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
       {error ? <div className="preview-error">{error}</div> : null}
       <div className="preview-scroll">
         {!attachment && !shownFile ? <div className="preview-empty">{tr('No previewable files in this workspace')}</div> : null}
-        {attachment && attachmentLoading && !shown ? <div className="preview-empty">{tr('Loading…')}</div> : null}
+        {attachment && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
         {shownFile && isTextTab(shownFile) && !(shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) ? renderDocument() : null}
         {shownFile && (isTextTab(shownFile) && shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name) || shownFile.kind === 'sheet') ? renderSheet() : null}
         {shownFile?.kind === 'docx' ? renderDocx() : null}

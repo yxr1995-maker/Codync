@@ -6,7 +6,7 @@ use crate::agent::bot::Cmd;
 use crate::chat::work::{self, Steer};
 use crate::hub::Hub;
 use crate::store::{EntryKind, Lane};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -438,26 +438,61 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             json!({"data": base64::engine::general_purpose::STANDARD.encode(data), "size": size})
         }
         // A chat attachment opened straight into the right-hand preview: the same controlled text/PDF/spreadsheet
-        // shape as a workspace file, read from the upload store that already serves local and remote chats.
+        // shape as a workspace file, read from the upload store that already serves local and remote chats — or,
+        // when the caller names the message a bot shared the file in (`entryId`), from that bot's published
+        // snapshot, so a format only the host can read (a legacy `.xls`) previews for a shared file too.
         "previewAttachment" => {
             use crate::api::workspace::{
                 MAX_PREVIEW_PDF_BYTES, is_pdf, is_xls, is_xlsx, parse_xls, parse_xlsx, text_kind,
             };
             use base64::Engine as _;
-            let root = uploads_root(hub, str_arg(&b, "botId")?, b["taskId"].as_str())?;
-            let id = str_arg(&b, "uploadId")?.to_owned();
-            let (bytes, name) = tokio::task::spawn_blocking(move || {
-                let (path, meta) = crate::chat::uploads::resolve(&root, &id)?;
-                let name = meta["name"].as_str().unwrap_or_default().to_owned();
-                let limit = if is_pdf(&name) { MAX_PREVIEW_PDF_BYTES } else { 16 * 1024 * 1024 };
-                std::fs::metadata(&path)?
-                    .len()
-                    .le(&(limit as u64))
-                    .then_some(())
-                    .ok_or_else(|| anyhow!("file exceeds the preview limit"))?;
-                Ok::<_, anyhow::Error>((std::fs::read(path)?, name))
-            })
-            .await??;
+            let (bytes, name) = if let Some(entry_id) = b["entryId"].as_str() {
+                let bot = str_arg(&b, "botId")?.to_owned();
+                let file_id = str_arg(&b, "uploadId")?.to_owned();
+                let entry = hub.store.entry(entry_id).ok_or_else(|| anyhow!("unknown file message"))?;
+                ensure!(entry.kind == EntryKind::Agent.as_str() && entry.data["final"] == true, "not a file message");
+                ensure!(
+                    entry.bot_id == bot && entry.data["author"].as_str() == Some(bot.as_str()),
+                    "not a bot chat file"
+                );
+                ensure!(hub.store.bot(&bot)?.is_some_and(|row| !row.deleted), "unknown bot");
+                let meta: crate::chat::files::SharedFile = entry.data["files"]
+                    .as_array()
+                    .and_then(|files| files.iter().find(|file| file["id"].as_str() == Some(file_id.as_str())))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("file does not belong to this message"))
+                    .and_then(|value| serde_json::from_value(value).map_err(Into::into))?;
+                let limit = if is_pdf(&meta.name) { MAX_PREVIEW_PDF_BYTES } else { 16 * 1024 * 1024 };
+                ensure!(meta.size <= limit as u64, "file exceeds the preview limit");
+                let root = crate::chat::files::root(&bot);
+                let name = meta.name.clone();
+                let bytes = tokio::task::spawn_blocking(move || {
+                    let mut bytes = Vec::with_capacity(meta.size as usize);
+                    while (bytes.len() as u64) < meta.size {
+                        let chunk = crate::chat::files::read(&root, &meta, bytes.len() as u64)?;
+                        ensure!(!chunk.is_empty(), "shared file is missing or damaged");
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok::<_, anyhow::Error>(bytes)
+                })
+                .await??;
+                (bytes, name)
+            } else {
+                let root = uploads_root(hub, str_arg(&b, "botId")?, b["taskId"].as_str())?;
+                let id = str_arg(&b, "uploadId")?.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let (path, meta) = crate::chat::uploads::resolve(&root, &id)?;
+                    let name = meta["name"].as_str().unwrap_or_default().to_owned();
+                    let limit = if is_pdf(&name) { MAX_PREVIEW_PDF_BYTES } else { 16 * 1024 * 1024 };
+                    std::fs::metadata(&path)?
+                        .len()
+                        .le(&(limit as u64))
+                        .then_some(())
+                        .ok_or_else(|| anyhow!("file exceeds the preview limit"))?;
+                    Ok::<_, anyhow::Error>((std::fs::read(path)?, name))
+                })
+                .await??
+            };
             if let Some(kind) = text_kind(&name) {
                 let content = String::from_utf8(bytes).context("file is not valid UTF-8 text")?;
                 json!({"relativePath": name, "kind": kind, "content": content})
