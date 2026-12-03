@@ -7,6 +7,8 @@ import {
   attachmentViewerPreferenceKey,
   detectMcpAppsUiResource,
   evaluateWhen,
+  MAX_WHEN_DEPTH,
+  MAX_WHEN_LENGTH,
   extractAttachmentViewers,
   extractChatRightPanelSlots,
   extractMessageActions,
@@ -406,4 +408,22 @@ test('canOpenAttachmentPreview enables preview when a v2 plugin attachment edito
     canOpenAttachmentPreview({ plugins: [jsonViewer], computerId: 'c1', fileName: 'trace.json' }),
     true,
   )
+})
+
+
+test('evaluateWhen fails closed when expression length or nesting depth exceeds limits', () => {
+  assert.equal(MAX_WHEN_LENGTH, 512)
+  assert.equal(MAX_WHEN_DEPTH, 32)
+
+  const longExpr = `botId == '${'a'.repeat(MAX_WHEN_LENGTH)}'`
+  assert.equal(evaluateWhen(longExpr, { botId: 'a'.repeat(MAX_WHEN_LENGTH) }), false)
+
+  const okNested = `${'('.repeat(MAX_WHEN_DEPTH)}chatKind == 'single'${')'.repeat(MAX_WHEN_DEPTH)}`
+  assert.equal(evaluateWhen(okNested, { chatKind: 'single' }), true)
+
+  const tooDeepParens = `${'('.repeat(MAX_WHEN_DEPTH + 1)}chatKind == 'single'${')'.repeat(MAX_WHEN_DEPTH + 1)}`
+  assert.equal(evaluateWhen(tooDeepParens, { chatKind: 'single' }), false)
+
+  const tooDeepUnary = `${'!'.repeat(MAX_WHEN_DEPTH + 1)}false`
+  assert.equal(evaluateWhen(tooDeepUnary, {}), false)
 })

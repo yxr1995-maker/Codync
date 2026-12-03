@@ -645,11 +645,25 @@ impl PluginManager {
         Ok(json!({"key": SETTINGS_KV_KEY, "found": true, "value": value}))
     }
 
+    const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+
+    fn ensure_settings_size(value: &Value) -> std::result::Result<(), BridgeError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
+        if bytes.len() > Self::MAX_SETTINGS_BYTES {
+            return Err(BridgeError::BadRequest(format!(
+                "settings payload exceeds {} byte limit",
+                Self::MAX_SETTINGS_BYTES
+            )));
+        }
+        Ok(())
+    }
+
     pub fn bridge_settings_set(&self, raw_token: &str, value: &Value) -> std::result::Result<Value, BridgeError> {
         let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
         let Some(schema) = self.read_settings_schema(&auth.plugin_id) else {
             return Err(BridgeError::Forbidden("plugin declares no settings schema".into()));
         };
+        Self::ensure_settings_size(value)?;
         validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
         self.bridge.kv_set(&auth.canon_plugin_dir, SETTINGS_KV_KEY, value)
     }
@@ -668,6 +682,7 @@ impl PluginManager {
         let Some(schema) = self.read_settings_schema(plugin_id) else {
             return Err(BridgeError::Forbidden("plugin declares no settings schema".into()));
         };
+        Self::ensure_settings_size(value)?;
         validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
         let canon_plugin_dir = {
             let rt = entry.runtime.locked();
@@ -1805,6 +1820,14 @@ for line in sys.stdin:
 
         let err = mgr.set_plugin_settings("settings.host", &json!({"limit": 99})).unwrap_err();
         assert!(matches!(err, BridgeError::BadRequest(_)));
+
+        let oversized = mgr
+            .set_plugin_settings("settings.host", &json!({"limit": 4, "mode": "a".repeat(65 * 1024)}))
+            .unwrap_err();
+        match oversized {
+            BridgeError::BadRequest(msg) => assert!(msg.contains("byte limit"), "unexpected message: {msg}"),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
 
         let saved = mgr.set_plugin_settings("settings.host", &json!({"limit": 4, "mode": "safe"})).unwrap();
         assert_eq!(saved["ok"], true);

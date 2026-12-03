@@ -164,16 +164,41 @@ export function attachmentProxyResponseHeaders(_mimeType?: string): Record<strin
   }
 }
 
+const MAX_PATH_DECODE_ROUNDS = 3
+
+function decodePathnameBounded(raw: string): string {
+  let current = raw
+  for (let round = 0; round < MAX_PATH_DECODE_ROUNDS; round += 1) {
+    let next = current
+    try {
+      next = decodeURIComponent(current)
+    } catch {
+      next = current.replace(/%[0-9A-Fa-f]{2}/g, (hex) => String.fromCharCode(Number.parseInt(hex.slice(1), 16)))
+    }
+    if (next === current) break
+    current = next
+  }
+  return current
+}
+
+function normalizeVirtualCandidatePath(pathname: string): string {
+  const decoded = decodePathnameBounded(pathname).replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const parts: string[] = []
+  for (const segment of decoded.split('/')) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      parts.pop()
+      continue
+    }
+    parts.push(segment)
+  }
+  return parts.join('/').toLowerCase()
+}
+
 /** True when a URL path targets any `/_codync/...` virtual route (must not be navigated). */
 export function isCodyncVirtualNavigation(url: string): boolean {
   try {
-    const raw = new URL(url).pathname.replace(/^\/+/, '')
-    let path = raw
-    try {
-      path = decodeURIComponent(raw)
-      // eslint-disable-next-line no-restricted-syntax -- keep the undecoded path when percent-encoding is malformed
-    } catch {}
-    path = path.toLowerCase()
+    const path = normalizeVirtualCandidatePath(new URL(url).pathname)
     return path === '_codync' || path.startsWith('_codync/')
   } catch {
     return false

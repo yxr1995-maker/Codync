@@ -180,3 +180,21 @@ test('advanceAttachmentStream ignores negative host length and stops on zero-byt
   })
   assert.equal(over.kind, 'error')
 })
+
+
+test('isCodyncVirtualNavigation blocks double-encoded, slash-folded, and dot-segment _codync paths', () => {
+  const page = 'codync-plugin://data-charts/deadbeef/index.html'
+  const evasionUrls = [
+    'codync-plugin://data-charts/%255Fcodync/attachment/tok',
+    'codync-plugin://data-charts/%25255Fcodync/base.css',
+    'codync-plugin://data-charts//%2f_codync/attachment/tok',
+    'codync-plugin://data-charts/deadbeef%2f..%2f_codync/attachment/tok',
+    'codync-plugin://data-charts/deadbeef/%2e%2e/_codync/base.css',
+    'codync-plugin://data-charts/deadbeef/%252e%252e%252f_codync/attachment/tok',
+    'codync-plugin://data-charts/%5Fcodync/attachment/%ZZ',
+  ]
+  for (const url of evasionUrls) {
+    assert.equal(isCodyncVirtualNavigation(url), true, `expected virtual navigation block for ${url}`)
+    assert.equal(shouldAllowPluginFrameNavigation(page, url), false, `expected navigation denied for ${url}`)
+  }
+})

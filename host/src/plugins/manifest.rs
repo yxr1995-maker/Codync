@@ -310,13 +310,18 @@ pub fn validate_ui_uri(uri: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_WHEN_LENGTH: usize = 512;
+const MAX_WHEN_DEPTH: usize = 32;
+
 fn validate_safe_when(when: &str) -> Result<()> {
     let trimmed = when.trim();
     ensure!(!trimmed.is_empty(), "`when` predicate must not be empty");
+    ensure!(trimmed.len() <= MAX_WHEN_LENGTH, "`when` predicate exceeds {MAX_WHEN_LENGTH} byte limit");
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     let mut expect_operand = true;
     let mut paren_depth = 0usize;
+    let mut unary_depth = 0usize;
     while i < bytes.len() {
         let ch = bytes[i] as char;
         if ch.is_ascii_whitespace() {
@@ -326,17 +331,21 @@ fn validate_safe_when(when: &str) -> Result<()> {
         if ch == '(' {
             ensure!(expect_operand, "unexpected `(` in `when` predicate `{when}`");
             paren_depth += 1;
+            ensure!(paren_depth + unary_depth <= MAX_WHEN_DEPTH, "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit");
             i += 1;
             continue;
         }
         if ch == ')' {
             ensure!(!expect_operand && paren_depth > 0, "unbalanced `)` in `when` predicate `{when}`");
             paren_depth -= 1;
+            unary_depth = 0;
             i += 1;
             continue;
         }
         if ch == '!' && bytes.get(i + 1) != Some(&b'=') {
             ensure!(expect_operand, "unexpected `!` in `when` predicate `{when}`");
+            unary_depth += 1;
+            ensure!(paren_depth + unary_depth <= MAX_WHEN_DEPTH, "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit");
             i += 1;
             continue;
         }
@@ -363,6 +372,7 @@ fn validate_safe_when(when: &str) -> Result<()> {
             }
             ensure!(i < bytes.len() && bytes[i] == quote, "unterminated string in `when` predicate `{when}`");
             i += 1;
+            unary_depth = 0;
             expect_operand = false;
             continue;
         }
@@ -370,6 +380,7 @@ fn validate_safe_when(when: &str) -> Result<()> {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
+            unary_depth = 0;
             expect_operand = false;
             continue;
         }
@@ -383,6 +394,7 @@ fn validate_safe_when(when: &str) -> Result<()> {
                 ident == "true" || ident == "false" || SAFE_WHEN_IDENTIFIERS.contains(&ident),
                 "unsupported `when` identifier `{ident}` in `{when}`"
             );
+            unary_depth = 0;
             expect_operand = false;
             continue;
         }
@@ -1054,6 +1066,12 @@ mod tests {
         assert_eq!(cmd.title, "summarize");
         assert_eq!(cmd.detail.as_deref(), Some("Summarize thread"));
         assert_eq!(cmd.slot_target.as_deref(), Some("chat-right-panel"));
+        let too_long = format!("botId == '{}'", "a".repeat(MAX_WHEN_LENGTH));
+        assert!(validate_safe_when(&too_long).is_err());
+        let too_deep = format!("{}chatKind == 'single'{}", "(".repeat(MAX_WHEN_DEPTH + 1), ")".repeat(MAX_WHEN_DEPTH + 1));
+        assert!(validate_safe_when(&too_deep).is_err());
+        let ok_nested = format!("{}chatKind == 'single'{}", "(".repeat(MAX_WHEN_DEPTH), ")".repeat(MAX_WHEN_DEPTH));
+        assert!(validate_safe_when(&ok_nested).is_ok());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 

@@ -235,10 +235,14 @@ export function extractSettingsSchemas(plugins: readonly PluginSummary[]): Extra
   return out
 }
 
+export const MAX_WHEN_LENGTH = 512
+export const MAX_WHEN_DEPTH = 32
+
 export function evaluateWhen(expr: string | null | undefined, ctx: WhenContext = {}): boolean {
   if (expr == null) return true
   const trimmed = expr.trim()
   if (!trimmed) return true
+  if (trimmed.length > MAX_WHEN_LENGTH) return false
   try {
     const tokens = tokenizeWhen(trimmed)
     if (tokens.length === 0) return true
@@ -659,12 +663,22 @@ function tokenizeWhen(input: string): WhenToken[] {
 
 class WhenParser {
   private index = 0
+  private depth = 0
   private readonly tokens: WhenToken[]
   private readonly ctx: WhenContext
 
   constructor(tokens: WhenToken[], ctx: WhenContext) {
     this.tokens = tokens
     this.ctx = ctx
+  }
+
+  private enter(): void {
+    this.depth += 1
+    if (this.depth > MAX_WHEN_DEPTH) throw new Error('when nesting depth limit exceeded')
+  }
+
+  private leave(): void {
+    this.depth -= 1
   }
 
   atEnd(): boolean {
@@ -694,15 +708,27 @@ class WhenParser {
   }
 
   private parseUnary(): boolean {
-    if (this.matchOp('!')) return !this.parseUnary()
+    if (this.matchOp('!')) {
+      this.enter()
+      try {
+        return !this.parseUnary()
+      } finally {
+        this.leave()
+      }
+    }
     return this.parsePrimary()
   }
 
   private parsePrimary(): boolean {
     if (this.matchOp('(')) {
-      const value = this.parseExpression()
-      if (!this.matchOp(')')) throw new Error('expected )')
-      return value
+      this.enter()
+      try {
+        const value = this.parseExpression()
+        if (!this.matchOp(')')) throw new Error('expected )')
+        return value
+      } finally {
+        this.leave()
+      }
     }
     const left = this.parseOperand()
     if (this.matchOp('==')) {
