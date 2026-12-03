@@ -95,6 +95,7 @@ export function PluginSandboxView({
       portRef.current.onmessage = null
       try {
         portRef.current.close()
+        // eslint-disable-next-line no-restricted-syntax -- a port that is already closed needs nothing more
       } catch {}
       portRef.current = null
     }
@@ -143,6 +144,7 @@ export function PluginSandboxView({
         try {
           portRef.current.postMessage(payload)
           return
+          // eslint-disable-next-line no-restricted-syntax -- a port that cannot receive a message falls back to the window
         } catch {}
       }
       const win = iframeRef.current?.contentWindow
@@ -381,7 +383,7 @@ export function PluginSandboxView({
           <Text as="div" size="title2" weight="semibold">
             {tr('Plugin unavailable')}
           </Text>
-          <Text as="div" tone="secondary" style={{ maxWidth: 420 }}>
+          <Text as="div" tone="secondary" className="plugin-sandbox-fallback-reason">
             {tr(resolution.status === 'unavailable' ? resolution.reason : 'Plugin is not active.')}
           </Text>
           <HStack gap={10}>

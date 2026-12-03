@@ -49,6 +49,10 @@
   color: var(--secondary);
 }
 
+.plugin-sandbox-fallback-reason {
+  max-width: 420px;
+}
+
 .plugin-sandbox-toast {
   position: absolute;
   right: 18px;
