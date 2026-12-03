@@ -1,4 +1,5 @@
-import type { AttachmentPreviewTarget, PreviewContent, PreviewSheet } from '@shared/preview'
+import { isPreviewableName, type AttachmentPreviewTarget, type PreviewContent, type PreviewSheet } from '../../../shared/preview.ts'
+import type { Entry } from '../../../shared/models.ts'
 
 /** Identifies the attachment a read belongs to, so a read of the previous one is never drawn under the new title. */
 export function attachmentKeyOf(attachment: AttachmentPreviewTarget | null): string {
@@ -27,4 +28,32 @@ export function shownPreview(
  */
 export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet | undefined {
   return sheets[index] ?? sheets[0]
+}
+
+/** Whether a failed host call means "this computer's host is too old for the workspace view", not a real failure. */
+export function isUnknownMethodError(reason: unknown): boolean {
+  const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null
+  if (status === 404) return true
+  return /unknown method|not found/i.test(reason instanceof Error ? reason.message : String(reason))
+}
+
+/**
+ * What the preview shows when its computer's host has no workspace view (an older host, or a bot on another
+ * computer): every file this chat can already open — what the user attached, and what the bot shared — newest first.
+ */
+export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentPreviewTarget[] {
+  const targets: AttachmentPreviewTarget[] = []
+  for (const entry of entries) {
+    if (entry.kind === 'user') {
+      for (const file of entry.data.attachments ?? []) {
+        if (isPreviewableName(file.name)) targets.push({ botId, uploadId: file.id, name: file.name })
+      }
+    } else if (entry.kind === 'agent') {
+      for (const file of entry.data.files ?? []) {
+        if (!isPreviewableName(file.name)) continue
+        targets.push({ botId, uploadId: file.id, name: file.name, shared: { entryId: entry.id, size: file.size, sha256: file.sha256 } })
+      }
+    }
+  }
+  return targets.reverse()
 }

@@ -54,12 +54,10 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
   const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
   const sideQuestion = onSideQuestion && isReplyable(entry) ? () => onSideQuestion(quote()) : undefined
-  const localPaths = [...(entry.data.text ?? '').matchAll(/(?:[\w\u4e00-\u9fff-]+\/)*[\w\u4e00-\u9fff-]+\.(?:md|markdown|txt|csv|tsv|xlsx|xls|pdf)/gi)]
-    .map((match) => match[0])
-    .filter((path) => !/^https?:\/\//i.test(path))
+  // Only a link a bot wrote on purpose opens the workspace preview: a file name in the message text is just text
+  // (the file usually isn't in this computer's workspace, and the name would grow a false button under the bubble).
   const previewTargets = [...(entry.data.text ?? '').match(/codync-preview:[^\s)]+/g) ?? []]
     .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
-    .concat(localPaths.map((target) => ({ target, label: target })))
     .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
   switch (entry.kind) {
     case 'user':

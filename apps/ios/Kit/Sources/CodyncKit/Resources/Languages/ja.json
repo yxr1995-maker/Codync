@@ -2731,5 +2731,7 @@
   "Ask a question about this conversation…": "この会話について質問する…",
   "{count} comments": "{count} 件のコメント",
   "Comment {number}": "コメント {number}",
-  "This document has no text to show.": "この文書に表示できるテキストはありません。"
+  "This document has no text to show.": "この文書に表示できるテキストはありません。",
+  "Choose a file from this chat to preview it.": "このチャットのファイルを選んでプレビューします。",
+  "No files in this chat to preview.": "このチャットにプレビューできるファイルはありません。"
 }

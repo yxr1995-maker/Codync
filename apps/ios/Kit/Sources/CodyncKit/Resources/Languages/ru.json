@@ -2731,5 +2731,7 @@
   "Ask a question about this conversation…": "Задайте вопрос об этом разговоре…",
   "{count} comments": "{count} комментариев",
   "Comment {number}": "Комментарий {number}",
-  "This document has no text to show.": "В этом документе нет текста для отображения."
+  "This document has no text to show.": "В этом документе нет текста для отображения.",
+  "Choose a file from this chat to preview it.": "Выберите файл из этого чата для просмотра.",
+  "No files in this chat to preview.": "В этом чате нет файлов для просмотра."
 }

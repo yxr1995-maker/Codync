@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
-import { attachmentKeyOf, shownPreview, shownSheet } from './preview-panel.ts'
+import type { Entry } from '@shared/models'
+import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel.ts'
 
 const target = (uploadId: string, name: string, entryId?: string): AttachmentPreviewTarget => ({
   botId: 'b1',
@@ -50,4 +51,28 @@ test('a sheet tab left over from a bigger workbook falls back to the first sheet
   assert.equal(shownSheet(sheets, 1)?.name, 'Two')
   assert.equal(shownSheet(sheets.slice(0, 1), 1)?.name, 'One')
   assert.equal(shownSheet([], 0), undefined)
+})
+
+const entryOf = (kind: string, id: string, data: Entry['data']): Entry =>
+  ({ id, seq: 1, botId: 'b1', rev: 1, kind, turn: 1, data, createdAt: 0, updatedAt: 0 })
+
+test('an older host answers unknown method, and only that falls back to the chat list', () => {
+  assert.equal(isUnknownMethodError(new Error('unknown method')), true)
+  assert.equal(isUnknownMethodError({ status: 404, message: 'nope' }), true)
+  assert.equal(isUnknownMethodError(new Error('timeout after 60s')), false)
+  assert.equal(isUnknownMethodError({ status: 500 }), false)
+})
+
+test('the chat list is every file the chat can open, newest first, sharing each file is asked from', () => {
+  const entries = [
+    entryOf('user', 'u1', { attachments: [{ id: 'a1', name: 'lease.pdf', size: 4 }, { id: 'a2', name: 'photo.png', size: 9 }] }),
+    entryOf('agent', 'g1', { files: [{ id: 'f1', name: 'contract.docx', size: 7, sha256: 'ab' }] }),
+    entryOf('agent', 'g2', { files: [{ id: 'f2', name: 'table.xls', size: 3, sha256: 'cd' }] }),
+    entryOf('notice', 'n1', {}),
+  ]
+  assert.deepEqual(chatPreviewTargets(entries, 'b1'), [
+    { botId: 'b1', uploadId: 'f2', name: 'table.xls', shared: { entryId: 'g2', size: 3, sha256: 'cd' } },
+    { botId: 'b1', uploadId: 'f1', name: 'contract.docx', shared: { entryId: 'g1', size: 7, sha256: 'ab' } },
+    { botId: 'b1', uploadId: 'a1', name: 'lease.pdf' },
+  ])
 })

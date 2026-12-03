@@ -2731,5 +2731,7 @@
   "Ask a question about this conversation…": "Stelle eine Frage zu dieser Unterhaltung…",
   "{count} comments": "{count} Kommentare",
   "Comment {number}": "Kommentar {number}",
-  "This document has no text to show.": "Dieses Dokument enthält keinen anzuzeigenden Text."
+  "This document has no text to show.": "Dieses Dokument enthält keinen anzuzeigenden Text.",
+  "Choose a file from this chat to preview it.": "Wähle eine Datei aus diesem Chat, um sie anzusehen.",
+  "No files in this chat to preview.": "In diesem Chat gibt es keine Datei zum Ansehen."
 }

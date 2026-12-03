@@ -2731,5 +2731,7 @@
   "Ask a question about this conversation…": "问一个与当前对话相关的问题…",
   "{count} comments": "共 {count} 条批注",
   "Comment {number}": "批注 {number}",
-  "This document has no text to show.": "此文档没有可显示的文字。"
+  "This document has no text to show.": "此文档没有可显示的文字。",
+  "Choose a file from this chat to preview it.": "选择本对话中的文件进行预览。",
+  "No files in this chat to preview.": "本对话中没有可预览的文件。"
 }
