@@ -25,4 +25,5 @@ pub mod side;
 pub mod skills;
 pub mod team;
 pub mod uploads;
+pub mod visuals;
 pub mod work;

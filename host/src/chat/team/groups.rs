@@ -274,6 +274,7 @@ pub(super) fn message(hub: &Arc<Hub>, source: &BotConfig, turn: &str, args: &Val
     if !mentions.is_empty() {
         data["mentions"] = json!(mentions);
     }
+    crate::chat::visuals::apply_to_entry_data(&mut data);
     let entry = hub
         .add_entry(&lane, EntryKind::Agent, turn_num, &data)
         .ok_or_else(|| anyhow!("couldn't save group message"))?;

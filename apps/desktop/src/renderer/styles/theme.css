@@ -34,6 +34,18 @@
   --pr-merged: #8250df;
   --pr-closed: #cf222e;
   --removed: #c62828;
+  /* Native visual card palette: understated, editorial tones tuned for neutral light & charcoal grounds. */
+  --chart-1: #3b6ea5;
+  --chart-2: #3d8b6c;
+  --chart-3: #b97a2c;
+  --chart-4: #7b5ea7;
+  --chart-5: #b8534b;
+  --chart-6: #2f8394;
+  --chart-7: #6b7280;
+  --chart-8: #9c5b82;
+  --chart-line-1: #5a6472;
+  --chart-line-2: #3b6ea5;
+  --chart-line-3: #3d8b6c;
   /* Floating menus and account panel. */
   --panel: #ffffff;
   /* The Mac chat's bubbles (a step stronger than the iPhone's). */
@@ -135,6 +147,17 @@
     --pr-merged: #a371f7;
     --pr-closed: #f85149;
     --removed: #f0a7a7;
+    --chart-1: #6b9fd4;
+    --chart-2: #62b391;
+    --chart-3: #d9a052;
+    --chart-4: #a488cf;
+    --chart-5: #d97c75;
+    --chart-6: #5cb0c2;
+    --chart-7: #9ca3af;
+    --chart-8: #c483aa;
+    --chart-line-1: #94a3b8;
+    --chart-line-2: #6b9fd4;
+    --chart-line-3: #62b391;
     --panel: #2d2d2d;
     --chat-agent: #262626;
     --chat-user: #363636;

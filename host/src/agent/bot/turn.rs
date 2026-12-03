@@ -491,9 +491,10 @@ impl Actor {
                 // A bot request's answer belongs to the bot that sent it and the exchange notice.
                 if !delegated {
                     e.data["final"] = true.into();
+                    crate::chat::visuals::apply_to_entry_data(&mut e.data);
                     self.hub.set_entry(&id, &e.data);
                 }
-                final_text = text;
+                final_text = e.data["text"].as_str().map(str::to_owned).or(text);
             }
         }
         if final_text.is_none() {

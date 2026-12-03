@@ -2746,5 +2746,12 @@
   "Comment {number}": "Comentário {number}",
   "This document has no text to show.": "Este documento não tem texto para mostrar.",
   "Choose a file from this chat to preview it.": "Escolha um arquivo deste chat para visualizar.",
-  "No files in this chat to preview.": "Não há arquivos para visualizar neste chat."
+  "No files in this chat to preview.": "Não há arquivos para visualizar neste chat.",
+  "Recommended": "Recomendado",
+  "Copy plain text": "Copiar texto simples",
+  "Fill draft": "Preencher rascunho",
+  "Sent": "Enviado",
+  "Add a note or custom option…": "Adicionar nota ou opção personalizada…",
+  "No additional details": "Sem detalhes adicionais",
+  "Clear selection": "Limpar seleção"
 }

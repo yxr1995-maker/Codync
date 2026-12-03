@@ -2746,5 +2746,12 @@
   "Comment {number}": "댓글 {number}",
   "This document has no text to show.": "이 문서에 표시할 텍스트가 없습니다.",
   "Choose a file from this chat to preview it.": "이 채팅의 파일을 선택해 미리 봅니다.",
-  "No files in this chat to preview.": "이 채팅에 미리 볼 파일이 없습니다."
+  "No files in this chat to preview.": "이 채팅에 미리 볼 파일이 없습니다.",
+  "Recommended": "추천",
+  "Copy plain text": "일반 텍스트 복사",
+  "Fill draft": "초안에 채우기",
+  "Sent": "전송됨",
+  "Add a note or custom option…": "메모 또는 직접 입력 추가…",
+  "No additional details": "추가 설명이 없습니다",
+  "Clear selection": "선택 해제"
 }

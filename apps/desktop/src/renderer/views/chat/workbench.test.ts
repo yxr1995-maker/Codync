@@ -12,9 +12,9 @@ test('the workbench opens one mode, switches between modes, and closes on its ow
   assert.equal(toggleWorkbenchMode('details', 'plugin'), 'plugin')
 })
 
-test('workbench mode includes plugin', () => {
-  const modes: WorkbenchMode[] = ['details', 'preview', 'plugin']
-  assert.deepEqual(modes, ['details', 'preview', 'plugin'])
+test('workbench mode includes plugin and visual', () => {
+  const modes: WorkbenchMode[] = ['details', 'preview', 'plugin', 'visual']
+  assert.deepEqual(modes, ['details', 'preview', 'plugin', 'visual'])
 })
 
 test('shouldFallbackAfterTimeout waits for the budget', () => {

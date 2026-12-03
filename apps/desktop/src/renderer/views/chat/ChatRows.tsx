@@ -30,6 +30,8 @@ import { copyMessageText, messageCopyItems, type MessageMenu } from './use-image
 import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
 import { MarkdownText } from './Markdown'
+import { VisualCard } from './VisualCard'
+import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard } from './visual-cards'
 import { previewLinks } from './preview-panel'
 import { canReplyToPart, useSelectedPart } from './selected-part'
 import { DecisionCard } from './DecisionCard'
@@ -44,7 +46,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -62,6 +64,10 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openAttachmentPreview?: (target: AttachmentPreviewTarget) => void
   openPluginSlot?: (slot: PluginUiSlotEntry) => void
   onComposerDraft?: (text: string) => void
+  onSendText?: (text: string) => void
+  onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void
+  sentPickCards?: ReadonlySet<string>
+  onMarkPickSent?: (key: string) => void
 }) {
   const store = useStore()
   const selected = useSelectedPart()
@@ -110,7 +116,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       return (
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
-          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
+          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} openPreview={openPreview} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
@@ -303,10 +309,14 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; plain?: boolean }) {
+export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: (text: string) => void; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)
+  const { cards: visualCards, displayText } = useMemo(
+    () => resolveEntryVisuals(entry),
+    [entry.data.text, entry.data.visuals, entry.data.visualFallbackOnly],
+  )
   const reactions = plain ? undefined : reactionPick(store, entry)
   const rest = (): MenuItem[] => [
     ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
@@ -335,7 +345,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
       {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} className="bubble-quote agent-quote" jumps /> : null}
       <div className="message-body">
         <Bubble
-          className={!voiceNote && (entry.data.files?.length || entry.data.artifact) ? 'file-message' : 'bubble agent'}
+          className={!voiceNote && (entry.data.files?.length || entry.data.artifact || (!displayText && visualCards.length > 0)) ? 'file-message' : 'bubble agent'}
           reactions={reactions}
           items={() => [
             ...messageCopyItems(store, entry),
@@ -364,7 +374,28 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
               />
             ))}</div>
           ) : (
-            <MarkdownText text={entry.data.text ?? ''} findable />
+            <>
+              {displayText ? <MarkdownText text={displayText} findable /> : null}
+              {visualCards.length ? (
+                <div className="visual-card-stack">
+                  {visualCards.map((card, index) => {
+                    const cardKey = pickCardKey(entry.id, index)
+                    return (
+                      <VisualCard
+                        key={cardKey}
+                        card={card}
+                        onExpand={onExpandVisual ? () => onExpandVisual(card, entry.id, index) : undefined}
+                        onOpenPreview={openPreview}
+                        onDraft={onComposerDraft}
+                        onSend={onSendText}
+                        pickSent={sentPickCards?.has(cardKey) ?? false}
+                        onMarkPickSent={onMarkPickSent ? () => onMarkPickSent(cardKey) : undefined}
+                      />
+                    )
+                  })}
+                </div>
+              ) : null}
+            </>
           )}
         </Bubble>
         <PluginMessageCard entry={entry} />

@@ -2746,5 +2746,12 @@
   "Comment {number}": "批注 {number}",
   "This document has no text to show.": "此文档没有可显示的文字。",
   "Choose a file from this chat to preview it.": "选择本对话中的文件进行预览。",
-  "No files in this chat to preview.": "本对话中没有可预览的文件。"
+  "No files in this chat to preview.": "本对话中没有可预览的文件。",
+  "Recommended": "推荐",
+  "Copy plain text": "复制纯文本",
+  "Fill draft": "填入草稿",
+  "Sent": "已发送",
+  "Add a note or custom option…": "添加备注或自定义选项…",
+  "No additional details": "暂无更多说明",
+  "Clear selection": "取消选择"
 }

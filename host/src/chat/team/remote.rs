@@ -1291,13 +1291,16 @@ fn replied(
                 }
                 _ => {
                     let text = truncate(body, MAX_MESSAGE_BYTES);
+                    let mut data = json!({"text": text, "author": member_id, "final": true});
+                    crate::chat::visuals::apply_to_entry_data(&mut data);
+                    let reply_text = data["text"].as_str().unwrap_or(&text).to_owned();
                     hub.add_entry(
                         &lane,
                         EntryKind::Agent,
                         hub.store.max_turn(&lane.chat),
-                        &json!({"text": text, "author": member_id, "final": true}),
+                        &data,
                     );
-                    let _ = tx.send(Ok(Some(text)));
+                    let _ = tx.send(Ok(Some(reply_text)));
                 }
             }
             return;

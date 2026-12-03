@@ -2746,5 +2746,12 @@
   "Comment {number}": "註解 {number}",
   "This document has no text to show.": "此文件沒有可顯示的文字。",
   "Choose a file from this chat to preview it.": "選擇本對話中的檔案進行預覽。",
-  "No files in this chat to preview.": "本對話中沒有可預覽的檔案。"
+  "No files in this chat to preview.": "本對話中沒有可預覽的檔案。",
+  "Recommended": "推薦",
+  "Copy plain text": "複製純文字",
+  "Fill draft": "填入草稿",
+  "Sent": "已發送",
+  "Add a note or custom option…": "新增備註或自訂選項…",
+  "No additional details": "暫無更多說明",
+  "Clear selection": "取消選取"
 }

@@ -30,7 +30,7 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
   return (
     <>
       {detailsOpen && share ? <IconButton title="Create template" icon="square.and.arrow.up" size={28} onClick={share} /> : null}
-      {open && maximize && mode !== 'preview' && mode !== 'plugin' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
+      {open && maximize && mode !== 'preview' && mode !== 'plugin' && mode !== 'visual' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
       {detailsOpen && share ? <IconButton title="Split panel" icon="rectangle.split.1x2" size={28} onClick={splitPanel} /> : null}
       {openPluginSlot
         ? pluginSlots.map((slot) => (

@@ -1,4 +1,5 @@
 import type { ArtifactCard } from './artifacts'
+import type { BubbleVisualCard } from './visuals'
 import type { CallLine } from './calls'
 import { normalizeDevServer, type DevServer } from './dev-servers.ts'
 import { chatDot, type Dot } from './dot.ts'
@@ -539,6 +540,10 @@ export interface EntryData {
   task?: string | null
   /** notice: what was said on a realtime call, oldest first. */
   transcript?: CallLine[]
+  /** agent: native inline visual cards extracted from the reply. */
+  visuals?: BubbleVisualCard[]
+  /** agent: true when `text` holds only plain-text fallback for `visuals` (desktop hides duplicate prose). */
+  visualFallbackOnly?: boolean
 }
 
 export interface Entry {
