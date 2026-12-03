@@ -164,7 +164,8 @@ const bridge: CodyncBridge = {
     unregisterTarget: (computerId) => ipcRenderer.send('plugins:unregisterTarget', computerId),
     noteSnapshot: (computerId, plugins) => ipcRenderer.send('plugins:noteSnapshot', computerId, plugins),
     activateFrame: (computerId, pluginId, bundleHash) => ipcRenderer.send('plugins:activateFrame', computerId, pluginId, bundleHash),
-    invalidateSession: (computerId, pluginId) => ipcRenderer.send('plugins:invalidateSession', computerId, pluginId),
+    invalidateSession: (computerId, pluginId, botId) =>
+      ipcRenderer.send('plugins:invalidateSession', computerId, pluginId, botId),
     async list(computerId, sinceRev) {
       const result = (await ipcRenderer.invoke('plugins:list', computerId, sinceRev)) as
         | { ok: true; value: import('../shared/models').PluginsSnapshot | { unchanged: true } }
@@ -179,10 +180,28 @@ const bridge: CodyncBridge = {
       if (!result.ok) throw result.error
       return result.value
     },
-    async bridgeCall(computerId, pluginId, uiHash, method, params) {
-      const result = (await ipcRenderer.invoke('plugins:bridgeCall', computerId, pluginId, uiHash, method, params)) as
-        | { ok: true; value: unknown }
-        | { ok: false; error: CallError }
+    async bridgeCall(computerId, pluginId, uiHash, method, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:bridgeCall',
+        computerId,
+        pluginId,
+        uiHash,
+        method,
+        params,
+        boundBotId,
+      )) as { ok: true; value: unknown } | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async issueAttachmentHandle(computerId, pluginId, uiHash, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:issueAttachmentHandle',
+        computerId,
+        pluginId,
+        uiHash,
+        params,
+        boundBotId,
+      )) as { ok: true; value: import('../shared/models').AttachmentHandle } | { ok: false; error: CallError }
       if (!result.ok) throw result.error
       return result.value
     },

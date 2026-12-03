@@ -1,3 +1,24 @@
+/** Maps legacy desktop CSS variables onto the `--codync-*` semantic tokens injected into plugin iframes. */
+export const CODYNC_THEME_ALIAS: Record<string, string> = {
+  '--codync-color-bg': '--background',
+  '--codync-color-surface': '--surface',
+  '--codync-color-panel': '--panel',
+  '--codync-color-text': '--text',
+  '--codync-color-text-secondary': '--secondary',
+  '--codync-color-text-tertiary': '--tertiary',
+  '--codync-color-border': '--border',
+  '--codync-color-accent': '--accent',
+  '--codync-color-on-accent': '--on-accent',
+  '--codync-color-danger': '--danger',
+  '--codync-color-warning': '--warning',
+  '--codync-color-success': '--success',
+  '--codync-radius-s': '--radius-s',
+  '--codync-radius-m': '--radius-m',
+  '--codync-radius-l': '--radius-l',
+  '--codync-font-sans': '--font',
+  '--codync-font-mono': '--mono',
+}
+
 /** The native tokens a plugin surface may read: the same computed values the desktop uses, so a plugin's
  * workbench matches `theme.css` in both appearances instead of carrying its own palette. */
 export const PLUGIN_THEME_TOKENS = [
@@ -77,6 +98,10 @@ export function collectThemeTokens(read: (name: string) => string): Record<strin
   for (const name of PLUGIN_THEME_TOKENS) {
     const value = read(name).trim()
     if (value) tokens[name] = value
+  }
+  for (const [alias, source] of Object.entries(CODYNC_THEME_ALIAS)) {
+    const value = (tokens[source] ?? read(source)).trim()
+    if (value) tokens[alias] = value
   }
   return tokens
 }

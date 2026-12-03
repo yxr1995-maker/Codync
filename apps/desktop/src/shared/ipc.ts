@@ -321,10 +321,11 @@ export interface CodyncBridge {
     unregisterTarget(computerId: string): void
     noteSnapshot(computerId: string, plugins: PluginSummary[]): void
     activateFrame(computerId: string, pluginId: string, bundleHash: string): void
-    invalidateSession(computerId: string, pluginId?: string): void
+    invalidateSession(computerId: string, pluginId?: string, botId?: string): void
     list(computerId: string, sinceRev?: number): Promise<PluginsSnapshot | { unchanged: true }>
     action(computerId: string, pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall'): Promise<unknown>
-    bridgeCall(computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>): Promise<unknown>
+    bridgeCall(computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<unknown>
+    issueAttachmentHandle(computerId: string, pluginId: string, uiHash: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<import('./models').AttachmentHandle>
     openExternal(url: string): void
   }
   files: {

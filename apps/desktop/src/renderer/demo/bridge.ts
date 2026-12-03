@@ -132,6 +132,7 @@ const bridge: CodyncBridge = {
     list: async () => ({ rev: 0, plugins: [] }),
     action: unavailable,
     bridgeCall: unavailable,
+    issueAttachmentHandle: unavailable,
     openExternal() {},
   },
   files: { begin: unavailable, write: async () => {}, finish: async () => {}, cancel: async () => {} },

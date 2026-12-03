@@ -29,9 +29,13 @@ registerHooks({
 })
 
 const {
+  assertBoundBotId,
   hasBundleUpdate,
+  hasDraftWriteScope,
   isExternalHttpOrMailto,
+  isPluginApiV2,
   isPluginPage,
+  MAX_ACTIVE_FRAMES,
   parsePluginPageKey,
   pluginPageKey,
   resolvePluginSandboxState,
@@ -93,4 +97,25 @@ test('watch topics and external link checks reject unsafe inputs', () => {
   assert.equal(isExternalHttpOrMailto('mailto:team@example.com'), true)
   assert.equal(isExternalHttpOrMailto('javascript:alert(1)'), false)
   assert.equal(isExternalHttpOrMailto('file:///etc/passwd'), false)
+})
+
+test('draft scope and v2 detection helpers', () => {
+  assert.equal(hasDraftWriteScope(makePlugin({ scopes: ['chat:draft:write'] })), true)
+  assert.equal(hasDraftWriteScope(makePlugin({ scopes: ['chat:draft'] })), true)
+  assert.equal(hasDraftWriteScope(makePlugin({ scopes: ['bots:read'] })), false)
+  assert.equal(isPluginApiV2(makePlugin({ apiVersion: 'codync/plugin/v2' })), true)
+  assert.equal(isPluginApiV2(makePlugin({ apiVersion: 'codync/plugin/v1' })), false)
+})
+
+test('assertBoundBotId blocks cross-conversation access', () => {
+  assert.deepEqual(assertBoundBotId('botA', 'botA'), { ok: true, botId: 'botA' })
+  assert.equal(assertBoundBotId('botA', 'botB').ok, false)
+  assert.equal(assertBoundBotId(null, 'botA').ok, false)
+})
+
+test('watch topics include conversation and attachment events', () => {
+  assert.equal(sanitizeWatchTopic('conversation:changed'), 'conversation:changed')
+  assert.equal(sanitizeWatchTopic('attachment:selected'), 'attachment:selected')
+  assert.equal(sanitizeWatchTopic('theme:changed'), 'theme:changed')
+  assert.equal(MAX_ACTIVE_FRAMES, 4)
 })

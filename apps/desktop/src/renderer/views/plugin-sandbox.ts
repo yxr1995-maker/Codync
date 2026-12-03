@@ -1,6 +1,50 @@
 import type { PluginSummary } from '@shared/models'
 
+export {
+  MAX_ACTIVE_FRAMES,
+  MAX_UI_STATE_BYTES,
+  clearPluginUiState,
+  getPluginUiState,
+  pluginFrameKey,
+  pluginFramePool,
+  resetPluginFramePoolForTests,
+  setPluginUiState,
+} from './plugin-frame-pool'
+
 export type PluginPageKey = `plugin:${string}:${string}`
+
+export const PLUGIN_API_V2 = 'codync/plugin/v2'
+export const SCOPE_CHAT_DRAFT_WRITE = 'chat:draft:write'
+export const SCOPE_CHAT_CONTEXT_READ = 'chat:context:read'
+export const SCOPE_CHAT_ATTACHMENTS_READ = 'chat:attachments:read'
+/** Legacy v1 draft scope aliases accepted alongside `chat:draft:write`. */
+export const LEGACY_DRAFT_SCOPES = ['chat:draft', 'ui.draftMessage', 'composer:write'] as const
+
+export function isPluginApiV2(plugin: PluginSummary | null | undefined): boolean {
+  return plugin?.apiVersion === PLUGIN_API_V2
+}
+
+export function hasScope(plugin: PluginSummary | null | undefined, scope: string): boolean {
+  return Boolean(plugin?.scopes?.includes(scope))
+}
+
+export function hasDraftWriteScope(plugin: PluginSummary | null | undefined): boolean {
+  if (!plugin?.scopes?.length) return false
+  if (plugin.scopes.includes(SCOPE_CHAT_DRAFT_WRITE)) return true
+  return LEGACY_DRAFT_SCOPES.some((scope) => plugin.scopes!.includes(scope))
+}
+
+export function assertBoundBotId(
+  boundBotId: string | null | undefined,
+  requestedBotId: string | null | undefined,
+): { ok: true; botId: string } | { ok: false; status: number; message: string } {
+  const bound = typeof boundBotId === 'string' ? boundBotId.trim() : ''
+  if (!bound) return { ok: false, status: 403, message: 'Cross-conversation access denied' }
+  if (requestedBotId == null || requestedBotId === '') return { ok: true, botId: bound }
+  const requested = requestedBotId.trim()
+  if (requested !== bound) return { ok: false, status: 403, message: 'Cross-conversation access denied' }
+  return { ok: true, botId: bound }
+}
 
 export function pluginPageKey(computerId: string, pluginId: string): PluginPageKey {
   return `plugin:${computerId}:${pluginId}`
@@ -65,10 +109,25 @@ export function hasBundleUpdate(mountedHash: string | null, liveHash: string | n
   return Boolean(mountedHash && liveHash && mountedHash !== liveHash)
 }
 
-export type BridgeWatchTopic = 'bots' | 'plugins' | 'theme' | 'routines'
+export type BridgeWatchTopic =
+  | 'bots'
+  | 'plugins'
+  | 'theme'
+  | 'routines'
+  | 'theme:changed'
+  | 'conversation:changed'
+  | 'attachment:selected'
 
 export function sanitizeWatchTopic(topic: unknown): BridgeWatchTopic | null {
-  if (topic === 'bots' || topic === 'plugins' || topic === 'theme' || topic === 'routines') {
+  if (
+    topic === 'bots' ||
+    topic === 'plugins' ||
+    topic === 'theme' ||
+    topic === 'routines' ||
+    topic === 'theme:changed' ||
+    topic === 'conversation:changed' ||
+    topic === 'attachment:selected'
+  ) {
     return topic
   }
   return null

@@ -9,8 +9,10 @@ import {
   PLUGIN_BRIDGE_API_VERSION,
   PLUGIN_BRIDGE_MESSAGE_KIND,
   PLUGIN_FRAME_CSP,
+  PLUGIN_MCP_APPS_PROTOCOL_VERSION,
   pluginOrigin,
   validateBridgePostMessage,
+  validateMcpAppsPayload,
 } from './plugin-bridge.ts'
 import type { PluginSummary } from './models.ts'
 
@@ -133,4 +135,37 @@ test('PLUGIN_BRIDGE_METHODS allows new L4 workspace, rpc, context, and ui method
   assert.match(sdk, /draftMessage/)
   assert.match(sdk, /sendMessage/)
   assert.match(sdk, /openWorkspaceFile/)
+})
+
+test('MCP Apps ui/* payload validation accepts message and rejects unknown methods', () => {
+  assert.equal(PLUGIN_MCP_APPS_PROTOCOL_VERSION, '2026-01-26')
+  const ok = validateMcpAppsPayload({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'ui/message',
+    params: { text: 'draft me' },
+  })
+  assert.ok(ok)
+  assert.equal(ok?.method, 'ui/message')
+  assert.equal(validateMcpAppsPayload({ jsonrpc: '2.0', id: 1, method: 'ui/send-silent', params: {} }), null)
+  assert.equal(validateMcpAppsPayload({ kind: 'codync-plugin-bridge', method: 'ui/message' }), null)
+})
+
+test('v2 capability methods are allowlisted for bridge postMessage', () => {
+  for (const method of [
+    'chat.getContext',
+    'chat.setDraft',
+    'attachment.listRecent',
+    'attachment.getHandle',
+    'ui.getState',
+    'ui.setState',
+    'events.on',
+  ]) {
+    assert.equal(isAllowedBridgeMethod(method), true, method)
+  }
+  const sdk = generateBridgeSdkJs('data-charts', 'deadbeef')
+  assert.match(sdk, /chat:/)
+  assert.match(sdk, /attachment:/)
+  assert.match(sdk, /getHandle/)
+  assert.match(sdk, /getState/)
 })

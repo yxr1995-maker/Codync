@@ -3,12 +3,16 @@ import {
   buildPluginFrameURL,
   PLUGIN_BRIDGE_API_VERSION,
   PLUGIN_BRIDGE_MESSAGE_KIND,
+  PLUGIN_MCP_APPS_PROTOCOL_VERSION,
   pluginOrigin,
   validateBridgePayload,
   validateBridgePostMessage,
+  validateMcpAppsPayload,
+  validateMcpAppsPostMessage,
   type BridgeEventMessage,
   type BridgeResponseMessage,
   type ValidatedBridgeRequest,
+  type ValidatedMcpAppsRequest,
 } from '@shared/plugin-bridge'
 import { Button } from '../components/Controls'
 import { Icon } from '../components/Icon'
@@ -21,10 +25,21 @@ import { useTr } from '../lib/use-language'
 import type { BotRef } from '../store/app-model'
 import type { BotStore } from '../store/bot-store'
 import {
+  assertBoundBotId,
+  getPluginUiState,
   hasBundleUpdate,
+  hasDraftWriteScope,
+  hasScope,
   isExternalHttpOrMailto,
+  isPluginApiV2,
+  MAX_ACTIVE_FRAMES,
+  pluginFrameKey,
+  pluginFramePool,
   resolvePluginSandboxState,
   sanitizeWatchTopic,
+  SCOPE_CHAT_ATTACHMENTS_READ,
+  SCOPE_CHAT_CONTEXT_READ,
+  setPluginUiState,
   type BridgeWatchTopic,
 } from './plugin-sandbox'
 import { pluginThemeSnapshot } from './plugin-theme'
@@ -80,8 +95,10 @@ export function PluginSandboxView({
   const [toast, setToast] = useState<string | null>(null)
   const [pendingSend, setPendingSend] = useState<PendingSendRequest | null>(null)
   const [previewFile, setPreviewFile] = useState<PreviewFileState | null>(null)
+  const [frameSuspended, setFrameSuspended] = useState(false)
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const frameKey = pluginFrameKey(computerId, activeBotId, pluginId, expectedEntry || 'default')
   const portRef = useRef<MessagePort | null>(null)
   const watchedTopicsRef = useRef(new Set<BridgeWatchTopic>())
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -129,6 +146,21 @@ export function PluginSandboxView({
       window.codync.plugins.activateFrame(computerId, pluginId, effectiveHash)
     }
   }, [computerId, effectiveHash, pluginId, resolution.status])
+
+  // Global iframe budget: acquire on mount, release on hide/unmount, suspend when LRU-evicted.
+  useEffect(() => {
+    if (resolution.status !== 'ready' || !effectiveHash) return
+    pluginFramePool.acquire(frameKey)
+    setFrameSuspended(false)
+    const off = pluginFramePool.onEvict(frameKey, () => {
+      setFrameSuspended(true)
+      closePort()
+    })
+    return () => {
+      off()
+      pluginFramePool.release(frameKey)
+    }
+  }, [closePort, effectiveHash, frameKey, resolution.status])
 
   useEffect(() => {
     return () => {
@@ -215,16 +247,27 @@ export function PluginSandboxView({
             onOpenBot({ computerId, botId: botId.trim() })
             return replyOk({ ok: true })
           }
-          case 'ui.draftMessage': {
-            const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
-            const text = typeof req.params.text === 'string' ? req.params.text : ''
-            if (!botId) return replyErr(400, '`botId` is required')
-            if (!store || !model?.bots.has(botId)) return replyErr(404, 'Bot not found')
-            store.composerDrafts.set(botId, text)
-            onOpenBot({ computerId, botId })
-            return replyOk({ ok: true, botId })
+          case 'ui.draftMessage':
+          case 'chat.setDraft': {
+            if (!hasDraftWriteScope(plugin)) {
+              return replyErr(403, 'Plugin lacks chat:draft:write scope')
+            }
+            const requested = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
+            const bound = assertBoundBotId(activeBotId, requested || activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const draftText = typeof req.params.text === 'string' ? req.params.text : ''
+            if (!store || !model?.bots.has(bound.botId)) return replyErr(404, 'Bot not found')
+            const mode = typeof req.params.mode === 'string' ? req.params.mode : 'replace'
+            const previous = store.composerDrafts.get(bound.botId) ?? ''
+            const nextText = mode === 'append' ? `${previous}${draftText}` : draftText
+            store.composerDrafts.set(bound.botId, nextText)
+            if (req.params.focus !== false) onOpenBot({ computerId, botId: bound.botId })
+            return replyOk({ ok: true, botId: bound.botId })
           }
           case 'ui.sendMessage': {
+            if (isPluginApiV2(plugin)) {
+              return replyErr(403, 'ui.sendMessage is forbidden for codync/plugin/v2')
+            }
             if (!plugin?.scopes?.includes('chat:send')) {
               return replyErr(403, 'Plugin lacks chat:send scope')
             }
@@ -232,21 +275,88 @@ export function PluginSandboxView({
             const text = typeof req.params.text === 'string' ? req.params.text.trim() : ''
             if (!botId) return replyErr(400, '`botId` is required')
             if (!text) return replyErr(400, '`text` is required')
-            const bot = store && model?.bots.get(botId)
+            const bound = assertBoundBotId(activeBotId, botId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const bot = store && model?.bots.get(bound.botId)
             if (!store || !bot) return replyErr(404, 'Bot not found')
             if (pendingSendRef.current) {
               return replyErr(409, 'Another message confirmation is already open')
             }
             const approved = await new Promise<boolean>((resolve) => {
-              const next: PendingSendRequest = { botId, botName: bot.name, text, resolve }
+              const next: PendingSendRequest = { botId: bound.botId, botName: bot.name, text, resolve }
               pendingSendRef.current = next
               setPendingSend(next)
             })
             if (!approved) {
-              return replyOk({ ok: false, sent: false, cancelled: true, botId })
+              return replyOk({ ok: false, sent: false, cancelled: true, botId: bound.botId })
             }
-            store.send(text, botId)
-            return replyOk({ ok: true, sent: true, botId })
+            store.send(text, bound.botId)
+            return replyOk({ ok: true, sent: true, botId: bound.botId })
+          }
+          case 'chat.getContext': {
+            if (!hasScope(plugin, SCOPE_CHAT_CONTEXT_READ)) {
+              return replyErr(403, 'Plugin lacks chat:context:read scope')
+            }
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const bot = model?.bots.get(bound.botId)
+            if (!store || !bot) return replyErr(404, 'Bot not found')
+            const limitRaw = typeof req.params.messageLimit === 'number' ? req.params.messageLimit : 20
+            const limit = Math.max(1, Math.min(50, Math.floor(limitRaw)))
+            const entries = (model?.entries.get(bound.botId) ?? []).slice(-limit)
+            const recentMessages = entries.map((entry) => ({
+              id: entry.id,
+              role: entry.kind,
+              text: typeof entry.data?.text === 'string' ? entry.data.text : '',
+              createdAt: entry.createdAt,
+              hasAttachments: Boolean(
+                (entry.data as { attachments?: unknown[] } | undefined)?.attachments?.length,
+              ),
+            }))
+            return replyOk({
+              botId: bound.botId,
+              isGroup: bot.kind === 'group',
+              members: (bot.members ?? []).map((id) => ({ id, name: model?.bots.get(id)?.name })),
+              recentMessages,
+              hasWorkspace: Boolean(bot.cwd),
+              workspaceLabel: bot.cwd || null,
+            })
+          }
+          case 'attachment.listRecent':
+          case 'attachment.getHandle':
+          case 'attachment.issueHandle': {
+            if (!hasScope(plugin, SCOPE_CHAT_ATTACHMENTS_READ)) {
+              return replyErr(403, 'Plugin lacks chat:attachments:read scope')
+            }
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              req.method === 'attachment.listRecent' ? 'attachment.listRecent' : 'attachment.getHandle',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )
+            return replyOk(result)
+          }
+          case 'ui.getState': {
+            return replyOk(getPluginUiState(frameKey))
+          }
+          case 'ui.setState': {
+            try {
+              setPluginUiState(frameKey, req.params.state)
+              return replyOk({ ok: true })
+            } catch (error) {
+              const err = error as { status?: number; message?: string }
+              return replyErr(err.status ?? 413, err.message ?? 'ui state too large')
+            }
+          }
+          case 'events.on': {
+            const topic = sanitizeWatchTopic(req.params.topic)
+            if (!topic) return replyErr(400, 'Unsupported watch topic')
+            watchedTopicsRef.current.add(topic)
+            return replyOk({ ok: true, topic })
           }
           case 'ui.openWorkspaceFile': {
             const botId = typeof req.params.botId === 'string' ? req.params.botId.trim() : ''
@@ -259,6 +369,7 @@ export function PluginSandboxView({
               effectiveHash,
               'workspace.readText',
               { botId, relativePath },
+              activeBotId,
             )) as { relativePath?: string; content?: string; bytes?: number }
             const resolvedPath = res?.relativePath ?? relativePath
             const bytes = typeof res?.bytes === 'number' ? res.bytes : (res?.content?.length ?? 0)
@@ -292,6 +403,7 @@ export function PluginSandboxView({
               effectiveHash,
               req.method,
               req.params,
+              activeBotId,
             )
             return replyOk(result)
           }
@@ -301,19 +413,96 @@ export function PluginSandboxView({
         replyErr(typeof err?.status === 'number' ? err.status : 500, err?.message ?? 'Bridge request failed')
       }
     },
-    [activeBotId, computerId, dark, effectiveHash, model?.bots, onOpenBot, plugin?.scopes, pluginId, resolution.status, sendToFrame, showToast, store],
+    [activeBotId, computerId, dark, effectiveHash, frameKey, model?.bots, model?.entries, onOpenBot, plugin, pluginId, resolution.status, sendToFrame, showToast, store],
+  )
+
+  const handleMcpAppsRequest = useCallback(
+    async (req: ValidatedMcpAppsRequest) => {
+      const reply = (payload: Record<string, unknown>) => {
+        const win = iframeRef.current?.contentWindow
+        if (portRef.current) {
+          try {
+            portRef.current.postMessage(payload)
+            return
+          // eslint-disable-next-line no-restricted-syntax -- a closed port falls back to window.postMessage
+          } catch {}
+        }
+        if (win) win.postMessage(payload, expectedOrigin)
+      }
+      const ok = (result: unknown) => {
+        if (req.id === null) return
+        reply({ jsonrpc: '2.0', id: req.id, result })
+      }
+      const fail = (code: number, message: string) => {
+        if (req.id === null) return
+        reply({ jsonrpc: '2.0', id: req.id, error: { code, message } })
+      }
+
+      switch (req.method) {
+        case 'ui/initialize':
+          return ok({
+            protocolVersion: PLUGIN_MCP_APPS_PROTOCOL_VERSION,
+            capabilities: {
+              openLinks: true,
+              message: { draftOnly: true },
+              sizeChange: true,
+              updateModelContext: true,
+            },
+            hostInfo: { name: 'Codync Desktop', version: '2.56.0' },
+          })
+        case 'ui/message': {
+          if (!hasDraftWriteScope(plugin)) return fail(403, 'Plugin lacks chat:draft:write scope')
+          const text =
+            typeof req.params.text === 'string'
+              ? req.params.text
+              : typeof req.params.message === 'string'
+                ? req.params.message
+                : ''
+          const bound = assertBoundBotId(activeBotId, activeBotId)
+          if (!bound.ok) return fail(bound.status, bound.message)
+          if (!store || !model?.bots.has(bound.botId)) return fail(404, 'Bot not found')
+          // Hard gate: never silent-send; always draft + focus.
+          store.composerDrafts.set(bound.botId, text)
+          onOpenBot({ computerId, botId: bound.botId })
+          return ok({ ok: true, drafted: true, sent: false })
+        }
+        case 'ui/open-link': {
+          const url = req.params.url
+          if (!isExternalHttpOrMailto(url)) return fail(400, 'Only https, http, and mailto links are allowed')
+          window.codync.plugins.openExternal(url)
+          return ok({ ok: true })
+        }
+        case 'ui/call-tool':
+          return fail(501, 'ui/call-tool is hosted in Slice 4-3 tool cards')
+        case 'ui/update-model-context':
+          return ok({ ok: true })
+        case 'ui/size-change':
+          return ok({ ok: true })
+        case 'ui/notifications/initialized':
+        case 'ui/notifications/tool-input':
+        case 'ui/notifications/tool-result':
+          return ok({ ok: true })
+        default:
+          return fail(405, `Unsupported MCP Apps method`)
+      }
+    },
+    [activeBotId, computerId, expectedOrigin, model?.bots, onOpenBot, plugin, store],
   )
 
   // Listen to direct window.parent.postMessage calls from the sandbox iframe with strict source + origin + method check.
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>) => {
-      const req = validateBridgePostMessage(event, iframeRef.current?.contentWindow, expectedOrigin)
-      if (!req) return
-      void handleBridgeRequest(req)
+      const bridgeReq = validateBridgePostMessage(event, iframeRef.current?.contentWindow, expectedOrigin)
+      if (bridgeReq) {
+        void handleBridgeRequest(bridgeReq)
+        return
+      }
+      const mcpReq = validateMcpAppsPostMessage(event, iframeRef.current?.contentWindow, expectedOrigin)
+      if (mcpReq) void handleMcpAppsRequest(mcpReq)
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [expectedOrigin, handleBridgeRequest])
+  }, [expectedOrigin, handleBridgeRequest, handleMcpAppsRequest])
 
   // Notify watched `bots` / `plugins` topics on store changes.
   useEffect(() => {
@@ -356,7 +545,12 @@ export function PluginSandboxView({
     const channel = new MessageChannel()
     channel.port1.onmessage = (ev: MessageEvent<unknown>) => {
       const req = validateBridgePayload(ev.data)
-      if (req) void handleBridgeRequest(req)
+      if (req) {
+        void handleBridgeRequest(req)
+        return
+      }
+      const mcp = validateMcpAppsPayload(ev.data)
+      if (mcp) void handleMcpAppsRequest(mcp)
     }
     channel.port1.start?.()
     portRef.current = channel.port1
@@ -371,7 +565,7 @@ export function PluginSandboxView({
       expectedOrigin,
       [channel.port2],
     )
-  }, [closePort, dark, expectedOrigin, handleBridgeRequest])
+  }, [closePort, dark, expectedOrigin, handleBridgeRequest, handleMcpAppsRequest])
 
   if (resolution.status !== 'ready' || !effectiveHash) {
     return (
@@ -401,6 +595,31 @@ export function PluginSandboxView({
 
   const updateAvailable = hasBundleUpdate(effectiveHash, resolution.bundleHash)
   const frameSrc = buildPluginFrameURL(pluginId, effectiveHash, resolution.entry)
+
+  if (frameSuspended) {
+    return (
+      <div className="plugin-sandbox-shell" data-plugin-sandbox={pluginId} data-plugin-suspended="true">
+        <div className="plugin-sandbox-fallback">
+          <Text as="div" size="title2" weight="semibold">
+            Plugin paused to free memory
+          </Text>
+          <Text as="div" tone="secondary" className="plugin-sandbox-fallback-reason">
+            {`Only ${MAX_ACTIVE_FRAMES} plugin views stay active. Reactivate to continue.`}
+          </Text>
+          <Button
+            kind="primary"
+            onClick={() => {
+              pluginFramePool.acquire(frameKey)
+              setFrameSuspended(false)
+              setReloadNonce((n) => n + 1)
+            }}
+          >
+            Reactivate
+          </Button>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="plugin-sandbox-shell" data-plugin-sandbox={pluginId}>

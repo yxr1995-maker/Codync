@@ -1,0 +1,147 @@
+/** Keep scheme literal here to avoid a circular import with plugin-bridge. */
+const PLUGIN_SCHEME = 'codync-plugin'
+
+export const ATTACHMENT_CHUNK_BYTES = 384 * 1024
+export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
+export const ATTACHMENT_HANDLE_TTL_MS = 5 * 60 * 1000
+export const PLUGIN_ATTACHMENT_PATH_PREFIX = '_codync/attachment/'
+export const PLUGIN_BASE_CSS_PATH = '_codync/base.css'
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  const btoaFn = globalThis.btoa?.bind(globalThis)
+  const base64 = btoaFn
+    ? btoaFn(binary)
+    : Buffer.from(bytes).toString('base64')
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+export interface AttachmentHandleRecord {
+  token: string
+  pluginId: string
+  computerId: string
+  botId: string
+  source: string
+  id: string
+  entryId: string
+  name: string
+  size: number
+  mimeType: string
+  expiresAt: number
+}
+
+export function bridgeSessionKey(computerId: string, pluginId: string, botId?: string | null): string {
+  return `${computerId}:${pluginId}:${botId ?? ''}`
+}
+
+export function matchBridgeSessionPrefix(computerId: string, pluginId?: string): (key: string) => boolean {
+  if (pluginId) {
+    const prefix = `${computerId}:${pluginId}:`
+    return (key) => key.startsWith(prefix)
+  }
+  const prefix = `${computerId}:`
+  return (key) => key.startsWith(prefix)
+}
+
+export function mintAttachmentToken(): string {
+  const bytes = new Uint8Array(24)
+  globalThis.crypto.getRandomValues(bytes)
+  return toBase64Url(bytes)
+}
+
+export function buildAttachmentHandleUrl(pluginId: string, token: string): string {
+  return `${PLUGIN_SCHEME}://${pluginId}/${PLUGIN_ATTACHMENT_PATH_PREFIX}${encodeURIComponent(token)}`
+}
+
+export function buildBaseCssUrl(pluginId: string): string {
+  return `${PLUGIN_SCHEME}://${pluginId}/${PLUGIN_BASE_CSS_PATH}`
+}
+
+/** Parse `codync-plugin://<pluginId>/_codync/...` virtual routes (no bundle hash). */
+export function parseCodyncVirtualPath(
+  pathname: string,
+):
+  | { kind: 'attachment'; token: string }
+  | { kind: 'baseCss' }
+  | null {
+  const raw = pathname.replace(/^\/+/, '')
+  if (raw === PLUGIN_BASE_CSS_PATH || raw === `${PLUGIN_BASE_CSS_PATH}/`) return { kind: 'baseCss' }
+  if (raw.startsWith(PLUGIN_ATTACHMENT_PATH_PREFIX)) {
+    const token = decodeURIComponent(raw.slice(PLUGIN_ATTACHMENT_PATH_PREFIX.length).split('/')[0] ?? '')
+    if (!token || token.includes('/') || token.includes('..')) return null
+    return { kind: 'attachment', token }
+  }
+  return null
+}
+
+export function assertAttachmentHandleAccess(
+  record: AttachmentHandleRecord | undefined,
+  pluginId: string,
+  now = Date.now(),
+): { ok: true; record: AttachmentHandleRecord } | { ok: false; status: number; message: string } {
+  if (!record) return { ok: false, status: 404, message: 'Attachment handle not found' }
+  if (record.pluginId !== pluginId) {
+    return { ok: false, status: 403, message: 'Cross-plugin attachment access denied' }
+  }
+  if (now >= record.expiresAt) {
+    return { ok: false, status: 403, message: 'Attachment handle expired' }
+  }
+  if (record.size > MAX_ATTACHMENT_BYTES) {
+    return { ok: false, status: 403, message: 'Attachment exceeds 32 MiB limit' }
+  }
+  return { ok: true, record }
+}
+
+export interface AttachmentChunk {
+  data?: string
+  offset?: number
+  length?: number
+  eof?: boolean
+  size?: number
+  mimeType?: string
+  name?: string
+}
+
+/** Assemble sequential 384 KiB base64 chunks into a Uint8Array (for tests / non-stream callers). */
+function decodeBase64(data: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(data, 'base64'))
+  const binary = globalThis.atob(data)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+export function assembleAttachmentChunks(chunks: readonly AttachmentChunk[], maxBytes = MAX_ATTACHMENT_BYTES): Uint8Array {
+  const parts: Uint8Array[] = []
+  let total = 0
+  for (const chunk of chunks) {
+    if (typeof chunk.data !== 'string') continue
+    const bytes = decodeBase64(chunk.data)
+    total += bytes.byteLength
+    if (total > maxBytes) throw new Error(`attachment exceeds the ${maxBytes} byte limit`)
+    parts.push(bytes)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.byteLength
+  }
+  return out
+}
+
+export function guessMimeType(name: string): string {
+  const lower = name.toLowerCase()
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.gif')) return 'image/gif'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.pdf')) return 'application/pdf'
+  if (lower.endsWith('.csv') || lower.endsWith('.tsv')) return 'text/csv'
+  if (lower.endsWith('.json')) return 'application/json'
+  if (lower.endsWith('.txt') || lower.endsWith('.md')) return 'text/plain; charset=utf-8'
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  if (lower.endsWith('.xls')) return 'application/vnd.ms-excel'
+  return 'application/octet-stream'
+}

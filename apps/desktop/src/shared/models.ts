@@ -826,10 +826,50 @@ export interface PluginSlot {
   entry?: string
 }
 
+export interface PluginCommandSpec {
+  command: string
+  title: string
+  detail?: string
+  icon?: string
+  slotTarget?: string
+  when?: string
+}
+
+export interface PluginAttachmentEditorSpec {
+  id: string
+  title: string
+  icon?: string
+  entry?: string
+  extensions?: string[]
+  mimeTypes?: string[]
+  priority?: number
+  modes?: Array<'uploads' | 'shared-files' | string>
+}
+
+export interface PluginMessageActionSpec {
+  id: string
+  title: string
+  icon?: string
+  when?: string
+  targetSlot?: string
+}
+
+/** Thin declarative shell contributions from a `codync/plugin/v2` manifest (all optional). */
+export interface PluginContributes {
+  commands?: PluginCommandSpec[]
+  settings?: Record<string, unknown>
+  attachmentEditors?: PluginAttachmentEditorSpec[]
+  messageActions?: PluginMessageActionSpec[]
+  groupDetailsTabs?: unknown[]
+  floatingWindows?: unknown[]
+  slots?: PluginSlot[] | Array<Record<string, unknown>>
+}
+
 export interface PluginSummary {
   id: string
   name: string
   version: string
+  /** Present on both v1 (`codync/plugin/v1`) and v2 (`codync/plugin/v2`); always required for identity. */
   apiVersion: string
   state: PluginState
   enabled: boolean
@@ -840,6 +880,50 @@ export interface PluginSummary {
   slots?: PluginSlot[]
   ui?: PluginUiSummary | null
   lastError?: string | null
+  /** Optional v2 activation events; absent/empty on v1 for backward compatibility. */
+  activationEvents?: string[]
+  /** Optional v2 contributes block; absent on v1. */
+  contributes?: PluginContributes
+}
+
+/** Short-lived same-origin attachment handle returned to plugin iframes (no Base64 payload). */
+export interface AttachmentHandle {
+  url: string
+  name: string
+  size: number
+  mimeType: string
+  sha256?: string
+  expiresAt: number
+  source: 'uploads' | 'shared-files' | string
+  id: string
+  entryId: string
+  botId: string
+}
+
+export interface AttachmentRef {
+  source: 'uploads' | 'shared-files' | string
+  id: string
+  entryId: string
+  botId: string
+  name: string
+  size: number
+  mimeType?: string
+}
+
+/** Sanitized chat context snapshot for `codync.chat.getContext` (no raw/thought/toolCalls/paths). */
+export interface ChatContextSnapshot {
+  botId: string
+  isGroup: boolean
+  members: Array<{ id: string; name?: string }>
+  recentMessages: Array<{
+    id: string
+    role: string
+    text: string
+    createdAt?: number
+    hasAttachments?: boolean
+  }>
+  hasWorkspace: boolean
+  workspaceLabel?: string | null
 }
 
 export interface PluginsSnapshot {

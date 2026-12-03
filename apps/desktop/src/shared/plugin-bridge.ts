@@ -3,7 +3,9 @@ import type { PluginSummary } from './models'
 export const PLUGIN_SCHEME = 'codync-plugin'
 export const PLUGIN_BRIDGE_API_VERSION = 'codync/bridge/v1'
 export const PLUGIN_BRIDGE_SDK_PATH = '_codync/bridge.js'
+export const PLUGIN_BASE_CSS_PATH = '_codync/base.css'
 export const PLUGIN_BRIDGE_MESSAGE_KIND = 'codync-plugin-bridge'
+export const PLUGIN_MCP_APPS_PROTOCOL_VERSION = '2026-01-26'
 export const PLUGIN_FRAME_CSP =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'"
 
@@ -31,7 +33,29 @@ export const PLUGIN_BRIDGE_METHODS = [
   'ui.openWorkspaceFile',
   'ui.openLink',
   'ui.notify',
+  'ui.getState',
+  'ui.setState',
+  'chat.getContext',
+  'chat.setDraft',
+  'attachment.listRecent',
+  'attachment.getHandle',
+  'attachment.issueHandle',
+  'events.on',
 ] as const
+
+export const MCP_APPS_UI_METHODS = [
+  'ui/initialize',
+  'ui/call-tool',
+  'ui/message',
+  'ui/open-link',
+  'ui/update-model-context',
+  'ui/size-change',
+  'ui/notifications/initialized',
+  'ui/notifications/tool-input',
+  'ui/notifications/tool-result',
+] as const
+
+export type McpAppsUiMethod = (typeof MCP_APPS_UI_METHODS)[number]
 
 export type PluginBridgeMethod = (typeof PLUGIN_BRIDGE_METHODS)[number]
 
@@ -165,6 +189,46 @@ export function validateBridgePostMessage(
   if (!expectedSource || event.source !== expectedSource) return null
   if (event.origin !== expectedPluginOrigin) return null
   return validateBridgePayload(event.data)
+}
+
+export interface ValidatedMcpAppsRequest {
+  jsonrpc: '2.0'
+  id: string | number | null
+  method: McpAppsUiMethod
+  params: Record<string, unknown>
+}
+
+const MCP_APPS_METHOD_SET = new Set<string>(MCP_APPS_UI_METHODS)
+
+export function isMcpAppsUiMethod(method: string): method is McpAppsUiMethod {
+  return MCP_APPS_METHOD_SET.has(method)
+}
+
+/** Validates MCP Apps JSON-RPC 2.0 `ui/*` requests (orthogonal to `codync/bridge/v1`). */
+export function validateMcpAppsPayload(data: unknown): ValidatedMcpAppsRequest | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const msg = data as Record<string, unknown>
+  if (msg.jsonrpc !== '2.0') return null
+  if (typeof msg.method !== 'string' || !isMcpAppsUiMethod(msg.method)) return null
+  if (msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number') return null
+  const params = msg.params
+  if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) return null
+  return {
+    jsonrpc: '2.0',
+    id: (msg.id as string | number | null | undefined) ?? null,
+    method: msg.method,
+    params: (params as Record<string, unknown> | undefined) ?? {},
+  }
+}
+
+export function validateMcpAppsPostMessage(
+  event: { source: unknown; origin: string; data: unknown },
+  expectedSource: unknown,
+  expectedPluginOrigin: string,
+): ValidatedMcpAppsRequest | null {
+  if (!expectedSource || event.source !== expectedSource) return null
+  if (event.origin !== expectedPluginOrigin) return null
+  return validateMcpAppsPayload(event.data)
 }
 
 export function injectBridgeScriptTag(html: string, bundleHash: string): string {
@@ -396,7 +460,20 @@ export function generateBridgeSdkJs(pluginId: string, uiHash: string): string {
       notify: function (messageOrOpts) {
         var params = typeof messageOrOpts === 'string' ? { message: messageOrOpts } : (messageOrOpts || {});
         return call('ui.notify', params);
-      }
+      },
+      getState: function () { return call('ui.getState', {}); },
+      setState: function (state) { return call('ui.setState', { state: state }); }
+    }),
+    chat: Object.freeze({
+      getContext: function (params) { return call('chat.getContext', params || {}); },
+      setDraft: function (params) { return call('chat.setDraft', params || {}); }
+    }),
+    attachment: Object.freeze({
+      listRecent: function (params) { return call('attachment.listRecent', params || {}); },
+      getHandle: function (params) { return call('attachment.getHandle', params || {}); }
+    }),
+    events: Object.freeze({
+      on: function (topic, callback) { return codyncApi.host.watch(topic, callback); }
     })
   });
 

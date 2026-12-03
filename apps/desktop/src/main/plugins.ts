@@ -1,6 +1,19 @@
 import { app, ipcMain, protocol, shell, type WebContents } from 'electron'
 import type { CallError, PluginHostTarget } from '../shared/ipc'
-import type { PluginSummary, PluginsSnapshot } from '../shared/models'
+import type { AttachmentHandle, PluginSummary, PluginsSnapshot } from '../shared/models'
+import {
+  ATTACHMENT_CHUNK_BYTES,
+  ATTACHMENT_HANDLE_TTL_MS,
+  assertAttachmentHandleAccess,
+  bridgeSessionKey,
+  buildAttachmentHandleUrl,
+  guessMimeType,
+  matchBridgeSessionPrefix,
+  MAX_ATTACHMENT_BYTES,
+  mintAttachmentToken,
+  parseCodyncVirtualPath,
+  type AttachmentHandleRecord,
+} from '../shared/plugin-attachment'
 import {
   generateBridgeSdkJs,
   injectBridgeScriptTag,
@@ -11,6 +24,7 @@ import {
   PLUGIN_FRAME_CSP,
   PLUGIN_SCHEME,
 } from '../shared/plugin-bridge'
+import { generatePluginBaseCss } from '../shared/plugin-base-css'
 import type { AccountService } from './account'
 import { callChannel } from './channel'
 
@@ -27,13 +41,15 @@ interface BridgeSession {
   bundleHash: string
   scopes: string[]
   expiresAt: number
+  botId: string
 }
 
 const targets = new Map<string, PluginHostTarget>()
 const bundleOwners = new Map<string, string>() // `${pluginId}:${bundleHash}` -> computerId
 const activeFrames = new Map<string, { computerId: string; bundleHash: string }>()
 const assetCache = new Map<string, CachedAsset>() // `${computerId}:${pluginId}:${bundleHash}:${path}`
-const bridgeSessions = new Map<string, BridgeSession>() // `${computerId}:${pluginId}`
+const bridgeSessions = new Map<string, BridgeSession>() // `${computerId}:${pluginId}:${botId ?? ''}`
+const attachmentHandles = new Map<string, AttachmentHandleRecord>()
 
 function isLoopback(url: string): boolean {
   try {
@@ -44,18 +60,29 @@ function isLoopback(url: string): boolean {
   }
 }
 
+function invalidateSessionsForPlugin(computerId: string, pluginId: string, predicate?: (session: BridgeSession) => boolean) {
+  for (const key of [...bridgeSessions.keys()]) {
+    if (!key.startsWith(`${computerId}:${pluginId}:`)) continue
+    const session = bridgeSessions.get(key)
+    if (!session) continue
+    if (predicate && !predicate(session)) continue
+    bridgeSessions.delete(key)
+  }
+}
+
 function recordSnapshotTargets(computerId: string, plugins: readonly PluginSummary[]) {
   for (const plugin of plugins) {
     if (plugin.ui?.bundleHash && isValidPluginId(plugin.id)) {
       bundleOwners.set(`${plugin.id}:${plugin.ui.bundleHash}`, computerId)
     }
     if (plugin.state !== 'running') {
-      bridgeSessions.delete(`${computerId}:${plugin.id}`)
+      invalidateSessionsForPlugin(computerId, plugin.id)
     } else {
-      const existing = bridgeSessions.get(`${computerId}:${plugin.id}`)
-      if (existing && existing.bundleHash !== (plugin.ui?.bundleHash ?? '')) {
-        bridgeSessions.delete(`${computerId}:${plugin.id}`)
-      }
+      invalidateSessionsForPlugin(
+        computerId,
+        plugin.id,
+        (existing) => existing.bundleHash !== (plugin.ui?.bundleHash ?? ''),
+      )
     }
   }
 }
@@ -96,6 +123,7 @@ async function fetchHttpJson(url: string, init: RequestInit, timeoutMs: number):
     let message = `Host error ${res.status}`
     try {
       message = (JSON.parse(text) as { error?: string }).error ?? message
+    // eslint-disable-next-line no-restricted-syntax -- host error bodies are often not JSON
     } catch {}
     throw { status: res.status, message } satisfies CallError
   }
@@ -179,13 +207,16 @@ async function issueBridgeSession(
   computerId: string,
   pluginId: string,
   expectedHash: string,
+  botId?: string | null,
 ): Promise<BridgeSession> {
   const target = targetFor(computerId)
+  const boundBotId = typeof botId === 'string' ? botId : ''
   let issued: { token: string; scopes?: string[]; uiBundleHash?: string | null; expiresAt: number }
   if (target.kind === 'loopback') {
     if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+    const qs = boundBotId ? `?botId=${encodeURIComponent(boundBotId)}` : ''
     const res = await fetchHttpJson(
-      `${target.baseURL}/api/plugins/${encodeURIComponent(pluginId)}/bridge-token`,
+      `${target.baseURL}/api/plugins/${encodeURIComponent(pluginId)}/bridge-token${qs}`,
       { method: 'POST', headers: { Authorization: `Bearer ${target.token}` } },
       15_000,
     )
@@ -196,7 +227,7 @@ async function issueBridgeSession(
       target.computerId,
       target.signKey,
       'pluginBridgeToken',
-      { id: pluginId },
+      { id: pluginId, ...(boundBotId ? { botId: boundBotId } : {}) },
       15_000,
     )) as typeof issued
   }
@@ -210,8 +241,9 @@ async function issueBridgeSession(
     bundleHash: expectedHash || actualHash,
     scopes: issued.scopes ?? [],
     expiresAt: issued.expiresAt,
+    botId: boundBotId,
   }
-  bridgeSessions.set(`${computerId}:${pluginId}`, session)
+  bridgeSessions.set(bridgeSessionKey(computerId, pluginId, boundBotId), session)
   return session
 }
 
@@ -220,13 +252,14 @@ async function getBridgeSession(
   computerId: string,
   pluginId: string,
   expectedHash: string,
+  botId?: string | null,
 ): Promise<BridgeSession> {
-  const key = `${computerId}:${pluginId}`
+  const key = bridgeSessionKey(computerId, pluginId, botId)
   const existing = bridgeSessions.get(key)
   if (existing && existing.bundleHash === expectedHash && Date.now() < existing.expiresAt - 30_000) {
     return existing
   }
-  return issueBridgeSession(account, computerId, pluginId, expectedHash)
+  return issueBridgeSession(account, computerId, pluginId, expectedHash, botId)
 }
 
 function mapBridgeMethodToHost(method: string, params: Record<string, unknown>): { hostMethod: string; hostParams: Record<string, unknown>; unwrap: (v: Record<string, unknown>) => unknown } {
@@ -314,9 +347,163 @@ function mapBridgeMethodToHost(method: string, params: Record<string, unknown>):
         hostParams: {},
         unwrap: (v) => v.keys ?? [],
       }
+    case 'attachment.listRecent':
+      return {
+        hostMethod: 'attachments.list',
+        hostParams: params,
+        unwrap: (v) => v.attachments ?? [],
+      }
     default:
       throw { status: 400, message: `Unsupported bridge method: ${method}` } satisfies CallError
   }
+}
+
+function resolveBridgeBotId(params: Record<string, unknown>, fallback?: string | null): string {
+  if (typeof params.botId === 'string' && params.botId.trim()) return params.botId.trim()
+  if (typeof params.bot_id === 'string' && params.bot_id.trim()) return params.bot_id.trim()
+  return typeof fallback === 'string' ? fallback : ''
+}
+
+async function invokeBridgeHostMethod(
+  account: AccountService,
+  computerId: string,
+  session: BridgeSession,
+  hostMethod: string,
+  hostParams: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const target = targetFor(computerId)
+  if (target.kind === 'loopback') {
+    if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
+    const res = await fetchHttpJson(
+      `${target.baseURL}/api/plugins/bridge/call`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bridge ${session.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ method: hostMethod, params: hostParams }),
+      },
+      20_000,
+    )
+    return (res.body ?? {}) as Record<string, unknown>
+  }
+  return (await callChannel(
+    account,
+    target.computerId,
+    target.signKey,
+    'pluginBridgeCall',
+    { token: session.token, method: hostMethod, params: hostParams },
+    20_000,
+  )) as Record<string, unknown>
+}
+
+async function issueAttachmentHandle(
+  account: AccountService,
+  computerId: string,
+  pluginId: string,
+  uiHash: string,
+  params: Record<string, unknown>,
+  boundBotId?: string | null,
+): Promise<AttachmentHandle> {
+  const botId = resolveBridgeBotId(params, boundBotId)
+  if (!botId) throw { status: 400, message: '`botId` is required' } satisfies CallError
+  const source = typeof params.source === 'string' && params.source ? params.source : 'uploads'
+  const id = typeof params.id === 'string' ? params.id : typeof params.attachmentId === 'string' ? params.attachmentId : ''
+  const entryId = typeof params.entryId === 'string' ? params.entryId : typeof params.entry_id === 'string' ? params.entry_id : ''
+  if (!id) throw { status: 400, message: '`id` is required' } satisfies CallError
+  if (!entryId) throw { status: 400, message: '`entryId` is required' } satisfies CallError
+
+  const session = await getBridgeSession(account, computerId, pluginId, uiHash, botId)
+  // Probe first byte to validate ownership + pull metadata without transferring the whole file.
+  const probe = await invokeBridgeHostMethod(account, computerId, session, 'attachment.readChunk', {
+    botId,
+    source,
+    id,
+    entryId,
+    offset: 0,
+    length: 1,
+  })
+  const name = typeof probe.name === 'string' && probe.name ? probe.name : id
+  const size = typeof probe.size === 'number' ? probe.size : 0
+  if (size > MAX_ATTACHMENT_BYTES) throw { status: 403, message: 'Attachment exceeds 32 MiB limit' } satisfies CallError
+  const mimeType = typeof probe.mimeType === 'string' && probe.mimeType ? probe.mimeType : guessMimeType(name)
+  const token = mintAttachmentToken()
+  const expiresAt = Date.now() + ATTACHMENT_HANDLE_TTL_MS
+  attachmentHandles.set(token, {
+    token,
+    pluginId,
+    computerId,
+    botId,
+    source,
+    id,
+    entryId,
+    name,
+    size,
+    mimeType,
+    expiresAt,
+  })
+  return {
+    url: buildAttachmentHandleUrl(pluginId, token),
+    name,
+    size,
+    mimeType,
+    expiresAt,
+    source,
+    id,
+    entryId,
+    botId,
+  }
+}
+
+async function streamAttachmentHandle(
+  account: AccountService,
+  pluginId: string,
+  token: string,
+): Promise<Response> {
+  const access = assertAttachmentHandleAccess(attachmentHandles.get(token), pluginId)
+  if (!access.ok) return new Response(access.message, { status: access.status })
+  const record = access.record
+  const session = await getBridgeSession(account, record.computerId, pluginId, '', record.botId)
+
+  let offset = 0
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (offset >= record.size || offset >= MAX_ATTACHMENT_BYTES) {
+          controller.close()
+          return
+        }
+        const length = Math.min(ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_BYTES - offset, Math.max(record.size - offset, 1))
+        const chunk = await invokeBridgeHostMethod(account, record.computerId, session, 'attachment.readChunk', {
+          botId: record.botId,
+          source: record.source,
+          id: record.id,
+          entryId: record.entryId,
+          offset,
+          length,
+        })
+        const data = typeof chunk.data === 'string' ? chunk.data : ''
+        const bytes = data ? new Uint8Array(Buffer.from(data, 'base64')) : new Uint8Array()
+        if (bytes.byteLength > 0) controller.enqueue(bytes)
+        const reported = typeof chunk.length === 'number' ? chunk.length : bytes.byteLength
+        offset += reported
+        if (chunk.eof === true || reported === 0 || offset >= record.size) controller.close()
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+  })
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': record.mimeType || 'application/octet-stream',
+      'cache-control': 'no-store',
+      'content-security-policy': PLUGIN_FRAME_CSP,
+      'x-content-type-options': 'nosniff',
+    },
+  })
 }
 
 async function executeHostBridgeCall(
@@ -326,49 +513,30 @@ async function executeHostBridgeCall(
   uiHash: string,
   method: string,
   params: Record<string, unknown>,
+  boundBotId?: string | null,
 ): Promise<unknown> {
   if (!isAllowedBridgeMethod(method)) {
     throw { status: 403, message: `Bridge method not allowed: ${method}` } satisfies CallError
   }
-  const { hostMethod, hostParams, unwrap } = mapBridgeMethodToHost(method, params)
-  const target = targetFor(computerId)
-
-  const invokeWith = async (session: BridgeSession) => {
-    if (target.kind === 'loopback') {
-      if (!isLoopback(target.baseURL)) throw { status: 0, message: 'Not a loopback host.' } satisfies CallError
-      const res = await fetchHttpJson(
-        `${target.baseURL}/api/plugins/bridge/call`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bridge ${session.token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ method: hostMethod, params: hostParams }),
-        },
-        20_000,
-      )
-      return unwrap((res.body ?? {}) as Record<string, unknown>)
-    }
-    const raw = (await callChannel(
-      account,
-      target.computerId,
-      target.signKey,
-      'pluginBridgeCall',
-      { token: session.token, method: hostMethod, params: hostParams },
-      20_000,
-    )) as Record<string, unknown>
-    return unwrap(raw ?? {})
+  if (method === 'attachment.getHandle' || method === 'attachment.issueHandle') {
+    return issueAttachmentHandle(account, computerId, pluginId, uiHash, params, boundBotId)
   }
+  const botId = resolveBridgeBotId(params, boundBotId)
+  const { hostMethod, hostParams, unwrap } = mapBridgeMethodToHost(method, {
+    ...params,
+    ...(botId ? { botId } : {}),
+  })
 
-  const session = await getBridgeSession(account, computerId, pluginId, uiHash)
+  const invokeWith = async (session: BridgeSession) => unwrap(await invokeBridgeHostMethod(account, computerId, session, hostMethod, hostParams))
+
+  const session = await getBridgeSession(account, computerId, pluginId, uiHash, botId)
   try {
     return await invokeWith(session)
   } catch (error) {
     const err = error as Partial<CallError>
     if (err.status === 401) {
-      bridgeSessions.delete(`${computerId}:${pluginId}`)
-      const fresh = await issueBridgeSession(account, computerId, pluginId, uiHash)
+      bridgeSessions.delete(bridgeSessionKey(computerId, pluginId, botId))
+      const fresh = await issueBridgeSession(account, computerId, pluginId, uiHash, botId)
       return await invokeWith(fresh)
     }
     throw error
@@ -394,6 +562,26 @@ export function registerPlugins(account: AccountService) {
     }
     const pluginId = url.hostname
     if (!isValidPluginId(pluginId)) return new Response('Invalid plugin id', { status: 400 })
+
+    const virtual = parseCodyncVirtualPath(url.pathname)
+    if (virtual?.kind === 'baseCss') {
+      return new Response(generatePluginBaseCss(), {
+        status: 200,
+        headers: {
+          'content-type': 'text/css; charset=utf-8',
+          'cache-control': 'no-cache',
+          'content-security-policy': PLUGIN_FRAME_CSP,
+          'x-content-type-options': 'nosniff',
+        },
+      })
+    }
+    if (virtual?.kind === 'attachment') {
+      try {
+        return await streamAttachmentHandle(account, pluginId, virtual.token)
+      } catch {
+        return new Response('Attachment stream failed', { status: 502 })
+      }
+    }
 
     const rawPath = url.pathname.replace(/^\/+/, '')
     const slash = rawPath.indexOf('/')
@@ -464,13 +652,17 @@ export function registerPlugins(account: AccountService) {
     bundleOwners.set(`${pluginId}:${bundleHash}`, computerId)
   })
 
-  ipcMain.on('plugins:invalidateSession', (_e, computerId: string, pluginId?: string) => {
+  ipcMain.on('plugins:invalidateSession', (_e, computerId: string, pluginId?: string, botId?: string) => {
+    if (pluginId && typeof botId === 'string') {
+      bridgeSessions.delete(bridgeSessionKey(computerId, pluginId, botId))
+      return
+    }
     if (pluginId) {
-      bridgeSessions.delete(`${computerId}:${pluginId}`)
-    } else {
-      for (const key of bridgeSessions.keys()) {
-        if (key.startsWith(`${computerId}:`)) bridgeSessions.delete(key)
-      }
+      invalidateSessionsForPlugin(computerId, pluginId)
+      return
+    }
+    for (const key of [...bridgeSessions.keys()]) {
+      if (matchBridgeSessionPrefix(computerId)(key)) bridgeSessions.delete(key)
     }
   })
 
@@ -519,7 +711,7 @@ export function registerPlugins(account: AccountService) {
         { method: 'POST', headers: { Authorization: `Bearer ${target.token}` } },
         15_000,
       )
-      if (action !== 'enable') bridgeSessions.delete(`${computerId}:${pluginId}`)
+      if (action !== 'enable') invalidateSessionsForPlugin(computerId, pluginId)
       return { ok: true, value: res.body }
     } catch (error) {
       const err = error as Partial<CallError>
@@ -529,9 +721,17 @@ export function registerPlugins(account: AccountService) {
 
   ipcMain.handle(
     'plugins:bridgeCall',
-    async (_e, computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>) => {
+    async (_e, computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>, boundBotId?: string | null) => {
       try {
-        const value = await executeHostBridgeCall(account, computerId, pluginId, uiHash, method, params ?? {})
+        const value = await executeHostBridgeCall(
+          account,
+          computerId,
+          pluginId,
+          uiHash,
+          method,
+          params ?? {},
+          boundBotId,
+        )
         return { ok: true, value }
       } catch (error) {
         const err = error as Partial<CallError>
@@ -543,12 +743,29 @@ export function registerPlugins(account: AccountService) {
     },
   )
 
+  ipcMain.handle(
+    'plugins:issueAttachmentHandle',
+    async (_e, computerId: string, pluginId: string, uiHash: string, params: Record<string, unknown>, boundBotId?: string | null) => {
+      try {
+        const value = await issueAttachmentHandle(account, computerId, pluginId, uiHash, params ?? {}, boundBotId)
+        return { ok: true, value }
+      } catch (error) {
+        const err = error as Partial<CallError>
+        return {
+          ok: false,
+          error: { status: err.status ?? 500, message: err.message ?? 'Could not issue attachment handle' } satisfies CallError,
+        }
+      }
+    },
+  )
+
   ipcMain.on('plugins:openExternal', (_e, url: string) => {
     if (typeof url === 'string' && /^(https?|mailto):/i.test(url)) void shell.openExternal(url)
   })
 
   app.on('will-quit', () => {
     bridgeSessions.clear()
+    attachmentHandles.clear()
     assetCache.clear()
   })
 }
