@@ -9,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 pub const API_VERSION: &str = "codync/plugin/v1";
+pub const API_VERSION_V1: &str = "codync/plugin/v1";
+pub const API_VERSION_V2: &str = "codync/plugin/v2";
+pub const SUPPORTED_API_VERSIONS: &[&str] = &[API_VERSION_V1, API_VERSION_V2];
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 1500;
 pub const MAX_HOOK_TIMEOUT_MS: u64 = 3000;
 
@@ -16,6 +19,45 @@ static PLUGIN_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{1,62}$").expect("valid plugin id regex"));
 static TOOL_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$").expect("valid tool name regex"));
+static COMMAND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,47}$").expect("valid command regex"));
+static SETTINGS_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").expect("valid settings key regex"));
+static EXTENSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9*][a-z0-9.*+-]{0,15}$").expect("valid extension regex"));
+
+const BANNED_SLOTS: &[&str] = &["nav-rail", "navrail", "root", "shell", "app-root", "application-root", "window-root"];
+const KNOWN_SLOTS: &[&str] = &[
+    "message-card",
+    "chat-right-panel",
+    "attachment-viewer",
+    "attachment-editor",
+    "commands",
+    "settings",
+    "message-actions",
+    "group-details-tab",
+    "floating-window",
+    "main-nav",
+    "sidebar",
+    "right-panel",
+    "composer",
+    "input-dock",
+    "fullscreen",
+    "pip",
+];
+const COMMAND_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "draft", "rpc"];
+const MESSAGE_ACTION_TARGETS: &[&str] = &["chat-right-panel", "floating-window", "mcp-ui"];
+const SAFE_WHEN_PREDICATES: &[&str] = &[
+    "message.role == 'agent'",
+    "message.role == 'user'",
+    "message.hasAttachments",
+    "conversation.isGroup",
+    "selection.nonEmpty",
+];
+const SETTINGS_PROPERTY_KEYS: &[&str] =
+    &["type", "title", "description", "default", "enum", "minimum", "maximum", "minLength", "maxLength", "format"];
+const SETTINGS_SCHEMA_KEYS: &[&str] =
+    &["type", "title", "description", "properties", "required", "additionalProperties"];
 
 const fn default_hook_timeout_ms() -> u64 {
     DEFAULT_HOOK_TIMEOUT_MS
@@ -54,6 +96,82 @@ pub struct PluginToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// MCP tool metadata. `_meta.ui.resourceUri` points at an MCP App (`ui://…`) resource.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// One declarative `/` command contributed by a v2 plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCommandSpec {
+    pub command: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+/// One attachment editor/viewer a v2 plugin claims (by extension or MIME type).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAttachmentEditorSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub modes: Vec<String>,
+}
+
+/// One action a v2 plugin adds to a message's context menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMessageActionSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_slot: Option<String>,
+}
+
+/// The thin declarative shell contributions of a `codync/plugin/v2` manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginContributesSpec {
+    #[serde(default)]
+    pub commands: Vec<PluginCommandSpec>,
+    /// JSON Schema subset for host-rendered native settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
+    #[serde(default)]
+    pub attachment_editors: Vec<PluginAttachmentEditorSpec>,
+    #[serde(default)]
+    pub message_actions: Vec<PluginMessageActionSpec>,
+    /// Reserved v2 extension point; validated but not rendered in this slice.
+    #[serde(default)]
+    pub group_details_tabs: Vec<Value>,
+    /// Reserved v2 extension point; validated but not rendered in this slice.
+    #[serde(default)]
+    pub floating_windows: Vec<Value>,
+    #[serde(default)]
+    pub slots: Vec<Value>,
 }
 
 /// Forward-compatible `plugin.json` manifest (`tools`, `hooks`, `slots`, `scopes`, `ui`).
@@ -77,6 +195,10 @@ pub struct PluginManifest {
     pub slots: Vec<Value>,
     #[serde(default)]
     pub ui: Option<PluginUiSpec>,
+    #[serde(default)]
+    pub activation_events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributes: Option<PluginContributesSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +215,34 @@ pub struct VerifiedManifest {
     pub canon_plugin_dir: PathBuf,
     pub canon_entry: PathBuf,
     pub ui: Option<VerifiedUi>,
+}
+
+impl VerifiedManifest {
+    pub fn is_v2(&self) -> bool {
+        self.manifest.api_version == API_VERSION_V2
+    }
+
+    /// A v2 plugin without resident hooks or `onStartup` is indexed at boot and spawned on first use.
+    pub fn is_lazy(&self) -> bool {
+        self.is_v2()
+            && self.manifest.hooks.is_empty()
+            && !self
+                .manifest
+                .activation_events
+                .iter()
+                .any(|event| event == "onStartup" || event.starts_with("onStartup:"))
+    }
+
+    #[cfg(test)]
+    pub fn declares_attachment_editor(&self) -> bool {
+        self.manifest.contributes.as_ref().is_some_and(|contributes| !contributes.attachment_editors.is_empty())
+            || self.manifest.slots.iter().any(|slot| slot_name(slot) == Some("attachment-viewer"))
+            || self.manifest.ui.as_ref().is_some_and(|ui| ui.slots.iter().any(|slot| slot == "attachment-viewer"))
+    }
+}
+
+pub fn slot_name(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value.get("slot").and_then(Value::as_str))
 }
 
 /// Validates a manifest relative path lexically: forbids empty paths, NUL bytes, backslashes,
@@ -138,6 +288,354 @@ pub fn validate_plugin_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates a `ui://<pluginId>/<path>` MCP App resource URI without touching the filesystem.
+pub fn validate_ui_uri(uri: &str) -> Result<()> {
+    let rest = uri.strip_prefix("ui://").ok_or_else(|| anyhow!("UI resource URI must start with `ui://`"))?;
+    ensure!(!rest.contains('\0'), "UI resource URI contains a NUL byte");
+    ensure!(!rest.contains('\\'), "UI resource URI must use '/' separators");
+    ensure!(!rest.contains('?') && !rest.contains('#'), "UI resource URI must not carry a query or fragment");
+    let (plugin_id, path) = rest.split_once('/').ok_or_else(|| anyhow!("UI resource URI needs `<pluginId>/<path>`"))?;
+    validate_plugin_id(plugin_id)?;
+    ensure!(!path.is_empty(), "UI resource URI path must not be empty");
+    validate_rel_path(path, "UI resource URI path")?;
+    Ok(())
+}
+
+fn validate_safe_when(when: &str) -> Result<()> {
+    ensure!(
+        SAFE_WHEN_PREDICATES.contains(&when.trim()),
+        "unsupported `when` predicate `{when}` (only static predicates are allowed)"
+    );
+    Ok(())
+}
+
+fn validate_slots(slots: &[Value], strict: bool) -> Result<()> {
+    for slot in slots {
+        let name = slot_name(slot).ok_or_else(|| anyhow!("slot declaration must name a slot"))?;
+        ensure!(!name.trim().is_empty(), "slot name must not be empty");
+        ensure!(!BANNED_SLOTS.contains(&name), "slot `{name}` is not allowed");
+        if strict {
+            ensure!(KNOWN_SLOTS.contains(&name), "unknown v2 slot `{name}`");
+        }
+        if let Some(object) = slot.as_object() {
+            if let Some(title) = object.get("title").and_then(Value::as_str) {
+                ensure!(!title.trim().is_empty(), "slot `{name}` title must not be empty");
+            }
+            if let Some(entry) = object.get("entry").and_then(Value::as_str) {
+                validate_rel_path(entry, "slot.entry")?;
+            }
+            if let Some(uri) = object.get("uri").or_else(|| object.get("resourceUri")).and_then(Value::as_str) {
+                validate_ui_uri(uri)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ui_slots(slots: &[String], strict: bool) -> Result<()> {
+    for name in slots {
+        ensure!(!name.trim().is_empty(), "ui slot name must not be empty");
+        ensure!(!BANNED_SLOTS.contains(&name.as_str()), "slot `{name}` is not allowed");
+        if strict {
+            ensure!(KNOWN_SLOTS.contains(&name.as_str()), "unknown v2 slot `{name}`");
+        }
+    }
+    Ok(())
+}
+
+fn settings_value_matches_type(ty: &str, value: &Value) -> bool {
+    match ty {
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => {
+            value.as_i64().is_some() || value.as_u64().is_some() || value.as_f64().is_some_and(|v| v.fract() == 0.0)
+        }
+        _ => false,
+    }
+}
+
+fn validate_settings_constraints(name: &str, property: &serde_json::Map<String, Value>, value: &Value) -> Result<()> {
+    if let Some(values) = property.get("enum") {
+        let values = values.as_array().ok_or_else(|| anyhow!("setting `{name}` enum must be an array"))?;
+        ensure!(values.contains(value), "setting `{name}` is not one of the declared enum values");
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(minimum) = property.get("minimum").and_then(Value::as_f64) {
+            ensure!(number >= minimum, "setting `{name}` must be at least {minimum}");
+        }
+        if let Some(maximum) = property.get("maximum").and_then(Value::as_f64) {
+            ensure!(number <= maximum, "setting `{name}` must be at most {maximum}");
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let length = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+        if let Some(minimum) = property.get("minLength").and_then(Value::as_u64) {
+            ensure!(length >= minimum, "setting `{name}` must be at least {minimum} characters");
+        }
+        if let Some(maximum) = property.get("maxLength").and_then(Value::as_u64) {
+            ensure!(length <= maximum, "setting `{name}` must be at most {maximum} characters");
+        }
+    }
+    Ok(())
+}
+
+fn validate_settings_property(name: &str, property: &Value) -> Result<()> {
+    let object = property.as_object().ok_or_else(|| anyhow!("setting `{name}` schema must be an object"))?;
+    for key in object.keys() {
+        ensure!(
+            SETTINGS_PROPERTY_KEYS.contains(&key.as_str()),
+            "setting `{name}` uses unsupported schema field `{key}`"
+        );
+    }
+    let ty = object.get("type").and_then(Value::as_str).ok_or_else(|| anyhow!("setting `{name}` needs a `type`"))?;
+    ensure!(matches!(ty, "boolean" | "string" | "number" | "integer"), "setting `{name}` has unsupported type `{ty}`");
+    for key in ["title", "description", "format"] {
+        if let Some(value) = object.get(key) {
+            ensure!(value.is_string(), "setting `{name}`.{key} must be a string");
+        }
+    }
+    if let Some(default) = object.get("default") {
+        ensure!(settings_value_matches_type(ty, default), "setting `{name}` default does not match type `{ty}`");
+        validate_settings_constraints(name, object, default)?;
+    }
+    if let Some(values) = object.get("enum") {
+        let values = values.as_array().ok_or_else(|| anyhow!("setting `{name}` enum must be an array"))?;
+        ensure!(!values.is_empty(), "setting `{name}` enum must not be empty");
+        let mut seen = std::collections::HashSet::new();
+        for value in values {
+            ensure!(settings_value_matches_type(ty, value), "setting `{name}` enum value does not match type `{ty}`");
+            ensure!(seen.insert(value), "setting `{name}` enum values must be unique");
+        }
+    }
+    if let Some(minimum) = object.get("minimum") {
+        ensure!(minimum.is_number(), "setting `{name}` minimum must be a number");
+    }
+    if let Some(maximum) = object.get("maximum") {
+        ensure!(maximum.is_number(), "setting `{name}` maximum must be a number");
+    }
+    if let (Some(min), Some(max)) = (object.get("minimum"), object.get("maximum")) {
+        ensure!(
+            min.as_f64().zip(max.as_f64()).is_some_and(|(min, max)| min <= max),
+            "setting `{name}` minimum must not exceed maximum"
+        );
+    }
+    for key in ["minLength", "maxLength"] {
+        if let Some(value) = object.get(key) {
+            ensure!(value.as_u64().is_some(), "setting `{name}`.{key} must be a non-negative integer");
+        }
+    }
+    if let (Some(min), Some(max)) = (object.get("minLength"), object.get("maxLength")) {
+        ensure!(
+            min.as_u64().zip(max.as_u64()).is_some_and(|(min, max)| min <= max),
+            "setting `{name}` minLength must not exceed maxLength"
+        );
+    }
+    Ok(())
+}
+
+/// Validates the supported JSON Schema subset used by `contributes.settings`.
+pub fn validate_settings_schema(schema: &Value) -> Result<()> {
+    let object = schema.as_object().ok_or_else(|| anyhow!("settings schema must be a JSON object"))?;
+    for key in object.keys() {
+        ensure!(SETTINGS_SCHEMA_KEYS.contains(&key.as_str()), "settings schema uses unsupported field `{key}`");
+    }
+    if let Some(ty) = object.get("type") {
+        ensure!(ty == "object", "settings schema type must be 'object'");
+    }
+    if let Some(additional) = object.get("additionalProperties") {
+        ensure!(additional == &Value::Bool(false), "settings schema additionalProperties must be false");
+    }
+    let empty = serde_json::Map::new();
+    let properties = object
+        .get("properties")
+        .map(|properties| properties.as_object().ok_or_else(|| anyhow!("settings schema properties must be an object")))
+        .transpose()?
+        .unwrap_or(&empty);
+    for (name, property) in properties {
+        ensure!(SETTINGS_KEY_RE.is_match(name), "invalid settings property name `{name}`");
+        validate_settings_property(name, property)?;
+    }
+    if let Some(required) = object.get("required") {
+        let required = required.as_array().ok_or_else(|| anyhow!("settings schema required must be an array"))?;
+        let mut seen = std::collections::HashSet::new();
+        for name in required {
+            let name = name.as_str().ok_or_else(|| anyhow!("settings schema required entries must be strings"))?;
+            ensure!(properties.contains_key(name), "required setting `{name}` is not declared");
+            ensure!(seen.insert(name), "settings schema required entries must be unique");
+        }
+    }
+    Ok(())
+}
+
+/// Validates one settings object against the declared `contributes.settings` schema.
+pub fn validate_settings_value(schema: &Value, value: &Value) -> Result<()> {
+    validate_settings_schema(schema)?;
+    let object = value.as_object().ok_or_else(|| anyhow!("settings value must be a JSON object"))?;
+    let empty = serde_json::Map::new();
+    let properties = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            ensure!(object.contains_key(name), "required setting `{name}` is missing");
+        }
+    }
+    for (name, value) in object {
+        let property =
+            properties.get(name).and_then(Value::as_object).ok_or_else(|| anyhow!("unknown setting `{name}`"))?;
+        let ty = property.get("type").and_then(Value::as_str).unwrap_or_default();
+        ensure!(settings_value_matches_type(ty, value), "setting `{name}` must be a `{ty}`");
+        validate_settings_constraints(name, property, value)?;
+    }
+    Ok(())
+}
+
+fn validate_activation_events(events: &[String]) -> Result<()> {
+    for event in events {
+        let event = event.trim();
+        if event == "onStartup" {
+            continue;
+        }
+        if let Some(command) = event.strip_prefix("onCommand:") {
+            ensure!(COMMAND_RE.is_match(command), "invalid `onCommand` activation event `{event}`");
+        } else if let Some(glob) = event.strip_prefix("onAttachment:") {
+            ensure!(!glob.is_empty(), "`onAttachment` activation event needs a glob");
+            ensure!(
+                !glob.contains(['\0', '\\']) && !glob.contains(".."),
+                "invalid `onAttachment` activation glob `{glob}`"
+            );
+        } else if let Some(uri) = event.strip_prefix("onToolUi:") {
+            validate_ui_uri(uri)?;
+        } else if let Some(slot) = event.strip_prefix("onSlot:") {
+            ensure!(!BANNED_SLOTS.contains(&slot), "`onSlot` activation names a disallowed slot `{slot}`");
+            ensure!(KNOWN_SLOTS.contains(&slot), "`onSlot` activation names an unknown slot `{slot}`");
+        } else if let Some(action) = event.strip_prefix("onMessageAction:") {
+            ensure!(COMMAND_RE.is_match(action), "invalid `onMessageAction` activation event `{event}`");
+        } else {
+            bail!("unsupported activation event `{event}`");
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_meta(name: &str, meta: Option<&Value>) -> Result<()> {
+    let Some(meta) = meta else { return Ok(()) };
+    ensure!(meta.is_object(), "tool `{name}` _meta must be a JSON object");
+    let Some(ui) = meta.get("ui") else { return Ok(()) };
+    ensure!(ui.is_object(), "tool `{name}` _meta.ui must be a JSON object");
+    if let Some(uri) = ui.get("resourceUri").and_then(Value::as_str) {
+        validate_ui_uri(uri)?;
+    }
+    Ok(())
+}
+
+fn validate_protocol_extensions(manifest: &PluginManifest) -> Result<()> {
+    validate_activation_events(&manifest.activation_events)?;
+    validate_slots(&manifest.slots, manifest.api_version == API_VERSION_V2)?;
+    if let Some(ui) = &manifest.ui {
+        validate_ui_slots(&ui.slots, manifest.api_version == API_VERSION_V2)?;
+    }
+
+    if manifest.api_version != API_VERSION_V2 {
+        ensure!(
+            manifest.contributes.is_none() && manifest.activation_events.is_empty(),
+            "v2-only fields require apiVersion `{API_VERSION_V2}`"
+        );
+        return Ok(());
+    }
+
+    for tool in &manifest.tools {
+        if let Some(uri) = tool.meta.as_ref().and_then(|meta| meta["ui"]["resourceUri"].as_str()) {
+            let declared = uri.strip_prefix("ui://").and_then(|rest| rest.split_once('/')).map(|(id, _)| id);
+            ensure!(
+                declared == Some(manifest.id.as_str()),
+                "tool UI resource `{uri}` must belong to plugin `{}`",
+                manifest.id
+            );
+        }
+    }
+
+    let Some(contributes) = &manifest.contributes else { return Ok(()) };
+    validate_slots(&contributes.slots, true)?;
+    for slot in &contributes.group_details_tabs {
+        validate_slots(std::slice::from_ref(slot), true)?;
+    }
+    for slot in &contributes.floating_windows {
+        validate_slots(std::slice::from_ref(slot), true)?;
+    }
+
+    let mut seen_commands = std::collections::HashSet::new();
+    for command in &contributes.commands {
+        ensure!(COMMAND_RE.is_match(&command.command), "invalid command name `{}`", command.command);
+        ensure!(!command.title.trim().is_empty(), "command `{}` title must not be empty", command.command);
+        ensure!(seen_commands.insert(command.command.as_str()), "duplicate command `{}`", command.command);
+        if let Some(target) = &command.slot_target {
+            ensure!(COMMAND_TARGETS.contains(&target.as_str()), "invalid command slotTarget `{target}`");
+        }
+        if let Some(when) = &command.when {
+            validate_safe_when(when)?;
+        }
+    }
+
+    if let Some(schema) = &contributes.settings {
+        validate_settings_schema(schema)?;
+    }
+
+    let mut seen_editors = std::collections::HashSet::new();
+    for editor in &contributes.attachment_editors {
+        ensure!(COMMAND_RE.is_match(&editor.id), "invalid attachment editor id `{}`", editor.id);
+        ensure!(seen_editors.insert(editor.id.as_str()), "duplicate attachment editor `{}`", editor.id);
+        ensure!(!editor.title.trim().is_empty(), "attachment editor `{}` title must not be empty", editor.id);
+        ensure!(
+            !editor.extensions.is_empty() || !editor.mime_types.is_empty(),
+            "attachment editor `{}` needs extensions or mimeTypes",
+            editor.id
+        );
+        for extension in &editor.extensions {
+            ensure!(EXTENSION_RE.is_match(extension), "invalid attachment extension `{extension}`");
+        }
+        for mime in &editor.mime_types {
+            let mut parts = mime.split('/');
+            ensure!(
+                parts.next().is_some_and(|p| !p.is_empty())
+                    && parts.next().is_some_and(|p| !p.is_empty())
+                    && parts.next().is_none(),
+                "invalid attachment MIME type `{mime}`"
+            );
+        }
+        for mode in &editor.modes {
+            ensure!(matches!(mode.as_str(), "uploads" | "shared-files"), "invalid attachment editor mode `{mode}`");
+        }
+        if let Some(entry) = &editor.entry {
+            validate_rel_path(entry, "attachmentEditor.entry")?;
+        }
+    }
+
+    let mut seen_actions = std::collections::HashSet::new();
+    for action in &contributes.message_actions {
+        ensure!(COMMAND_RE.is_match(&action.id), "invalid message action id `{}`", action.id);
+        ensure!(seen_actions.insert(action.id.as_str()), "duplicate message action `{}`", action.id);
+        ensure!(!action.title.trim().is_empty(), "message action `{}` title must not be empty", action.id);
+        if let Some(target) = &action.target_slot {
+            ensure!(MESSAGE_ACTION_TARGETS.contains(&target.as_str()), "invalid targetSlot `{target}`");
+        }
+        if let Some(when) = &action.when {
+            validate_safe_when(when)?;
+        }
+    }
+
+    let declares_viewer =
+        contributes.attachment_editors.iter().any(|editor| editor.modes.iter().any(|mode| mode == "shared-files"))
+            || manifest.slots.iter().any(|slot| slot_name(slot) == Some("attachment-viewer"))
+            || manifest.ui.as_ref().is_some_and(|ui| ui.slots.iter().any(|slot| slot == "attachment-viewer"));
+    if declares_viewer {
+        ensure!(
+            manifest.scopes.iter().any(|scope| scope == "chat:attachments:read"),
+            "attachment viewers/editors require the `chat:attachments:read` scope"
+        );
+    }
+    Ok(())
+}
+
 /// Loads, parses, and security-verifies `<plugin_dir>/plugin.json`.
 pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<VerifiedManifest> {
     let manifest_path = plugin_dir.join("plugin.json");
@@ -162,9 +660,10 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
     ensure!(!manifest.name.trim().is_empty(), "plugin name must not be empty");
     Version::parse(&manifest.version).with_context(|| format!("invalid semver version '{}'", manifest.version))?;
     ensure!(
-        manifest.api_version == API_VERSION,
-        "unsupported apiVersion '{}' (expected '{API_VERSION}')",
-        manifest.api_version
+        SUPPORTED_API_VERSIONS.contains(&manifest.api_version.as_str()),
+        "unsupported apiVersion '{}' (expected one of {})",
+        manifest.api_version,
+        SUPPORTED_API_VERSIONS.join(", ")
     );
 
     for hook in &mut manifest.hooks {
@@ -181,7 +680,9 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         if let Some(ty) = tool.input_schema.get("type") {
             ensure!(ty == "object", "tool '{}' inputSchema.type must be 'object'", tool.name);
         }
+        validate_tool_meta(&tool.name, tool.meta.as_ref())?;
     }
+    validate_protocol_extensions(&manifest)?;
 
     let entry_rel = validate_rel_path(&manifest.entry, "entry")?;
     let entry_joined = canon_plugin_dir.join(&entry_rel);
@@ -231,6 +732,7 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
     use uuid::Uuid;
 
@@ -400,6 +902,125 @@ mod tests {
             assert!(load_and_verify(&dir, Some("tool-val")).is_err(), "should reject {bad_tools}");
         }
 
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    fn v2_plugin(dir: &Path, extra: &str) {
+        write_exec(&dir.join("run.sh"));
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui/index.html"), "<h1>v2</h1>").unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            format!(
+                r#"{{
+                    "id": "v2.demo",
+                    "name": "V2 Demo",
+                    "version": "1.0.0",
+                    "apiVersion": "codync/plugin/v2",
+                    "entry": "run.sh",
+                    "ui": {{"dir": "ui", "entry": "index.html", "slots": ["chat-right-panel"]}},
+                    "tools": [{{"name": "render", "description": "Render a chart.", "inputSchema": {{"type": "object"}}, "_meta": {{"ui": {{"resourceUri": "ui://v2.demo/chart.html"}}}}}}],
+                    {extra}
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v2_manifest_validates_and_is_lazy_without_startup_hooks() {
+        let dir = temp_plugin_dir("v2.demo");
+        v2_plugin(
+            &dir,
+            r#"
+                "activationEvents": ["onCommand:v2.demo.open", "onToolUi:ui://v2.demo/chart.html"],
+                "contributes": {
+                    "commands": [{"command": "v2.demo.open", "title": "Open", "slotTarget": "chat-right-panel"}],
+                    "settings": {"type": "object", "properties": {"limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 10}}, "required": ["limit"], "additionalProperties": false},
+                    "messageActions": [{"id": "v2.demo.pin", "title": "Pin", "when": "message.hasAttachments", "targetSlot": "mcp-ui"}],
+                    "groupDetailsTabs": [{"slot": "group-details-tab", "title": "V2"}],
+                    "floatingWindows": [{"slot": "floating-window", "title": "V2"}],
+                    "slots": [{"slot": "message-card"}, {"slot": "settings"}]
+                }
+            "#,
+        );
+        let verified = load_and_verify(&dir, Some("v2.demo")).unwrap();
+        assert!(verified.is_v2());
+        assert!(verified.is_lazy());
+        assert_eq!(verified.manifest.activation_events.len(), 2);
+        assert_eq!(verified.manifest.tools[0].meta.as_ref().unwrap()["ui"]["resourceUri"], "ui://v2.demo/chart.html");
+        let schema = verified.manifest.contributes.as_ref().unwrap().settings.as_ref().unwrap();
+        assert!(validate_settings_value(schema, &json!({"limit": 7})).is_ok());
+        assert!(validate_settings_value(schema, &json!({"limit": 11})).is_err());
+        assert!(validate_settings_value(schema, &json!({"limit": "many"})).is_err());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_attachment_viewer_requires_attachment_scope() {
+        let dir = temp_plugin_dir("v2.demo");
+        v2_plugin(
+            &dir,
+            r#""contributes": {"attachmentEditors": [{"id": "v2.demo.csv", "title": "CSV", "extensions": ["csv"], "modes": ["uploads", "shared-files"]}]}"#,
+        );
+        let err = load_and_verify(&dir, Some("v2.demo")).unwrap_err();
+        assert!(err.to_string().contains("chat:attachments:read"), "{err:#}");
+
+        let raw = fs::read_to_string(dir.join("plugin.json")).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            raw.replace("\"entry\": \"run.sh\",", "\"entry\": \"run.sh\", \"scopes\": [\"chat:attachments:read\"],"),
+        )
+        .unwrap();
+        let verified = load_and_verify(&dir, Some("v2.demo")).unwrap();
+        assert!(verified.declares_attachment_editor());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_rejects_banned_slots_and_invalid_ui_uris() {
+        let dir = temp_plugin_dir("v2.demo");
+        v2_plugin(&dir, r#""contributes": {"slots": [{"slot": "nav-rail"}]}"#);
+        assert!(load_and_verify(&dir, Some("v2.demo")).is_err());
+
+        v2_plugin(&dir, r#""contributes": {"slots": [{"slot": "root"}]}"#);
+        assert!(load_and_verify(&dir, Some("v2.demo")).is_err());
+
+        v2_plugin(&dir, r#""activationEvents": ["onToolUi:ui://v2.demo/../../secret.html"]"#);
+        assert!(load_and_verify(&dir, Some("v2.demo")).is_err());
+
+        v2_plugin(&dir, r#""contributes": {"messageActions": [{"id": "x", "title": "X", "when": "eval('bad')"}]}"#);
+        assert!(load_and_verify(&dir, Some("v2.demo")).is_err());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_rejects_invalid_settings_schema() {
+        let dir = temp_plugin_dir("v2.demo");
+        for schema in [
+            r#"{"type": "array"}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "object"}}}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "integer", "minimum": 9, "maximum": 2}}}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "string", "default": 7}}}"#,
+            r#"{"type": "object", "properties": {"x": {"type": "string"}}, "required": ["missing"]}"#,
+        ] {
+            v2_plugin(&dir, &format!("\"contributes\": {{\"settings\": {schema}}}"));
+            assert!(load_and_verify(&dir, Some("v2.demo")).is_err(), "should reject {schema}");
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v2_with_startup_hook_is_not_lazy() {
+        let dir = temp_plugin_dir("v2.demo");
+        write_exec(&dir.join("run.sh"));
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"v2.demo","name":"V2","version":"1.0.0","apiVersion":"codync/plugin/v2","entry":"run.sh","hooks":[{"event":"before_turn"}]}"#,
+        )
+        .unwrap();
+        let verified = load_and_verify(&dir, Some("v2.demo")).unwrap();
+        assert!(!verified.is_lazy());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

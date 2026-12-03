@@ -164,7 +164,8 @@ pub(super) async fn issue_bridge_token(
         return Err(unauthorized());
     }
     hub.plugins
-        .issue_bridge_token(&id, "local", ALL_BRIDGE_SCOPES)
+        .ensure_activated_blocking(&hub, &id)
+        .and_then(|()| hub.plugins.issue_bridge_token(&id, "local", ALL_BRIDGE_SCOPES))
         .and_then(|issued| Ok(Json(serde_json::to_value(issued)?)))
         .map_err(|e| {
             let (status, msg) = error_status(&e);
@@ -356,6 +357,17 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 })
             }
         }
+        "pluginUiResource" => {
+            let uri = str_arg(&b, "uri")?;
+            let asset = hub.plugins.read_ui_resource(hub, uri)?;
+            json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": if std::path::Path::new(uri).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html")) { "text/html;profile=mcp-app" } else { asset.content_type },
+                    "text": String::from_utf8_lossy(&asset.bytes),
+                }],
+            })
+        }
         "pluginUiAsset" => {
             let id = str_arg(&b, "id")?;
             let hash = str_arg(&b, "hash")?;
@@ -388,6 +400,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "pluginBridgeToken" => {
             let id = str_arg(&b, "id")?;
             let (caller_kind, allowed_scopes) = caller_bridge_profile(caller);
+            hub.plugins.ensure_activated_blocking(hub, id)?;
             serde_json::to_value(hub.plugins.issue_bridge_token(id, &caller_kind, allowed_scopes)?)?
         }
         "pluginBridgeCall" => {

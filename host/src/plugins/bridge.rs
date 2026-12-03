@@ -16,6 +16,8 @@
 
 use super::{PluginEntry, PluginManager, PluginState};
 use crate::LockExt as _;
+use crate::chat::files::{self, SharedFile};
+use crate::chat::uploads;
 use crate::hub::Hub;
 use crate::remote::crypto;
 use crate::store::{BotRow, now_ms};
@@ -46,6 +48,15 @@ pub const SCOPE_WORKSPACE_READ: &str = "workspace:read";
 pub const SCOPE_WORKSPACE_WRITE: &str = "workspace:write";
 pub const SCOPE_PLUGIN_RPC: &str = "plugin:rpc";
 pub const SCOPE_CHAT_SEND: &str = "chat:send";
+pub const SCOPE_CHAT_CONTEXT_READ: &str = "chat:context:read";
+pub const SCOPE_CHAT_DRAFT_WRITE: &str = "chat:draft:write";
+pub const SCOPE_CHAT_ATTACHMENTS_READ: &str = "chat:attachments:read";
+
+/// Largest attachment a plugin bridge may read: protects memory and keeps responses bounded.
+pub const MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// Base64 of one 384 KiB chunk plus a JSON envelope stays below `MAX_WS_MESSAGE` (1 MiB).
+pub const ATTACHMENT_CHUNK_BYTES: usize = 384 * 1024;
+pub const SETTINGS_KV_KEY: &str = "_settings";
 
 pub const ALL_BRIDGE_SCOPES: &[&str] = &[
     SCOPE_BOTS_READ,
@@ -56,6 +67,9 @@ pub const ALL_BRIDGE_SCOPES: &[&str] = &[
     SCOPE_WORKSPACE_WRITE,
     SCOPE_PLUGIN_RPC,
     SCOPE_CHAT_SEND,
+    SCOPE_CHAT_CONTEXT_READ,
+    SCOPE_CHAT_DRAFT_WRITE,
+    SCOPE_CHAT_ATTACHMENTS_READ,
 ];
 
 static KV_KEY_RE: LazyLock<Regex> =
@@ -377,6 +391,103 @@ impl BridgeRegistry {
         let canon_target = ensure_safe_kv_target(&kv_dir, &target)?;
         std::fs::remove_file(&canon_target).map_err(|e| BridgeError::Internal(e.into()))?;
         Ok(json!({ "key": key, "removed": true }))
+    }
+
+    /// Lists uploads and shared files belonging to `bot_id`, newest first.
+    ///
+    /// Only entries attached to the bound bot's own conversation are visible; each entry's
+    /// `botId` is rechecked before it is returned so guessing another bot's UUID cannot enumerate it.
+    pub fn attachments_list(hub: &Hub, bot_id: &str) -> Result<Value, BridgeError> {
+        let row = hub
+            .store
+            .bot(bot_id)
+            .map_err(BridgeError::Internal)?
+            .filter(|row| !row.deleted)
+            .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))?;
+        let uploads_root = uploads::root(&row.config);
+        let shared_root = files::root(bot_id);
+        let messages = hub.store.file_messages(bot_id, 500).map_err(BridgeError::Internal)?;
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for entry in &messages {
+            if entry.bot_id != bot_id {
+                continue;
+            }
+            for (source, value) in entry.data["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|value| ("uploads", value))
+                .chain(entry.data["files"].as_array().into_iter().flatten().map(|value| ("shared-files", value)))
+            {
+                let Some(id) = value["id"].as_str() else { continue };
+                if !seen.insert((source, id.to_owned())) {
+                    continue;
+                }
+                let Some(name) = value["name"].as_str() else { continue };
+                let size = value["size"].as_u64().unwrap_or(0);
+                let path = if source == "uploads" {
+                    uploads::path_of(&uploads_root, value)
+                } else {
+                    uuid::Uuid::parse_str(id).ok().map(|file_id| shared_root.join(file_id.to_string()))
+                };
+                let Some(path) = path else { continue };
+                let Ok(canon_root) =
+                    std::fs::canonicalize(if source == "uploads" { &uploads_root } else { &shared_root })
+                else {
+                    continue;
+                };
+                let Ok(canon_path) = std::fs::canonicalize(&path) else { continue };
+                if !canon_path.starts_with(&canon_root) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&canon_path) else { continue };
+                if !meta.is_file() || meta.len() > MAX_ATTACHMENT_BYTES {
+                    continue;
+                }
+                items.push(json!({
+                    "source": source,
+                    "id": id,
+                    "entryId": entry.id,
+                    "botId": entry.bot_id,
+                    "name": name,
+                    "size": size.min(meta.len()),
+                    "mimeType": attachment_mime(name),
+                }));
+            }
+        }
+        items.sort_by(|a, b| {
+            b["entryId"].as_str().cmp(&a["entryId"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+        Ok(json!({ "attachments": items }))
+    }
+
+    /// Reads one bounded chunk of an attachment that belongs to `bot_id`.
+    pub fn attachment_read_chunk(
+        hub: &Hub,
+        bot_id: &str,
+        source: &str,
+        id: &str,
+        entry_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Value, BridgeError> {
+        let row = hub
+            .store
+            .bot(bot_id)
+            .map_err(BridgeError::Internal)?
+            .filter(|row| !row.deleted)
+            .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))?;
+        let Some(entry) = find_attachment_entry(hub, bot_id, source, id, entry_id)? else {
+            return Err(BridgeError::Forbidden("cross-conversation access denied".into()));
+        };
+        let name = entry["name"].as_str().unwrap_or_default().to_owned();
+        let (uploads_root, shared_root) = (uploads::root(&row.config), files::root(bot_id));
+        let mut chunk =
+            read_attachment_chunk_with_roots(&uploads_root, &shared_root, source, id, &name, offset, length)?;
+        chunk["entryId"] = json!(entry_id);
+        Ok(chunk)
     }
 
     pub fn list_workspaces(hub: &Hub) -> Result<Value, BridgeError> {
@@ -814,7 +925,132 @@ fn sanitized_bot(hub: &Hub, row: &BotRow) -> Value {
     })
 }
 
-pub fn validate_kv_key(key: &str) -> Result<(), BridgeError> {
+fn read_attachment_chunk_with_roots(
+    uploads_root: &Path,
+    shared_root: &Path,
+    source: &str,
+    id: &str,
+    name: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Value, BridgeError> {
+    let length = length.clamp(1, ATTACHMENT_CHUNK_BYTES);
+    let (root, total_size, bytes) = match source {
+        "uploads" => {
+            let (_, meta) = uploads::resolve(uploads_root, id)
+                .map_err(|_| BridgeError::NotFound(format!("upload `{id}` is unavailable")))?;
+            let size = meta["size"].as_u64().unwrap_or(0);
+            if size > MAX_ATTACHMENT_BYTES {
+                return Err(BridgeError::PayloadTooLarge(format!(
+                    "attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit"
+                )));
+            }
+            let (bytes, actual) = uploads::read(uploads_root, id, offset, length)
+                .map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
+            (uploads_root.to_path_buf(), actual, bytes)
+        }
+        "shared-files" => {
+            let meta = SharedFile {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                size: std::fs::metadata(shared_root.join(id))
+                    .map_err(|_| BridgeError::NotFound("shared file missing".into()))?
+                    .len(),
+                sha256: String::new(),
+                plays_in_chat: false,
+                video_in_chat: false,
+            };
+            if meta.size > MAX_ATTACHMENT_BYTES {
+                return Err(BridgeError::PayloadTooLarge(format!(
+                    "attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit"
+                )));
+            }
+            let mut bytes =
+                files::read(shared_root, &meta, offset).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
+            bytes.truncate(length);
+            (shared_root.to_path_buf(), meta.size, bytes)
+        }
+        _ => return Err(BridgeError::BadRequest("`source` must be uploads or shared-files".into())),
+    };
+    let canon_root = std::fs::canonicalize(&root).map_err(|e| BridgeError::Internal(e.into()))?;
+    let candidate = canonical_attachment_path(&root, source, id, name)?;
+    if !candidate.starts_with(&canon_root) {
+        return Err(BridgeError::Forbidden("attachment path escapes the bot directory".into()));
+    }
+    let next_offset = offset.saturating_add(bytes.len() as u64);
+    Ok(json!({
+        "source": source,
+        "id": id,
+        "name": name,
+        "offset": offset,
+        "length": bytes.len(),
+        "totalSize": total_size,
+        "nextOffset": next_offset,
+        "eof": next_offset >= total_size,
+        "mimeType": attachment_mime(name),
+        "dataBase64": STANDARD.encode(bytes),
+    }))
+}
+
+fn find_attachment_entry(
+    hub: &Hub,
+    bot_id: &str,
+    source: &str,
+    id: &str,
+    entry_id: &str,
+) -> Result<Option<Value>, BridgeError> {
+    let messages = hub.store.file_messages(bot_id, 500).map_err(BridgeError::Internal)?;
+    for entry in &messages {
+        if entry.bot_id != bot_id || entry.id != entry_id {
+            continue;
+        }
+        let key = if source == "uploads" { "attachments" } else { "files" };
+        for value in entry.data[key].as_array().into_iter().flatten() {
+            if value["id"].as_str() == Some(id) {
+                return Ok(Some(value.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn canonical_attachment_path(root: &Path, source: &str, id: &str, name: &str) -> Result<PathBuf, BridgeError> {
+    if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
+        return Err(BridgeError::Forbidden("invalid attachment name".into()));
+    }
+    let path = if source == "uploads" {
+        let dir = uuid::Uuid::parse_str(id).map_err(|_| BridgeError::BadRequest("invalid attachment id".into()))?;
+        root.join(dir.to_string().to_ascii_lowercase()).join(name)
+    } else {
+        let file_id = uuid::Uuid::parse_str(id).map_err(|_| BridgeError::BadRequest("invalid attachment id".into()))?;
+        root.join(file_id.to_string())
+    };
+    std::fs::canonicalize(&path).map_err(|_| BridgeError::NotFound("attachment path is unavailable".into()))
+}
+
+fn attachment_mime(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        _ => "application/octet-stream",
+    }
+}
+
+fn validate_kv_key(key: &str) -> Result<(), BridgeError> {
     if !KV_KEY_RE.is_match(key) || key == "." || key == ".." {
         return Err(BridgeError::BadRequest(format!("invalid storage key `{key}`")));
     }
@@ -906,6 +1142,8 @@ fn total_kv_bytes_excluding(canon_kv: &Path, exclude_name: Option<&std::ffi::OsS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::Hub;
+    use crate::store::{EntryKind, Lane, Store};
 
     #[test]
     fn validates_kv_keys() {
@@ -972,5 +1210,156 @@ mod tests {
         ));
         assert!(resolve_write_workspace_target(&canon, &[".codync".into(), "blackboard.json".into()]).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn attachment_chunk_reads_are_bounded_and_reassemble() {
+        let root = std::env::temp_dir().join(format!("codync-attach-{}", uuid::Uuid::new_v4()));
+        let uploads_root = root.join("uploads");
+        let shared_root = root.join("files");
+        let upload = uuid::Uuid::new_v4().to_string();
+        let payload: Vec<u8> = (0..900 * 1024_u32).map(|i| (i % 251) as u8).collect();
+        uploads::append(&uploads_root, &upload, "data.bin", 0, &payload, true).unwrap();
+        std::fs::create_dir_all(&shared_root).unwrap();
+
+        let mut rebuilt = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = read_attachment_chunk_with_roots(
+                &uploads_root,
+                &shared_root,
+                "uploads",
+                &upload,
+                "data.bin",
+                offset,
+                ATTACHMENT_CHUNK_BYTES,
+            )
+            .unwrap();
+            let bytes = STANDARD.decode(chunk["dataBase64"].as_str().unwrap()).unwrap();
+            assert!(bytes.len() <= ATTACHMENT_CHUNK_BYTES);
+            rebuilt.extend_from_slice(&bytes);
+            offset = chunk["nextOffset"].as_u64().unwrap();
+            if chunk["eof"].as_bool().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(rebuilt, payload);
+
+        // A requested length above the cap is clamped to 384 KiB.
+        let capped = read_attachment_chunk_with_roots(
+            &uploads_root,
+            &shared_root,
+            "uploads",
+            &upload,
+            "data.bin",
+            0,
+            2 * ATTACHMENT_CHUNK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(capped["length"], ATTACHMENT_CHUNK_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachment_listing_and_reading_are_scoped_to_one_bot() {
+        let root = std::env::temp_dir().join(format!("codync-attach-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for bot in ["bot_a", "bot_b"] {
+            let cfg: crate::store::BotConfig = serde_json::from_value(json!({
+                "id": bot, "name": bot, "backend": "claude", "cwd": root.to_string_lossy()
+            }))
+            .unwrap();
+            store.save_bot(&cfg).unwrap();
+        }
+        let identity = crate::remote::identity::Identity::load_or_create(&root).unwrap();
+        let hub = Hub::new(store, "h".into(), identity, "t".into(), 0);
+        let upload_a = uuid::Uuid::new_v4().to_string();
+        let upload_b = uuid::Uuid::new_v4().to_string();
+        let root_a = uploads::root(&hub.store.bot("bot_a").unwrap().unwrap().config);
+        let root_b = uploads::root(&hub.store.bot("bot_b").unwrap().unwrap().config);
+        uploads::append(&root_a, &upload_a, "secret.txt", 0, b"alpha", true).unwrap();
+        uploads::append(&root_b, &upload_b, "secret.txt", 0, b"beta", true).unwrap();
+        let lane_a = Lane::main("bot_a");
+        let lane_b = Lane::main("bot_b");
+        let entry_a = hub
+            .store
+            .insert_entry(
+                &lane_a,
+                EntryKind::User,
+                1,
+                &json!({"attachments": [{"id": upload_a, "name": "secret.txt", "size": 5}]}),
+            )
+            .unwrap();
+        let entry_b = hub
+            .store
+            .insert_entry(
+                &lane_b,
+                EntryKind::User,
+                1,
+                &json!({"attachments": [{"id": upload_b, "name": "secret.txt", "size": 5}]}),
+            )
+            .unwrap();
+
+        let listed = BridgeRegistry::attachments_list(&hub, "bot_a").unwrap();
+        let items = listed["attachments"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], upload_a);
+        assert_eq!(items[0]["botId"], "bot_a");
+        assert!(!BridgeRegistry::attachments_list(&hub, "bot_b").unwrap().to_string().contains(&upload_a));
+
+        // bot_a cannot read bot_b's upload even if it guesses both UUIDs.
+        let err =
+            BridgeRegistry::attachment_read_chunk(&hub, "bot_a", "uploads", &upload_b, &entry_b.id, 0, 16).unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "{err:?}");
+        let chunk =
+            BridgeRegistry::attachment_read_chunk(&hub, "bot_a", "uploads", &upload_a, &entry_a.id, 0, 16).unwrap();
+        assert_eq!(STANDARD.decode(chunk["dataBase64"].as_str().unwrap()).unwrap(), b"alpha");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachment_over_32_mib_is_rejected_and_symlink_escapes_are_blocked() {
+        let root = std::env::temp_dir().join(format!("codync-attach-{}", uuid::Uuid::new_v4()));
+        let uploads_root = root.join("uploads");
+        let shared_root = root.join("files");
+        let upload = uuid::Uuid::new_v4().to_string();
+        let file = uploads_root.join(upload.to_ascii_lowercase()).join("big.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::File::create(&file).unwrap().set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+
+        let err = read_attachment_chunk_with_roots(
+            &uploads_root,
+            &shared_root,
+            "uploads",
+            &upload,
+            "big.bin",
+            0,
+            ATTACHMENT_CHUNK_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BridgeError::PayloadTooLarge(_)), "{err:?}");
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.txt");
+            std::fs::write(&outside, "secret").unwrap();
+            let link_upload = uuid::Uuid::new_v4().to_string();
+            let link_dir = uploads_root.join(&link_upload);
+            std::fs::create_dir_all(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, link_dir.join("link.txt")).unwrap();
+            let err = read_attachment_chunk_with_roots(
+                &uploads_root,
+                &shared_root,
+                "uploads",
+                &link_upload,
+                "link.txt",
+                0,
+                ATTACHMENT_CHUNK_BYTES,
+            )
+            .unwrap_err();
+            assert!(matches!(err, BridgeError::Forbidden(_) | BridgeError::NotFound(_)), "{err:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

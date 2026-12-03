@@ -30,7 +30,7 @@ pub fn acp_server(name: &str, exe: &std::path::Path, args: &[&str], port: u16) -
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Server {
     Chat,
     Connectors,
@@ -150,9 +150,10 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                     if first && matches!(server, Server::Network) && push::wanted(&agent, |k| std::env::var_os(k)) {
                         tokio::spawn(push::run(port));
                     }
+                    let capabilities = capabilities_for(server);
                     let info = json!({
                         "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
-                        "capabilities": {"tools": {}},
+                        "capabilities": capabilities,
                         "serverInfo": {"name": name, "version": env!("CARGO_PKG_VERSION")},
                         "instructions": instructions,
                     });
@@ -168,6 +169,10 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                     },
                     None,
                 )),
+                "resources/list" if server == Server::Plugins => Ok((plugin_resources(port, &token, &bot).await, None)),
+                "resources/read" if server == Server::Plugins => {
+                    Ok((plugin_resource_read(port, &token, params).await, None))
+                }
                 "tools/call" => Ok(match server {
                     Server::Network => {
                         network_call(port, &token, client.get().map_or("", String::as_str), params).await
@@ -259,7 +264,81 @@ async fn group_workspace_tools(port: u16, token: &str, bot: &str) -> Value {
     }
 }
 
+/// Capabilities advertised by each MCP server. `plugins` also serves MCP Apps `ui://` resources.
+fn capabilities_for(server: Server) -> Value {
+    match server {
+        Server::Plugins => json!({"tools": {}, "resources": {}}),
+        _ => json!({"tools": {}}),
+    }
+}
+
+/// Keeps `content`, `structuredContent` and `_meta` from a plugin tool result.
+/// A readable `content[0].text` is always present so clients that ignore `_meta.ui` still render.
+fn normalize_plugin_result(v: &Value) -> Value {
+    let mut content = v.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    let summary = content
+        .iter()
+        .find_map(|item| item.get("text").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| v.get("structuredContent").map(ToString::to_string))
+        .unwrap_or_else(|| v.to_string());
+    if !content.iter().any(|item| item.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())) {
+        content.insert(0, json!({"type": "text", "text": summary}));
+    }
+    let mut result = json!({"content": content});
+    if v["isError"] == true {
+        result["isError"] = Value::Bool(true);
+    }
+    if let Some(structured) = v.get("structuredContent") {
+        result["structuredContent"] = structured.clone();
+    }
+    if let Some(meta) = v.get("_meta") {
+        result["_meta"] = meta.clone();
+    }
+    result
+}
+
 /// The `plugins` tools the host offers for `bot`; empty if no active plugin exposes tools.
+/// MCP Apps resources exposed by plugin tools, derived from `_meta.ui.resourceUri`.
+async fn plugin_resources(port: u16, token: &str, bot: &str) -> Value {
+    let tools = plugin_tools(port, token, bot).await;
+    let mut resources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tool in tools["tools"].as_array().into_iter().flatten() {
+        let Some(uri) = tool["_meta"]["ui"]["resourceUri"].as_str() else { continue };
+        if !seen.insert(uri.to_owned()) {
+            continue;
+        }
+        resources.push(json!({
+            "uri": uri,
+            "name": tool["name"].as_str().unwrap_or_default(),
+            "mimeType": "text/html;profile=mcp-app",
+            "_meta": {"ui": tool["_meta"]["ui"].clone()},
+        }));
+    }
+    json!({"resources": resources})
+}
+
+/// Reads one `ui://` MCP App resource from the host by URI (never from a client-provided path).
+async fn plugin_resource_read(port: u16, token: &str, params: &Value) -> Value {
+    let Some(uri) = params["uri"].as_str() else {
+        return json!({"error": "uri is required"});
+    };
+    if crate::plugins::manifest::validate_ui_uri(uri).is_err() {
+        return json!({"error": "invalid ui:// resource URI"});
+    }
+    let body = json!({"uri": uri});
+    let result = host_call(port, token, "pluginUiResource", &body, Duration::from_secs(10)).await;
+    let Ok(response) = result else {
+        return json!({"error": "can't reach the Codync host"});
+    };
+    let ok = response.status().is_success();
+    match response.json::<Value>().await {
+        Ok(value) if ok => value,
+        Ok(value) => json!({"error": value["error"].as_str().unwrap_or("the Codync host refused the resource read")}),
+        Err(error) => json!({"error": format!("bad response from the Codync host: {error}")}),
+    }
+}
+
 async fn plugin_tools(port: u16, token: &str, bot: &str) -> Value {
     let res = crate::http()
         .post(format!("http://127.0.0.1:{port}/api/pluginTools"))
@@ -389,9 +468,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                     return match server {
                         Server::Computer if v["isError"] == true => json!({"content": v["content"], "isError": true}),
                         Server::Computer => json!({"content": v["content"]}),
-                        Server::Plugins if v["isError"] == true && v["content"].is_array() => {
-                            json!({"content": v["content"], "isError": true})
-                        }
+                        Server::Plugins => normalize_plugin_result(&v),
                         Server::Chat
                         | Server::Team
                         | Server::Manage
@@ -400,8 +477,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                         | Server::Workflows
                         | Server::Network
                         | Server::Connectors
-                        | Server::GroupWorkspace
-                        | Server::Plugins => {
+                        | Server::GroupWorkspace => {
                             json!({"content": [{"type": "text", "text": v.to_string()}]})
                         }
                         Server::Composio => json!({"content": [{"type": "text", "text": v["result"].to_string()}]}),
@@ -561,5 +637,38 @@ mod tests {
     fn the_network_server_refuses_a_bots_agent() {
         assert!(refuse_bot(Some("bot-1".into())).is_some_and(|v| v["isError"] == true));
         assert!(refuse_bot(None).is_none());
+    }
+
+    #[test]
+    fn the_plugins_server_advertises_mcp_apps_resources() {
+        assert_eq!(capabilities_for(Server::Plugins)["resources"], json!({}));
+        assert!(capabilities_for(Server::Plugins)["tools"].is_object());
+        assert!(capabilities_for(Server::Chat)["resources"].is_null());
+    }
+
+    #[test]
+    fn plugin_results_keep_content_structured_content_and_meta() {
+        let raw = json!({
+            "content": [{"type": "text", "text": "42 rows"}],
+            "structuredContent": {"rows": 42},
+            "_meta": {"ui": {"resourceUri": "ui://demo/chart.html"}},
+        });
+        let normalized = normalize_plugin_result(&raw);
+        assert_eq!(normalized["content"][0]["text"], "42 rows");
+        assert_eq!(normalized["structuredContent"]["rows"], 42);
+        assert_eq!(normalized["_meta"]["ui"]["resourceUri"], "ui://demo/chart.html");
+    }
+
+    #[test]
+    fn a_structured_only_plugin_result_gets_a_readable_text_summary() {
+        let normalized = normalize_plugin_result(&json!({"structuredContent": {"ok": true}}));
+        assert!(normalized["content"][0]["text"].as_str().is_some_and(|text| text.contains("ok")));
+        assert_eq!(normalized["structuredContent"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_ui_resource_uri_is_refused_without_a_host_call() {
+        let result = plugin_resource_read(0, "token", &json!({"uri": "ui://demo/../../etc/passwd"})).await;
+        assert_eq!(result["error"], "invalid ui:// resource URI");
     }
 }

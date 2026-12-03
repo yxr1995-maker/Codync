@@ -8,8 +8,9 @@ pub mod supervisor;
 pub mod ui;
 
 pub use bridge::{
-    ALL_BRIDGE_SCOPES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ, SCOPE_PLUGIN_RPC,
-    SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE, SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE,
+    ALL_BRIDGE_SCOPES, ATTACHMENT_CHUNK_BYTES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ,
+    SCOPE_CHAT_ATTACHMENTS_READ, SCOPE_PLUGIN_RPC, SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE,
+    SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE, SETTINGS_KV_KEY,
 };
 pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
 pub use ui::{UiAsset, UiAssetError};
@@ -31,7 +32,9 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 use self::bridge::BridgeRegistry;
-use self::manifest::{API_VERSION, VerifiedManifest, load_and_verify, validate_plugin_id};
+use self::manifest::{
+    API_VERSION, API_VERSION_V2, VerifiedManifest, load_and_verify, validate_plugin_id, validate_settings_value,
+};
 use self::rpc::{HostRequestHandler, RpcClient};
 use self::supervisor::{MAX_CONSECUTIVE_CRASHES, RunningHandle};
 
@@ -98,6 +101,11 @@ pub struct PluginSummary {
     pub ui: Option<PluginUiSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Declarative contributions from a `codync/plugin/v2` manifest (additive; v1 leaves it absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_events: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributes: Option<manifest::PluginContributesSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +192,11 @@ impl PluginEntry {
                 slots: verified.manifest.slots.clone(),
                 ui,
                 last_error: rt.last_error.clone(),
+                activation_events: (verified.manifest.api_version == API_VERSION_V2)
+                    .then(|| verified.manifest.activation_events.clone()),
+                contributes: (verified.manifest.api_version == API_VERSION_V2)
+                    .then(|| verified.manifest.contributes.clone())
+                    .flatten(),
             }
         } else {
             PluginSummary {
@@ -200,6 +213,8 @@ impl PluginEntry {
                 slots: Vec::new(),
                 ui: None,
                 last_error: rt.last_error.clone(),
+                activation_events: None,
+                contributes: None,
             }
         }
     }
@@ -294,6 +309,16 @@ impl PluginManager {
             let mgr = Arc::clone(self);
             let hub = Arc::clone(hub);
             futures.push(async move {
+                let lazy = {
+                    let rt = entry.runtime.locked();
+                    rt.verified.as_ref().is_some_and(VerifiedManifest::is_lazy)
+                };
+                if lazy {
+                    // v2 manifests without resident hooks are indexed from disk only; the child
+                    // process starts on the first tool, asset or bridge call.
+                    tracing::debug!(plugin = %entry.id, "v2 plugin indexed lazily");
+                    return;
+                }
                 let _guard = entry.lifecycle_lock.lock().await;
                 mgr.start_entry_locked(&hub, &entry).await;
             });
@@ -366,9 +391,18 @@ impl PluginManager {
         let record = kv.plugins.get(id).cloned().unwrap_or_default();
         refresh_entry_manifest(&entry, &record);
 
-        let running = { entry.runtime.locked().running.is_some() };
+        let running = {
+            let rt = entry.runtime.locked();
+            rt.running.is_some()
+        };
         if !running {
-            self.start_entry_locked(hub, &entry).await;
+            let lazy = {
+                let rt = entry.runtime.locked();
+                rt.verified.as_ref().is_some_and(VerifiedManifest::is_lazy)
+            };
+            if !lazy {
+                self.start_entry_locked(hub, &entry).await;
+            }
         }
         let summary = Self::summary_for(&hub.store, &entry)?;
         analytics::plugin_lifecycle(hub, PluginLifecycleAction::Enabled, summary.crash_count);
@@ -491,7 +525,62 @@ impl PluginManager {
         self.broadcast_changed(hub)
     }
 
-    /// Reads one UI static asset for a plugin with hash verification and symlink confinement.
+    /// Synchronous activation for bridge/asset entry points that are not Tokio handlers.
+    /// The manager is an `Arc`, so a bounded Tokio runtime is safe to build for the activation.
+    pub fn ensure_activated_blocking(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(self.ensure_activated(hub, id))
+    }
+
+    /// Ensures a lazily indexed v2 plugin is running before it serves a request.
+    ///
+    /// `lifecycle_lock` is the deduplication point: concurrent first callers wait on the same
+    /// lock, and only the one that finds no process performs the spawn.
+    pub async fn ensure_activated(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<()> {
+        let entry = self.get_entry(id)?;
+        let needs_start = {
+            let rt = entry.runtime.locked();
+            rt.verified.as_ref().is_some_and(VerifiedManifest::is_lazy) && rt.running.is_none()
+        };
+        if !needs_start {
+            return Ok(());
+        }
+        let _guard = entry.lifecycle_lock.lock().await;
+        let still_needs_start = {
+            let rt = entry.runtime.locked();
+            rt.verified.as_ref().is_some_and(VerifiedManifest::is_lazy) && rt.running.is_none()
+        };
+        if still_needs_start {
+            self.start_entry_locked(hub, &entry).await;
+        }
+        let healthy = {
+            let rt = entry.runtime.locked();
+            rt.state == PluginState::Running && rt.running.is_some()
+        };
+        ensure!(healthy, "plugin `{id}` could not be activated");
+        Ok(())
+    }
+
+    /// Resolves a validated `ui://<pluginId>/<path>` MCP App URI to a confined UI asset.
+    pub fn read_ui_resource(self: &Arc<Self>, hub: &Arc<Hub>, uri: &str) -> std::result::Result<UiAsset, UiAssetError> {
+        use self::manifest::validate_ui_uri;
+        validate_ui_uri(uri).map_err(|e| UiAssetError::InvalidPath(format!("{e:#}")))?;
+        let (id, raw_path) = uri
+            .trim_start_matches("ui://")
+            .split_once('/')
+            .ok_or_else(|| UiAssetError::InvalidPath("UI resource URI needs `<pluginId>/<path>`".into()))?;
+        self.ensure_activated_blocking(hub, id).map_err(UiAssetError::Internal)?;
+        let hash = {
+            let entries = self.entries.locked();
+            let entry = entries.get(id).ok_or_else(|| UiAssetError::NotFound(format!("unknown plugin `{id}`")))?;
+            let rt = entry.runtime.locked();
+            rt.ui_bundle_hash
+                .clone()
+                .ok_or_else(|| UiAssetError::NotFound("plugin UI bundle hash unavailable".into()))?
+        };
+        self.read_ui_asset(id, &hash, raw_path)
+    }
+
     pub fn read_ui_asset(&self, id: &str, hash: &str, path: &str) -> std::result::Result<UiAsset, UiAssetError> {
         let entry = {
             let entries = self.entries.locked();
@@ -517,6 +606,53 @@ impl PluginManager {
     ) -> Result<IssuedBridgeToken> {
         let entry = self.get_entry(id)?;
         self.bridge.issue(&entry, caller_kind, caller_allowed_scopes).map_err(anyhow::Error::new)
+    }
+
+    fn plugin_is_v2(&self, plugin_id: &str) -> bool {
+        let entries = self.entries.locked();
+        entries
+            .get(plugin_id)
+            .is_some_and(|entry| entry.runtime.locked().verified.as_ref().is_some_and(VerifiedManifest::is_v2))
+    }
+
+    fn read_settings_schema(&self, plugin_id: &str) -> Option<Value> {
+        let entries = self.entries.locked();
+        let entry = entries.get(plugin_id)?;
+        let rt = entry.runtime.locked();
+        let verified = rt.verified.as_ref()?;
+        if verified.manifest.api_version != API_VERSION_V2 {
+            return None;
+        }
+        verified.manifest.contributes.as_ref()?.settings.clone()
+    }
+
+    fn read_settings_value(&self, plugin_id: &str) -> Result<Value> {
+        let entries = self.entries.locked();
+        let entry = entries.get(plugin_id).ok_or_else(|| anyhow::anyhow!(PluginNotFoundError(plugin_id.to_owned())))?;
+        let canon_plugin_dir = {
+            let rt = entry.runtime.locked();
+            rt.verified
+                .as_ref()
+                .map(|verified| verified.canon_plugin_dir.clone())
+                .ok_or_else(|| anyhow::anyhow!("plugin `{plugin_id}` has no verified manifest"))?
+        };
+        let result = self.bridge.kv_get(&canon_plugin_dir, SETTINGS_KV_KEY)?;
+        Ok(result.get("value").cloned().unwrap_or_else(|| json!({})))
+    }
+
+    pub fn bridge_settings_get(&self, raw_token: &str) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_READ)?;
+        let value = self.read_settings_value(&auth.plugin_id).map_err(BridgeError::Internal)?;
+        Ok(json!({"key": SETTINGS_KV_KEY, "found": true, "value": value}))
+    }
+
+    pub fn bridge_settings_set(&self, raw_token: &str, value: &Value) -> std::result::Result<Value, BridgeError> {
+        let auth = self.authenticate_bridge(raw_token, SCOPE_STORAGE_WRITE)?;
+        let Some(schema) = self.read_settings_schema(&auth.plugin_id) else {
+            return Err(BridgeError::Forbidden("plugin declares no settings schema".into()));
+        };
+        validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
+        self.bridge.kv_set(&auth.canon_plugin_dir, SETTINGS_KV_KEY, value)
     }
 
     pub fn authenticate_bridge(
@@ -567,9 +703,11 @@ impl PluginManager {
         let entries = self.entries.locked();
         entries.values().any(|entry| {
             let rt = entry.runtime.locked();
-            rt.state == PluginState::Running
+            let indexed_lazy = rt.verified.as_ref().is_some_and(|v| v.is_lazy() && !v.manifest.tools.is_empty());
+            (rt.state == PluginState::Running
                 && rt.running.is_some()
-                && rt.verified.as_ref().is_some_and(|v| !v.manifest.tools.is_empty())
+                && rt.verified.as_ref().is_some_and(|v| !v.manifest.tools.is_empty()))
+                || indexed_lazy
         })
     }
 
@@ -586,27 +724,38 @@ impl PluginManager {
         let mut seen = std::collections::HashSet::new();
         for entry in entries.values() {
             let rt = entry.runtime.locked();
-            if rt.state != PluginState::Running || rt.running.is_none() {
+            let Some(verified) = &rt.verified else { continue };
+            let indexed = verified.is_lazy() || (rt.state == PluginState::Running && rt.running.is_some());
+            if !indexed {
                 continue;
             }
-            let Some(verified) = &rt.verified else { continue };
             for tool in &verified.manifest.tools {
                 if !seen.insert(tool.name.clone()) {
                     tracing::warn!(plugin = %entry.id, tool = %tool.name, "duplicate plugin tool name ignored");
                     continue;
                 }
-                out.push(json!({
+                let mut listing = json!({
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": tool.input_schema,
-                }));
+                });
+                if let Some(meta) = &tool.meta {
+                    listing["_meta"] = meta.clone();
+                }
+                out.push(listing);
             }
         }
         out
     }
 
     /// Forwards an MCP `tools/call` to the owning `Running` plugin via JSON-RPC `tool/invoke` with bounded timeout.
-    pub async fn call_mcp_tool(&self, hub: &Hub, bot_id: &str, tool_name: &str, args: &Value) -> Result<Value> {
+    pub async fn call_mcp_tool(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        bot_id: &str,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Value> {
         let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).context("unknown bot")?;
         anyhow::ensure!(!row.config.plain, "plain agents cannot invoke plugin tools");
 
@@ -635,24 +784,34 @@ impl PluginManager {
             let entries = self.entries.locked();
             entries.values().find_map(|entry| {
                 let rt = entry.runtime.locked();
-                if rt.state != PluginState::Running {
+                let verified = rt.verified.as_ref()?;
+                if !verified.manifest.tools.iter().any(|tool| tool.name == tool_name) {
                     return None;
                 }
-                let verified = rt.verified.as_ref()?;
-                let running = rt.running.as_ref()?;
-                verified.manifest.tools.iter().any(|t| t.name == tool_name).then(|| {
-                    let has_ws_scope = verified
-                        .manifest
-                        .scopes
-                        .iter()
-                        .any(|s| s == SCOPE_WORKSPACE_READ || s == SCOPE_WORKSPACE_WRITE);
-                    (entry.id.clone(), running.rpc.clone(), has_ws_scope)
-                })
+                let ready = verified.is_lazy() || rt.state == PluginState::Running;
+                if !ready {
+                    return None;
+                }
+                let has_ws_scope =
+                    verified.manifest.scopes.iter().any(|s| s == SCOPE_WORKSPACE_READ || s == SCOPE_WORKSPACE_WRITE);
+                Some((entry.id.clone(), has_ws_scope))
             })
         };
 
-        let Some((plugin_id, rpc, has_ws_scope)) = target else {
+        let Some((plugin_id, has_ws_scope)) = target else {
             anyhow::bail!("plugin tool `{tool_name}` is unavailable");
+        };
+        self.ensure_activated(hub, &plugin_id).await?;
+        let rpc = {
+            let entries = self.entries.locked();
+            let entry =
+                entries.get(&plugin_id).ok_or_else(|| anyhow::anyhow!("plugin `{plugin_id}` is unavailable"))?;
+            let rt = entry.runtime.locked();
+            rt.running
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("plugin `{plugin_id}` has no rpc connection"))?
+                .rpc
+                .clone()
         };
 
         let context = json!({
@@ -676,12 +835,13 @@ impl PluginManager {
     }
 
     pub async fn bridge_call(
-        &self,
+        self: &Arc<Self>,
         hub: &Arc<Hub>,
         raw_token: &str,
         method: &str,
         params: &Value,
     ) -> std::result::Result<Value, BridgeError> {
+        let activate = |id: String| async move { self.ensure_activated(hub, &id).await.map_err(BridgeError::Internal) };
         match method {
             "bots.list" => self.bridge_bots(hub, raw_token),
             "routines.list" => {
@@ -701,6 +861,44 @@ impl PluginManager {
             "storage.remove" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
                 self.bridge_kv_remove(raw_token, key)
+            }
+            "settings.get" => self.bridge_settings_get(raw_token),
+            "settings.set" => {
+                let value = params.get("value").ok_or_else(|| BridgeError::BadRequest("`value` is required".into()))?;
+                self.bridge_settings_set(raw_token, value)
+            }
+            "attachments.list" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ATTACHMENTS_READ)?;
+                let bot_id = params["botId"]
+                    .as_str()
+                    .or_else(|| params["bot_id"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BridgeError::BadRequest("`botId` is required".into()))?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::attachments_list(hub, bot_id)
+            }
+            "attachment.readChunk" => {
+                let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ATTACHMENTS_READ)?;
+                let bot_id = params["botId"]
+                    .as_str()
+                    .or_else(|| params["bot_id"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BridgeError::BadRequest("`botId` is required".into()))?;
+                let source = params["source"].as_str().unwrap_or("uploads");
+                let id = params["id"]
+                    .as_str()
+                    .or_else(|| params["attachmentId"].as_str())
+                    .ok_or_else(|| BridgeError::BadRequest("`id` is required".into()))?;
+                let entry_id = params["entryId"]
+                    .as_str()
+                    .or_else(|| params["entry_id"].as_str())
+                    .ok_or_else(|| BridgeError::BadRequest("`entryId` is required".into()))?;
+                let offset = params["offset"].as_u64().unwrap_or(0);
+                let length = params["length"].as_u64().unwrap_or(ATTACHMENT_CHUNK_BYTES as u64);
+                let length =
+                    usize::try_from(length).map_err(|_| BridgeError::BadRequest("`length` is out of range".into()))?;
+                activate(auth.plugin_id.clone()).await?;
+                BridgeRegistry::attachment_read_chunk(hub, bot_id, source, id, entry_id, offset, length)
             }
             "workspaces.list" => {
                 let _auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
@@ -730,6 +928,11 @@ impl PluginManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| BridgeError::BadRequest("`method` is required".into()))?;
+                if rpc_method == "ui.sendMessage" && self.plugin_is_v2(&auth.plugin_id) {
+                    return Err(BridgeError::Forbidden(
+                        "v2 plugins cannot send messages; write a draft with chat:draft:write instead".into(),
+                    ));
+                }
                 let rpc_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
                 let rpc = {
                     let entry =
@@ -1130,6 +1333,8 @@ mod tests {
                     tools: vec![],
                     slots: vec![slot_val.clone()],
                     ui: None,
+                    activation_events: Vec::new(),
+                    contributes: None,
                 },
                 plugin_dir: plugin_dir.clone(),
                 canon_plugin_dir: std::fs::canonicalize(&plugin_dir).unwrap(),
@@ -1161,5 +1366,261 @@ mod tests {
         assert!(GROUP_WATCHDOG_SCOPES.contains(&SCOPE_CHAT_ONESHOT_READONLY));
         assert!(GROUP_WATCHDOG_SCOPES.contains(&SCOPE_ANALYTICS_WRITE));
         assert_eq!(HOST_METHOD_CHAT_ONESHOT, "host/chat.oneshot");
+    }
+
+    fn test_hub(store: Store, dir: &Path) -> Arc<Hub> {
+        let identity = crate::remote::identity::Identity::load_or_create(dir).expect("an identity");
+        Hub::new(store, "wave4-test".into(), identity, "test".into(), 0)
+    }
+
+    fn write_plugin_script(dir: &Path, marker: &Path, api_version: &str, extra: &str) {
+        let plugin_id = dir.file_name().and_then(|name| name.to_str()).unwrap_or("lazy.demo");
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(dir.join("ui/index.html"), "<html>v2</html>").unwrap();
+        let marker = marker.display().to_string().replace('\\', "\\\\");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+open({marker:?}, "a", encoding="utf-8").write("started\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    ident = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": ident, "result": {{"ok": True}}}}), flush=True)
+    elif method == "tool/invoke":
+        print(json.dumps({{
+            "jsonrpc": "2.0", "id": ident,
+            "result": {{
+                "content": [{{"type": "text", "text": "pong"}}],
+                "structuredContent": {{"pong": True}},
+                "_meta": {{"ui": {{"resourceUri": "ui://{plugin_id}/index.html"}}}}
+            }}
+        }}), flush=True)
+    elif method == "shutdown":
+        raise SystemExit(0)
+"#
+        );
+        std::fs::write(dir.join("run.sh"), script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(dir.join("run.sh")).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(dir.join("run.sh"), perms).unwrap();
+        }
+        let manifest = format!(
+            r#"{{
+                "id": "{plugin_id}",
+                "name": "Lazy Demo",
+                "version": "1.0.0",
+                "apiVersion": "{api_version}",
+                "entry": "run.sh",
+                "tools": [{{
+                    "name": "ping",
+                    "description": "Ping the plugin.",
+                    "inputSchema": {{"type": "object"}},
+                    "_meta": {{"ui": {{"resourceUri": "ui://{plugin_id}/index.html"}}}}
+                }}],
+                "ui": {{"dir": "ui", "entry": "index.html"}}
+                {extra}
+            }}"#
+        );
+        std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+    }
+
+    fn lazy_test_store(bot: &str, dir: &Path) -> Store {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let cfg: crate::store::BotConfig = serde_json::from_value(json!({
+            "id": bot, "name": bot, "backend": "claude", "cwd": dir.to_string_lossy()
+        }))
+        .unwrap();
+        store.save_bot(&cfg).unwrap();
+        store
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_plugin_is_indexed_lazily_and_spawns_once_on_first_call() {
+        let root = std::env::temp_dir().join(format!("codync-lazy-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("lazy.demo");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "activationEvents":["onCommand:lazy.demo.open"]"#,
+        );
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+
+        assert!(!marker.exists(), "lazy v2 plugin must not spawn at startup");
+        let tools = mgr.mcp_tools_for_bot(&hub, "b1");
+        assert_eq!(tools.len(), 1, "lazy tools are indexed from the manifest");
+        assert_eq!(tools[0]["_meta"]["ui"]["resourceUri"], "ui://lazy.demo/index.html");
+
+        let first = mgr.call_mcp_tool(&hub, "b1", "ping", &json!({})).await.unwrap();
+        assert_eq!(first["content"][0]["text"], "pong");
+        let started = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(started.lines().count(), 1, "first call spawns exactly once");
+
+        let second = mgr.call_mcp_tool(&hub, "b1", "ping", &json!({})).await.unwrap();
+        assert_eq!(second["content"][0]["text"], "pong");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1, "no double spawn");
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_calls_do_not_double_spawn_a_lazy_plugin() {
+        let root = std::env::temp_dir().join(format!("codync-lazy-race-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("lazy.race");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(&plugin_dir, &marker, "codync/plugin/v2", "");
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+
+        let args = json!({});
+        let (a, b) =
+            tokio::join!(mgr.call_mcp_tool(&hub, "b1", "ping", &args), mgr.call_mcp_tool(&hub, "b1", "ping", &args));
+        assert!(a.is_ok() && b.is_ok(), "a={a:?} b={b:?}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1, "one spawn under a race");
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v1_plugin_still_starts_eagerly() {
+        let root = std::env::temp_dir().join(format!("codync-eager-v1-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("eager.v1");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(&plugin_dir, &marker, "codync/plugin/v1", "");
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+
+        let last_error = {
+            let entries = mgr.entries.locked();
+            entries.get("eager.v1").unwrap().runtime.locked().last_error.clone()
+        };
+        assert!(marker.exists(), "v1 plugins keep eager startup; last_error={last_error:?}");
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_attachment_bridge_requires_scope_and_bound_bot_and_blocks_send_message() {
+        let root = std::env::temp_dir().join(format!("codync-scope-attach-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("scope.attach");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "scopes":["chat:attachments:read","plugin:storage:read","plugin:storage:write"]"#,
+        );
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        mgr.ensure_activated(&hub, "scope.attach").await.unwrap();
+
+        let without_scope = mgr.issue_bridge_token("scope.attach", "local", &[SCOPE_PLUGIN_RPC]).unwrap_or_else(|e| {
+            panic!(
+                "token failed: {e:?}; state={:?}",
+                mgr.entries.locked().get("scope.attach").map(|e| e.runtime.locked().last_error.clone())
+            )
+        });
+        let err =
+            mgr.bridge_call(&hub, &without_scope.token, "attachments.list", &json!({"botId": "b1"})).await.unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "{err:?}");
+
+        let with_scope = mgr
+            .issue_bridge_token(
+                "scope.attach",
+                "local",
+                &[SCOPE_CHAT_ATTACHMENTS_READ, SCOPE_PLUGIN_RPC, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE],
+            )
+            .unwrap();
+        let listed =
+            mgr.bridge_call(&hub, &with_scope.token, "attachments.list", &json!({"botId": "b1"})).await.unwrap();
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 0);
+
+        let err = mgr
+            .bridge_call(
+                &hub,
+                &with_scope.token,
+                "attachment.readChunk",
+                &json!({"botId": "b1", "source": "uploads", "id": "nope", "entryId": "nope"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Forbidden(_) | BridgeError::NotFound(_) | BridgeError::BadRequest(_)),
+            "{err:?}"
+        );
+
+        let err = mgr
+            .bridge_call(&hub, &with_scope.token, "plugin.call", &json!({"method": "ui.sendMessage"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "v2 plugins must not send messages: {err:?}");
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_settings_are_validated_against_the_declared_schema() {
+        let root = std::env::temp_dir().join(format!("codync-settings-v2-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("settings.v2");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "scopes":["plugin:storage:read","plugin:storage:write"],
+               "contributes":{"settings":{"type":"object","properties":{"limit":{"type":"integer","default":5,"minimum":1,"maximum":10}},"required":["limit"],"additionalProperties":false}}"#,
+        );
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        mgr.ensure_activated(&hub, "settings.v2").await.unwrap();
+        let token = mgr.issue_bridge_token("settings.v2", "local", &[SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE]).unwrap();
+
+        let ok = mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 7}})).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        let read = mgr.bridge_call(&hub, &token.token, "settings.get", &json!({})).await.unwrap();
+        assert_eq!(read["value"]["limit"], 7);
+
+        for invalid in
+            [json!({"value": {"limit": "many"}}), json!({"value": {"limit": 11}}), json!({"value": {"other": 1}})]
+        {
+            let err = mgr.bridge_call(&hub, &token.token, "settings.set", &invalid).await.unwrap_err();
+            assert!(matches!(err, BridgeError::BadRequest(_)), "invalid settings must be rejected: {err:?}");
+        }
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
