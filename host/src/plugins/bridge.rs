@@ -350,6 +350,10 @@ impl BridgeRegistry {
             if let Some(key) = name.strip_suffix(".json")
                 && validate_kv_key(key).is_ok()
             {
+                // Hide host-managed settings keys from storage.list (use settings.get instead).
+                if key == SETTINGS_KV_KEY || key.starts_with("_settings.") {
+                    continue;
+                }
                 total_bytes = total_bytes.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
                 keys.push(key.to_owned());
             }

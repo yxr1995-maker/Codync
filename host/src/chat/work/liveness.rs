@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const EVERY: Duration = Duration::from_secs(60);
+const EVERY: Duration = Duration::from_mins(1);
 const QUIET_MAX: Duration = Duration::from_hours(1);
 const HARD_STALE_MAX: Duration = Duration::from_mins(80);
 const STOP_GRACE: Duration = Duration::from_secs(10);

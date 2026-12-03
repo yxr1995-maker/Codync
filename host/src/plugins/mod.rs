@@ -1743,6 +1743,15 @@ for line in sys.stdin:
             mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 99}})).await.unwrap_err();
         assert!(matches!(err, BridgeError::BadRequest(_)));
 
+        let _ = mgr
+            .bridge_call(&hub, &token.token, "storage.set", &json!({"key": "visible", "value": {"ok": true}}))
+            .await
+            .unwrap();
+        let listed = mgr.bridge_call(&hub, &token.token, "storage.list", &json!({})).await.unwrap();
+        let keys = listed["keys"].as_array().unwrap();
+        assert!(keys.iter().any(|k| k.as_str() == Some("visible")));
+        assert!(!keys.iter().any(|k| k.as_str().is_some_and(|s| s == "_settings" || s.starts_with("_settings."))));
+
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
