@@ -2741,5 +2741,10 @@
   "Required": "必須",
   "Hide plugin card": "プラグインカードを隠す",
   "Show plugin card": "プラグインカードを表示",
-  "Only {count} plugin views stay active. Reactivate to continue.": "同時にアクティブなプラグイン表示は {count} 件までです。続行するには再アクティブ化してください。"
+  "Only {count} plugin views stay active. Reactivate to continue.": "同時にアクティブなプラグイン表示は {count} 件までです。続行するには再アクティブ化してください。",
+  "{count} comments": "{count} 件のコメント",
+  "Comment {number}": "コメント {number}",
+  "This document has no text to show.": "この文書に表示できるテキストはありません。",
+  "Choose a file from this chat to preview it.": "このチャットのファイルを選んでプレビューします。",
+  "No files in this chat to preview.": "このチャットにプレビューできるファイルはありません。"
 }

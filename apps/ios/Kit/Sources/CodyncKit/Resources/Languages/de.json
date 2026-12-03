@@ -2741,5 +2741,10 @@
   "Required": "Erforderlich",
   "Hide plugin card": "Plugin-Karte ausblenden",
   "Show plugin card": "Plugin-Karte anzeigen",
-  "Only {count} plugin views stay active. Reactivate to continue.": "Nur {count} Plugin-Ansichten bleiben aktiv. Zum Fortfahren reaktivieren."
+  "Only {count} plugin views stay active. Reactivate to continue.": "Nur {count} Plugin-Ansichten bleiben aktiv. Zum Fortfahren reaktivieren.",
+  "{count} comments": "{count} Kommentare",
+  "Comment {number}": "Kommentar {number}",
+  "This document has no text to show.": "Dieses Dokument enthält keinen anzuzeigenden Text.",
+  "Choose a file from this chat to preview it.": "Wähle eine Datei aus diesem Chat, um sie anzusehen.",
+  "No files in this chat to preview.": "In diesem Chat gibt es keine Datei zum Ansehen."
 }

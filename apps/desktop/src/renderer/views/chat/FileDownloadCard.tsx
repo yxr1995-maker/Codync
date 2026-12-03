@@ -22,9 +22,7 @@ import './attachments.css'
 
 export function FileDownloadCard({ entry, file, menu, onPreview }: { entry: Entry; file: SharedFile; menu: MessageMenu; onPreview?: (file: SharedFile) => void }) {
   if (showsAsVideo(file)) return <VideoFileCard entry={entry} file={file} menu={menu} />
-  return file.playsInChat
-    ? <AudioFileCard entry={entry} file={file} menu={menu} />
-    : <FileCard entry={entry} file={file} menu={menu} onPreview={onPreview} />
+  return file.playsInChat ? <AudioFileCard entry={entry} file={file} menu={menu} /> : <FileCard entry={entry} file={file} menu={menu} onPreview={onPreview} />
 }
 
 /** A small video's card: the file stays downloadable beside a native player that loads on demand. */
@@ -72,7 +70,8 @@ function VideoFileCard({ entry, file, menu }: { entry: Entry; file: SharedFile; 
       {failed || playbackFailed ? <Button kind="secondary" onClick={retry}>{tr('Refresh')}</Button> : null}
       <HStack gap={10}>
         <Text as="div" size="caption2" tone="secondary" className="file-card-detail">{cardDetail(state, file)}</Text>
-        <IconButtonBase title={downloadAction(state)} icon={state?.kind === 'downloading' ? 'xmark' : 'arrow.down.to.line'} size={30} onClick={download} />
+        <IconButtonBase title={downloadAction(state)} icon={state?.kind === 'downloading' ? 'xmark' : 'arrow.down.to.line'} size={30}
+          onClick={(event) => { event.stopPropagation(); download() }} />
       </HStack>
     </div>
     <AnchoredMenu open={menuState.open} onClose={menuState.close} point={menuState.point} reactions={menu.reactions}
@@ -128,16 +127,8 @@ function FileCard({ entry, file, menu, audio, toggle, seek, icon, onPreview }: {
             <Text as="div" size="caption2" tone={stop.failed ? 'danger' : 'secondary'} className="file-card-detail">{stop.detail}</Text>
             {audio && seek ? <AudioProgress snapshot={audio} seek={seek} /> : null}
           </VStack>
-          <IconButtonBase
-            title={downloadAction(stop.state)}
-            icon={stop.busy ? 'xmark' : 'arrow.down.to.line'}
-            size={36}
-            tabIndex={-1}
-            onClick={(event) => {
-              event.stopPropagation()
-              stop.download()
-            }}
-          />
+          <IconButtonBase title={downloadAction(stop.state)} icon={stop.busy ? 'xmark' : 'arrow.down.to.line'} size={36} tabIndex={-1}
+            onClick={(event) => { event.stopPropagation(); stop.download() }} />
         </HStack>
       </VStack>
     </div>
@@ -156,14 +147,9 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
   const image: ImageSource = { file, entryId: entry.id }
   const view = () => setViewing(true)
   const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
+  // A document opens the preview only when this computer can show it (natively, or through a plugin that claims it).
   const preview = onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? () => onPreview(file) : undefined
-  const actions = () => cardActions({
-    state,
-    audio,
-    toggle,
-    view: showsAsImage(file) ? view : preview,
-    download,
-  })
+  const actions = () => cardActions({ state, audio, toggle, view: showsAsImage(file) ? view : undefined, preview, download })
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return
     const action = cardKeyAction(e, menu.open, seek ? audio : undefined)

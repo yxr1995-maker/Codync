@@ -2741,5 +2741,10 @@
   "Required": "必填",
   "Hide plugin card": "隱藏外掛卡片",
   "Show plugin card": "顯示外掛卡片",
-  "Only {count} plugin views stay active. Reactivate to continue.": "最多同時保留 {count} 個外掛檢視。重新啟用以繼續。"
+  "Only {count} plugin views stay active. Reactivate to continue.": "最多同時保留 {count} 個外掛檢視。重新啟用以繼續。",
+  "{count} comments": "共 {count} 則註解",
+  "Comment {number}": "註解 {number}",
+  "This document has no text to show.": "此文件沒有可顯示的文字。",
+  "Choose a file from this chat to preview it.": "選擇本對話中的檔案進行預覽。",
+  "No files in this chat to preview.": "本對話中沒有可預覽的檔案。"
 }

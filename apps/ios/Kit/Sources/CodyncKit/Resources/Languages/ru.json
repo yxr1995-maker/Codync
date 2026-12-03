@@ -2741,5 +2741,10 @@
   "Required": "Обязательно",
   "Hide plugin card": "Скрыть карточку плагина",
   "Show plugin card": "Показать карточку плагина",
-  "Only {count} plugin views stay active. Reactivate to continue.": "Активными остаются только {count} вида плагинов. Активируйте снова, чтобы продолжить."
+  "Only {count} plugin views stay active. Reactivate to continue.": "Активными остаются только {count} вида плагинов. Активируйте снова, чтобы продолжить.",
+  "{count} comments": "{count} комментариев",
+  "Comment {number}": "Комментарий {number}",
+  "This document has no text to show.": "В этом документе нет текста для отображения.",
+  "Choose a file from this chat to preview it.": "Выберите файл из этого чата для просмотра.",
+  "No files in this chat to preview.": "В этом чате нет файлов для просмотра."
 }

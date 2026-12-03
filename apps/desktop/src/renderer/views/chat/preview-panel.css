@@ -241,6 +241,71 @@
   background: var(--window-chrome);
 }
 
+/* A PDF opened from a chat takes the panel's height rather than a 420 px window in a scroll area. */
+.preview-pdf-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.preview-pdf-card .preview-pdf {
+  flex: 1;
+  min-height: 420px;
+  height: auto;
+}
+
+/* A Word document: paragraphs and tables on the page, inline comment marks opening their text. */
+.preview-docx-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  user-select: text;
+}
+.preview-docx-paragraph,
+.preview-docx-heading {
+  margin: 0;
+  font-size: var(--text-body);
+  line-height: 1.55;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.preview-docx-heading {
+  margin-top: 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.preview-docx-comment {
+  min-width: 18px;
+  height: 18px;
+  margin-left: 3px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent-fill) 16%, transparent);
+  color: var(--accent-fill);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: super;
+  line-height: 18px;
+}
+.preview-docx-comment.active {
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+.preview-comment-popover {
+  max-height: 240px;
+  overflow-y: auto;
+}
+.preview-comment-text {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
 .preview-pdf-fallback {
   height: 420px;
   display: flex;

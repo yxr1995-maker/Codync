@@ -8,6 +8,7 @@ import {
   parseXlsx,
   pdfBlobUrl,
 } from './attachment-preview.ts'
+import { isDocxName, isPreviewableName } from '../../../shared/preview.ts'
 
 const bytes = (value: string) => new TextEncoder().encode(value)
 
@@ -149,6 +150,45 @@ test('malformed XML numeric entities stay literal instead of throwing', async ()
   ])))
   assert.equal(sheet[0]?.name, '&#x99999999;')
   assert.deepEqual(sheet[0]?.rows, [['&#x99999999;']])
+})
+
+test('a .docx opens as paragraphs, tables and inline comments', async () => {
+  const document = '<w:document><w:body>'
+    + '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>租赁合同</w:t></w:r></w:p>'
+    + '<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>甲方</w:t><w:tab/><w:t>乙方</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>'
+    + '<w:tbl>'
+    + '<w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>金额</w:t></w:r></w:p></w:tc></w:tr>'
+    + '<w:tr><w:tc><w:p><w:r><w:t>租金</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr>'
+    + '</w:tbl>'
+    + '</w:body></w:document>'
+  const comments = '<w:comments><w:comment w:id="1" w:author="法务"><w:p><w:r><w:t>确认租赁期限</w:t></w:r></w:p></w:comment></w:comments>'
+  const docx = zip(new Map([
+    ['word/document.xml', bytes(document)],
+    ['word/comments.xml', bytes(comments)],
+  ]))
+  const parsed = await attachmentPreviewFromBytes('合同.docx', docx)
+  assert.equal(parsed.kind, 'docx')
+  if (parsed.kind !== 'docx') return
+  assert.equal(parsed.blocks.length, 3)
+  assert.deepEqual(parsed.blocks[0], { type: 'paragraph', text: '租赁合同', heading: true, comments: [] })
+  assert.deepEqual(parsed.blocks[1], { type: 'paragraph', text: '甲方\t乙方', heading: false, comments: ['1'] })
+  assert.deepEqual(parsed.blocks[2], { type: 'table', rows: [['项目', '金额'], ['租金', '100']], comments: [] })
+  assert.deepEqual(parsed.comments, [{ id: '1', author: '法务', text: '确认租赁期限' }])
+})
+
+test('a .docx with no readable body and a broken archive fail as controlled errors', async () => {
+  await assert.rejects(
+    attachmentPreviewFromBytes('empty.docx', zip(new Map([['word/document.xml', bytes('')]]))),
+    /could not be read/,
+  )
+  await assert.rejects(attachmentPreviewFromBytes('broken.docx', new Uint8Array([0x50, 0x4b])), /could not be read/)
+})
+
+test('the previewable list admits Word documents and nothing else new', () => {
+  assert.equal(isPreviewableName('合同.docx'), true)
+  assert.equal(isPreviewableName('旧合同.doc'), false, 'the old binary format is not a zip')
+  assert.equal(isDocxName('A.DOCX'), true)
+  assert.equal(isDocxName('a.docx.bak'), false)
 })
 
 function zip(files: Map<string, Uint8Array>, spoofedPlainSize?: number, deflated = new Set<string>()): Uint8Array {

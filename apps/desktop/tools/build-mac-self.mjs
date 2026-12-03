@@ -75,6 +75,9 @@ for (const [from, to] of [
   cp(src, join(native, to))
 }
 function cp(src, dst) {
+  // `cp -R src dst` copies *into* dst when dst is already a directory, nesting the app inside itself on every
+  // rebuild and leaving the bundle unsealed for codesign. Start from nothing each time.
+  rmSync(dst, { recursive: true, force: true })
   if (statSync(src).isDirectory()) execFileSync('cp', ['-Rp', src, dst], { stdio: 'inherit' })
   else copyFileSync(src, dst)
 }

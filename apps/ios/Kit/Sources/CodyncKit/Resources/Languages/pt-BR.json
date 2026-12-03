@@ -2741,5 +2741,10 @@
   "Required": "Obrigatório",
   "Hide plugin card": "Ocultar cartão do plugin",
   "Show plugin card": "Mostrar cartão do plugin",
-  "Only {count} plugin views stay active. Reactivate to continue.": "Apenas {count} visualizações de plugin permanecem ativas. Reative para continuar."
+  "Only {count} plugin views stay active. Reactivate to continue.": "Apenas {count} visualizações de plugin permanecem ativas. Reative para continuar.",
+  "{count} comments": "{count} comentários",
+  "Comment {number}": "Comentário {number}",
+  "This document has no text to show.": "Este documento não tem texto para mostrar.",
+  "Choose a file from this chat to preview it.": "Escolha um arquivo deste chat para visualizar.",
+  "No files in this chat to preview.": "Não há arquivos para visualizar neste chat."
 }

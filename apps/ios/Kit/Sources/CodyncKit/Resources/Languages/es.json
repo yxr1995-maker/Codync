@@ -2741,5 +2741,10 @@
   "Required": "Obligatorio",
   "Hide plugin card": "Ocultar tarjeta del complemento",
   "Show plugin card": "Mostrar tarjeta del complemento",
-  "Only {count} plugin views stay active. Reactivate to continue.": "Solo {count} vistas de complemento permanecen activas. Reactiva para continuar."
+  "Only {count} plugin views stay active. Reactivate to continue.": "Solo {count} vistas de complemento permanecen activas. Reactiva para continuar.",
+  "{count} comments": "{count} comentarios",
+  "Comment {number}": "Comentario {number}",
+  "This document has no text to show.": "Este documento no tiene texto que mostrar.",
+  "Choose a file from this chat to preview it.": "Elige un archivo de este chat para verlo.",
+  "No files in this chat to preview.": "No hay archivos para ver en este chat."
 }

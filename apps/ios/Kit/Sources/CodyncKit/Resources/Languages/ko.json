@@ -2741,5 +2741,10 @@
   "Required": "필수",
   "Hide plugin card": "플러그인 카드 숨기기",
   "Show plugin card": "플러그인 카드 표시",
-  "Only {count} plugin views stay active. Reactivate to continue.": "활성 플러그인 보기는 최대 {count}개입니다. 계속하려면 다시 활성화하세요."
+  "Only {count} plugin views stay active. Reactivate to continue.": "활성 플러그인 보기는 최대 {count}개입니다. 계속하려면 다시 활성화하세요.",
+  "{count} comments": "댓글 {count}개",
+  "Comment {number}": "댓글 {number}",
+  "This document has no text to show.": "이 문서에 표시할 텍스트가 없습니다.",
+  "Choose a file from this chat to preview it.": "이 채팅의 파일을 선택해 미리 봅니다.",
+  "No files in this chat to preview.": "이 채팅에 미리 볼 파일이 없습니다."
 }

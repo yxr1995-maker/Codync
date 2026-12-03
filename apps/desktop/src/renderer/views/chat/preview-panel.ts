@@ -1,0 +1,71 @@
+import { isPreviewableName, type AttachmentPreviewTarget, type PreviewContent, type PreviewSheet } from '../../../shared/preview.ts'
+import type { Entry } from '../../../shared/models.ts'
+
+/** Identifies the attachment a read belongs to, so a read of the previous one is never drawn under the new title. */
+export function attachmentKeyOf(attachment: AttachmentPreviewTarget | null): string {
+  return attachment
+    ? [attachment.botId, attachment.shared?.entryId ?? '', attachment.uploadId, attachment.name].join('|')
+    : ''
+}
+
+/**
+ * What the right pane draws. An attachment owns the body from the moment it opens: until that attachment's own
+ * bytes arrive — not a workspace document, and not a previously opened attachment — nothing is drawn.
+ */
+export function shownPreview(
+  attachment: AttachmentPreviewTarget | null,
+  key: string,
+  stored: { key: string; content: PreviewContent } | null,
+  workspace: PreviewContent | null,
+): PreviewContent | null {
+  if (!attachment) return workspace
+  return stored && stored.key === key ? stored.content : null
+}
+
+/**
+ * The sheet the pane draws. Switching from a workbook with several sheets to one with fewer must not leave the pane
+ * on a sheet that no longer exists (blank table, no tab to get back).
+ */
+export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet | undefined {
+  return sheets[index] ?? sheets[0]
+}
+
+/**
+ * The preview links a bot wrote on purpose in a message. A file name in the text is not one — the file usually isn't
+ * in this computer's workspace — and a bracketed link (`[codync-preview:…]`) ends at the bracket.
+ */
+export function previewLinks(text: string): { target: string; label: string }[] {
+  return [...text.match(/codync-preview:[^\s)\]]+/g) ?? []]
+    .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
+    .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
+}
+
+/** Whether a failed host call means "this computer's host is too old for the workspace view", not a real failure. */
+export function isUnknownMethodError(reason: unknown): boolean {
+  const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null
+  if (status === 404) return true
+  return /unknown method|unknown bot/i.test(reason instanceof Error ? reason.message : String(reason))
+}
+
+/**
+ * What the preview shows when its computer's host has no workspace view (an older host, or a bot on another
+ * computer): every file this chat can already open — what the user attached, and what the bot shared — newest first.
+ */
+export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentPreviewTarget[] {
+  const targets: AttachmentPreviewTarget[] = []
+  for (const entry of entries) {
+    if (entry.kind === 'user') {
+      for (const file of entry.data.attachments ?? []) {
+        if (isPreviewableName(file.name)) targets.push({ botId, uploadId: file.id, name: file.name })
+      }
+    } else if (entry.kind === 'agent') {
+      for (const file of entry.data.files ?? []) {
+        if (!isPreviewableName(file.name)) continue
+        targets.push({ botId, uploadId: file.id, name: file.name, shared: { entryId: entry.id, size: file.size, sha256: file.sha256 } })
+      }
+    }
+  }
+  // Newest first, and one row per name: a bot that shares the same file in two messages is still one file to open.
+  const seen = new Set<string>()
+  return targets.reverse().filter((target) => !seen.has(target.name) && seen.add(target.name))
+}

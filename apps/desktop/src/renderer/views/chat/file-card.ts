@@ -39,18 +39,20 @@ export function downloadItem(state: DownloadState | undefined, download: () => v
   return { title: downloadAction(state), icon: state?.kind === 'downloading' ? 'xmark' : 'arrow.down.to.line', action: download }
 }
 
-/** A card's actions, the first one what a click or Enter does: a voice note's play or pause, a picture's view, then the download's. */
-export function cardActions({ state, audio, toggle, view, download }: {
+/** A card's actions, the first one what a click or Enter does: a voice note's play or pause, a picture's view, a document's preview, then the download's. */
+export function cardActions({ state, audio, toggle, view, preview, download }: {
   state: DownloadState | undefined
   audio?: AudioSnapshot
   toggle?: () => void
   view?: () => void
+  preview?: () => void
   download: () => void
 }): MenuItem[] {
   const playing = audio?.phase === 'playing'
   return [
     ...(toggle ? [{ title: playing ? 'Pause' : 'Play', icon: playing ? 'pause.circle' : 'play.circle', action: toggle }] : []),
     ...(view ? [{ title: 'View', icon: 'eye', action: view }] : []),
+    ...(preview ? [{ title: 'Preview', icon: 'doc.richtext', action: preview }] : []),
     downloadItem(state, download),
   ]
 }
