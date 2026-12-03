@@ -17,3 +17,19 @@ test('the local retry carries the snapshot and history without mutating them', (
   body.context.push({ who: 'Bot', text: 'changed' })
   assert.equal(context.length, 1)
 })
+
+test('an SSH-managed computer bot retries on this computer even though it is in that store', () => {
+  assert.equal(
+    shouldRetryLocally({ status: 404 }, { botId: 'oracle-bot', remote: false, group: false, foreignHost: true }),
+    true,
+  )
+  assert.equal(
+    shouldRetryLocally(new Error('unknown method'), { botId: 'oracle-bot', remote: false, group: false, foreignHost: true }),
+    true,
+  )
+  assert.equal(
+    shouldRetryLocally({ status: 404 }, { botId: 'local-bot', remote: false, group: false, foreignHost: false }),
+    false,
+    'a bot on this computer does not retry itself',
+  )
+})

@@ -1,6 +1,13 @@
-/** Whether a side question should be retried against this computer after the connected host couldn't answer it. */
-export function shouldRetryLocally(error: unknown, opts: { botId: string; remote: boolean; group: boolean }): boolean {
-  if (!opts.remote && !opts.group) return false
+/**
+ * Whether a side question should be retried against this computer after the connected host couldn't answer it.
+ * `remote`: the bot is a network member this host doesn't own. `foreignHost`: the chat is on another computer's
+ * store (an SSH-managed computer), even though its bot is in `store.bots` there.
+ */
+export function shouldRetryLocally(
+  error: unknown,
+  opts: { botId: string; remote: boolean; group: boolean; foreignHost?: boolean },
+): boolean {
+  if (!opts.remote && !opts.group && !opts.foreignHost) return false
   const status = typeof error === 'object' && error !== null && 'status' in error ? (error as { status?: unknown }).status : null
   if (status === 404) return true
   const message = error instanceof Error ? error.message : String(error)

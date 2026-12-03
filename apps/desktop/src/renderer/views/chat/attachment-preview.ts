@@ -1,0 +1,248 @@
+import { parseDelimited, type PreviewContent, type PreviewSheet } from '../../../shared/preview.ts'
+
+/** The host's preview caps, mirrored so a fallback read cannot grow past them. */
+export const ATTACHMENT_PDF_LIMIT = 16 * 1024 * 1024
+export const ATTACHMENT_TEXT_LIMIT = 16 * 1024 * 1024
+export const ATTACHMENT_SHEET_LIMIT = 16 * 1024 * 1024
+export const ATTACHMENT_UNCOMPRESSED_LIMIT = 32 * 1024 * 1024
+export const SHEET_MAX_ROWS = 500
+export const SHEET_MAX_COLUMNS = 64
+
+export type AttachmentKind = 'pdf' | 'document' | 'sheet'
+
+function extensionOf(name: string): string {
+  return name.split('.').pop()?.toLowerCase() ?? ''
+}
+
+/** What a chat attachment shows as, or null when this preview cannot open it. */
+export function attachmentPreviewKind(name: string): AttachmentKind | null {
+  const extension = extensionOf(name)
+  if (extension === 'pdf') return 'pdf'
+  if (['md', 'markdown', 'txt'].includes(extension)) return 'document'
+  if (['csv', 'tsv', 'xlsx', 'xls'].includes(extension)) return 'sheet'
+  return null
+}
+
+/** A PDF as a blob URL the Electron PDF viewer can open; call `URL.revokeObjectURL` when it closes. */
+export function pdfBlobUrl(base64: string): string {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return URL.createObjectURL(new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)], { type: 'application/pdf' }))
+}
+
+function base64Of(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk))
+  }
+  return btoa(binary)
+}
+
+function cappedRows(rows: string[][]): string[][] {
+  return rows.slice(0, SHEET_MAX_ROWS).map((row) => row.slice(0, SHEET_MAX_COLUMNS))
+}
+
+/** One sheet from parsed rows, with the host's totals (before capping the drawn cells). */
+function sheetFromRows(name: string, rows: string[][]): PreviewSheet {
+  return {
+    name,
+    rows: cappedRows(rows),
+    totalRows: rows.length,
+    totalColumns: Math.max(0, ...rows.map((row) => row.length)),
+  }
+}
+
+/**
+ * Reads a chat attachment's raw bytes into the preview shape the right pane already draws. This is the fallback
+ * for a computer whose host predates `previewAttachment`: PDF, Markdown/text and CSV/TSV are parsed here, and an
+ * `.xlsx` workbook through the dependency-free reader below. Every path keeps the host's size and zip-bomb caps.
+ */
+export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array): Promise<PreviewContent> {
+  const kind = attachmentPreviewKind(name)
+  if (!kind) throw new Error('This file cannot be previewed here.')
+  if (kind === 'pdf') {
+    if (bytes.length > ATTACHMENT_PDF_LIMIT) throw new Error('This PDF is larger than the 16 MB preview limit.')
+    return { relativePath: name, kind: 'pdf', encoding: 'base64', data: base64Of(bytes) }
+  }
+  if (kind === 'document') {
+    if (bytes.length > ATTACHMENT_TEXT_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
+    return { relativePath: name, kind: 'document', content: new TextDecoder().decode(bytes) }
+  }
+  if (bytes.length > ATTACHMENT_SHEET_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
+  const extension = extensionOf(name)
+  if (extension === 'csv' || extension === 'tsv') {
+    const rows = parseDelimited(new TextDecoder().decode(bytes), extension === 'tsv' ? '\t' : ',')
+    return { relativePath: name, kind: 'sheet', sheets: [sheetFromRows(name, rows)] }
+  }
+  if (extension === 'xlsx') {
+    return { relativePath: name, kind: 'sheet', sheets: await parseXlsx(bytes) }
+  }
+  throw new Error('Update that computer to preview .xls files here.')
+}
+
+/**
+ * The right pane's attachment read: the host's own parser first, then the universal upload bytes (`readUpload`
+ * already serves local, SSH-managed and network chats) parsed in this window. Any host error falls through, so a
+ * 2.55 host that answers `unknown method`, or a local host that doesn't own a network bot, still opens the file.
+ */
+export async function loadAttachmentPreview(
+  name: string,
+  attempt: () => Promise<PreviewContent>,
+  bytes: () => Promise<Uint8Array | null>,
+): Promise<PreviewContent> {
+  try {
+    return await attempt()
+  } catch (error) { // -- the host's failure is expected: an older computer answers unknown method, and a network bot isn't local
+    void error
+  }
+  const data = await bytes()
+  if (!data) throw new Error('Could not read this attachment from its computer.')
+  return attachmentPreviewFromBytes(name, data)
+}
+
+// MARK: - A dependency-free XLSX reader
+
+const EOCD = 0x06054b50
+const CENTRAL = 0x02014b50
+const LOCAL = 0x04034b50
+
+function u16(view: DataView, at: number): number {
+  return view.getUint16(at, true)
+}
+
+function u32(view: DataView, at: number): number {
+  return view.getUint32(at, true)
+}
+
+async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
+  const copy = new ArrayBuffer(data.byteLength)
+  new Uint8Array(copy).set(data)
+  const body = new Response(copy).body
+  if (!body) throw new Error('invalid workbook')
+  const stream = body.pipeThrough(new DecompressionStream('deflate-raw'))
+  return new Uint8Array(await new Response(stream).arrayBuffer())
+}
+
+/** The entries of a stored or deflated zip, refusing anything past the 32 MiB inflated budget. */
+async function unzip(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let end = -1
+  for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 22 - 0xffff); at -= 1) {
+    if (u32(view, at) === EOCD) {
+      end = at
+      break
+    }
+  }
+  if (end < 0) throw new Error('invalid workbook')
+  const count = u16(view, end + 10)
+  let offset = u32(view, end + 16)
+  const files = new Map<string, Uint8Array>()
+  let inflated = 0
+  for (let index = 0; index < count; index += 1) {
+    if (u32(view, offset) !== CENTRAL) throw new Error('invalid workbook')
+    const method = u16(view, offset + 10)
+    const compressed = u32(view, offset + 20)
+    const plain = u32(view, offset + 24)
+    const nameLength = u16(view, offset + 28)
+    const extraLength = u16(view, offset + 30)
+    const commentLength = u16(view, offset + 32)
+    const localAt = u32(view, offset + 42)
+    const name = new TextDecoder().decode(bytes.subarray(offset + 46, offset + 46 + nameLength))
+    if (u32(view, localAt) !== LOCAL) throw new Error('invalid workbook')
+    const dataAt = localAt + 30 + u16(view, localAt + 26) + u16(view, localAt + 28)
+    const data = bytes.subarray(dataAt, dataAt + compressed)
+    inflated += plain
+    if (inflated > ATTACHMENT_UNCOMPRESSED_LIMIT) throw new Error('This workbook expands beyond the 32 MB preview limit.')
+    if (method === 0) files.set(name, data)
+    else if (method === 8) files.set(name, await inflateRaw(data))
+    else throw new Error('invalid workbook')
+    offset += 46 + nameLength + extraLength + commentLength
+  }
+  return files
+}
+
+function attribute(attrs: string, name: string): string | undefined {
+  return new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attrs)?.[1]
+}
+
+function decodeXml(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, digits: string) => String.fromCodePoint(Number.parseInt(digits, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function textOf(xml: string): string {
+  return decodeXml([...xml.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((match) => match[1] ?? '').join(''))
+}
+
+function columnOf(reference: string): number {
+  const letters = /^[A-Z]+/i.exec(reference)?.[0]?.toUpperCase() ?? ''
+  let column = 0
+  for (const letter of letters) column = column * 26 + (letter.charCodeAt(0) - 64)
+  return column - 1
+}
+
+function sheetEntries(files: Map<string, Uint8Array>): { name: string; path: string }[] {
+  const text = (path: string) => new TextDecoder().decode(files.get(path) ?? new Uint8Array())
+  const workbook = text('xl/workbook.xml')
+  const relationships = text('xl/_rels/workbook.xml.rels')
+  const targets = new Map<string, string>()
+  for (const match of relationships.matchAll(/<Relationship\b([^>]*)\/?>/g)) {
+    const attrs = match[1] ?? ''
+    const id = attribute(attrs, 'Id')
+    const target = attribute(attrs, 'Target')
+    if (id && target) targets.set(id, target)
+  }
+  const sheets: { name: string; path: string }[] = []
+  for (const match of workbook.matchAll(/<sheet\b([^>]*)\/?>/g)) {
+    const attrs = match[1] ?? ''
+    const name = attribute(attrs, 'name')
+    const id = attribute(attrs, 'r:id')
+    const target = id ? targets.get(id) : undefined
+    if (!name || !target) continue
+    const normalized = target.startsWith('/') ? target.slice(1) : target.startsWith('xl/') ? target : `xl/${target}`
+    if (files.has(normalized)) sheets.push({ name, path: normalized })
+  }
+  return sheets
+}
+
+function rowsOf(xml: string, shared: string[]): string[][] {
+  const rows: string[][] = []
+  for (const rowMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+    const cells: string[] = []
+    for (const cell of (rowMatch[1] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+      const attrs = cell[1] ?? ''
+      const body = cell[2] ?? ''
+      const reference = attribute(attrs, 'r') ?? ''
+      const type = attribute(attrs, 't')
+      const raw = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body)?.[1] ?? ''
+      const inline = /<is\b[^>]*>([\s\S]*?)<\/is>/.exec(body)?.[1]
+      let value = inline !== undefined ? textOf(inline) : decodeXml(raw)
+      if (type === 's') value = shared[Number(value)] ?? ''
+      else if (type === 'b') value = value === '1' ? 'TRUE' : 'FALSE'
+      const column = columnOf(reference)
+      if (column >= 0 && column < SHEET_MAX_COLUMNS) cells[column] = value
+    }
+    if (cells.length) rows.push(cells)
+    if (rows.length >= SHEET_MAX_ROWS) break
+  }
+  return rows
+}
+
+/** A stored or deflated `.xlsx` workbook as the preview's sheets, within the host's row, column and size caps. */
+export async function parseXlsx(bytes: Uint8Array): Promise<PreviewSheet[]> {
+  const files = await unzip(bytes)
+  const sharedXml = new TextDecoder().decode(files.get('xl/sharedStrings.xml') ?? new Uint8Array())
+  const shared = [...sharedXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((match) => textOf(match[1] ?? ''))
+  return sheetEntries(files).slice(0, 32).map(({ name, path }) => {
+    const rows = rowsOf(new TextDecoder().decode(files.get(path) ?? new Uint8Array()), shared)
+    return sheetFromRows(name, rows)
+  })
+}

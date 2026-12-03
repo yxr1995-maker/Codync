@@ -730,3 +730,144 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         _ => return Ok(ControlFlow::Continue(b)),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Caller;
+    use crate::hub::Hub;
+    use crate::remote::identity::Identity;
+    use crate::store::Store;
+    use zip::write::SimpleFileOptions;
+
+    struct Fixture {
+        hub: Arc<Hub>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("codync-attachment-preview-{}", uuid::Uuid::new_v4()));
+            let cwd = dir.join("project");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let store = Store::open(&dir.join("test.db")).unwrap();
+            let cfg: crate::store::BotConfig = serde_json::from_value(json!({
+                "id": "b1", "name": "b", "backend": "codex", "cwd": cwd,
+            }))
+            .unwrap();
+            store.save_bot(&cfg).unwrap();
+            Self {
+                hub: Hub::new(store, "test".into(), Identity::load_or_create(&dir).unwrap(), "token".into(), 0),
+                dir,
+            }
+        }
+
+        fn upload(&self, name: &str, bytes: &[u8]) -> String {
+            let id = uuid::Uuid::new_v4().to_string();
+            crate::chat::uploads::append(
+                &crate::chat::uploads::root(&self.hub.store.bot("b1").unwrap().unwrap().config),
+                &id,
+                name,
+                0,
+                bytes,
+                true,
+            )
+            .unwrap();
+            id
+        }
+
+        async fn read(&self, id: &str) -> Result<Value> {
+            match call(&self.hub, &Caller::Local, "previewAttachment", json!({"botId": "b1", "uploadId": id})).await? {
+                ControlFlow::Break(value) | ControlFlow::Continue(value) => Ok(value),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn zip_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
+            for (name, bytes) in entries {
+                writer.start_file(*name, SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut writer, bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        output
+    }
+
+    fn xlsx() -> Vec<u8> {
+        zip_bytes(&[
+            ("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec()),
+            ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec()),
+            ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec()),
+            ("xl/worksheets/sheet1.xml", br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1"><v>3</v></c></row></sheetData></worksheet>"#.to_vec()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_supports_pdf_markdown_csv_and_xlsx() {
+        let fixture = Fixture::new();
+        let pdf = fixture.read(&fixture.upload("report.pdf", b"%PDF-1.4\n%%EOF\n")).await.unwrap();
+        assert_eq!(pdf["kind"], "pdf");
+        assert_eq!(pdf["encoding"], "base64");
+        let md = fixture.read(&fixture.upload("notes.md", b"# Notes\nSecond line")).await.unwrap();
+        assert_eq!(md["kind"], "document");
+        assert_eq!(md["content"], "# Notes\nSecond line");
+        let csv = fixture.read(&fixture.upload("data.csv", b"a,b\n1,2")).await.unwrap();
+        assert_eq!(csv["kind"], "sheet");
+        let xlsx = fixture.read(&fixture.upload("book.xlsx", &xlsx())).await.unwrap();
+        assert_eq!(xlsx["kind"], "sheet");
+        assert_eq!(xlsx["sheets"][0]["name"], "Data");
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_rejects_invalid_ids_unknown_bots_and_oversized_files() {
+        let fixture = Fixture::new();
+        assert!(fixture.read("not-a-uuid").await.is_err(), "an upload id is a UUID");
+        assert!(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "previewAttachment",
+                json!({"botId": "chief@oracle", "uploadId": uuid::Uuid::new_v4().to_string()})
+            )
+            .await
+            .is_err(),
+            "a network bot isn't owned by this host"
+        );
+        assert!(
+            call(
+                &fixture.hub,
+                &Caller::Local,
+                "previewAttachment",
+                json!({"botId": "missing", "uploadId": uuid::Uuid::new_v4().to_string()})
+            )
+            .await
+            .is_err(),
+            "an unknown bot is an error"
+        );
+        let id = fixture.upload("big.pdf", &[]);
+        let root = crate::chat::uploads::root(&fixture.hub.store.bot("b1").unwrap().unwrap().config);
+        let path = crate::chat::uploads::path_of(&root, &json!({"id": id, "name": "big.pdf"})).unwrap();
+        std::fs::write(path, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        assert!(fixture.read(&id).await.is_err(), "PDFs over 16 MiB are refused");
+    }
+
+    #[tokio::test]
+    async fn preview_attachment_rejects_zip_bombs() {
+        let fixture = Fixture::new();
+        let bomb = zip_bytes(&[(
+            "sheet.xml",
+            vec![b'x'; usize::try_from(32 * 1024 * 1024 + 1).expect("test limit fits usize")],
+        )]);
+        let id = fixture.upload("bomb.xlsx", &bomb);
+        assert!(fixture.read(&id).await.is_err(), "a workbook that expands past 32 MiB is refused");
+    }
+}

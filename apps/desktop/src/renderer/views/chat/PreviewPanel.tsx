@@ -11,6 +11,7 @@ import {
   draftWithAnnotations,
   type PreviewAnnotation,
 } from '@shared/preview-annotations'
+import { loadAttachmentPreview } from './attachment-preview'
 import './preview-panel.css'
 
 interface PreviewPanelProps {
@@ -99,8 +100,8 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     return () => { alive = false }
   }, [activePath, botId, store])
 
-  // A chat attachment bypasses the workspace file list: its bytes come from the upload store, which the host
-  // serves for local and remote chats alike. The host applies the same size, UTF-8 and 32 MiB zip-bomb guards.
+  // A chat attachment bypasses the workspace file list. The current host parses it; an older computer, or a
+  // network bot this host doesn't own, falls back to the universal readUpload bytes path the image viewer uses.
   useEffect(() => {
     if (!attachment) {
       setAttachmentContent(null)
@@ -109,8 +110,16 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     let alive = true
     setError('')
     setPending(null)
-    store.ready().then((client) => client.previewAttachment(attachment.botId, attachment.uploadId, attachment.taskId)).then((result) => {
-      if (alive) setAttachmentContent({ target: attachment, content: result })
+    const target = attachment
+    void (async () => {
+      const client = await store.ready()
+      return loadAttachmentPreview(
+        target.name,
+        () => client.previewAttachment(target.botId, target.uploadId, target.taskId),
+        () => store.attachmentData(target.uploadId, target.botId),
+      )
+    })().then((result) => {
+      if (alive) setAttachmentContent({ target, content: result })
     }).catch((reason: unknown) => {
       if (alive) setError(String(reason))
     })
