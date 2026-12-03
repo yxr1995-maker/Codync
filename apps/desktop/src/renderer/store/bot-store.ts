@@ -85,9 +85,9 @@ export class BotStore extends BotSync {
     this.changed()
   }
 
-  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}) {
+  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<boolean> {
     const trimmed = text.trim()
-    if ((!trimmed && !files.length) || this.retired) return
+    if ((!trimmed && !files.length) || this.retired) return Promise.resolve(false)
     this.lastSentNonce = nonce
     const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
     if (call) data.call = call
@@ -101,7 +101,7 @@ export class BotStore extends BotSync {
       turn: 0, data, createdAt: Date.now(), updatedAt: 0,
     })
     this.changed()
-    void (async () => {
+    return (async () => {
       try {
         // Safe to repeat: the computer skips a nonce it already has.
         const e = await this.withLink(async (client) => {
@@ -115,9 +115,11 @@ export class BotStore extends BotSync {
         // Only once it arrived, so a resend counts once.
         noteActiveDay()
         if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
+        return true
       } catch (error) {
         if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
         this.markLocal(nonce, botId, 'failed')
+        return false
       }
     })()
   }

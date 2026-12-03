@@ -10,6 +10,7 @@ import {
   pickCardKey,
   resolveEntryVisuals,
   sanitizeVisualUrl,
+  submitPickReply,
   visualToPlainText,
   type VisualPickCard,
 } from './visual-cards.ts'
@@ -189,4 +190,89 @@ test('layoutDiagram assigns topological layers and routes cycle back-edges via r
 test('VisualCard component uses zero dangerouslySetInnerHTML', () => {
   const src = readFileSync(new URL('./VisualCard.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(src, /dangerouslySetInnerHTML/)
+})
+
+test('submitPickReply leaves pick unlocked on send failure/rejection so user can retry, and avoids state updates after unmount', async () => {
+  const sendingStates: boolean[] = []
+  let locked = false
+  let attempt = 0
+
+  // Attempt 1 returns false -> must clear sending without locking
+  const first = await submitPickReply(
+    'Deploy canary',
+    async () => {
+      attempt += 1
+      return false
+    },
+    {
+      setSending: (next) => sendingStates.push(next),
+      markSent: () => {
+        locked = true
+      },
+    },
+  )
+  assert.equal(first, false)
+  assert.equal(attempt, 1)
+  assert.equal(locked, false)
+  assert.deepEqual(sendingStates, [true, false])
+
+  // Attempt 2 throws -> still unlocked & retryable
+  const second = await submitPickReply(
+    'Deploy canary',
+    async () => {
+      attempt += 1
+      throw new Error('network down')
+    },
+    {
+      setSending: (next) => sendingStates.push(next),
+      markSent: () => {
+        locked = true
+      },
+    },
+  )
+  assert.equal(second, false)
+  assert.equal(attempt, 2)
+  assert.equal(locked, false)
+  assert.deepEqual(sendingStates, [true, false, true, false])
+
+  // Attempt 3 succeeds -> locks card
+  const third = await submitPickReply(
+    'Deploy canary',
+    async () => {
+      attempt += 1
+      return true
+    },
+    {
+      setSending: (next) => sendingStates.push(next),
+      markSent: () => {
+        locked = true
+      },
+    },
+  )
+  assert.equal(third, true)
+  assert.equal(attempt, 3)
+  assert.equal(locked, true)
+  assert.deepEqual(sendingStates, [true, false, true, false, true, false])
+
+  // Unmounted before resolution -> does not leak state updates
+  let mounted = true
+  const unmountedStates: boolean[] = []
+  let unmountedLocked = false
+  const fourth = await submitPickReply(
+    'Deploy canary',
+    async () => {
+      mounted = false
+      return true
+    },
+    {
+      isMounted: () => mounted,
+      setSending: (next) => unmountedStates.push(next),
+      markSent: () => {
+        unmountedLocked = true
+      },
+    },
+  )
+  assert.equal(fourth, true)
+  assert.deepEqual(unmountedStates, [true])
+  assert.equal(unmountedLocked, false)
 })

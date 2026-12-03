@@ -31,7 +31,7 @@ import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
 import { MarkdownText } from './Markdown'
 import { VisualCard } from './VisualCard'
-import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard } from './visual-cards'
+import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import { previewLinks } from './preview-panel'
 import { canReplyToPart, useSelectedPart } from './selected-part'
 import { DecisionCard } from './DecisionCard'
@@ -64,7 +64,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openAttachmentPreview?: (target: AttachmentPreviewTarget) => void
   openPluginSlot?: (slot: PluginUiSlotEntry) => void
   onComposerDraft?: (text: string) => void
-  onSendText?: (text: string) => void
+  onSendText?: PickSendFn
   onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void
   sentPickCards?: ReadonlySet<string>
   onMarkPickSent?: (key: string) => void
@@ -309,7 +309,7 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: (text: string) => void; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
+export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)

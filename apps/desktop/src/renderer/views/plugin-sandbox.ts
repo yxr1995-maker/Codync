@@ -238,6 +238,17 @@ export function subscribePluginWorkspaceChanged(
   }
 }
 
+export function shouldDeliverWorkspaceChangedEvent(
+  boundBotId: string | null | undefined,
+  activeWatchIds: ReadonlySet<string>,
+  payload: Pick<PluginWorkspaceChangedEvent, 'botId' | 'watchId'>,
+): boolean {
+  const bound = typeof boundBotId === 'string' ? boundBotId.trim() : ''
+  if (!bound || payload.botId !== bound) return false
+  if (!payload.watchId || !activeWatchIds.has(payload.watchId)) return false
+  return true
+}
+
 export function resolvePluginResourceTarget(
   pluginId: string,
   rawResourceUri: unknown,

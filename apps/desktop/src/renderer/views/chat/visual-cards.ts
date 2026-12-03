@@ -339,3 +339,41 @@ export function layoutDiagram(
     edges: routedEdges,
   }
 }
+
+export type PickSendFn = (text: string) => Promise<boolean | void> | boolean | void
+
+export interface PickSubmitCallbacks {
+  isMounted?: () => boolean
+  setSending: (sending: boolean) => void
+  markSent: () => void
+}
+
+/**
+ * Dispatches a pick card reply and marks the card sent only after delivery succeeds.
+ * Returns `true` when sent and locked, or `false` when rejected/failed so the user can retry.
+ */
+export async function submitPickReply(
+  replyText: string,
+  onSend: PickSendFn | undefined,
+  callbacks: PickSubmitCallbacks,
+): Promise<boolean> {
+  if (!replyText || !onSend) return false
+  const isMounted = callbacks.isMounted ?? (() => true)
+  callbacks.setSending(true)
+  try {
+    const result = await onSend(replyText)
+    const succeeded = result !== false
+    if (!succeeded) {
+      if (isMounted()) callbacks.setSending(false)
+      return false
+    }
+    if (isMounted()) {
+      callbacks.setSending(false)
+      callbacks.markSent()
+    }
+    return true
+  } catch {
+    if (isMounted()) callbacks.setSending(false)
+    return false
+  }
+}

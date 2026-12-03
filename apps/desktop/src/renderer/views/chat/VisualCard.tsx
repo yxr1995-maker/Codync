@@ -9,8 +9,10 @@ import {
   formatPickResponse,
   layoutDiagram,
   sanitizeVisualUrl,
+  submitPickReply,
   visualToPlainText,
   type BubbleVisualCard,
+  type PickSendFn,
   type VisualCompareCard,
   type VisualDiagramCard,
   type VisualMetricsCard,
@@ -24,7 +26,7 @@ export interface VisualCardProps {
   onExpand?: () => void
   onOpenPreview?: (target: string) => void
   onDraft?: (text: string) => void
-  onSend?: (text: string) => void
+  onSend?: PickSendFn
   pickSent?: boolean
   onMarkPickSent?: () => void
 }
@@ -441,19 +443,29 @@ function PickBody({
 }: {
   card: VisualPickCard
   onDraft?: (text: string) => void
-  onSend?: (text: string) => void
+  onSend?: PickSendFn
   pickSent: boolean
   onMarkPickSent?: () => void
   tr: (text: string) => string
 }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [customText, setCustomText] = useState('')
+  const [sending, setSending] = useState(false)
   const [localSent, setLocalSent] = useState(false)
+  const mountedRef = useRef(true)
+  const sendingRef = useRef(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const locked = pickSent || localSent
+  const busy = locked || sending
   const multi = Boolean(card.multiple)
 
   const toggleOption = (id: string) => {
-    if (locked) return
+    if (busy) return
     if (multi) {
       setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
     } else {
@@ -473,7 +485,7 @@ function PickBody({
             <button
               key={opt.id}
               type="button"
-              disabled={locked}
+              disabled={busy}
               role={multi ? 'checkbox' : 'radio'}
               aria-checked={isSelected}
               className={`visual-pick-option${isSelected ? ' selected' : ''}`}
@@ -499,7 +511,7 @@ function PickBody({
           type="text"
           className="visual-pick-custom"
           value={customText}
-          disabled={locked}
+          disabled={busy}
           placeholder={tr('Add a note or custom option…')}
           aria-label={tr('Add a note or custom option…')}
           onChange={(e) => setCustomText(e.target.value)}
@@ -516,21 +528,31 @@ function PickBody({
           ) : (
             <>
               {onDraft ? (
-                <Button kind="secondary" disabled={!replyText} onClick={() => onDraft(replyText)}>
+                <Button kind="secondary" disabled={!replyText || sending} onClick={() => onDraft(replyText)}>
                   Fill draft
                 </Button>
               ) : null}
               {onSend ? (
                 <Button
                   kind="primary"
-                  disabled={!replyText}
+                  disabled={!replyText || sending}
                   onClick={() => {
-                    onSend(replyText)
-                    setLocalSent(true)
-                    onMarkPickSent?.()
+                    if (locked || sendingRef.current || !replyText) return
+                    sendingRef.current = true
+                    void submitPickReply(replyText, onSend, {
+                      isMounted: () => mountedRef.current,
+                      setSending: (next) => {
+                        if (!next) sendingRef.current = false
+                        setSending(next)
+                      },
+                      markSent: () => {
+                        setLocalSent(true)
+                        onMarkPickSent?.()
+                      },
+                    })
                   }}
                 >
-                  Send
+                  {sending ? 'Sending…' : 'Send'}
                 </Button>
               ) : null}
             </>
@@ -554,7 +576,7 @@ export function VisualZoomPanel({
   onClose: () => void
   onOpenPreview?: (target: string) => void
   onDraft?: (text: string) => void
-  onSend?: (text: string) => void
+  onSend?: PickSendFn
   pickSent?: boolean
   onMarkPickSent?: () => void
 }) {

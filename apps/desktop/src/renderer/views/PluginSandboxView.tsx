@@ -49,6 +49,7 @@ import {
   SCOPE_GROUP_READ,
   SCOPE_WORKSPACE_READ,
   setPluginUiState,
+  shouldDeliverWorkspaceChangedEvent,
   subscribePluginSettingsChanged,
   subscribePluginWorkspaceChanged,
   type BridgeWatchTopic,
@@ -112,6 +113,7 @@ export function PluginSandboxView({
   const frameKey = pluginFrameKey(computerId, activeBotId, pluginId, expectedEntry || 'default')
   const portRef = useRef<MessagePort | null>(null)
   const watchedTopicsRef = useRef(new Set<BridgeWatchTopic>())
+  const watchIdsRef = useRef(new Set<string>())
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingSendRef = useRef<PendingSendRequest | null>(null)
 
@@ -129,6 +131,18 @@ export function PluginSandboxView({
     }
   }, [])
 
+  const unwatchAllActive = useCallback(() => {
+    if (watchIdsRef.current.size === 0) return
+    const ids = [...watchIdsRef.current]
+    watchIdsRef.current.clear()
+    for (const watchId of ids) {
+      void window.codync.plugins
+        .bridgeCall(computerId, pluginId, effectiveHash ?? '', 'workspace.unwatch', { watchId }, activeBotId)
+        // eslint-disable-next-line no-restricted-syntax -- best-effort watcher cleanup when unmounting or session becomes unavailable
+        .catch(() => {})
+    }
+  }, [activeBotId, computerId, effectiveHash, pluginId])
+
   // Immediately invalidate cached bridge tokens and close ports when plugin goes unavailable.
   const settlePendingSend = useCallback((sent: boolean) => {
     const current = pendingSendRef.current
@@ -140,6 +154,7 @@ export function PluginSandboxView({
 
   useEffect(() => {
     if (resolution.status !== 'ready') {
+      unwatchAllActive()
       window.codync.plugins.invalidateSession(computerId, pluginId)
       watchedTopicsRef.current.clear()
       closePort()
@@ -149,7 +164,7 @@ export function PluginSandboxView({
     } else if (mountedHash === null) {
       setMountedHash(resolution.bundleHash)
     }
-  }, [closePort, computerId, mountedHash, pluginId, resolution, settlePendingSend])
+  }, [closePort, computerId, mountedHash, pluginId, resolution, settlePendingSend, unwatchAllActive])
 
   // Inform main process which host computer owns active plugin UI fetches.
   useEffect(() => {
@@ -165,21 +180,23 @@ export function PluginSandboxView({
     setFrameSuspended(false)
     const off = pluginFramePool.onEvict(frameKey, () => {
       setFrameSuspended(true)
+      unwatchAllActive()
       closePort()
     })
     return () => {
       off()
       pluginFramePool.release(frameKey)
     }
-  }, [closePort, effectiveHash, frameKey, resolution.status])
+  }, [closePort, effectiveHash, frameKey, resolution.status, unwatchAllActive])
 
   useEffect(() => {
     return () => {
+      unwatchAllActive()
       closePort()
       settlePendingSend(false)
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     }
-  }, [closePort, settlePendingSend])
+  }, [closePort, settlePendingSend, unwatchAllActive])
 
   const sendToFrame = useCallback(
     (payload: BridgeResponseMessage | BridgeEventMessage) => {
@@ -431,13 +448,44 @@ export function PluginSandboxView({
             const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
             return replyOk(result)
           }
-          case 'workspace.stat':
-          case 'workspace.watch':
+          case 'workspace.stat': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) return replyErr(403, 'Plugin lacks workspace:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, 'workspace.stat', { ...req.params, botId: bound.botId }, bound.botId)
+            return replyOk(result)
+          }
+          case 'workspace.watch': {
+            if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) return replyErr(403, 'Plugin lacks workspace:read scope')
+            const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
+            if (!bound.ok) return replyErr(bound.status, bound.message)
+            const result = (await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.watch',
+              { ...req.params, botId: bound.botId },
+              bound.botId,
+            )) as { watchId?: string }
+            if (typeof result?.watchId === 'string' && result.watchId) {
+              watchIdsRef.current.add(result.watchId)
+            }
+            return replyOk(result)
+          }
           case 'workspace.unwatch': {
             if (!hasScope(plugin, SCOPE_WORKSPACE_READ)) return replyErr(403, 'Plugin lacks workspace:read scope')
             const bound = assertBoundBotId(activeBotId, typeof req.params.botId === 'string' ? req.params.botId : activeBotId)
             if (!bound.ok) return replyErr(bound.status, bound.message)
-            const result = await window.codync.plugins.bridgeCall(computerId, pluginId, effectiveHash, req.method, { ...req.params, botId: bound.botId }, bound.botId)
+            const watchId = typeof req.params.watchId === 'string' ? req.params.watchId.trim() : ''
+            if (watchId) watchIdsRef.current.delete(watchId)
+            const result = await window.codync.plugins.bridgeCall(
+              computerId,
+              pluginId,
+              effectiveHash,
+              'workspace.unwatch',
+              { ...req.params, watchId, botId: bound.botId },
+              bound.botId,
+            )
             return replyOk(result)
           }
           case 'ui.openWorkspaceFile': {
@@ -635,7 +683,7 @@ export function PluginSandboxView({
   useEffect(() => {
     if (resolution.status !== 'ready' || !effectiveHash) return
     return subscribePluginWorkspaceChanged(computerId, pluginId, (payload) => {
-      if (activeBotId && payload.botId !== activeBotId) return
+      if (!shouldDeliverWorkspaceChangedEvent(activeBotId, watchIdsRef.current, payload)) return
       sendToFrame({
         kind: PLUGIN_BRIDGE_MESSAGE_KIND,
         apiVersion: PLUGIN_BRIDGE_API_VERSION,
@@ -740,6 +788,7 @@ export function PluginSandboxView({
           <Button
             kind="primary"
             onClick={() => {
+              unwatchAllActive()
               closePort()
               setMountedHash(resolution.bundleHash)
               setReloadNonce((n) => n + 1)

@@ -45,6 +45,7 @@ const {
   pluginPageKey,
   resolvePluginSandboxState,
   sanitizeWatchTopic,
+  shouldDeliverWorkspaceChangedEvent,
 } = await import('./plugin-sandbox.ts')
 
 const makePlugin = (overrides: Partial<PluginSummary> = {}): PluginSummary => ({
@@ -166,4 +167,41 @@ test('workspace:changed bus delivers events scoped per computer and plugin', () 
   })
   unsub()
   assert.deepEqual(got, ['bot_1:w1'])
+})
+
+test('shouldDeliverWorkspaceChangedEvent enforces bound botId and active watchId', () => {
+  const active = new Set(['w_active'])
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent('bot_1', active, { botId: 'bot_1', watchId: 'w_active' }),
+    true,
+  )
+  // Unbound frame or mismatched botId must be dropped
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent(null, active, { botId: 'bot_1', watchId: 'w_active' }),
+    false,
+  )
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent('', active, { botId: 'bot_1', watchId: 'w_active' }),
+    false,
+  )
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent('bot_2', active, { botId: 'bot_1', watchId: 'w_active' }),
+    false,
+  )
+  // Stale, unwatched, or empty watchId must be dropped
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent('bot_1', active, { botId: 'bot_1', watchId: 'w_other' }),
+    false,
+  )
+  assert.equal(
+    shouldDeliverWorkspaceChangedEvent('bot_1', active, { botId: 'bot_1', watchId: '' }),
+    false,
+  )
+})
+
+test('PluginSandboxView tracks watchIdsRef, cleans up watchers, and validates SSE delivery', () => {
+  const src = readFileSync(new URL('./PluginSandboxView.tsx', import.meta.url), 'utf8')
+  assert.match(src, /watchIdsRef\s*=\s*useRef\(new Set<string>\(\)\)/)
+  assert.match(src, /unwatchAllActive/)
+  assert.match(src, /shouldDeliverWorkspaceChangedEvent\(activeBotId,\s*watchIdsRef\.current,\s*payload\)/)
 })
