@@ -152,15 +152,8 @@ test('malformed XML numeric entities stay literal instead of throwing', async ()
   assert.deepEqual(sheet[0]?.rows, [['&#x99999999;']])
 })
 
-test('a .docx opens as paragraphs, tables and inline comments', async () => {
-  const document = '<w:document><w:body>'
-    + '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>租赁合同</w:t></w:r></w:p>'
-    + '<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>甲方</w:t><w:tab/><w:t>乙方</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>'
-    + '<w:tbl>'
-    + '<w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>金额</w:t></w:r></w:p></w:tc></w:tr>'
-    + '<w:tr><w:tc><w:p><w:r><w:t>租金</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr>'
-    + '</w:tbl>'
-    + '</w:body></w:document>'
+test('a .docx passes raw base64 bytes through for docx-preview and extracts comments.xml', async () => {
+  const document = '<w:document><w:body><w:p><w:r><w:t>租赁合同</w:t></w:r></w:p></w:body></w:document>'
   const comments = '<w:comments><w:comment w:id="1" w:author="法务"><w:p><w:r><w:t>确认租赁期限</w:t></w:r></w:p></w:comment></w:comments>'
   const docx = zip(new Map([
     ['word/document.xml', bytes(document)],
@@ -169,10 +162,8 @@ test('a .docx opens as paragraphs, tables and inline comments', async () => {
   const parsed = await attachmentPreviewFromBytes('合同.docx', docx)
   assert.equal(parsed.kind, 'docx')
   if (parsed.kind !== 'docx') return
-  assert.equal(parsed.blocks.length, 3)
-  assert.deepEqual(parsed.blocks[0], { type: 'paragraph', text: '租赁合同', heading: true, comments: [] })
-  assert.deepEqual(parsed.blocks[1], { type: 'paragraph', text: '甲方\t乙方', heading: false, comments: ['1'] })
-  assert.deepEqual(parsed.blocks[2], { type: 'table', rows: [['项目', '金额'], ['租金', '100']], comments: [] })
+  assert.equal(parsed.encoding, 'base64')
+  assert.deepEqual(Buffer.from(parsed.data, 'base64'), Buffer.from(docx))
   assert.deepEqual(parsed.comments, [{ id: '1', author: '法务', text: '确认租赁期限' }])
 })
 

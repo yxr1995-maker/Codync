@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { addAnnotation, anchorHref, draftWithAnnotations, parsePreviewAnchor } from './preview-annotations.ts'
+import {
+  addAnnotation,
+  anchorHref,
+  buildAnnotationReflow,
+  draftWithAnnotations,
+  parsePreviewAnchor,
+  rectPtToPercent,
+  rectPxToPt,
+  unionPtRects,
+  type PreviewAnnotation,
+} from './preview-annotations.ts'
 
 const lineNote = {
   id: 'a1',
@@ -47,4 +57,67 @@ test('a cell note keeps its sheet, header and original value in the chat draft',
   assert.match(draft, /渠道数据!3 行 4 列/)
   assert.match(draft, /表头 成交，原值 214/)
   assert.match(draft, /codync-preview:/)
+})
+
+test('physical pt coordinates convert cleanly across zoom scales without drift', () => {
+  const pagePt = { width: 595, height: 842 }
+  // Same logical rectangle rendered at 100% (793.33x1122.67) and 150% (1190x1684)
+  const ptAt100 = rectPxToPt({ x: 100, y: 200, width: 150, height: 24 }, { width: 793.3333, height: 1122.6667 }, pagePt)
+  const ptAt150 = rectPxToPt({ x: 150, y: 300, width: 225, height: 36 }, { width: 1190, height: 1684 }, pagePt)
+  assert.deepEqual(ptAt100, ptAt150)
+
+  const pct = rectPtToPercent(ptAt100, pagePt)
+  assert.ok(Math.abs(pct.leftPct - (100 / 793.3333) * 100) < 0.05)
+  assert.ok(Math.abs(pct.topPct - (200 / 1122.6667) * 100) < 0.05)
+
+  const union = unionPtRects([
+    { x: 40, y: 100, width: 120, height: 14 },
+    { x: 60, y: 116, width: 140, height: 14 },
+  ])
+  assert.deepEqual(union, { x: 40, y: 100, width: 160, height: 30 })
+})
+
+test('page pt-rect anchors and memory PNG screenshots round-trip into chat reflow without mutating files', () => {
+  const note: PreviewAnnotation = {
+    id: 'p1',
+    fileId: '合同.pdf',
+    fileName: '合同.pdf',
+    relativePath: '合同.pdf',
+    anchor: {
+      page: 3,
+      excerpt: '甲方应于每月 5 日前支付租金',
+      selectedText: '甲方应于每月 5 日前支付租金',
+      nearbyText: '第二条 租金及支付方式：甲方应于每月 5 日前支付租金，逾期按日万分之五计息。',
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      selectionRectsPt: [{ x: 72, y: 240, width: 220, height: 14 }],
+    },
+    body: '改为每月 10 日前支付',
+    screenshotPng: {
+      mimeType: 'image/png',
+      name: '合同-p3-1.png',
+      dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      width: 260,
+      height: 60,
+    },
+  }
+  const href = anchorHref(note)
+  const parsed = parsePreviewAnchor(href)
+  assert.deepEqual(parsed, {
+    relativePath: '合同.pdf',
+    page: 3,
+    selectionRectsPt: [{ x: 72, y: 240, width: 220, height: 14 }],
+  })
+
+  const reflow = buildAnnotationReflow('', [note])
+  assert.match(reflow.text, /第 3 页/)
+  assert.match(reflow.text, /甲方应于每月 5 日前支付租金/)
+  assert.match(reflow.text, /邻近上下文/)
+  assert.match(reflow.text, /附图 #1: 合同-p3-1\.png/)
+  assert.equal(reflow.attachments.length, 1)
+  assert.deepEqual(reflow.attachments[0], {
+    name: '合同-p3-1.png',
+    mimeType: 'image/png',
+    dataBase64: note.screenshotPng!.dataBase64,
+  })
 })

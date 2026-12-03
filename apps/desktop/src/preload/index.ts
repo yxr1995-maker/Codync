@@ -247,6 +247,8 @@ const bridge: CodyncBridge = {
     write: (id, offset, data) => ipcRenderer.invoke('files:write', id, offset, data),
     finish: (id) => ipcRenderer.invoke('files:finish', id),
     cancel: (id) => ipcRenderer.invoke('files:cancel', id),
+    prepareTempForDrag: (source) => ipcRenderer.invoke('files:prepareTempForDrag', source),
+    startDrag: (dragId) => ipcRenderer.invoke('files:startDrag', dragId),
   },
   app: {
     attended: () => ipcRenderer.invoke('app:attended'),

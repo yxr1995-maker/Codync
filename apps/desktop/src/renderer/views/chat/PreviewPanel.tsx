@@ -13,6 +13,7 @@ import {
   type PreviewAnnotation,
 } from '@shared/preview-annotations'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
+import { DocxPreviewStage } from './DocxPreviewStage'
 import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
 import './preview-panel.css'
 
@@ -66,8 +67,8 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   const [notice, setNotice] = useState('')
   /** Read for one attachment, tagged with that attachment's key: a previous file never shows under a new one. */
   const [attachmentContent, setAttachmentContent] = useState<{ key: string; content: PreviewContent } | null>(null)
-  /** The docx comment whose text is open below the document. */
-  const [selectedComment, setSelectedComment] = useState<string | null>(null)
+  /** Whether the docx comments drawer is open. */
+  const [docxCommentsOpen, setDocxCommentsOpen] = useState(false)
   /** The chat's own files, listed when this computer's host has no workspace view (an older host, or another computer). */
   const [chatTargets, setChatTargets] = useState<AttachmentPreviewTarget[] | null>(null)
   /** The file picked from that list. */
@@ -156,7 +157,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
     const key = attachmentKey
     setError('')
     setPending(null)
-    setSelectedComment(null)
+    setDocxCommentsOpen(false)
     setSheetIndex(0)
     const bytes = async () => {
       if (!target.shared) return store.attachmentData(target.uploadId, target.botId)
@@ -361,46 +362,22 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   }
 
   const renderDocx = () => {
-    if (shown?.kind !== 'docx') return null
-    const byId = new Map(shown.comments.map((comment, index) => [comment.id, { ...comment, number: index + 1 }]))
+    if (shown?.kind !== 'docx' || !shownFile) return null
     return (
       <div className="preview-card preview-docx">
         <div className="preview-card-header">
-          <span className="preview-card-title">{shownFile?.name ?? ''}</span>
-          <span className="preview-card-meta">{tr('{count} comments').replace('{count}', String(shown.comments.length))}</span>
+          <span className="preview-card-title">{shownFile.name}</span>
+          <span className="preview-card-meta">{tr('{count} comments').replace('{count}', String(shown.comments?.length ?? 0))}</span>
         </div>
-        <div className="preview-docx-body">
-          {shown.blocks.map((block, index) => block.type === 'table' ? (
-            <div key={index} className="preview-table-wrap">
-              <table className="preview-table">
-                <tbody>
-                  {block.rows.map((row, rowIndex) => (
-                    <tr key={rowIndex}>{row.map((cell, columnIndex) => <td key={columnIndex} className={rowIndex === 0 ? 'header' : ''}>{cell}</td>)}</tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p key={index} className={block.heading ? 'preview-docx-heading' : 'preview-docx-paragraph'}>
-              {block.text}
-              {block.comments.map((id) => {
-                const comment = byId.get(id)
-                if (!comment) return null
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className={selectedComment === id ? 'preview-docx-comment active' : 'preview-docx-comment'}
-                    title={comment.text}
-                    aria-label={tr('Comment {number}').replace('{number}', String(comment.number))}
-                    onClick={() => setSelectedComment((current) => current === id ? null : id)}
-                  >{comment.number}</button>
-                )
-              })}
-            </p>
-          ))}
-          {!shown.blocks.length ? <div className="preview-empty">{tr('This document has no text to show.')}</div> : null}
-        </div>
+        <DocxPreviewStage
+          relativePath={shown.relativePath}
+          dataBase64={shown.data}
+          comments={shown.comments}
+          commentsOpen={docxCommentsOpen}
+          onToggleComments={() => setDocxCommentsOpen((open) => !open)}
+          annotations={annotations.filter((item) => item.relativePath === shownFile.relativePath)}
+          onAnnotateAnchor={(anchor) => setPending({ file: shownFile, body: '', anchor })}
+        />
       </div>
     )
   }
@@ -434,8 +411,7 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
   }) : ''
 
   const attachmentName = shownTarget?.name ?? ''
-  const comments = shown?.kind === 'docx' ? shown.comments.length : 0
-  const openComment = selectedComment && shown?.kind === 'docx' ? shown.comments.find((comment) => comment.id === selectedComment) : undefined
+  const comments = shown?.kind === 'docx' ? (shown.comments?.length ?? 0) : 0
   return (
     <div className="preview-panel">
       <div className="preview-header">
@@ -481,16 +457,6 @@ export function PreviewPanel({ botId, initialPath = null, focus = null, attachme
         {shownFile?.kind === 'docx' ? renderDocx() : null}
         {shownFile?.kind === 'pdf' ? renderPdf() : null}
       </div>
-      {openComment ? (
-        <div className="preview-popover preview-comment-popover">
-          <div className="preview-popover-head">
-            <strong>{openComment.author || tr('Comment {number}').replace('{number}', String(shown?.kind === 'docx' ? shown.comments.indexOf(openComment) + 1 : 1))}</strong>
-            <span />
-            <button type="button" onClick={() => setSelectedComment(null)} aria-label={tr('Close annotation')}>×</button>
-          </div>
-          <p className="preview-comment-text">{openComment.text}</p>
-        </div>
-      ) : null}
       {pending ? (
         <div className="preview-popover">
           <div className="preview-popover-head">

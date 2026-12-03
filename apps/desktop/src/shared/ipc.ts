@@ -202,6 +202,28 @@ export type SpeechEvent =
 /** A dropped, pasted or picked file: its name and bytes. */
 export type PickedFile = { name: string; data: Uint8Array }
 
+/** Verified source allowed to stage a temporary file for native OS drag-out. */
+export type DragFileSource =
+  | {
+      kind: 'workspace'
+      relativePath: string
+      filename?: string
+      sha256: string
+      bytes: Uint8Array
+    }
+  | {
+      kind: 'shared'
+      file: SharedFile
+      bytes: Uint8Array
+    }
+
+export interface PreparedDragFile {
+  dragId: string
+  filename: string
+  size: number
+  sha256: string
+}
+
 export interface CodyncBridge {
   platform: 'darwin' | 'linux' | 'win32'
   appName: string
@@ -348,6 +370,8 @@ export interface CodyncBridge {
     write(id: string, offset: number, data: Uint8Array): Promise<void>
     finish(id: string): Promise<void>
     cancel(id: string): Promise<void>
+    prepareTempForDrag(source: DragFileSource): Promise<PreparedDragFile>
+    startDrag(dragId: string): Promise<boolean>
   }
   app: {
     /** Whether someone is looking at this window (shown, and the computer in use), then each change. */

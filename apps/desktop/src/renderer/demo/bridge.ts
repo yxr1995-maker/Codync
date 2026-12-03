@@ -139,7 +139,7 @@ const bridge: CodyncBridge = {
     exportAttachmentFile: unavailable,
     openExternal() {},
   },
-  files: { begin: unavailable, write: async () => {}, finish: async () => {}, cancel: async () => {} },
+  files: { begin: unavailable, write: async () => {}, finish: async () => {}, cancel: async () => {}, prepareTempForDrag: unavailable, startDrag: async () => false },
   app: {
     attended: async () => true,
     onAttended: none,

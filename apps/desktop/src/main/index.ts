@@ -12,7 +12,7 @@ import { keepArtifactsInFrame, registerArtifacts, registerArtifactScheme } from 
 import { keepPluginsInFrame, registerPlugins, registerPluginScheme } from './plugins'
 import { registerRemoteKeyboard } from './remote-keyboard'
 import { registerHostProxy } from './host-proxy'
-import { readClipboardFiles, readFiles } from './files'
+import { readClipboardFiles, readFiles, registerDragFiles } from './files'
 import { Tray } from './tray'
 import { applyDockVisibility, setShowInDock, showInDock } from './dock'
 import { AccountService } from './account'
@@ -152,6 +152,7 @@ function registerIPC(tray: Tray) {
   ipcMain.on('app:name', (e) => (e.returnValue = app.getName()))
   ipcMain.on('app:scheme', (e) => (e.returnValue = identity.scheme))
   registerFileSaves()
+  registerDragFiles()
   registerArtifacts()
   registerRemoteKeyboard()
   ipcMain.on('app:version', (e) => (e.returnValue = app.getVersion()))

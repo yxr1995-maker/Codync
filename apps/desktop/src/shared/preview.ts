@@ -13,24 +13,19 @@ export interface PreviewSheet {
   totalColumns: number
 }
 
-/** One paragraph or table of a `.docx`, in document order; `comments` are the ids it carries inline. */
-export type PreviewDocxBlock =
-  | { type: 'paragraph'; text: string; heading: boolean; comments: string[] }
-  | { type: 'table'; rows: string[][]; comments: string[] }
-
-/** A comment recorded in a `.docx`: shown under its inline mark and in the panel's comment list. */
+/** A comment recorded in a `.docx`: shown in the collapsible original comments panel. */
 export interface PreviewDocxComment {
   id: string
   author: string
   text: string
 }
 
-/** Host responses are deliberately small: text is UTF-8, PDF is base64, sheets are paged rows, a `.docx` is text. */
+/** Host & fallback preview payloads: text is UTF-8, sheets are paged rows, PDF and DOCX pass raw base64 bytes. */
 export type PreviewContent =
   | { relativePath: string; kind: 'document' | 'sheet'; content: string }
   | { relativePath: string; kind: 'sheet'; sheets: PreviewSheet[] }
   | { relativePath: string; kind: 'pdf'; encoding: 'base64'; data: string }
-  | { relativePath: string; kind: 'docx'; blocks: PreviewDocxBlock[]; comments: PreviewDocxComment[] }
+  | { relativePath: string; kind: 'docx'; encoding: 'base64'; data: string; comments?: PreviewDocxComment[] }
 
 /** An anchor carried from a chat message into this preview. */
 export type PreviewFocus =
@@ -54,6 +49,32 @@ export interface AttachmentPreviewTarget {
   source?: 'uploads' | 'shared-files' | string
 }
 
+export function decodeBase64Bytes(base64: string): Uint8Array {
+  const clean = base64.replace(/\s+/g, '')
+  if (!clean) return new Uint8Array(0)
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(clean, 'base64'))
+  }
+  const binary = atob(clean)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index)
+  }
+  return bytes
+}
+
+export function encodeBase64Bytes(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
+  }
+  let binary = ''
+  const chunk = 0x8000
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk))
+  }
+  return btoa(binary)
+}
+
 export function isTextTab(file: PreviewFile): boolean {
   return file.kind === 'document' || /\.(tsv|csv)$/i.test(file.name)
 }
@@ -63,7 +84,7 @@ export function isPreviewableName(name: string): boolean {
   return /\.(pdf|docx|md|markdown|txt|csv|tsv|xlsx|xls)$/i.test(name)
 }
 
-/** A Word document the preview reads as paragraphs, tables and comments (a zip, parsed in this window). */
+/** A Word document the preview renders as white-paper pages via docx-preview. */
 export function isDocxName(name: string): boolean {
   return /\.docx$/i.test(name)
 }
