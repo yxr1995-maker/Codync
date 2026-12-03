@@ -2728,5 +2728,8 @@
   "Drag to resize": "Перетащите, чтобы изменить размер",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "Для побочного вопроса нужна точка доступа без инструментов. Запустите Magpie или задайте CODYNC_SIDE_FALLBACK_URL.",
   "PDF could not be loaded in this window.": "Не удалось загрузить PDF в этом окне.",
-  "Ask a question about this conversation…": "Задайте вопрос об этом разговоре…"
+  "Ask a question about this conversation…": "Задайте вопрос об этом разговоре…",
+  "{count} comments": "{count} комментариев",
+  "Comment {number}": "Комментарий {number}",
+  "This document has no text to show.": "В этом документе нет текста для отображения."
 }

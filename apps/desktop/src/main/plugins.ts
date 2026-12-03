@@ -96,6 +96,7 @@ async function fetchHttpJson(url: string, init: RequestInit, timeoutMs: number):
     let message = `Host error ${res.status}`
     try {
       message = (JSON.parse(text) as { error?: string }).error ?? message
+    // eslint-disable-next-line no-restricted-syntax -- a body that isn't JSON keeps the status line
     } catch {}
     throw { status: res.status, message } satisfies CallError
   }

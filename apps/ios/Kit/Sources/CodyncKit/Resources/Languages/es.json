@@ -2728,5 +2728,8 @@
   "Drag to resize": "Arrastrar para redimensionar",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "La pregunta aparte necesita un endpoint sin herramientas. Inicia Magpie o configura CODYNC_SIDE_FALLBACK_URL.",
   "PDF could not be loaded in this window.": "No se pudo cargar el PDF en esta ventana.",
-  "Ask a question about this conversation…": "Haz una pregunta sobre esta conversación…"
+  "Ask a question about this conversation…": "Haz una pregunta sobre esta conversación…",
+  "{count} comments": "{count} comentarios",
+  "Comment {number}": "Comentario {number}",
+  "This document has no text to show.": "Este documento no tiene texto que mostrar."
 }

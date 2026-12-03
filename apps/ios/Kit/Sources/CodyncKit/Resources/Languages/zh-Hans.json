@@ -2728,5 +2728,8 @@
   "Drag to resize": "拖动以调整大小",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "旁问需要无工具端点。请启动 Magpie 或设置 CODYNC_SIDE_FALLBACK_URL。",
   "PDF could not be loaded in this window.": "此窗口无法加载 PDF。",
-  "Ask a question about this conversation…": "问一个与当前对话相关的问题…"
+  "Ask a question about this conversation…": "问一个与当前对话相关的问题…",
+  "{count} comments": "共 {count} 条批注",
+  "Comment {number}": "批注 {number}",
+  "This document has no text to show.": "此文档没有可显示的文字。"
 }

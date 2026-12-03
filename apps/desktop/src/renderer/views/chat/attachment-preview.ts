@@ -1,4 +1,4 @@
-import { parseDelimited, type PreviewContent, type PreviewSheet } from '../../../shared/preview.ts'
+import { parseDelimited, type PreviewContent, type PreviewDocxBlock, type PreviewDocxComment, type PreviewSheet } from '../../../shared/preview.ts'
 
 /** The host's preview caps, mirrored so a fallback read cannot grow past them. */
 export const ATTACHMENT_PDF_LIMIT = 16 * 1024 * 1024
@@ -8,7 +8,7 @@ export const ATTACHMENT_UNCOMPRESSED_LIMIT = 32 * 1024 * 1024
 export const SHEET_MAX_ROWS = 500
 export const SHEET_MAX_COLUMNS = 64
 
-export type AttachmentKind = 'pdf' | 'document' | 'sheet'
+export type AttachmentKind = 'pdf' | 'document' | 'sheet' | 'docx'
 
 function extensionOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? ''
@@ -18,6 +18,7 @@ function extensionOf(name: string): string {
 export function attachmentPreviewKind(name: string): AttachmentKind | null {
   const extension = extensionOf(name)
   if (extension === 'pdf') return 'pdf'
+  if (extension === 'docx') return 'docx'
   if (['md', 'markdown', 'txt'].includes(extension)) return 'document'
   if (['csv', 'tsv', 'xlsx', 'xls'].includes(extension)) return 'sheet'
   return null
@@ -71,6 +72,10 @@ export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array
     return { relativePath: name, kind: 'document', content: new TextDecoder().decode(bytes) }
   }
   if (bytes.length > ATTACHMENT_SHEET_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
+  if (kind === 'docx') {
+    const { blocks, comments } = await parseDocx(bytes)
+    return { relativePath: name, kind: 'docx', blocks, comments }
+  }
   const extension = extensionOf(name)
   if (extension === 'csv' || extension === 'tsv') {
     const rows = parseDelimited(new TextDecoder().decode(bytes), extension === 'tsv' ? '\t' : ',')
@@ -324,4 +329,100 @@ export async function parseXlsx(bytes: Uint8Array): Promise<PreviewSheet[]> {
     const rows = rowsOf(new TextDecoder().decode(files.get(path) ?? new Uint8Array()), shared)
     return sheetFromRows(name, rows)
   })
+}
+
+// MARK: - A footnote-free DOCX reader
+
+/** Paragraphs past this many are dropped: a preview, not a Word replacement. */
+const DOCX_MAX_BLOCKS = 2000
+/** Comments listed beside the document, past which the rest are counted but not drawn. */
+const DOCX_MAX_COMMENTS = 200
+
+const HEADING_STYLE = /heading|title|标题|標題|見出し|제목|titre|überschrift|título|titolo|заголовок/i
+const COMMENT_MARK = /<w:comment(?:RangeStart|RangeEnd|Reference)\b[^>]*\bw:id="(\d+)"/g
+
+/** The text of WordprocessingML runs (`<w:t>`), which `textOf` cannot read: it looks for spreadsheets' bare `<t>`. */
+function wordTextOf(xml: string): string {
+  return decodeXml([...xml.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map((match) => match[1] ?? '').join(''))
+}
+
+/** A paragraph's text, with tabs and line breaks kept and every run joined. */
+function paragraphText(xml: string): string {
+  // A tab or a break sits between runs, not inside one: wrap it in a run of its own so the order survives.
+  const withBreaks = xml.replace(/<w:tab\b[^>]*\/>/g, '<w:t>\t</w:t>').replace(/<w:br\b[^>]*\/>/g, '<w:t>\n</w:t>')
+  return wordTextOf(withBreaks)
+}
+
+/** The comment ids a paragraph or table carries, in document order, each once. */
+function commentIdsOf(xml: string): string[] {
+  const ids = [...xml.matchAll(COMMENT_MARK)].map((match) => match[1] ?? '')
+  return [...new Set(ids.filter((id) => id.length > 0))]
+}
+
+function headingOf(xml: string): boolean {
+  const style = /<w:pStyle\b[^>]*\bw:val="([^"]*)"/.exec(xml)?.[1] ?? ''
+  return HEADING_STYLE.test(style)
+}
+
+/** A table's rows of cell text: paragraphs inside one cell read on one line. */
+function tableRowsOf(xml: string): string[][] {
+  const rows: string[][] = []
+  for (const row of xml.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)) {
+    const cells: string[] = []
+    for (const cell of (row[1] ?? '').matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)) {
+      const paragraphs = [...(cell[1] ?? '').matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)]
+        .map((paragraph) => paragraphText(paragraph[0]).trim())
+        .filter((text) => text.length > 0)
+      cells.push(paragraphs.join(' '))
+    }
+    if (cells.length) rows.push(cells)
+  }
+  return rows
+}
+
+function commentsOf(xml: string): PreviewDocxComment[] {
+  const comments: PreviewDocxComment[] = []
+  for (const match of xml.matchAll(/<w:comment\b([^>]*)>([\s\S]*?)<\/w:comment>/g)) {
+    const attributes = match[1] ?? ''
+    const id = attribute(attributes, 'w:id') ?? attribute(attributes, 'id')
+    const text = paragraphText(match[2] ?? '').trim()
+    if (!id || !text) continue
+    comments.push({ id, author: decodeXml(attribute(attributes, 'w:author') ?? ''), text })
+    if (comments.length >= DOCX_MAX_COMMENTS) break
+  }
+  return comments
+}
+
+/**
+ * A `.docx` as the preview's blocks and comments: `word/document.xml` read in order (body paragraphs and tables,
+ * heading styles kept) and `word/comments.xml` when the document was reviewed. The archive goes through the same
+ * bounded reader as a workbook, so a spoofed size or a zip bomb fails as a controlled error.
+ */
+export async function parseDocx(bytes: Uint8Array): Promise<{ blocks: PreviewDocxBlock[]; comments: PreviewDocxComment[] }> {
+  let files: Map<string, Uint8Array>
+  try {
+    files = await unzip(bytes)
+  } catch (error) {
+    if (error instanceof Error && /expands beyond/.test(error.message)) throw error
+    throw new Error('This Word document could not be read.')
+  }
+  const decode = (path: string) => new TextDecoder().decode(files.get(path) ?? new Uint8Array())
+  const document = decode('word/document.xml')
+  if (!document) throw new Error('This Word document could not be read.')
+  const body = /<w:body\b[^>]*>([\s\S]*)<\/w:body>/.exec(document)?.[1] ?? document
+  const blocks: PreviewDocxBlock[] = []
+  // Tables first in the alternation, so their inner paragraphs are not lifted out as body paragraphs.
+  for (const match of body.matchAll(/<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>|<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)) {
+    if (blocks.length >= DOCX_MAX_BLOCKS) break
+    const xml = match[0]
+    if (xml.startsWith('<w:tbl')) {
+      const rows = tableRowsOf(xml)
+      if (rows.length) blocks.push({ type: 'table', rows, comments: commentIdsOf(xml) })
+    } else {
+      const text = paragraphText(xml).trim()
+      const heading = headingOf(xml)
+      if (text) blocks.push({ type: 'paragraph', text, heading, comments: commentIdsOf(xml) })
+    }
+  }
+  return { blocks, comments: commentsOf(decode('word/comments.xml')) }
 }

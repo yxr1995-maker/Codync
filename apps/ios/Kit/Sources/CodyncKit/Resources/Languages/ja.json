@@ -2728,5 +2728,8 @@
   "Drag to resize": "ドラッグしてサイズ変更",
   "Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.": "サイド質問にはツール不要のエンドポイントが必要です。Magpie を起動するか CODYNC_SIDE_FALLBACK_URL を設定してください。",
   "PDF could not be loaded in this window.": "このウィンドウで PDF を読み込めませんでした。",
-  "Ask a question about this conversation…": "この会話について質問する…"
+  "Ask a question about this conversation…": "この会話について質問する…",
+  "{count} comments": "{count} 件のコメント",
+  "Comment {number}": "コメント {number}",
+  "This document has no text to show.": "この文書に表示できるテキストはありません。"
 }
