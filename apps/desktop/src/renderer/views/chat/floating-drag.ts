@@ -11,6 +11,15 @@ export function startsWindowDrag(target: unknown): boolean {
   return element.closest(WINDOW_DRAG_IGNORE) === null
 }
 
+/**
+ * Whether a pointer gesture (`move` on the titlebar or `resize` on the corner handle) may begin.
+ * Only `move` ignores interactive controls inside the titlebar; `resize` always starts from its dedicated handle.
+ */
+export function startsWindowGesture(kind: 'move' | 'resize', target: unknown): boolean {
+  if (kind === 'resize') return true
+  return startsWindowDrag(target)
+}
+
 /** Whether a key press closes the floating window: Escape, unless an input method is composing. */
 export function closesSideAskOnKey(key: string, isComposing: boolean): boolean {
   return key === 'Escape' && !isComposing

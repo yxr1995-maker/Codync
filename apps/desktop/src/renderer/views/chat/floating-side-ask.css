@@ -70,12 +70,8 @@
   background: transparent;
 }
 
-.floating-side-ask .side-ask-context {
-  padding: 10px 12px 6px;
-}
-
 .floating-side-ask .side-ask-turns {
-  padding: 4px 12px 8px;
+  padding: 12px 12px 8px;
 }
 
 .floating-side-ask .side-ask-footer {
@@ -86,8 +82,9 @@
   position: absolute;
   right: 0;
   bottom: 0;
-  width: 18px;
-  height: 18px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
   cursor: nwse-resize;
   touch-action: none;
 }

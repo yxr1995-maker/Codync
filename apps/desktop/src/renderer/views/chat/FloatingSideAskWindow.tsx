@@ -3,7 +3,7 @@ import { IconButton } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { clampGeometry, defaultGeometry, moveGeometry, resizeGeometry, type FloatingGeometry } from '@shared/floating-window'
-import { closesSideAskOnKey, startsWindowDrag } from './floating-drag'
+import { closesSideAskOnKey, startsWindowGesture } from './floating-drag'
 import { SideAskPanel } from './SideAskPanel'
 import './floating-side-ask.css'
 
@@ -53,7 +53,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
   }, [open, onClose])
 
   const begin = useCallback((kind: 'move' | 'resize', event: PointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || !box || !startsWindowDrag(event.target)) return
+    if (event.button !== 0 || !box || !startsWindowGesture(kind, event.target)) return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     gesture.current = { kind, start: { x: event.clientX, y: event.clientY }, origin: box }
@@ -101,7 +101,6 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
       <div
         className="floating-side-ask-resize"
         title={tr('Drag to resize')}
-        data-no-drag
         onPointerDown={(event) => begin('resize', event)}
         onPointerMove={continueGesture}
         onPointerUp={end}

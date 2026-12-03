@@ -40,11 +40,11 @@ export function previewLinks(text: string): { target: string; label: string }[] 
     .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
 }
 
-/** Whether a failed host call means "this computer's host is too old for the workspace view", not a real failure. */
+/** Whether a failed host call means "this computer's host has no workspace view for this bot", not a real failure. */
 export function isUnknownMethodError(reason: unknown): boolean {
   const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null
   if (status === 404) return true
-  return /unknown method|unknown bot/i.test(reason instanceof Error ? reason.message : String(reason))
+  return /unknown method|unknown bot|has no bound project workspace/i.test(reason instanceof Error ? reason.message : String(reason))
 }
 
 /**

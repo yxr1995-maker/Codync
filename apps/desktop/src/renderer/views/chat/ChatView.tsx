@@ -152,12 +152,6 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
   }, [])
   const toggleDetails = useCallback(() => toggleWorkbench('details'), [toggleWorkbench])
-  const togglePreview = useCallback(() => {
-    setPreviewFocus(null)
-    setAttachmentTarget(null)
-    setPluginTarget(null)
-    toggleWorkbench('preview')
-  }, [toggleWorkbench])
   const openNativeAttachment = useCallback((target: AttachmentPreviewTarget) => {
     setPreviewPath(null)
     setPreviewFocus(null)
@@ -320,8 +314,6 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             setFilled={workbenchMode === 'details' && panel.beside ? setPanelFilled : undefined}
             share={workbenchMode === 'details' && !group ? shareBot : undefined}
             toggle={toggleDetails}
-            toggleSideAsk={bot ? toggleSideAsk : undefined}
-            togglePreview={togglePreview}
             pluginSlots={rightPanelSlots}
             activePluginKey={pluginTarget?.kind === 'chat-right-panel' ? pluginTarget.slot.key : null}
             openPluginSlot={openRightPanelPlugin}

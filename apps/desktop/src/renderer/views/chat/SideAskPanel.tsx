@@ -45,20 +45,21 @@ export function SideAskPanel({ name, contextCount, session, onClose, onBringBack
   return (
     <section className="side-ask" aria-label={tr('Side question')}>
       {floating ? null : (
-        <header className="side-ask-header">
-          <div className="side-ask-heading">
-            <h2 className="side-ask-title">{tr('Side question')}</h2>
-            <span className="side-ask-subtitle">{tr('Based on the current context · Not written to the main chat')}</span>
+        <>
+          <header className="side-ask-header">
+            <div className="side-ask-heading">
+              <h2 className="side-ask-title">{tr('Side question')}</h2>
+              <span className="side-ask-subtitle">{tr('Based on the current context · Not written to the main chat')}</span>
+            </div>
+            <IconButton title="Close side question" icon="xmark" size={26} onClick={onClose} />
+          </header>
+          <div className="side-ask-context">
+            <span className="side-ask-context-chip">
+              {fill(tr('Referenced {count} messages · {name}'), { count: String(contextCount), name })}
+            </span>
           </div>
-          <IconButton title="Close side question" icon="xmark" size={26} onClick={onClose} />
-        </header>
+        </>
       )}
-      <div className="side-ask-context">
-        <span className="side-ask-context-chip">
-          {fill(tr('Referenced {count} messages · {name}'), { count: String(contextCount), name })}
-        </span>
-        {floating && empty ? <p className="side-ask-hint">{tr('Based on the current context · Not written to the main chat')}</p> : null}
-      </div>
       <div className="side-ask-turns" ref={turns} aria-live="polite">
         {session.turns.map((turn) => (
           <div className="side-ask-turn" key={turn.id}>

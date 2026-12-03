@@ -21,7 +21,9 @@ test("a thread's panel puts its buttons in the window's bar as a bot's chat does
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
     await expect(sidePanel(page)).toBeVisible()
     const botBar = await barButtons(page)
-    expect(botBar).toContain('Side question')
+    expect(botBar).not.toContain('Side question')
+    expect(botBar).not.toContain('Preview and annotate')
+    expect(botBar).toContain('Conversation details')
     await page.screenshot({ path: info.outputPath('bot-panel.png') })
 
     await openPage(page, 'Threads')

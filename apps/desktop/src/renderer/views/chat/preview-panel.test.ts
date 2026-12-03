@@ -56,8 +56,10 @@ test('a sheet tab left over from a bigger workbook falls back to the first sheet
 const entryOf = (kind: string, id: string, data: Entry['data']): Entry =>
   ({ id, seq: 1, botId: 'b1', rev: 1, kind, turn: 1, data, createdAt: 0, updatedAt: 0 })
 
-test('an older host answers unknown method, and only that falls back to the chat list', () => {
+test('an older host or an unbound bot answers unknown method / no bound workspace, and falls back to the chat list', () => {
   assert.equal(isUnknownMethodError(new Error('unknown method')), true)
+  assert.equal(isUnknownMethodError(new Error("bot 'Codync' has no bound project workspace")), true)
+  assert.equal(isUnknownMethodError(new Error('bot `main` has no bound project workspace')), true)
   assert.equal(isUnknownMethodError({ status: 404, message: 'nope' }), true)
   assert.equal(isUnknownMethodError(new Error('timeout after 60s')), false)
   assert.equal(isUnknownMethodError({ status: 500 }), false)
