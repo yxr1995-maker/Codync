@@ -56,13 +56,18 @@ test('typing / lists the bot\'s commands, and the keyboard moves, picks and hide
     await field.press('Tab')
     await expect(field).toHaveValue(`/${skill.id} `)
 
-    // Return on Side question fills in `/side ` for the question and sends nothing.
+    // Return on Side question opens the floating side-question window without editing or sending the draft.
     await field.fill('/side')
     await expect(rows).toHaveCount(1)
     await expect(rows.nth(0)).toContainText('Side question')
     await field.press('Enter')
-    await expect(field).toHaveValue('/side ')
+    await expect(field).toHaveValue('')
+    const sideWindow = page.locator('.floating-side-ask')
+    await expect(sideWindow).toBeVisible()
     expect(await sent()).toBe(0)
+    await sideWindow.getByRole('button', { name: 'Close side question' }).click()
+    await expect(sideWindow).toHaveCount(0)
+    await field.focus()
 
     // Escape hides the list and leaves the draft, until the draft changes.
     await field.fill('/')

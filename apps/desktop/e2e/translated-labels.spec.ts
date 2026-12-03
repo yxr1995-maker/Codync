@@ -33,8 +33,8 @@ test('tooltips and accessible names read in the app language', async () => {
     await page.getByRole('button', { name: '对话详情', exact: true }).click()
     // Open, the panel's own buttons come before its toggle in the window's bar.
     const actions = page.locator('.window-bar-end .icon-button')
-    await expect(actions).toHaveCount(5)
-    expect(await actions.evaluateAll((buttons) => buttons.map((b) => b.getAttribute('title')))).toEqual(['创建模板', '最大化面板', '拆分面板', '旁问', '对话详情'])
+    await expect(actions).toHaveCount(4)
+    expect(await actions.evaluateAll((buttons) => buttons.map((b) => b.getAttribute('title')))).toEqual(['创建模板', '最大化面板', '拆分面板', '对话详情'])
   } finally {
     if (botId) await api(page, 'deleteBot', { botId }).catch(() => {})
     await page.evaluate(() => localStorage.removeItem('appLanguage'))
