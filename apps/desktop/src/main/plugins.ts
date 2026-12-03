@@ -2,9 +2,11 @@ import { app, ipcMain, protocol, shell, type WebContents } from 'electron'
 import type { CallError, PluginHostTarget } from '../shared/ipc'
 import type { AttachmentHandle, PluginSummary, PluginsSnapshot } from '../shared/models'
 import {
+  advanceAttachmentStream,
   ATTACHMENT_CHUNK_BYTES,
   ATTACHMENT_HANDLE_TTL_MS,
   assertAttachmentHandleAccess,
+  attachmentProxyResponseHeaders,
   bridgeSessionKey,
   buildAttachmentHandleUrl,
   guessMimeType,
@@ -12,6 +14,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   mintAttachmentToken,
   parseCodyncVirtualPath,
+  shouldAllowPluginFrameNavigation,
   type AttachmentHandleRecord,
 } from '../shared/plugin-attachment'
 import {
@@ -467,14 +470,15 @@ async function streamAttachmentHandle(
   const session = await getBridgeSession(account, record.computerId, pluginId, '', record.botId)
 
   let offset = 0
+  let totalBytes = 0
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        if (offset >= record.size || offset >= MAX_ATTACHMENT_BYTES) {
+        if (offset >= record.size || totalBytes >= MAX_ATTACHMENT_BYTES) {
           controller.close()
           return
         }
-        const length = Math.min(ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_BYTES - offset, Math.max(record.size - offset, 1))
+        const length = Math.min(ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_BYTES - totalBytes, Math.max(record.size - offset, 1))
         const chunk = await invokeBridgeHostMethod(account, record.computerId, session, 'attachment.readChunk', {
           botId: record.botId,
           source: record.source,
@@ -485,24 +489,36 @@ async function streamAttachmentHandle(
         })
         const data = typeof chunk.data === 'string' ? chunk.data : ''
         const bytes = data ? new Uint8Array(Buffer.from(data, 'base64')) : new Uint8Array()
-        if (bytes.byteLength > 0) controller.enqueue(bytes)
-        const reported = typeof chunk.length === 'number' ? chunk.length : bytes.byteLength
-        offset += reported
-        if (chunk.eof === true || reported === 0 || offset >= record.size) controller.close()
+        const advance = advanceAttachmentStream({
+          offset,
+          totalBytes,
+          decoded: bytes,
+          recordSize: record.size,
+          reportedLength: typeof chunk.length === 'number' ? chunk.length : undefined,
+          eof: chunk.eof === true,
+        })
+        if (advance.kind === 'error') {
+          controller.error(new Error(advance.message))
+          return
+        }
+        if (advance.kind === 'done') {
+          controller.close()
+          return
+        }
+        controller.enqueue(bytes)
+        offset = advance.nextOffset
+        totalBytes = advance.totalBytes
+        if (advance.done) controller.close()
       } catch (error) {
         controller.error(error)
       }
     },
   })
 
+  // Never reflect record.mimeType — HTML/SVG must not render as same-origin documents.
   return new Response(stream, {
     status: 200,
-    headers: {
-      'content-type': record.mimeType || 'application/octet-stream',
-      'cache-control': 'no-store',
-      'content-security-policy': PLUGIN_FRAME_CSP,
-      'x-content-type-options': 'nosniff',
-    },
+    headers: attachmentProxyResponseHeaders(record.mimeType),
   })
 }
 
@@ -771,8 +787,9 @@ export function registerPlugins(account: AccountService) {
 }
 
 /**
- * Prevents any sandboxed `codync-plugin://` frame from navigating outside its own `codync-plugin://<id>` origin
- * and prevents top-level window navigation to `codync-plugin://`.
+ * Prevents any sandboxed `codync-plugin://` frame from navigating outside its own `codync-plugin://<id>` origin,
+ * blocks navigation into `/_codync/` virtual routes (attachments are fetch-only), and prevents top-level
+ * window navigation to `codync-plugin://`.
  */
 export function keepPluginsInFrame(contents: WebContents) {
   contents.on('will-navigate', (event, url) => {
@@ -781,12 +798,6 @@ export function keepPluginsInFrame(contents: WebContents) {
   contents.on('will-frame-navigate', (event) => {
     const { frame } = event
     if (!isPluginURL(frame?.url)) return
-    try {
-      const curOrigin = new URL(frame!.url).origin
-      const nextOrigin = new URL(event.url).origin
-      if (curOrigin !== nextOrigin) event.preventDefault()
-    } catch {
-      event.preventDefault()
-    }
+    if (!shouldAllowPluginFrameNavigation(frame!.url, event.url)) event.preventDefault()
   })
 }

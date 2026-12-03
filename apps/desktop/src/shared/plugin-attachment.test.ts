@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  advanceAttachmentStream,
   assembleAttachmentChunks,
   assertAttachmentHandleAccess,
   ATTACHMENT_CHUNK_BYTES,
+  ATTACHMENT_PROXY_CONTENT_TYPE,
+  ATTACHMENT_PROXY_CSP,
+  attachmentProxyResponseHeaders,
   bridgeSessionKey,
   buildAttachmentHandleUrl,
   buildBaseCssUrl,
+  isCodyncVirtualNavigation,
   matchBridgeSessionPrefix,
   MAX_ATTACHMENT_BYTES,
   mintAttachmentToken,
   parseCodyncVirtualPath,
+  shouldAllowPluginFrameNavigation,
   type AttachmentHandleRecord,
 } from './plugin-attachment.ts'
 
@@ -89,4 +95,67 @@ test('handle URL builders stay on codync-plugin origin', () => {
   assert.match(token, /^[A-Za-z0-9_-]+$/)
   assert.equal(buildAttachmentHandleUrl('data-charts', token), `codync-plugin://data-charts/_codync/attachment/${token}`)
   assert.equal(buildBaseCssUrl('data-charts'), 'codync-plugin://data-charts/_codync/base.css')
+})
+
+test('attachment proxy headers force octet-stream even for HTML/SVG mime types', () => {
+  for (const mime of ['text/html', 'image/svg+xml', 'text/html; charset=utf-8', 'application/javascript']) {
+    const headers = attachmentProxyResponseHeaders(mime)
+    assert.equal(headers['content-type'], ATTACHMENT_PROXY_CONTENT_TYPE)
+    assert.equal(headers['content-disposition'], 'attachment')
+    assert.equal(headers['x-content-type-options'], 'nosniff')
+    assert.equal(headers['content-security-policy'], ATTACHMENT_PROXY_CSP)
+    assert.match(headers['content-security-policy']!, /default-src 'none'/)
+    assert.match(headers['content-security-policy']!, /sandbox/)
+    assert.notEqual(headers['content-type'], mime)
+  }
+})
+
+test('plugin frame navigation rejects /_codync/attachment and other /_codync/ routes', () => {
+  const page = 'codync-plugin://data-charts/deadbeef/index.html'
+  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/deadbeef/app.js'), true)
+  assert.equal(
+    shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/_codync/attachment/tok'),
+    false,
+  )
+  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/_codync/base.css'), false)
+  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://other/deadbeef/index.html'), false)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_codync/attachment/x'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/deadbeef/index.html'), false)
+})
+
+test('advanceAttachmentStream ignores negative host length and stops on zero-byte non-progress', () => {
+  const first = advanceAttachmentStream({
+    offset: 10,
+    totalBytes: 10,
+    decoded: new Uint8Array([1, 2, 3]),
+    recordSize: 100,
+    reportedLength: -999,
+  })
+  assert.equal(first.kind, 'enqueue')
+  if (first.kind !== 'enqueue') throw new Error('expected enqueue')
+  assert.equal(first.nextOffset, 13)
+  assert.equal(first.totalBytes, 13)
+  assert.equal(first.done, false)
+
+  const zero = advanceAttachmentStream({
+    offset: first.nextOffset,
+    totalBytes: first.totalBytes,
+    decoded: new Uint8Array(),
+    recordSize: 100,
+    reportedLength: 384 * 1024,
+    eof: false,
+  })
+  assert.equal(zero.kind, 'done')
+  if (zero.kind !== 'done') throw new Error('expected done')
+  assert.equal(zero.nextOffset, 13)
+  assert.equal(zero.totalBytes, 13)
+
+  const over = advanceAttachmentStream({
+    offset: 0,
+    totalBytes: MAX_ATTACHMENT_BYTES - 2,
+    decoded: new Uint8Array([1, 2, 3]),
+    recordSize: MAX_ATTACHMENT_BYTES,
+    reportedLength: -1,
+  })
+  assert.equal(over.kind, 'error')
 })

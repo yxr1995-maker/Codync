@@ -6,6 +6,9 @@ export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 export const ATTACHMENT_HANDLE_TTL_MS = 5 * 60 * 1000
 export const PLUGIN_ATTACHMENT_PATH_PREFIX = '_codync/attachment/'
 export const PLUGIN_BASE_CSS_PATH = '_codync/base.css'
+/** Hardened headers for `/_codync/attachment/<token>` — never reflect record.mimeType. */
+export const ATTACHMENT_PROXY_CSP = "default-src 'none'; sandbox"
+export const ATTACHMENT_PROXY_CONTENT_TYPE = 'application/octet-stream'
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = ''
@@ -144,4 +147,81 @@ export function guessMimeType(name: string): string {
   if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
   if (lower.endsWith('.xls')) return 'application/vnd.ms-excel'
   return 'application/octet-stream'
+}
+
+/**
+ * Response headers for attachment proxy streams.
+ * Ignores stored mimeType on purpose so `text/html` / `image/svg+xml` cannot execute
+ * as same-origin documents inside `codync-plugin://`.
+ */
+export function attachmentProxyResponseHeaders(_mimeType?: string): Record<string, string> {
+  return {
+    'content-type': ATTACHMENT_PROXY_CONTENT_TYPE,
+    'content-disposition': 'attachment',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': ATTACHMENT_PROXY_CSP,
+    'cache-control': 'no-store',
+  }
+}
+
+/** True when a URL path targets any `/_codync/...` virtual route (must not be navigated). */
+export function isCodyncVirtualNavigation(url: string): boolean {
+  try {
+    const path = new URL(url).pathname.replace(/^\/+/, '')
+    return path === '_codync' || path.startsWith('_codync/')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Same-plugin frame navigations are allowed only to real bundle assets —
+ * never to `/_codync/` virtual routes (attachment/base.css must be fetch-only).
+ * Compare protocol+hostname (not `origin`): custom schemes often report origin `"null"`.
+ */
+export function shouldAllowPluginFrameNavigation(currentUrl: string, nextUrl: string): boolean {
+  try {
+    const cur = new URL(currentUrl)
+    const next = new URL(nextUrl)
+    if (cur.protocol !== next.protocol || cur.hostname !== next.hostname) return false
+    if (isCodyncVirtualNavigation(nextUrl)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+export type AttachmentStreamAdvance =
+  | { kind: 'enqueue'; nextOffset: number; totalBytes: number; done: boolean }
+  | { kind: 'done'; nextOffset: number; totalBytes: number }
+  | { kind: 'error'; message: string }
+
+/**
+ * Advance a streamed attachment pull using only decoded byte lengths.
+ * Host-reported `chunk.length` is intentionally ignored (negatives must not rewind offset).
+ * Zero-byte non-progress ends the stream; actual bytes are capped at 32 MiB.
+ */
+export function advanceAttachmentStream(args: {
+  offset: number
+  totalBytes: number
+  decoded: Uint8Array
+  recordSize: number
+  /** Intentionally unused — never trust host-reported length. */
+  reportedLength?: number
+  eof?: boolean
+  maxBytes?: number
+}): AttachmentStreamAdvance {
+  void args.reportedLength
+  const maxBytes = args.maxBytes ?? MAX_ATTACHMENT_BYTES
+  const n = args.decoded.byteLength
+  if (n === 0) {
+    return { kind: 'done', nextOffset: args.offset, totalBytes: args.totalBytes }
+  }
+  if (args.totalBytes + n > maxBytes) {
+    return { kind: 'error', message: `attachment exceeds the ${maxBytes} byte limit` }
+  }
+  const nextOffset = args.offset + n
+  const totalBytes = args.totalBytes + n
+  const done = args.eof === true || nextOffset >= args.recordSize || totalBytes >= maxBytes
+  return { kind: 'enqueue', nextOffset, totalBytes, done }
 }
