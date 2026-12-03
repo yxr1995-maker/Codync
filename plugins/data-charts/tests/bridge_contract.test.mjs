@@ -209,113 +209,41 @@ test('charts.js: CSV quoted newlines, TSV, JSON parsing, aggregation, sanitizati
   assert.match(msg, /\.codync\/charts\/rev\.chart\.json/);
 });
 
-test('Desktop Bridge: split workspace.listFiles handles 404 charts dir, saves chart/SVG/HTML via real Python backend', async () => {
-  const workspaceFiles = new Map([
-    ['grp-1:reports/q4.csv', '地区,收入\n华东,1500\n华南,900\n'],
-    ['grp-1:.codync/secret.json', '{"ignore":true}'],
-  ]);
-  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-bridge-test-'));
+test('Backend RPC contract: plugin.py ui/call saves chart spec and exports offline HTML', () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'data-charts-rpc-'));
   try {
-    const { api, workspaceFiles: filesOut } = createDesktopBridgeHarness({
-      bots: [
-        { id: 'bot-1', name: 'Solo', kind: 'bot' },
-        { id: 'grp-1', name: 'Analytics Group', kind: 'group' },
-      ],
-      workspaces: [
-        { botId: 'bot-1', hasProject: false },
-        { botId: 'grp-1', hasProject: true },
-      ],
-      activeBotId: 'grp-1',
-      workspaceFiles,
-      pluginHandler(method, params) {
-        const rawStdout = execFileSync('python3', [path.join(PLUGIN_ROOT, 'bin', 'plugin.py')], {
-          input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ui/call', params: { method, params } }) + '\n',
-          env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', CODYNC_PLUGIN_DATA_DIR: tmpDataDir },
-          encoding: 'utf8',
-        });
-        const resp = JSON.parse(rawStdout.trim().split('\n')[0]);
-        assert.ok(resp.result, `expected result for ${method}, got ${rawStdout}`);
-        return resp.result;
-      },
+    const rawStdout = execFileSync('python3', [path.join(PLUGIN_ROOT, 'bin', 'plugin.py')], {
+      input: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'ui/call',
+        params: {
+          method: 'chart.exportHtml',
+          params: {
+            groupId: 'grp-1',
+            chart: {
+              id: 'q4-rev',
+              title: 'Q4 收入分布',
+              chartType: 'bar',
+              columns: ['地区', '收入'],
+              xField: '地区',
+              yFields: ['收入'],
+              dataRows: [{ 地区: '华东', 收入: 1500 }, { 地区: '华南', 收入: 900 }],
+            },
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40"/></svg>',
+          },
+        },
+      }) + '\n',
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', CODYNC_PLUGIN_DATA_DIR: tmpDataDir },
+      encoding: 'utf8',
     });
-
-    const roster = await bridgeApp.fetchRosterWithApi(api, true);
-    assert.equal(roster.bots.length, 2);
-    assert.equal(bridgeApp.pickDefaultGroupIdFromData(roster.bots, roster.workspacesById, roster.activeBotId), 'grp-1');
-
-    // Split scan: data files finds reports/q4.csv (skipping .codync), .codync/charts 404 yields []
-    const dataFiles = await bridgeApp.scanWorkspaceDataFilesWithApi(api, roster.workspacesById, 'grp-1');
-    assert.equal(dataFiles.length, 1);
-    assert.equal(dataFiles[0].relativePath, 'reports/q4.csv');
-
-    const initialSaved = await bridgeApp.listSavedChartsWithApi(api, roster.workspacesById, 'grp-1');
-    assert.equal(initialSaved.storageKind, 'workspace');
-    assert.deepEqual(initialSaved.charts, []);
-
-    // Save spec, SVG, and offline HTML report
-    const saved = await bridgeApp.saveChartSpecWithApi(api, roster.workspacesById, 'grp-1', {
-      id: 'q4-rev',
-      title: 'Q4 收入分布',
-      chartType: 'bar',
-      columns: ['地区', '收入'],
-      xField: '地区',
-      yFields: ['收入'],
-      dataRows: [{ 地区: '华东', 收入: 1500 }, { 地区: '华南', 收入: 900 }],
-      kpiCards: [{ label: '总收入', value: 2400 }],
-    });
-    assert.equal(saved.relativePath, '.codync/charts/q4-rev.chart.json');
-
-    const afterSaved = await bridgeApp.listSavedChartsWithApi(api, roster.workspacesById, 'grp-1');
-    assert.equal(afterSaved.charts.length, 1);
-    assert.equal(afterSaved.charts[0].id, 'q4-rev');
-
-    const svgRes = await bridgeApp.exportSvgWithApi(
-      api,
-      roster.workspacesById,
-      'grp-1',
-      'q4-rev',
-      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40"/></svg>',
-    );
-    assert.equal(svgRes.relativePath, '.codync/charts/q4-rev.svg');
-
-    const htmlRes = await bridgeApp.exportHtmlWithApi(api, roster.workspacesById, 'grp-1', saved.spec, svgRes.svg);
-    assert.equal(htmlRes.relativePath, '.codync/charts/q4-rev-report.html');
-    assert.match(htmlRes.html, /^<!DOCTYPE html>/);
-    assert.match(htmlRes.html, /Q4 收入分布/);
-    assert.equal(filesOut.has('grp-1:.codync/charts/q4-rev-report.html'), true);
-
-    // Unindexed savePng returns graceful workspace_not_indexed_by_tool
-    const pngRes = await bridgeApp.savePngWithApi(api, 'grp-1', 'q4-rev', 'data:image/png;base64,iVBORw0KGgo=');
-    assert.equal(pngRes.ok, false);
-    assert.equal(pngRes.reason, 'workspace_not_indexed_by_tool');
+    const resp = JSON.parse(rawStdout.trim().split('\n')[0]);
+    assert.ok(resp.result?.html, `expected html in response: ${rawStdout}`);
+    assert.match(resp.result.html, /^<!DOCTYPE html>/);
+    assert.match(resp.result.html, /Q4 收入分布/);
   } finally {
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
-});
-
-test('Desktop Bridge: unbound KV fallback preserves existing charts via storage.get/set', async () => {
-  const { api } = createDesktopBridgeHarness({
-    bots: [{ id: 'solo-1', name: 'Solo', kind: 'bot' }],
-    workspaces: [{ botId: 'solo-1', hasProject: false }],
-  });
-  const roster = await bridgeApp.fetchRosterWithApi(api, true);
-
-  const emptyList = await bridgeApp.listSavedChartsWithApi(api, roster.workspacesById, 'solo-1');
-  assert.equal(emptyList.storageKind, 'kv');
-  assert.deepEqual(emptyList.charts, []);
-
-  await bridgeApp.saveChartSpecWithApi(api, roster.workspacesById, 'solo-1', {
-    id: 'kv-1',
-    title: 'KV 图表',
-    chartType: 'kpi',
-    kpiCards: [{ label: '指标', value: 42 }],
-  });
-
-  const listed = await bridgeApp.listSavedChartsWithApi(api, roster.workspacesById, 'solo-1');
-  assert.equal(listed.charts.length, 1);
-  assert.equal(listed.charts[0].id, 'kv-1');
-  const loaded = await bridgeApp.loadChartSpecWithApi(api, roster.workspacesById, 'solo-1', 'kv-1');
-  assert.equal(loaded.title, 'KV 图表');
 });
 
 test('Drift guard: apps/desktop/src/main/plugins.ts mapBridgeMethodToHost unwrap rules stay aligned', () => {
@@ -583,7 +511,11 @@ test('xlsx.js: parses multi-sheet deflate-raw .xlsx, clamps maxRows, and handles
   assert.equal(parsedHtml.rows[0].v, 99);
 });
 
-test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings, uiState cap, commands, and card extraction', async () => {
+test('v2 Bridge contracts: streaming attachment handle, Bar/Line/Pie preview, click annotation via chat.setDraft, and card extraction', async () => {
+  assert.deepEqual(bridgeApp.ALLOWED_CHART_TYPES, ['bar', 'line', 'pie']);
+  assert.equal(bridgeApp.normalizeChartType('pie'), 'pie');
+  assert.equal(bridgeApp.normalizeChartType('scatter'), 'bar');
+
   const xlsxBuf = buildTestZip({
     'xl/workbook.xml': '<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
     'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
@@ -638,13 +570,18 @@ test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings,
     v2Api,
     mockFetch,
     { attachment: { botId: 'grp-1', uploadId: 'up-1', entryId: 'ent-1', name: 'metrics.xlsx', source: 'uploads' } },
-    { defaultChartType: 'pie', maxRows: 100, showLegend: false },
+    { maxRows: 100 },
   );
   assert.equal(handleCalls.length, 1);
   assert.equal(handleCalls[0].botId, 'grp-1');
   assert.equal(fetchCalls[0], 'codync-plugin://data-charts/_codync/attachment/tok-fresh');
   assert.equal(loadedFromHandle.dataset.rows[0].team, 'Core');
   assert.equal(loadedFromHandle.dataset.rows[0].score, 95);
+
+  const spec = bridgeApp.buildPreviewSpecFromDataset('metrics.xlsx', loadedFromHandle.dataset, 'line');
+  assert.equal(spec.chartType, 'line');
+  assert.equal(spec.xField, 'team');
+  assert.deepEqual(spec.yFields, ['score']);
 
   // Case 2: stale pre-minted handleUrl falls back cleanly to getHandle
   const loadedAfterRetry = await bridgeApp.loadAttachmentViaHandleWithApi(
@@ -659,61 +596,20 @@ test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings,
   assert.equal(handleCalls.length, 2);
   assert.equal(loadedAfterRetry.dataset.rows[0].score, 95);
 
-  // Drafting writes via chat.setDraft and never calls ui.sendMessage
-  await bridgeApp.writeInsightDraftWithApi(
-    v2Api,
-    'grp-1',
-    {
-      id: 'score-card',
-      title: '团队得分',
-      chartType: 'bar',
-      columns: ['team', 'score'],
-      xField: 'team',
-      yFields: ['score'],
-      dataRows: [{ team: 'Core', score: 95 }],
-      kpiCards: [{ label: '最高分', value: 95 }],
-    },
-    '.codync/charts/score-card.chart.json',
-  );
+  // Case 3: click-to-annotate writes to chat.setDraft and NEVER calls sendMessage
+  const clicked = bridgeApp.formatClickPoint({ seriesName: 'score', name: 'Core', value: 95, dataIndex: 0 });
+  assert.deepEqual(clicked, { seriesName: 'score', name: 'Core', value: '95', dataIndex: 0 });
+
+  await bridgeApp.writeAnnotationDraftWithApi(v2Api, 'grp-1', spec, clicked, '核心指标偏高，需要核对');
   assert.equal(sendMessageCalled, false);
   assert.equal(draftCalls.length, 1);
   assert.equal(draftCalls[0].botId, 'grp-1');
   assert.equal(draftCalls[0].mode, 'replace');
-  assert.match(draftCalls[0].text, /团队得分/);
+  assert.match(draftCalls[0].text, /metrics\.xlsx/);
+  assert.match(draftCalls[0].text, /Core = 95/);
+  assert.match(draftCalls[0].text, /核心指标偏高，需要核对/);
 
-  // Settings normalization + showLegend/compact ECharts options
-  const norm = bridgeApp.normalizeSettings({ defaultChartType: 'invalid', maxRows: 999999, showLegend: false });
-  assert.deepEqual(norm, { defaultChartType: 'bar', maxRows: 50000, showLegend: false });
-
-  const compactOpt = chartsModel.buildEChartsOption({
-    id: 'cmp',
-    title: 'Compact',
-    chartType: 'bar',
-    columns: ['team', 'score'],
-    xField: 'team',
-    yFields: ['score'],
-    dataRows: [{ team: 'Core', score: 95 }],
-  }, false, { showLegend: false, compact: true });
-  assert.equal(compactOpt.legend.show, false);
-
-  // uiState snapshot stays well under 64 KiB cap even with huge inputs
-  const oversizedY = Array.from({ length: 100 }, (_, i) => `metric_${i}_${'x'.repeat(200)}`);
-  const snap = bridgeApp.compactUiStateSnapshot({
-    slot: 'chat-right-panel',
-    selectedGroupId: 'grp-1',
-    title: 'T'.repeat(5000),
-    yFields: oversizedY,
-    tableCollapsed: true,
-  });
-  assert.ok(Buffer.byteLength(JSON.stringify(snap), 'utf8') <= 64 * 1024);
-  assert.equal(snap.tableCollapsed, true);
-
-  // Command routing (/chart pie, saved chart, workspace file, recent attachment)
-  assert.deepEqual(bridgeApp.resolveCommandArgsEffect('pie', [], [], []), { kind: 'chartType', chartType: 'pie' });
-  assert.equal(bridgeApp.resolveCommandArgsEffect('sales.csv', [], [{ relativePath: 'data/sales.csv' }], []).kind, 'workspaceFile');
-  assert.equal(bridgeApp.resolveCommandArgsEffect('q4.xlsx', [], [], [{ name: 'q4.xlsx' }]).kind, 'attachment');
-
-  // Message-card toolResult extraction
+  // Case 4: message-card toolResult extraction
   const extracted = bridgeApp.extractChartFromToolResult({
     structuredContent: {
       chart: {
@@ -730,6 +626,7 @@ test('v2 Bridge contracts: streaming attachment handle, chat.setDraft, settings,
   assert.equal(extracted.id, 'rev-card');
   assert.equal(extracted.dataRows[0].v, 120);
 });
+
 function buildForgedSizeZip(entries) {
   const localParts = [];
   const cdParts = [];

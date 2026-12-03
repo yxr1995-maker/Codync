@@ -3,14 +3,12 @@
   "name": "Data Charts",
   "version": "0.2.0",
   "apiVersion": "codync/plugin/v2",
-  "description": "群聊协作交互式数据图表（v2 原生槽位：CSV/TSV/XLSX 附件查看、右侧图表面板、消息卡片、/chart 命令与原生设置）",
+  "description": "表格附件轻预览与图表卡片（仅保留 attachment-viewer 与 message-card：Bar/Line/Pie 切换、Sheet 切换与点击批注回填草稿）",
   "entry": "bin/run.sh",
   "scopes": [
-    "bots:read",
     "workspace:read",
     "workspace:write",
     "plugin:rpc",
-    "chat:send",
     "plugin:storage:read",
     "plugin:storage:write",
     "chat:context:read",
@@ -266,12 +264,6 @@
       "entry": "viewer.html"
     },
     {
-      "slot": "chat-right-panel",
-      "title": "数据图表",
-      "icon": "chart.bar.xaxis",
-      "entry": "panel.html"
-    },
-    {
       "slot": "message-card",
       "title": "图表卡片",
       "icon": "chart.bar.xaxis",
@@ -280,22 +272,19 @@
   ],
   "ui": {
     "dir": "ui",
-    "entry": "index.html",
+    "entry": "viewer.html",
     "slots": [
       "attachment-viewer",
-      "chat-right-panel",
       "message-card"
     ]
   },
   "activationEvents": [
-    "onCommand:chart",
     "onAttachment:*.csv",
     "onAttachment:*.tsv",
     "onAttachment:*.xlsx",
     "onAttachment:*.xls",
     "onToolUi:ui://data-charts/card.html",
     "onSlot:attachment-viewer",
-    "onSlot:chat-right-panel",
     "onSlot:message-card"
   ],
   "contributes": {
@@ -323,49 +312,6 @@
           "shared-files"
         ]
       }
-    ],
-    "commands": [
-      {
-        "command": "chart",
-        "title": "数据图表",
-        "detail": "打开数据图表面板，探索工作区数据集、附件或生成图表",
-        "icon": "chart.bar.xaxis",
-        "slotTarget": "chat-right-panel"
-      }
-    ],
-    "settings": {
-      "type": "object",
-      "title": "数据图表默认设置",
-      "description": "配置默认图表类型、最大预览行数与图例显示。",
-      "additionalProperties": false,
-      "properties": {
-        "defaultChartType": {
-          "type": "string",
-          "title": "默认图表类型",
-          "description": "打开新数据集或新建图表时默认使用的图表类型。",
-          "enum": [
-            "bar",
-            "line",
-            "pie",
-            "scatter"
-          ],
-          "default": "bar"
-        },
-        "maxRows": {
-          "type": "integer",
-          "title": "最大预览行数",
-          "description": "前端解析 CSV/TSV/XLSX 时保留的最大行数（10–50000）。",
-          "minimum": 10,
-          "maximum": 50000,
-          "default": 5000
-        },
-        "showLegend": {
-          "type": "boolean",
-          "title": "显示图例",
-          "description": "是否在图表中显示系列图例。",
-          "default": true
-        }
-      }
-    }
+    ]
   }
 }

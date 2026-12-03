@@ -1,0 +1,113 @@
+:root {
+  --file-chip-pdf-fg: #c9342b;
+  --file-chip-pdf-bg: rgba(201, 52, 43, 0.1);
+  --file-chip-docx-fg: #2563eb;
+  --file-chip-docx-bg: rgba(37, 99, 235, 0.1);
+  --file-chip-sheet-fg: #15803d;
+  --file-chip-sheet-bg: rgba(21, 128, 61, 0.1);
+  --file-chip-image-fg: #7c3aed;
+  --file-chip-image-bg: rgba(124, 58, 237, 0.1);
+  --file-chip-doc-fg: #525866;
+  --file-chip-doc-bg: rgba(82, 88, 102, 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --file-chip-pdf-fg: #f87171;
+    --file-chip-pdf-bg: rgba(248, 113, 113, 0.16);
+    --file-chip-docx-fg: #60a5fa;
+    --file-chip-docx-bg: rgba(96, 165, 250, 0.16);
+    --file-chip-sheet-fg: #4ade80;
+    --file-chip-sheet-bg: rgba(74, 222, 128, 0.15);
+    --file-chip-image-fg: #c084fc;
+    --file-chip-image-bg: rgba(192, 132, 252, 0.16);
+    --file-chip-doc-fg: #b8bec9;
+    --file-chip-doc-bg: rgba(255, 255, 255, 0.09);
+  }
+}
+
+.md-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px 2px 6px;
+  margin: 0 1px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--group);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.9em;
+  line-height: 1.35;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color var(--hover, 0.12s ease), border-color var(--hover, 0.12s ease);
+}
+
+.md-file-chip:hover {
+  border-color: var(--stroke-strong);
+  background: var(--field);
+}
+
+.md-file-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.md-file-chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  flex: none;
+  color: var(--file-chip-doc-fg);
+  background: var(--file-chip-doc-bg);
+}
+
+.md-file-chip[data-kind='pdf'] .md-file-chip-badge {
+  color: var(--file-chip-pdf-fg);
+  background: var(--file-chip-pdf-bg);
+}
+
+.md-file-chip[data-kind='docx'] .md-file-chip-badge {
+  color: var(--file-chip-docx-fg);
+  background: var(--file-chip-docx-bg);
+}
+
+.md-file-chip[data-kind='sheet'] .md-file-chip-badge {
+  color: var(--file-chip-sheet-fg);
+  background: var(--file-chip-sheet-bg);
+}
+
+.md-file-chip[data-kind='image'] .md-file-chip-badge {
+  color: var(--file-chip-image-fg);
+  background: var(--file-chip-image-bg);
+}
+
+.md-file-chip[data-kind='document'] .md-file-chip-badge,
+.md-file-chip[data-kind='code'] .md-file-chip-badge {
+  color: var(--file-chip-doc-fg);
+  background: var(--file-chip-doc-bg);
+}
+
+.md-file-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.md-file-chip-anchor {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(var(--text-rgb, 0, 0, 0), 0.07);
+  color: var(--secondary);
+  font-family: var(--mono);
+  font-size: 0.84em;
+  line-height: 1.3;
+}

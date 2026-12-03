@@ -66,26 +66,26 @@ class DataChartsTests(unittest.TestCase):
         self.assertEqual(manifest["apiVersion"], "codync/plugin/v2")
         for req_scope in ("chat:context:read", "chat:draft:write", "chat:attachments:read"):
             self.assertIn(req_scope, manifest["scopes"])
+        self.assertNotIn("chat:send", manifest["scopes"])
+        self.assertNotIn("bots:read", manifest["scopes"])
         self.assertEqual([t["name"] for t in manifest["tools"]], ["chart_list", "chart_save_spec", "chart_from_csv"])
         for tool in manifest["tools"]:
             self.assertEqual(tool["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
 
         slot_names = [s["slot"] for s in manifest["slots"]]
-        self.assertEqual(slot_names, ["attachment-viewer", "chat-right-panel", "message-card"])
+        self.assertEqual(slot_names, ["attachment-viewer", "message-card"])
+        self.assertNotIn("chat-right-panel", slot_names)
         self.assertNotIn("main-nav", slot_names)
-        self.assertEqual(manifest["ui"]["slots"], ["attachment-viewer", "chat-right-panel", "message-card"])
+        self.assertEqual(manifest["ui"]["entry"], "viewer.html")
+        self.assertEqual(manifest["ui"]["slots"], ["attachment-viewer", "message-card"])
 
         contributes = manifest["contributes"]
         editors = contributes["attachmentEditors"]
         self.assertEqual(len(editors), 1)
         self.assertEqual(editors[0]["extensions"], ["csv", "tsv", "xlsx", "xls"])
         self.assertEqual(editors[0]["priority"], 0)
-        self.assertEqual(contributes["commands"][0]["command"], "chart")
-        self.assertEqual(contributes["commands"][0]["slotTarget"], "chat-right-panel")
-        props = contributes["settings"]["properties"]
-        self.assertEqual(props["defaultChartType"]["enum"], ["bar", "line", "pie", "scatter"])
-        self.assertEqual((props["maxRows"]["minimum"], props["maxRows"]["maximum"], props["maxRows"]["default"]), (10, 50000, 5000))
-        self.assertEqual((props["showLegend"]["type"], props["showLegend"]["default"]), ("boolean", True))
+        self.assertNotIn("commands", contributes)
+        self.assertNotIn("settings", contributes)
 
         vendor_dir = PLUGIN_DIR / "ui" / "vendor"
         echarts_js = vendor_dir / "echarts.min.js"
@@ -103,10 +103,10 @@ class DataChartsTests(unittest.TestCase):
         js_text = raw_js.decode("utf-8")
         self.assertIsNone(re.search(r"https?://(cdn|unpkg|jsdelivr|cdnjs|esm\.sh|fonts\.|echarts\.apache\.org)", js_text))
 
-        # Self-written UI files: zero external URLs, zero inline scripts, zero sendMessage
+        self.assertFalse((PLUGIN_DIR / "ui" / "panel.html").exists(), "panel.html should be removed with chat-right-panel")
+        # Self-written UI files: zero external URLs, zero inline scripts, zero sendMessage, minimal preview + annotation only
         html_files = [
             PLUGIN_DIR / "ui" / "index.html",
-            PLUGIN_DIR / "ui" / "panel.html",
             PLUGIN_DIR / "ui" / "viewer.html",
             PLUGIN_DIR / "ui" / "card.html",
         ]
@@ -115,6 +115,10 @@ class DataChartsTests(unittest.TestCase):
             self.assertIn('/_codync/base.css', txt, f"base.css missing in {p}")
             self.assertIsNone(re.search(r"<script(?![^>]*\bsrc=)", txt, re.IGNORECASE), f"inline script found in {p}")
             self.assertNotIn("btn-send-chat", txt, f"send button forbidden in v2 {p}")
+            for bloated in ("paste-modal", "btn-load-sample", "recent-attachments-list", "data-files-list", "saved-charts-list", "cfg-agg"):
+                self.assertNotIn(bloated, txt, f"bloated workbench control {bloated} must not exist in {p}")
+            for required in ("cfg-type", "sheet-select", "chart-canvas", "annotation-popover", "annotation-input", "btn-annotation-draft"):
+                self.assertIn(required, txt, f"required preview/annotation control {required} missing in {p}")
 
         for p in html_files + [
             PLUGIN_DIR / "ui" / "styles.css",

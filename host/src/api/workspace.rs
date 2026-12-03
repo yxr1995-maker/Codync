@@ -24,6 +24,7 @@ use zip::ZipArchive;
 
 pub(super) const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_DOCX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREVIEW_SHEETS: usize = 32;
 const MAX_PREVIEW_ROWS: usize = 500;
@@ -62,6 +63,8 @@ pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
         Some("sheet")
     } else if extension == "pdf" {
         Some("pdf")
+    } else if extension == "docx" {
+        Some("docx")
     } else {
         text_kind(name)
     }
@@ -72,6 +75,13 @@ pub(super) fn is_pdf(name: &str) -> bool {
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+pub(super) fn is_docx(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"))
 }
 
 pub(super) fn is_xlsx(name: &str) -> bool {
@@ -227,6 +237,15 @@ fn read_preview(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeErr
         return Ok(json!({
             "relativePath": relative_path,
             "kind": "pdf",
+            "encoding": "base64",
+            "data": STANDARD.encode(bytes),
+        }));
+    }
+    if is_docx(&name) {
+        let bytes = guarded_read(&path, MAX_PREVIEW_DOCX_BYTES, "DOCX file")?;
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "docx",
             "encoding": "base64",
             "data": STANDARD.encode(bytes),
         }));
@@ -449,5 +468,39 @@ mod tests {
         assert_eq!(pdf["encoding"], "base64");
         let files = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
         assert_eq!(files["files"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn docx_previews_return_base64_and_enforce_limit_and_bounds() {
+        let fixture = Fixture::new("docx");
+        let docx_bytes = zip_bytes(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#.to_vec(),
+            ),
+            (
+                "word/document.xml",
+                br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#.to_vec(),
+            ),
+        ]);
+        std::fs::write(fixture.workspace.join("brief.docx"), &docx_bytes).unwrap();
+
+        let docx = fixture.read("brief.docx").unwrap();
+        assert_eq!(docx["kind"], "docx");
+        assert_eq!(docx["encoding"], "base64");
+        assert_eq!(docx["relativePath"], "brief.docx");
+        assert_eq!(STANDARD.decode(docx["data"].as_str().unwrap()).unwrap(), docx_bytes);
+
+        let files = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert!(
+            files["files"].as_array().unwrap().iter().any(|f| f["relativePath"] == "brief.docx" && f["kind"] == "docx")
+        );
+
+        std::fs::write(fixture.workspace.join("huge.docx"), vec![b'P'; MAX_PREVIEW_DOCX_BYTES + 1]).unwrap();
+        assert!(matches!(fixture.read("huge.docx"), Err(BridgeError::PayloadTooLarge(_))));
+
+        std::fs::create_dir_all(fixture.dir.join("outside")).unwrap();
+        std::fs::write(fixture.dir.join("outside/secret.docx"), &docx_bytes).unwrap();
+        assert!(matches!(fixture.read("../outside/secret.docx"), Err(BridgeError::Forbidden(_))));
     }
 }

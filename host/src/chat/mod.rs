@@ -6,6 +6,7 @@ pub mod calls;
 pub mod context;
 pub mod decision;
 pub mod fallbacks;
+pub mod file_refs;
 pub mod files;
 pub mod group;
 pub mod handoff;
