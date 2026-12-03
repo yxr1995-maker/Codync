@@ -32,6 +32,20 @@ pub(super) struct RoutinesQuery {
     bot_id_snake: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BridgeTokenQuery {
+    bot_id: Option<String>,
+    #[serde(rename = "bot_id")]
+    bot_id_snake: Option<String>,
+}
+
+impl BridgeTokenQuery {
+    fn bot_id(&self) -> Option<String> {
+        self.bot_id.as_deref().or(self.bot_id_snake.as_deref()).map(str::to_owned)
+    }
+}
+
 fn etag_matches(headers: &HeaderMap, rev: u64) -> bool {
     let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -159,18 +173,21 @@ pub(super) async fn issue_bridge_token(
     Path(id): Path<String>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<BridgeTokenQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if !authorized(&hub, &headers, peer) {
         return Err(unauthorized());
     }
-    hub.plugins
-        .ensure_activated_blocking(&hub, &id)
-        .and_then(|()| hub.plugins.issue_bridge_token(&id, "local", ALL_BRIDGE_SCOPES))
-        .and_then(|issued| Ok(Json(serde_json::to_value(issued)?)))
-        .map_err(|e| {
-            let (status, msg) = error_status(&e);
-            ApiError(status, msg)
-        })
+    hub.plugins.ensure_activated(&hub, &id).await.map_err(|e| {
+        let (status, msg) = error_status(&e);
+        ApiError(status, msg)
+    })?;
+    let bot_id = query.bot_id();
+    let issued = hub.plugins.issue_bridge_token(&id, "local", ALL_BRIDGE_SCOPES, bot_id).map_err(|e| {
+        let (status, msg) = error_status(&e);
+        ApiError(status, msg)
+    })?;
+    Ok(Json(serde_json::to_value(issued).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
 }
 
 /// Extracts `Authorization: Bridge <token>` on loopback only. NEVER accepts `Bearer <hub.token>`.
@@ -359,7 +376,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         }
         "pluginUiResource" => {
             let uri = str_arg(&b, "uri")?;
-            let asset = hub.plugins.read_ui_resource(hub, uri)?;
+            let asset = hub.plugins.read_ui_resource(hub, uri).await?;
             json!({
                 "contents": [{
                     "uri": uri,
@@ -400,8 +417,9 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "pluginBridgeToken" => {
             let id = str_arg(&b, "id")?;
             let (caller_kind, allowed_scopes) = caller_bridge_profile(caller);
-            hub.plugins.ensure_activated_blocking(hub, id)?;
-            serde_json::to_value(hub.plugins.issue_bridge_token(id, &caller_kind, allowed_scopes)?)?
+            let bound_bot_id = b["botId"].as_str().or_else(|| b["bot_id"].as_str()).map(str::to_owned);
+            hub.plugins.ensure_activated(hub, id).await?;
+            serde_json::to_value(hub.plugins.issue_bridge_token(id, &caller_kind, allowed_scopes, bound_bot_id)?)?
         }
         "pluginBridgeCall" => {
             let token = b["bridgeToken"]

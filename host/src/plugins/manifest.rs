@@ -313,19 +313,22 @@ fn validate_slots(slots: &[Value], strict: bool) -> Result<()> {
     for slot in slots {
         let name = slot_name(slot).ok_or_else(|| anyhow!("slot declaration must name a slot"))?;
         ensure!(!name.trim().is_empty(), "slot name must not be empty");
-        ensure!(!BANNED_SLOTS.contains(&name), "slot `{name}` is not allowed");
         if strict {
+            // v2 hard-bans shell takeovers and only accepts the declared v2 slot vocabulary.
+            ensure!(!BANNED_SLOTS.contains(&name), "slot `{name}` is not allowed");
             ensure!(KNOWN_SLOTS.contains(&name), "unknown v2 slot `{name}`");
         }
         if let Some(object) = slot.as_object() {
             if let Some(title) = object.get("title").and_then(Value::as_str) {
                 ensure!(!title.trim().is_empty(), "slot `{name}` title must not be empty");
             }
-            if let Some(entry) = object.get("entry").and_then(Value::as_str) {
-                validate_rel_path(entry, "slot.entry")?;
-            }
-            if let Some(uri) = object.get("uri").or_else(|| object.get("resourceUri")).and_then(Value::as_str) {
-                validate_ui_uri(uri)?;
+            if strict {
+                if let Some(entry) = object.get("entry").and_then(Value::as_str) {
+                    validate_rel_path(entry, "slot.entry")?;
+                }
+                if let Some(uri) = object.get("uri").or_else(|| object.get("resourceUri")).and_then(Value::as_str) {
+                    validate_ui_uri(uri)?;
+                }
             }
         }
     }
@@ -335,8 +338,8 @@ fn validate_slots(slots: &[Value], strict: bool) -> Result<()> {
 fn validate_ui_slots(slots: &[String], strict: bool) -> Result<()> {
     for name in slots {
         ensure!(!name.trim().is_empty(), "ui slot name must not be empty");
-        ensure!(!BANNED_SLOTS.contains(&name.as_str()), "slot `{name}` is not allowed");
         if strict {
+            ensure!(!BANNED_SLOTS.contains(&name.as_str()), "slot `{name}` is not allowed");
             ensure!(KNOWN_SLOTS.contains(&name.as_str()), "unknown v2 slot `{name}`");
         }
     }
@@ -529,18 +532,22 @@ fn validate_tool_meta(name: &str, meta: Option<&Value>) -> Result<()> {
 }
 
 fn validate_protocol_extensions(manifest: &PluginManifest) -> Result<()> {
-    validate_activation_events(&manifest.activation_events)?;
-    validate_slots(&manifest.slots, manifest.api_version == API_VERSION_V2)?;
-    if let Some(ui) = &manifest.ui {
-        validate_ui_slots(&ui.slots, manifest.api_version == API_VERSION_V2)?;
-    }
-
     if manifest.api_version != API_VERSION_V2 {
+        // v1 manifests keep their original behavior: unknown activation events and slots are ignored.
         ensure!(
             manifest.contributes.is_none() && manifest.activation_events.is_empty(),
             "v2-only fields require apiVersion `{API_VERSION_V2}`"
         );
+        validate_slots(&manifest.slots, false)?;
+        if let Some(ui) = &manifest.ui {
+            validate_ui_slots(&ui.slots, false)?;
+        }
         return Ok(());
+    }
+    validate_activation_events(&manifest.activation_events)?;
+    validate_slots(&manifest.slots, manifest.api_version == API_VERSION_V2)?;
+    if let Some(ui) = &manifest.ui {
+        validate_ui_slots(&ui.slots, manifest.api_version == API_VERSION_V2)?;
     }
 
     for tool in &manifest.tools {
@@ -1022,5 +1029,28 @@ mod tests {
         let verified = load_and_verify(&dir, Some("v2.demo")).unwrap();
         assert!(!verified.is_lazy());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v1_legacy_slots_still_load_while_v2_bans_shell_takeover() {
+        let dir = temp_plugin_dir("legacy.v1");
+        write_exec(&dir.join("run.sh"));
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"legacy.v1","name":"Legacy","version":"1.0.0","apiVersion":"codync/plugin/v1","entry":"run.sh","slots":[{"slot":"nav-rail","title":"Legacy nav"},{"slot":"root","entry":"ui/index.html"}],"ui":{"dir":"ui","entry":"index.html","slots":["nav-rail","legacy-panel"]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui/index.html"), "<html>legacy</html>").unwrap();
+        let verified = load_and_verify(&dir, Some("legacy.v1")).unwrap();
+        assert_eq!(verified.manifest.api_version, API_VERSION_V1);
+        assert_eq!(verified.manifest.slots.len(), 2);
+        assert_eq!(verified.ui.unwrap().slots, vec!["nav-rail", "legacy-panel"]);
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+        let dir2 = temp_plugin_dir("v2.demo");
+        v2_plugin(&dir2, r#", "contributes": {"slots": [{"slot": "root"}]}"#);
+        assert!(load_and_verify(&dir2, Some("v2.demo")).is_err());
+        fs::remove_dir_all(dir2.parent().unwrap()).unwrap();
     }
 }

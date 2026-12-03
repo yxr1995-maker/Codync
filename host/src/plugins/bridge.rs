@@ -116,6 +116,8 @@ pub struct IssuedBridgeToken {
     pub scopes: Vec<String>,
     pub ui_bundle_hash: Option<String>,
     pub caller_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_bot_id: Option<String>,
     pub issued_at: i64,
     pub expires_at: i64,
 }
@@ -126,6 +128,7 @@ struct BridgeTokenRecord {
     granted_scopes: Vec<String>,
     ui_bundle_hash: Option<String>,
     caller_kind: String,
+    bound_bot_id: Option<String>,
     issued_at: i64,
     expires_at: i64,
 }
@@ -137,6 +140,7 @@ pub struct BridgeAuth {
     pub granted_scopes: Vec<String>,
     pub ui_bundle_hash: Option<String>,
     pub caller_kind: String,
+    pub bound_bot_id: Option<String>,
     pub issued_at: i64,
     pub expires_at: i64,
     pub canon_plugin_dir: PathBuf,
@@ -155,7 +159,13 @@ impl BridgeRegistry {
         entry: &PluginEntry,
         caller_kind: &str,
         caller_allowed_scopes: &[&str],
+        bound_bot_id: Option<String>,
     ) -> Result<IssuedBridgeToken, BridgeError> {
+        if let Some(bot_id) = bound_bot_id.as_deref()
+            && bot_id.trim().is_empty()
+        {
+            return Err(BridgeError::BadRequest("`botId` must not be empty".into()));
+        }
         let (plugin_id, manifest_scopes, ui_bundle_hash) = {
             let rt = entry.runtime.locked();
             if rt.state != PluginState::Running {
@@ -189,6 +199,7 @@ impl BridgeRegistry {
             granted_scopes: granted.clone(),
             ui_bundle_hash: ui_bundle_hash.clone(),
             caller_kind: caller_kind.to_owned(),
+            bound_bot_id: bound_bot_id.clone(),
             issued_at,
             expires_at,
         };
@@ -205,6 +216,7 @@ impl BridgeRegistry {
             scopes: granted,
             ui_bundle_hash,
             caller_kind: caller_kind.to_owned(),
+            bound_bot_id,
             issued_at,
             expires_at,
         })
@@ -279,6 +291,7 @@ impl BridgeRegistry {
             granted_scopes: record.granted_scopes,
             ui_bundle_hash: record.ui_bundle_hash,
             caller_kind: record.caller_kind,
+            bound_bot_id: record.bound_bot_id,
             issued_at: record.issued_at,
             expires_at: record.expires_at,
             canon_plugin_dir,
@@ -1048,6 +1061,15 @@ fn attachment_mime(name: &str) -> &'static str {
         "xls" => "application/vnd.ms-excel",
         _ => "application/octet-stream",
     }
+}
+
+/// User-facing KV keys must not touch the reserved internal settings namespace.
+pub fn validate_user_kv_key(key: &str) -> Result<(), BridgeError> {
+    validate_kv_key(key)?;
+    if key == "_settings" || key.starts_with("_settings.") {
+        return Err(BridgeError::BadRequest("`_settings` is reserved; use settings.get/settings.set".into()));
+    }
+    Ok(())
 }
 
 fn validate_kv_key(key: &str) -> Result<(), BridgeError> {

@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-use self::bridge::BridgeRegistry;
+use self::bridge::{BridgeRegistry, validate_user_kv_key};
 use self::manifest::{
     API_VERSION, API_VERSION_V2, VerifiedManifest, load_and_verify, validate_plugin_id, validate_settings_value,
 };
@@ -525,13 +525,6 @@ impl PluginManager {
         self.broadcast_changed(hub)
     }
 
-    /// Synchronous activation for bridge/asset entry points that are not Tokio handlers.
-    /// The manager is an `Arc`, so a bounded Tokio runtime is safe to build for the activation.
-    pub fn ensure_activated_blocking(self: &Arc<Self>, hub: &Arc<Hub>, id: &str) -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(self.ensure_activated(hub, id))
-    }
-
     /// Ensures a lazily indexed v2 plugin is running before it serves a request.
     ///
     /// `lifecycle_lock` is the deduplication point: concurrent first callers wait on the same
@@ -562,14 +555,18 @@ impl PluginManager {
     }
 
     /// Resolves a validated `ui://<pluginId>/<path>` MCP App URI to a confined UI asset.
-    pub fn read_ui_resource(self: &Arc<Self>, hub: &Arc<Hub>, uri: &str) -> std::result::Result<UiAsset, UiAssetError> {
+    pub async fn read_ui_resource(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        uri: &str,
+    ) -> std::result::Result<UiAsset, UiAssetError> {
         use self::manifest::validate_ui_uri;
         validate_ui_uri(uri).map_err(|e| UiAssetError::InvalidPath(format!("{e:#}")))?;
         let (id, raw_path) = uri
             .trim_start_matches("ui://")
             .split_once('/')
             .ok_or_else(|| UiAssetError::InvalidPath("UI resource URI needs `<pluginId>/<path>`".into()))?;
-        self.ensure_activated_blocking(hub, id).map_err(UiAssetError::Internal)?;
+        self.ensure_activated(hub, id).await.map_err(UiAssetError::Internal)?;
         let hash = {
             let entries = self.entries.locked();
             let entry = entries.get(id).ok_or_else(|| UiAssetError::NotFound(format!("unknown plugin `{id}`")))?;
@@ -603,9 +600,10 @@ impl PluginManager {
         id: &str,
         caller_kind: &str,
         caller_allowed_scopes: &[&str],
+        bound_bot_id: Option<String>,
     ) -> Result<IssuedBridgeToken> {
         let entry = self.get_entry(id)?;
-        self.bridge.issue(&entry, caller_kind, caller_allowed_scopes).map_err(anyhow::Error::new)
+        self.bridge.issue(&entry, caller_kind, caller_allowed_scopes, bound_bot_id).map_err(anyhow::Error::new)
     }
 
     fn plugin_is_v2(&self, plugin_id: &str) -> bool {
@@ -842,7 +840,25 @@ impl PluginManager {
         params: &Value,
     ) -> std::result::Result<Value, BridgeError> {
         let activate = |id: String| async move { self.ensure_activated(hub, &id).await.map_err(BridgeError::Internal) };
+        let bound_bot = |auth: &BridgeAuth, params: &Value| -> std::result::Result<String, BridgeError> {
+            let Some(bound) = auth.bound_bot_id.as_deref() else {
+                return Err(BridgeError::Forbidden("bridge token is not bound to a bot".into()));
+            };
+            if let Some(requested) = params["botId"].as_str().or_else(|| params["bot_id"].as_str())
+                && requested != bound
+            {
+                return Err(BridgeError::Forbidden("botId does not match token binding".into()));
+            }
+            Ok(bound.to_owned())
+        };
         match method {
+            "ui.sendMessage"
+                if self.plugin_is_v2(&self.authenticate_bridge(raw_token, SCOPE_PLUGIN_RPC)?.plugin_id) =>
+            {
+                Err(BridgeError::Forbidden(
+                    "v2 plugins cannot send messages; write a draft with chat:draft:write instead".into(),
+                ))
+            }
             "bots.list" => self.bridge_bots(hub, raw_token),
             "routines.list" => {
                 let bot_id = params["botId"].as_str().or_else(|| params["bot_id"].as_str());
@@ -851,15 +867,18 @@ impl PluginManager {
             "storage.list" => self.bridge_kv_list(raw_token),
             "storage.get" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                validate_user_kv_key(key)?;
                 self.bridge_kv_get(raw_token, key)
             }
             "storage.set" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                validate_user_kv_key(key)?;
                 let value = params.get("value").ok_or_else(|| BridgeError::BadRequest("`value` is required".into()))?;
                 self.bridge_kv_set(raw_token, key, value)
             }
             "storage.remove" => {
                 let key = params["key"].as_str().ok_or_else(|| BridgeError::BadRequest("`key` is required".into()))?;
+                validate_user_kv_key(key)?;
                 self.bridge_kv_remove(raw_token, key)
             }
             "settings.get" => self.bridge_settings_get(raw_token),
@@ -869,21 +888,13 @@ impl PluginManager {
             }
             "attachments.list" => {
                 let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ATTACHMENTS_READ)?;
-                let bot_id = params["botId"]
-                    .as_str()
-                    .or_else(|| params["bot_id"].as_str())
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| BridgeError::BadRequest("`botId` is required".into()))?;
+                let bot_id = bound_bot(&auth, params)?;
                 activate(auth.plugin_id.clone()).await?;
-                BridgeRegistry::attachments_list(hub, bot_id)
+                BridgeRegistry::attachments_list(hub, &bot_id)
             }
             "attachment.readChunk" => {
                 let auth = self.authenticate_bridge(raw_token, SCOPE_CHAT_ATTACHMENTS_READ)?;
-                let bot_id = params["botId"]
-                    .as_str()
-                    .or_else(|| params["bot_id"].as_str())
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| BridgeError::BadRequest("`botId` is required".into()))?;
+                let bot_id = bound_bot(&auth, params)?;
                 let source = params["source"].as_str().unwrap_or("uploads");
                 let id = params["id"]
                     .as_str()
@@ -898,7 +909,7 @@ impl PluginManager {
                 let length =
                     usize::try_from(length).map_err(|_| BridgeError::BadRequest("`length` is out of range".into()))?;
                 activate(auth.plugin_id.clone()).await?;
-                BridgeRegistry::attachment_read_chunk(hub, bot_id, source, id, entry_id, offset, length)
+                BridgeRegistry::attachment_read_chunk(hub, &bot_id, source, id, entry_id, offset, length)
             }
             "workspaces.list" => {
                 let _auth = self.authenticate_bridge(raw_token, SCOPE_WORKSPACE_READ)?;
@@ -1345,10 +1356,12 @@ mod tests {
 
         let summary = entry.summary(&PluginKvRecord::default());
         assert_eq!(summary.slots, vec![slot_val]);
+        assert_eq!(serde_json::to_value(&summary).unwrap()["apiVersion"], API_VERSION);
 
         mgr.entries.locked().insert("org-chart".into(), Arc::clone(&entry));
 
-        let issued = mgr.issue_bridge_token("org-chart", "local", &[SCOPE_BOTS_READ, SCOPE_STORAGE_WRITE]).unwrap();
+        let issued =
+            mgr.issue_bridge_token("org-chart", "local", &[SCOPE_BOTS_READ, SCOPE_STORAGE_WRITE], None).unwrap();
         assert_eq!(issued.scopes, vec![SCOPE_BOTS_READ.to_owned()]);
         assert!(issued.expires_at - issued.issued_at >= 14 * 60 * 1000);
         assert!(mgr.authenticate_bridge(&issued.token, SCOPE_BOTS_READ).is_ok());
@@ -1542,12 +1555,13 @@ for line in sys.stdin:
         mgr.start_all(&hub).await;
         mgr.ensure_activated(&hub, "scope.attach").await.unwrap();
 
-        let without_scope = mgr.issue_bridge_token("scope.attach", "local", &[SCOPE_PLUGIN_RPC]).unwrap_or_else(|e| {
-            panic!(
-                "token failed: {e:?}; state={:?}",
-                mgr.entries.locked().get("scope.attach").map(|e| e.runtime.locked().last_error.clone())
-            )
-        });
+        let without_scope =
+            mgr.issue_bridge_token("scope.attach", "local", &[SCOPE_PLUGIN_RPC], None).unwrap_or_else(|e| {
+                panic!(
+                    "token failed: {e:?}; state={:?}",
+                    mgr.entries.locked().get("scope.attach").map(|e| e.runtime.locked().last_error.clone())
+                )
+            });
         let err =
             mgr.bridge_call(&hub, &without_scope.token, "attachments.list", &json!({"botId": "b1"})).await.unwrap_err();
         assert!(matches!(err, BridgeError::Forbidden(_)), "{err:?}");
@@ -1557,6 +1571,7 @@ for line in sys.stdin:
                 "scope.attach",
                 "local",
                 &[SCOPE_CHAT_ATTACHMENTS_READ, SCOPE_PLUGIN_RPC, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE],
+                Some("b1".into()),
             )
             .unwrap();
         let listed =
@@ -1577,11 +1592,14 @@ for line in sys.stdin:
             "{err:?}"
         );
 
-        let err = mgr
-            .bridge_call(&hub, &with_scope.token, "plugin.call", &json!({"method": "ui.sendMessage"}))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, BridgeError::Forbidden(_)), "v2 plugins must not send messages: {err:?}");
+        for method in ["ui.sendMessage", "plugin.call"] {
+            let payload = if method == "plugin.call" { json!({"method": "ui.sendMessage"}) } else { json!({}) };
+            let err = mgr.bridge_call(&hub, &with_scope.token, method, &payload).await.unwrap_err();
+            assert!(
+                matches!(err, BridgeError::Forbidden(_)),
+                "v2 plugins must not send messages via {method}: {err:?}"
+            );
+        }
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -1606,7 +1624,8 @@ for line in sys.stdin:
         mgr.scan(&hub.store).unwrap();
         mgr.start_all(&hub).await;
         mgr.ensure_activated(&hub, "settings.v2").await.unwrap();
-        let token = mgr.issue_bridge_token("settings.v2", "local", &[SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE]).unwrap();
+        let token =
+            mgr.issue_bridge_token("settings.v2", "local", &[SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE], None).unwrap();
 
         let ok = mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 7}})).await.unwrap();
         assert_eq!(ok["ok"], true);
@@ -1619,6 +1638,110 @@ for line in sys.stdin:
             let err = mgr.bridge_call(&hub, &token.token, "settings.set", &invalid).await.unwrap_err();
             assert!(matches!(err, BridgeError::BadRequest(_)), "invalid settings must be rejected: {err:?}");
         }
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_activation_and_ui_resource_do_not_panic_inside_a_tokio_task() {
+        let root = std::env::temp_dir().join(format!("codync-async-act-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("ui.async");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(&plugin_dir, &marker, "codync/plugin/v2", "");
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        assert!(!marker.exists());
+
+        mgr.ensure_activated(&hub, "ui.async").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        let token = mgr.issue_bridge_token("ui.async", "local", &[SCOPE_BOTS_READ], Some("b1".into())).unwrap();
+        assert_eq!(token.bound_bot_id.as_deref(), Some("b1"));
+        let asset = mgr.read_ui_resource(&hub, "ui://ui.async/index.html").await.unwrap();
+        assert!(String::from_utf8_lossy(&asset.bytes).contains("<html>"));
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unbound_and_cross_bot_bridge_tokens_are_forbidden() {
+        let root = std::env::temp_dir().join(format!("codync-bind-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("bind.test");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(&plugin_dir, &marker, "codync/plugin/v2", r#", "scopes":["chat:attachments:read"]"#);
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        mgr.ensure_activated(&hub, "bind.test").await.unwrap();
+
+        let unbound = mgr.issue_bridge_token("bind.test", "local", &[SCOPE_CHAT_ATTACHMENTS_READ], None).unwrap();
+        let err = mgr.bridge_call(&hub, &unbound.token, "attachments.list", &json!({})).await.unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "unbound token must be rejected: {err:?}");
+
+        let bound =
+            mgr.issue_bridge_token("bind.test", "local", &[SCOPE_CHAT_ATTACHMENTS_READ], Some("b1".into())).unwrap();
+        let err =
+            mgr.bridge_call(&hub, &bound.token, "attachments.list", &json!({"botId": "bot_b"})).await.unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "cross-bot param must be rejected: {err:?}");
+        let listed = mgr.bridge_call(&hub, &bound.token, "attachments.list", &json!({})).await.unwrap();
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 0, "omitted botId defaults to binding");
+
+        let err = mgr
+            .bridge_call(
+                &hub,
+                &bound.token,
+                "attachment.readChunk",
+                &json!({"botId": "bot_b", "source": "uploads", "id": "nope", "entryId": "nope"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::Forbidden(_)), "readChunk cross-bot must be rejected: {err:?}");
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved_settings_key_cannot_be_written_or_removed_through_storage() {
+        let root = std::env::temp_dir().join(format!("codync-reserved-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = root.join("reserved.v2");
+        let marker = root.join("started.log");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_plugin_script(
+            &plugin_dir,
+            &marker,
+            "codync/plugin/v2",
+            r#", "scopes":["plugin:storage:read","plugin:storage:write"],
+               "contributes":{"settings":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["limit"],"additionalProperties":false}}"#,
+        );
+        let store = lazy_test_store("b1", &root);
+        let hub = test_hub(store, &root);
+        let mgr = PluginManager::new(root.clone(), hub.events.clone());
+        mgr.scan(&hub.store).unwrap();
+        mgr.start_all(&hub).await;
+        mgr.ensure_activated(&hub, "reserved.v2").await.unwrap();
+        let token =
+            mgr.issue_bridge_token("reserved.v2", "local", &[SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE], None).unwrap();
+
+        for method in ["storage.get", "storage.set", "storage.remove"] {
+            let err = mgr
+                .bridge_call(&hub, &token.token, method, &json!({"key": "_settings", "value": {}}))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BridgeError::BadRequest(_)), "reserved key rejected by {method}: {err:?}");
+        }
+        let ok = mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 5}})).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        let err =
+            mgr.bridge_call(&hub, &token.token, "settings.set", &json!({"value": {"limit": 99}})).await.unwrap_err();
+        assert!(matches!(err, BridgeError::BadRequest(_)));
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
