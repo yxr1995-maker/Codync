@@ -183,3 +183,168 @@ export function findSubstringRanges(text: string, query: string): Array<{ start:
 export function boundsOfAnchor(anchor: PreviewPageAnchor): PreviewPtRect | null {
   return anchor.selectionRectsPt?.length ? unionPtRects(anchor.selectionRectsPt) : null
 }
+
+/** Allows only inline data:/blob:/fragment # URLs for embedded images, fonts, media, and CSS resources. */
+export function isSafePreviewMediaUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('#')) return true
+  const normalized = trimmed.replace(/[\s\u0000-\u001f]+/g, '').toLowerCase()
+  if (normalized.startsWith('data:')) {
+    // Disallow active HTML/SVG data URLs while keeping embedded bitmap/font assets.
+    if (normalized.startsWith('data:text/html') || normalized.startsWith('data:image/svg+xml')) return false
+    return true
+  }
+  if (normalized.startsWith('blob:')) return true
+  return false
+}
+
+export function sanitizeSrcsetValue(rawSrcset: string): string {
+  const kept = rawSrcset
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false
+      const [url] = part.split(/\s+/, 1)
+      return Boolean(url && isSafePreviewMediaUrl(url))
+    })
+  return kept.join(', ')
+}
+
+function sanitizeCssUrlCalls(input: string): string {
+  return input.replace(/url\(\s*([^)]*?)\s*\)/gi, (full, rawInner: string) => {
+    const inner = rawInner.trim().replace(/^['"]|['"]$/g, '').trim()
+    if (isSafePreviewMediaUrl(inner)) return full
+    return 'none'
+  })
+}
+
+/** Strips @import rules, unsafe remote/file/@font-face URLs, and legacy CSS expression vectors. */
+export function sanitizePreviewCssText(cssText: string): string {
+  if (!cssText) return ''
+  let cleaned = cssText
+  // Strip all @import rules (quoted or url(...) form)
+  cleaned = cleaned.replace(/@import\b(?:[^;"']|"[^"]*"|'[^']*')*(?:;|$)/gi, '')
+  // Strip @font-face blocks containing any non-safe external/remote URL, or rewrite safe data/fragment URLs
+  cleaned = cleaned.replace(/@font-face\s*\{([^}]*)\}/gi, (block, body: string) => {
+    let hasUnsafeUrl = false
+    body.replace(/url\(\s*([^)]*?)\s*\)/gi, (_m, rawInner: string) => {
+      const inner = rawInner.trim().replace(/^['"]|['"]$/g, '').trim()
+      if (!isSafePreviewMediaUrl(inner)) hasUnsafeUrl = true
+      return ''
+    })
+    return hasUnsafeUrl ? '' : block
+  })
+  // Strip legacy IE/Mozilla CSS execution patterns
+  cleaned = cleaned.replace(/expression\s*\([^)]*\)/gi, 'none')
+  // Rewrite any remaining remote/protocol-relative url(...) calls to none
+  return sanitizeCssUrlCalls(cleaned).trim()
+}
+
+export function sanitizeInlineStyle(styleValue: string): string {
+  if (!styleValue.trim()) return ''
+  const kept: string[] = []
+  for (const decl of styleValue.split(';')) {
+    const colon = decl.indexOf(':')
+    if (colon <= 0) continue
+    const prop = decl.slice(0, colon).trim()
+    const val = decl.slice(colon + 1).trim()
+    if (!prop || !val) continue
+    if (/expression\s*\(/i.test(val) || /^-moz-binding$/i.test(prop) || /^behavior$/i.test(prop)) continue
+    let unsafe = false
+    val.replace(/url\(\s*([^)]*?)\s*\)/gi, (_m, rawInner: string) => {
+      const inner = rawInner.trim().replace(/^['"]|['"]$/g, '').trim()
+      if (!isSafePreviewMediaUrl(inner)) unsafe = true
+      return ''
+    })
+    if (unsafe) continue
+    kept.push(`${prop}: ${val}`)
+  }
+  return kept.join('; ')
+}
+
+export interface SanitizableElementLike {
+  tagName: string
+  textContent: string | null
+  attributes: ArrayLike<{ name: string; value: string }>
+  getAttribute(name: string): string | null
+  setAttribute(name: string, value: string): void
+  removeAttribute(name: string): void
+  remove(): void
+}
+
+export interface SanitizableContainerLike {
+  querySelectorAll(selector: string): Iterable<SanitizableElementLike>
+}
+
+const URL_RESOURCE_ATTRS = ['src', 'poster', 'background', 'xlink:href']
+
+/**
+ * Thoroughly sanitizes docx-preview DOM output (`bodyEl` and `styleEl`):
+ * - Removes dangerous/active elements (`script`, `iframe`, `object`, `embed`, `meta`, `base`, `link`)
+ * - Strips all `on*` event handler attributes
+ * - Strips remote/protocol-relative/unsafe URLs from `src`, `srcset`, `xlink:href`, `poster`, `background`,
+ *   non-anchor `href`, `<style>` tags (`@import`, `@font-face`, `url(...)`), and inline `style="..."`
+ * - Preserves valid `data:` / `blob:` / `#` media and safe `<a href="http(s):|mailto:|#">` links.
+ */
+export function sanitizePreviewDomContainer(container: SanitizableContainerLike): void {
+  for (const dangerous of [...container.querySelectorAll('script, iframe, object, embed, meta, base, link')]) {
+    dangerous.remove()
+  }
+  for (const styleTag of [...container.querySelectorAll('style')]) {
+    styleTag.textContent = sanitizePreviewCssText(styleTag.textContent ?? '')
+  }
+  for (const el of [...container.querySelectorAll('*')]) {
+    for (const attr of Array.from(el.attributes)) {
+      const lower = attr.name.toLowerCase()
+      if (lower.startsWith('on')) {
+        el.removeAttribute(attr.name)
+      }
+    }
+    for (const attrName of URL_RESOURCE_ATTRS) {
+      const val = el.getAttribute(attrName)
+      if (val !== null && !isSafePreviewMediaUrl(val)) {
+        el.removeAttribute(attrName)
+      }
+    }
+    const srcset = el.getAttribute('srcset')
+    if (srcset !== null) {
+      const safeSrcset = sanitizeSrcsetValue(srcset)
+      if (safeSrcset) el.setAttribute('srcset', safeSrcset)
+      else el.removeAttribute('srcset')
+    }
+    const inlineStyle = el.getAttribute('style')
+    if (inlineStyle !== null) {
+      const safeStyle = sanitizeInlineStyle(inlineStyle)
+      if (safeStyle) el.setAttribute('style', safeStyle)
+      else el.removeAttribute('style')
+    }
+    const href = el.getAttribute('href')
+    if (href !== null) {
+      if (el.tagName.toUpperCase() === 'A') {
+        if (!isSafePreviewHref(href)) {
+          el.removeAttribute('href')
+          el.removeAttribute('target')
+          el.removeAttribute('rel')
+        } else if (/^https?:/i.test(href.trim())) {
+          el.setAttribute('rel', 'noopener noreferrer')
+          el.setAttribute('target', '_blank')
+        }
+      } else if (!isSafePreviewMediaUrl(href)) {
+        el.removeAttribute('href')
+      }
+    }
+  }
+}
+
+export function isPreviewAnnotateShortcutEvent(event: {
+  metaKey?: boolean
+  ctrlKey?: boolean
+  shiftKey?: boolean
+  key?: string
+  isComposing?: boolean
+  keyCode?: number
+}): boolean {
+  if (event.isComposing || event.keyCode === 229) return false
+  return Boolean((event.metaKey || event.ctrlKey) && event.shiftKey && event.key?.toLowerCase() === 'x')
+}

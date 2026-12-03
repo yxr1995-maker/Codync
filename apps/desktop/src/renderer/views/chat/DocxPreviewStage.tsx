@@ -23,6 +23,7 @@ import {
   extractNearbyContext,
   findSubstringRanges,
   isSafePreviewHref,
+  sanitizePreviewDomContainer,
 } from './preview-stage-utils'
 import './preview-stage.css'
 
@@ -62,31 +63,11 @@ export interface DocxPreviewStageProps {
 }
 
 /**
- * Strips potentially dangerous elements/protocols from docx-preview's rendered HTML tree:
- * keeps only external `http:` / `https:` / `mailto:` or internal `#fragment` links and strips `javascript:` / `file:`.
+ * Strips dangerous elements, `on*` handlers, remote CSS/font/image fetches, and unsafe links
+ * from both `bodyEl` and `styleEl` rendered by `docx-preview`.
  */
 export function sanitizeRenderedDocxDom(container: HTMLElement): void {
-  for (const dangerous of container.querySelectorAll('script, iframe, object, embed, meta, base')) {
-    dangerous.remove()
-  }
-  for (const el of container.querySelectorAll('*')) {
-    for (const attr of [...el.attributes]) {
-      if (attr.name.toLowerCase().startsWith('on')) {
-        el.removeAttribute(attr.name)
-      }
-    }
-  }
-  for (const link of container.querySelectorAll('a')) {
-    const href = link.getAttribute('href')
-    if (!href) continue
-    if (!isSafePreviewHref(href)) {
-      link.removeAttribute('href')
-      link.removeAttribute('target')
-    } else if (/^https?:/i.test(href.trim())) {
-      link.setAttribute('rel', 'noopener noreferrer')
-      link.setAttribute('target', '_blank')
-    }
-  }
+  sanitizePreviewDomContainer(container)
 }
 
 export function DocxPreviewStage({
@@ -164,6 +145,7 @@ export function DocxPreviewStage({
           renderChanges: false,
         })
         if (cancelled) return
+        sanitizeRenderedDocxDom(styleEl)
         sanitizeRenderedDocxDom(bodyEl)
 
         const sections = [...bodyEl.querySelectorAll('section.codync-docx')] as HTMLElement[]

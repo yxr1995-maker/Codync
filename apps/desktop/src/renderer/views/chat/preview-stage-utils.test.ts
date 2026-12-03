@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
   boundsOfAnchor,
   clampZoom,
@@ -8,8 +9,15 @@ import {
   computeFitScale,
   extractNearbyContext,
   findSubstringRanges,
+  isPreviewAnnotateShortcutEvent,
   isSafePreviewHref,
+  isSafePreviewMediaUrl,
   mergeLineRectsPt,
+  sanitizeInlineStyle,
+  sanitizePreviewCssText,
+  sanitizePreviewDomContainer,
+  type SanitizableContainerLike,
+  type SanitizableElementLike,
 } from './preview-stage-utils.ts'
 
 test('isSafePreviewHref allows http(s), mailto, and #fragments but blocks scripts and local files', () => {
@@ -92,4 +100,95 @@ test('findSubstringRanges and extractNearbyContext locate case-insensitive match
   ])
   const ctx = extractNearbyContext('Prefix text around Total Revenue in Q4 report suffix text.', 'Total Revenue', 40)
   assert.ok(ctx.includes('Total Revenue'))
+})
+
+function makeMockElement(
+  tagName: string,
+  attrs: Record<string, string> = {},
+  textContent: string | null = null,
+): SanitizableElementLike & { removed: boolean } {
+  const map = new Map(Object.entries(attrs))
+  return {
+    tagName,
+    textContent,
+    removed: false,
+    get attributes() {
+      return [...map.entries()].map(([name, value]) => ({ name, value }))
+    },
+    getAttribute(name: string) {
+      return map.get(name) ?? null
+    },
+    setAttribute(name: string, value: string) {
+      map.set(name, value)
+    },
+    removeAttribute(name: string) {
+      map.delete(name)
+    },
+    remove() {
+      this.removed = true
+    },
+  }
+}
+
+test('sanitizePreviewDomContainer strips remote images, @import, remote @font-face, and unsafe inline styles while preserving data: images and https: links', () => {
+  const trackingImg = makeMockElement('IMG', { src: 'https://evil.com/t.png', onclick: 'evil()' })
+  const embeddedImg = makeMockElement('IMG', { src: 'data:image/png;base64,iVBORw0KGgo=' })
+  const bgDiv = makeMockElement('DIV', { style: 'background:url(//evil.com/bg.png); color: red', background: 'https://evil.com/b.jpg' })
+  const onlyEvilStyleDiv = makeMockElement('DIV', { style: 'background-image: url("https://evil.com/px.gif")' })
+  const safeLink = makeMockElement('A', { href: 'https://codync.dev/docs' })
+  const badLink = makeMockElement('A', { href: 'javascript:alert(1)', target: '_blank' })
+  const svgUse = makeMockElement('USE', { 'xlink:href': 'https://evil.com/s.svg#icon' })
+  const linkTag = makeMockElement('LINK', { rel: 'stylesheet', href: 'https://evil.com/s.css' })
+  const styleTag = makeMockElement(
+    'STYLE',
+    {},
+    '@import url("https://evil.com/a.css"); @font-face { font-family: Evil; src: url("https://evil.com/f.woff2"); } p { color: #222; background: url(https://evil.com/bg.png); }',
+  )
+
+  const all = [trackingImg, embeddedImg, bgDiv, onlyEvilStyleDiv, safeLink, badLink, svgUse, linkTag, styleTag]
+  const container: SanitizableContainerLike = {
+    querySelectorAll(selector: string) {
+      if (selector === '*') return all.filter((el) => !el.removed)
+      if (selector === 'style') return all.filter((el) => !el.removed && el.tagName === 'STYLE')
+      const tags = new Set(selector.split(',').map((s) => s.trim().toUpperCase()))
+      return all.filter((el) => tags.has(el.tagName))
+    },
+  }
+
+  sanitizePreviewDomContainer(container)
+
+  assert.equal(linkTag.removed, true)
+  assert.equal(trackingImg.getAttribute('src'), null)
+  assert.equal(trackingImg.getAttribute('onclick'), null)
+  assert.equal(embeddedImg.getAttribute('src'), 'data:image/png;base64,iVBORw0KGgo=')
+  assert.equal(bgDiv.getAttribute('background'), null)
+  assert.equal(bgDiv.getAttribute('style'), 'color: red')
+  assert.equal(onlyEvilStyleDiv.getAttribute('style'), null)
+  assert.equal(safeLink.getAttribute('href'), 'https://codync.dev/docs')
+  assert.equal(safeLink.getAttribute('rel'), 'noopener noreferrer')
+  assert.equal(badLink.getAttribute('href'), null)
+  assert.equal(svgUse.getAttribute('xlink:href'), null)
+
+  const cssOut = styleTag.textContent ?? ''
+  assert.equal(cssOut.includes('evil.com'), false)
+  assert.equal(/@import/i.test(cssOut), false)
+  assert.equal(/@font-face/i.test(cssOut), false)
+  assert.ok(cssOut.includes('color: #222'))
+
+  assert.equal(isSafePreviewMediaUrl('data:image/png;base64,AAA='), true)
+  assert.equal(isSafePreviewMediaUrl('https://evil.com/t.png'), false)
+  assert.equal(sanitizeInlineStyle('background:url(//evil.com/bg.png)'), '')
+  assert.equal(sanitizePreviewCssText('@import "https://evil.com/a.css"; .a { background: url(data:image/png;base64,AA==); }').includes('evil.com'), false)
+
+  const docxSrc = readFileSync(new URL('./DocxPreviewStage.tsx', import.meta.url), 'utf8')
+  assert.match(docxSrc, /sanitizeRenderedDocxDom\(styleEl\)/)
+  assert.match(docxSrc, /sanitizeRenderedDocxDom\(bodyEl\)/)
+})
+
+test('isPreviewAnnotateShortcutEvent triggers on Shift+CmdOrCtrl+X unless IME is composing', () => {
+  assert.equal(isPreviewAnnotateShortcutEvent({ metaKey: true, shiftKey: true, key: 'x', isComposing: false }), true)
+  assert.equal(isPreviewAnnotateShortcutEvent({ ctrlKey: true, shiftKey: true, key: 'X', isComposing: false }), true)
+  assert.equal(isPreviewAnnotateShortcutEvent({ metaKey: true, shiftKey: true, key: 'x', isComposing: true }), false)
+  assert.equal(isPreviewAnnotateShortcutEvent({ metaKey: true, shiftKey: true, key: 'x', keyCode: 229 }), false)
+  assert.equal(isPreviewAnnotateShortcutEvent({ metaKey: true, shiftKey: false, key: 'x' }), false)
 })

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
+import { isPreviewAnnotateShortcutEvent } from './preview-stage-utils'
 import './preview-stage.css'
 
 export type PreviewZoomMode = 'fit' | 'percent'
@@ -354,7 +355,7 @@ export function usePreviewAnnotateShortcut(active: boolean, onTrigger: () => voi
   useEffect(() => {
     if (!active) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'x') {
+      if (isPreviewAnnotateShortcutEvent(event)) {
         event.preventDefault()
         latest.current()
       }
