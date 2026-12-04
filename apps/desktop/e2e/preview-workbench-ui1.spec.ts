@@ -1,8 +1,10 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
-import { api, attach, echoBot, setPref, sidePanel, withPrefs } from './sandbox.ts'
+import { api, attach, echoBot, setPref, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
 
 const SHOTS = '/tmp/ui1-screenshots'
+
+useEnglish()
 
 async function attachFileToComposer(page: Page, name: string, mime: string, content: string) {
   await page.evaluate(
@@ -24,7 +26,6 @@ test('UI-1: single temp Artifact Tab in PanelPane, tabular native preview, role=
   const cdp = await page.context().newCDPSession(page)
   const name = `UI-1 preview ${Date.now()}`
   const restore = await withPrefs(page, {
-    appLanguage: 'en',
     listHidden: false,
     detailsPanelWidth: 400,
     panelLayout: [{ tabs: ['details'], shown: 'details' }],

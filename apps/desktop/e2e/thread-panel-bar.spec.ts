@@ -1,5 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
-import { api, attach, holdTask, openPage, setPref, sidePanel, withPrefs, workBot } from './sandbox.ts'
+import { api, attach, holdTask, openPage, setPref, sidePanel, useEnglish, withPrefs, workBot } from './sandbox.ts'
+
+useEnglish()
 
 /** The buttons at the window bar's end, by name, in order. */
 const barButtons = (page: Page) => page.locator('.window-bar-end button').evaluateAll((all) => all.map((b) => b.getAttribute('aria-label') ?? b.getAttribute('title')))
