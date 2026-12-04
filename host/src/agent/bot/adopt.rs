@@ -122,6 +122,7 @@ impl Actor {
             };
         }
         self.prompt_id = Some(prompt);
+        self.last_progress = Some(Instant::now());
         self.hub.team.start_turn(&self.cfg.id, crate::chat::team::Turn::Chat(0));
         // What its memory folders change from here is this turn's, as `start_turn` marks it.
         let asked = kept.message.clone().filter(|_| !self.cfg.is_thread());

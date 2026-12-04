@@ -335,6 +335,7 @@ impl Actor {
         // Written before this returns, so a Stop right after is sent after the prompt.
         let answer = acp.session(&sid).prompt(prompt).await?;
         self.prompt_id = Some(answer.id());
+        self.last_progress = Some(Instant::now());
         if std::mem::take(&mut self.relay.handing_off) {
             self.handed_off(true);
         }
@@ -434,6 +435,8 @@ impl Actor {
         self.prompt_id = None;
         self.turn_deadline = None;
         self.turn_timed_out = false;
+        self.last_progress = None;
+        self.turn_silent_timed_out = false;
         self.transient_start_retries = 0;
         self.turn_memory_revision.clear();
         self.told = None;

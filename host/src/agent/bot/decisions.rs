@@ -201,6 +201,9 @@ impl Actor {
         self.record_joined_input(&user.id, &input);
         decision::mark_answered(&mut card.data, &choice);
         let saved = self.hub.set_entry(id, &card.data);
+        if self.asked.is_empty() && self.perms.is_empty() {
+            self.touch_progress();
+        }
         self.continue_after_decision();
         ensure!(saved.is_some(), "the choice was delivered but the card could not be saved; do not repeat the action");
         via.capture(&self.hub);

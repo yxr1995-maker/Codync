@@ -70,6 +70,8 @@ use tokio::sync::mpsc;
 
 /// Hard upper bound for a single agent turn when no activity/liveness stop already recovered it.
 const TURN_TIMEOUT: Duration = Duration::from_hours(2);
+const TURN_SILENT_TIMEOUT: Duration = Duration::from_secs(300);
+const TOOL_SILENT_TIMEOUT: Duration = Duration::from_secs(1200);
 const MAX_TRANSIENT_START_RETRIES: u8 = 1;
 const TRANSIENT_START_RETRY_DELAY: Duration = Duration::from_millis(1500);
 
@@ -134,6 +136,22 @@ fn turn_timeout() -> Duration {
         .map_or(TURN_TIMEOUT, Duration::from_secs)
 }
 
+fn turn_silent_timeout() -> Duration {
+    std::env::var("CODYNC_TURN_SILENT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TURN_SILENT_TIMEOUT, Duration::from_secs)
+}
+
+fn tool_silent_timeout() -> Duration {
+    std::env::var("CODYNC_TOOL_SILENT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TOOL_SILENT_TIMEOUT, Duration::from_secs)
+}
+
 /// How a notice renders in the chat (wire values: `info` / `error`).
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,6 +199,8 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         routine_completion: None,
         turn_deadline: None,
         turn_timed_out: false,
+        last_progress: None,
+        turn_silent_timed_out: false,
         no_text_retried: false,
         transient_start_retries: 0,
         session_fresh: false,
@@ -383,6 +403,8 @@ struct Actor {
     routine_completion: Option<RoutineCompletion>,
     turn_deadline: Option<Instant>,
     turn_timed_out: bool,
+    last_progress: Option<Instant>,
+    turn_silent_timed_out: bool,
     no_text_retried: bool,
     transient_start_retries: u8,
     /// True until the first prompt of a new ACP session has been sent.
@@ -520,6 +542,21 @@ struct RoutineCompletion {
 type Done = Result<Value>;
 
 impl Actor {
+    fn touch_progress(&mut self) {
+        if self.turn.is_some() {
+            self.last_progress = Some(Instant::now());
+        }
+    }
+
+    fn has_active_tool(&self) -> bool {
+        self.tools.values().any(|id| {
+            self.hub
+                .store
+                .entry(id)
+                .is_some_and(|e| matches!(e.data["status"].as_str(), Some("pending" | "in_progress")))
+        })
+    }
+
     fn synthetic_end_error(&self, done: &Result<Value>) -> Option<anyhow::Error> {
         if self.hub.store.kv_get("fallback.cursor_end_error").as_deref() == Some("off") {
             return None;
@@ -550,6 +587,10 @@ impl Actor {
         }
         let mut done = background_tasks::joined_end(done, self.joined_failure.take());
         done = codync_agent::pi::turn_result(done, self.agent_error.take());
+        if (self.turn_silent_timed_out || self.turn_timed_out) && !self.stop_requested && done.is_err() {
+            done =
+                Err(acp::Failure::error(acp::FailureKind::Timeout, "agent turn timed out while waiting for progress"));
+        }
         let synthetic_end = self.synthetic_end_error(&done);
         let synthetic_end_matched = synthetic_end.is_some();
         if let Some(error) = synthetic_end {
@@ -642,6 +683,31 @@ impl Actor {
                         self.routine_timed_out = true;
                         self.stop_requested = true;
                         self.kill_agent().await;
+                    }
+                    if self.turn.is_some()
+                        && !self.turn_silent_timed_out
+                        && !self.turn_timed_out
+                        && !self.stop_requested
+                        && self.perms.is_empty()
+                        && self.asked.is_empty()
+                    {
+                        let has_active_tool = self.has_active_tool();
+                        let limit = if has_active_tool {
+                            tool_silent_timeout()
+                        } else {
+                            turn_silent_timeout()
+                        };
+                        if self.last_progress.is_some_and(|progress| progress.elapsed() >= limit) {
+                            tracing::warn!(
+                                bot = %self.cfg.id,
+                                turn = ?self.turn,
+                                has_active_tool,
+                                limit_secs = limit.as_secs(),
+                                "turn exceeded silent progress deadline; stopping agent",
+                            );
+                            self.turn_silent_timed_out = true;
+                            self.kill_agent().await;
+                        }
                     }
                     if self.turn.is_some()
                         && self.turn_deadline.is_some_and(|deadline| Instant::now() >= deadline)

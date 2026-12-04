@@ -87,15 +87,18 @@ impl Actor {
                     self.agent_error = Some(error.to_owned());
                     return;
                 }
+                self.touch_progress();
                 self.unheard.clear();
                 self.append(SegKind::Text, &text);
                 self.set_activity("Writing a reply…");
             }
             Event::Thought { text } => {
+                self.touch_progress();
                 self.append(SegKind::Thought, &text);
                 self.set_activity("Thinking…");
             }
             Event::ToolStarted(call) => {
+                self.touch_progress();
                 let call = *call;
                 self.unheard.clear();
                 self.close_seg();
@@ -120,6 +123,7 @@ impl Actor {
                 self.set_activity(&working);
             }
             Event::ToolUpdated(call) => {
+                self.touch_progress();
                 let call = *call;
                 let Some(entry_id) = self.tools.get(&call.id).cloned() else { return };
                 let Some(mut e) = self.hub.store.entry(&entry_id) else { return };
@@ -160,6 +164,7 @@ impl Actor {
                 }
             }
             Event::Plan { entries } => {
+                self.touch_progress();
                 let data = json!({"entries": entries, "author": self.author()});
                 match &self.plan_entry {
                     Some(id) => {
@@ -318,6 +323,7 @@ impl Actor {
         }
         if self.perms.is_empty() && self.asked.is_empty() {
             if self.turn.is_some() {
+                self.touch_progress();
                 self.hub.set_runtime(&self.cfg.id, |r| {
                     r.status = BotStatus::Working;
                     r.activity = "Continuing…".into();

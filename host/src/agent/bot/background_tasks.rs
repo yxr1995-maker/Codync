@@ -8,6 +8,7 @@ use crate::analytics::{self, Event as Analytics};
 use crate::hub::{BackgroundKind, BackgroundTask, BotStatus};
 use codync_agent::events::{Task, TaskChange, TaskEnd, TaskKind};
 use serde_json::json;
+use std::time::Instant;
 
 /// A turn the agent began by itself, by the adapter's id for it.
 pub(super) enum AgentTurn {
@@ -106,6 +107,7 @@ impl Actor {
         self.turn_entries.clear();
         self.turn_call = None;
         self.reset_turn_state();
+        self.last_progress = Some(Instant::now());
         let (lane, session) = (self.lane.clone(), self.turn_session.clone());
         self.hub.set_runtime(&self.cfg.id, |r| {
             r.status = BotStatus::Working;

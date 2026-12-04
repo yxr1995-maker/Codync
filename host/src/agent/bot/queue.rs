@@ -609,6 +609,8 @@ impl Actor {
         self.turn = None;
         self.turn_deadline = None;
         self.turn_timed_out = false;
+        self.last_progress = None;
+        self.turn_silent_timed_out = false;
         self.reply_hops = None;
         self.end_host_turn(false);
         memory::turns::drop_turn(&self.cfg.id);
@@ -913,6 +915,8 @@ for line in sys.stdin:
             routine_completion: None,
             turn_deadline: None,
             turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,

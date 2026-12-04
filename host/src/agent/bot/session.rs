@@ -531,6 +531,8 @@ mod tests {
             routine_completion: None,
             turn_deadline: None,
             turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,
