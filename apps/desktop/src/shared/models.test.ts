@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { INLINE_VIDEO_BYTES, isVideoName, loginProfileChoices, draftOf, isChat, isReplyable, normalizeBot, quoteOf, showsAsVideo, voiceNoteOf, type Backend, type Entry, type SharedFile } from './models.ts'
+import { INLINE_VIDEO_BYTES, isVideoName, loginProfileChoices, draftOf, isChat, isReplyable, normalizeBot, botStatus, quoteOf, showsAsVideo, voiceNoteOf, type Backend, type Entry, type SharedFile } from './models.ts'
 
 test('a bot keeps its login profile through the settings draft, and picks among the signed-in ones', () => {
   assert.equal(draftOf(normalizeBot({ id: 'b', backend: 'claude', loginProfile: 'a2' })).loginProfile, 'a2')
@@ -87,7 +87,6 @@ test("a message's voice note plays in its bubble only when the computer marks it
   assert.equal(voiceNoteOf({ text: 'Here is the plan.', voiceNote: true, files: [file('note.m4a')] }), undefined)
 })
 
-
 test('a small video plays in chat only when the computer marks it playable', () => {
   assert.equal(isVideoName('clip.MP4'), true)
   assert.equal(isVideoName('clip.webm'), true)
@@ -108,4 +107,8 @@ test('a group preserves remoteWorkspaceAccess through normalizeBot', () => {
   assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'off' }).remoteWorkspaceAccess, 'off')
   assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'readOnly' }).remoteWorkspaceAccess, 'readOnly')
   assert.equal(normalizeBot({ id: 'g', kind: 'group', remoteWorkspaceAccess: 'readWrite' }).remoteWorkspaceAccess, 'readWrite')
+})
+
+test("a host before 2.57.0's bot status reads in today's words", () => {
+  assert.deepEqual(['needsInput', 'error', 'needsYou', 'failed', 'working', undefined].map(botStatus), ['needsYou', 'failed', 'needsYou', 'failed', 'working', 'idle'])
 })

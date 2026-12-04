@@ -1,7 +1,9 @@
 use super::*;
 use crate::LockExt;
+use crate::agent::bot::Cmd;
+use std::time::Duration;
 use crate::remote::identity::Identity;
-use crate::store::{Permission, Store};
+use crate::store::Store;
 use std::collections::BTreeMap;
 
 fn hub(dir: &std::path::Path) -> Arc<Hub> {
@@ -9,7 +11,7 @@ fn hub(dir: &std::path::Path) -> Arc<Hub> {
     for (id, manage) in [("lead", true), ("dev", false)] {
         let cfg: BotConfig = serde_json::from_value(json!({"id": id, "name": id, "backend": "claude",
             "cwd": dir.to_string_lossy(), "manageTeam": manage, "connectors": ["github"], "skills": [],
-            "permission": "auto", "mode": "plan"}))
+            "mode": "bypassPermissions"}))
         .unwrap();
         store.save_bot(&cfg).unwrap();
     }
@@ -50,12 +52,12 @@ async fn a_manager_creates_and_changes_bots_that_record_who_made_them() {
         ("Security Analyst", "Reviews code.", "red")
     );
     // It manages the team like the bot that made it, and asks no less.
-    assert_eq!((cfg.created_by.as_deref(), cfg.permission, cfg.manage_team), (Some("lead"), Permission::Auto, true));
-    assert_eq!(cfg.mode.as_deref(), Some("plan"), "in the same mode");
+    assert_eq!((cfg.created_by.as_deref(), cfg.manage_team), (Some("lead"), true));
+    assert_eq!(cfg.mode.as_deref(), Some("bypassPermissions"), "in the same mode");
     // Another agent may not have that mode: no bot is made on it.
     let other = json!({"name": "Reviewer", "agent": "codex"});
     let refused = call(&hub, "lead", "create_bot", &other).await.unwrap_err().to_string();
-    assert!(refused.contains("plan mode, which Codex may not have"), "{refused}");
+    assert!(refused.contains("bypassPermissions mode, which Codex may not have"), "{refused}");
     // And reaches only the connectors and skills it does, not every installed one.
     assert_eq!((cfg.connectors, cfg.skills), (vec!["github".to_owned()], vec![]));
     assert_eq!(made["routines"][0]["triggerDescriptions"][0], "Every 30 minutes");
@@ -104,7 +106,7 @@ async fn a_manager_creates_and_changes_bots_that_record_who_made_them() {
     let own = json!({"botId": "lead", "fallbacks": [{"agent": "codex"}]});
     assert!(refused("lead", "update_bot", own).await.contains("turned off setting your own fallbacks"));
     // A change too long for its card to show in full never reaches the card: under a network rule's ceiling,
-    // which asks whatever the bot's Approvals, and under Ask.
+    // which asks whatever the bot's mode, and in a mode that asks.
     let long = json!({"name": "x", "agent": "claude", "instructions": "a".repeat(MAX_INSTRUCTIONS_CHARS)});
     let lead = hub.store.bot("lead").unwrap().unwrap().config;
     assert!(hub.ceilings.approves_by_itself(&lead));
@@ -112,7 +114,7 @@ async fn a_manager_creates_and_changes_bots_that_record_who_made_them() {
     assert!(!hub.ceilings.approves_by_itself(&lead));
     assert!(refused("lead", "create_bot", long.clone()).await.contains("too long for its approval card"));
     hub.ceilings.set("lead", codync_network::Access::Allow);
-    hub.update_bot(&json!({"id": "lead", "permission": "ask"})).unwrap();
+    hub.update_bot(&json!({"id": "lead", "mode": "plan"})).unwrap();
     assert!(refused("lead", "create_bot", long).await.contains("too long for its approval card"));
     assert_eq!(hub.store.bots().unwrap().len(), 3, "a refused change creates nothing");
     assert_eq!(hub.routines.list("dev")["routines"], json!([]));
@@ -276,8 +278,7 @@ async fn delete_bot_blocks_lead_and_self_and_deletes_ordinary_bots() {
             "manageTeam": manage,
             "connectors": [],
             "skills": [],
-            "permission": "auto",
-            "mode": "auto"
+            "mode": "bypassPermissions"
         }))
         .unwrap();
         store.save_bot(&cfg).unwrap();
@@ -323,8 +324,7 @@ async fn create_bot_validates_computer_skills_connectors_without_escalation() {
         "computer": false,
         "connectors": ["echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     store.save_bot(&mgr).unwrap();
@@ -337,8 +337,7 @@ async fn create_bot_validates_computer_skills_connectors_without_escalation() {
         "computer": true,
         "connectors": ["echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     store.save_bot(&root_mgr).unwrap();
@@ -471,8 +470,7 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
         "computer": false,
         "connectors": ["1password", "echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     mgr_a.lead = true;
@@ -489,8 +487,7 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
         "manageTeam": true,
         "connectors": ["1password", "github", "echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     lead_b.lead = true;
@@ -503,8 +500,7 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
         "manageTeam": false,
         "connectors": ["echo-mcp"],
         "skills": [],
-        "permission": "ask",
-        "mode": "auto"
+        "mode": "ask"
     }))
     .unwrap();
     store_b.save_bot(&worker_b).unwrap();
@@ -561,7 +557,7 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
     assert_eq!(created_cfg.skills, Vec::<String>::new());
     assert!(!created_cfg.manage_team);
     assert!(!created_cfg.computer);
-    assert_eq!(created_cfg.permission, Permission::Ask);
+    assert!(!hub_b.ceilings.approves_by_itself(&created_cfg));
 
     // 3. Cross-computer create_bot blocks 1password, credential connectors, unknown skills, and computer escalation.
     for (args, needle) in [
@@ -732,8 +728,7 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         "manageTeam": true,
         "connectors": ["1password", "echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     lead_a.lead = true;
@@ -747,8 +742,7 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         "manageTeam": false,
         "connectors": ["echo-mcp"],
         "skills": [],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     store_a.save_bot(&worker_a).unwrap();
@@ -762,8 +756,7 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         "manageTeam": false,
         "connectors": [],
         "skills": [],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     store_a.save_bot(&client_named_bot).unwrap();
@@ -779,8 +772,7 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         "manageTeam": true,
         "connectors": ["1password", "github", "echo-mcp"],
         "skills": ["lint"],
-        "permission": "auto",
-        "mode": "auto"
+        "mode": "bypassPermissions"
     }))
     .unwrap();
     lead_b.lead = true;
@@ -794,8 +786,7 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         "manageTeam": false,
         "connectors": ["echo-mcp"],
         "skills": [],
-        "permission": "ask",
-        "mode": "auto"
+        "mode": "ask"
     }))
     .unwrap();
     store_b.save_bot(&worker_b).unwrap();

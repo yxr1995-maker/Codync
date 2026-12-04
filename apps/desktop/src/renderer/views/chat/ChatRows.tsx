@@ -46,19 +46,24 @@ import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard, type PickSendF
 import { previewLinks } from './preview-panel'
 import { canReplyToPart, useSelectedPart } from './selected-part'
 import { DecisionCard } from './DecisionCard'
+import { SkillText } from './SkillText'
+import { rewindable } from '@shared/rewind'
+import { REWIND_ACTION, rewindItem } from './rewind'
+import { answerLine, offerOf } from '../bots/project-settings'
 import { PermissionCard, ThreadLine } from './PermissionCard'
 import { ConnectionRequestCard } from '../marketplace/ConnectionRequestCard'
 import { AgentSwitchNotice, HandoffNotice, UserSwitchNotice } from './HandoffNotice'
 import { PluginChatHostContext } from '../plugin-chat-context'
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import './plugin-message-card.css'
+import { ModelFallbackNotice, ResendNotice } from './FallbackNotices'
 
 export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
   return { emoji: QUICK_REACTIONS, chosen: entry.data.reactions ?? [], toggle: (e) => store.react(entry, e) }
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, onRewind, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -68,6 +73,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   onReply?: (quote: ReplyQuote) => void
   /** Starts a `/side` question quoting this message (or the part selected in it). */
   onSideQuestion?: (quote: ReplyQuote) => void
+  /** Asks to rewind the chat to one of the user's messages; absent where the chat can't be rewound (a group, an older computer). */
+  onRewind?: (entry: Entry) => void
   /** Opens a bot's Agent settings (a failure notice's "Add a fallback"). */
   openAgent?: (botId: string) => void
   /** Opens an artifact card's artifact over the chat. */
@@ -144,7 +151,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
+          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} rewind={onRewind && rewindable(entry) ? () => onRewind(entry) : undefined} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <ReactionsRow entry={entry} />
         </VStack>
@@ -175,6 +182,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
         const change = entry.data.agentSwitch
         return <div className="chat-row notice">{change.manual ? <UserSwitchNotice change={change} /> : <AgentSwitchNotice entry={entry} carried={change.carried} />}</div>
       }
+      if (entry.data.resend) return <div className="chat-row notice"><ResendNotice entry={entry} resend={entry.data.resend} /></div>
+      if (entry.data.modelFallback) return <div className="chat-row notice"><ModelFallbackNotice change={entry.data.modelFallback} /></div>
       return <div className="chat-row notice"><NoticeRow entry={entry} addFallback={entry.data.addFallback && openAgent ? () => openAgent(entry.data.author ?? entry.botId) : undefined} /></div>
   }
 })
@@ -283,7 +292,7 @@ export function TimeSeparator({ date }: { date: number }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview, pluginMenuItems }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
+export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentPreview, pluginMenuItems }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; rewind?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
@@ -308,16 +317,17 @@ export function UserBubble({ entry, reply, sideQuestion, openAttachmentPreview, 
               ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
               ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
               ...(pluginMenuItems?.() ?? []),
+              ...(rewind ? [rewindItem(rewind)] : []),
             ]}
           >
             {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps /> : null}
-            <span data-find-text>{entry.data.text}</span>
+            {entry.data.text?.includes('/') ? <SkillText botId={entry.botId} text={entry.data.text} written={entry.data.from === 'host' || !!entry.data.mcp} /> : <span data-find-text>{entry.data.text}</span>}
           </Bubble>
         ) : null}
         <PluginMessageCard entry={entry} />
         {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}
         {/* Beside the bubble, inside its hover region: showing them never changes the height. */}
-        <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
+        <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} rewind={rewind} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
       </div>
     </div>
   )
@@ -549,6 +559,7 @@ export function NoticeRow({ entry, addFallback }: { entry: Entry; addFallback?: 
       )
     default:
       if (entry.data.continueChain) return <ContinueChainNotice entry={entry} text={text} />
+      if (entry.data.projectSettings) return <ProjectSettingsOffer entry={entry} text={text} />
       return <Text as="div" size="footnote" tone="secondary" className="chat-notice">{text}</Text>
   }
 }
@@ -561,6 +572,27 @@ function ContinueChainNotice({ entry, text }: { entry: Entry; text: string }) {
     <VStack gap={8} align="center">
       <Text as="div" size="footnote" tone="secondary" className="chat-notice">{text}</Text>
       {store.answering.has(entry.id) ? <Spinner size={14} /> : <Button kind="secondary" onClick={() => store.continueChain(entry)}>{tr('Continue')}</Button>}
+    </VStack>
+  )
+}
+
+/** An offer of the default project's agent settings: Use project settings / Not now while the bot is still asked,
+ * then the answer. */
+function ProjectSettingsOffer({ entry, text }: { entry: Entry; text: string }) {
+  const tr = useTr()
+  const store = useLiveStore()
+  const bot = store.bots.get(entry.botId)
+  const offer = offerOf(entry.data, bot)
+  const actions = store.answering.has(entry.id) ? <Spinner size={14} /> : bot && offer === 'ask' ? (
+    <HStack gap={8}>
+      <Button onClick={() => store.setProjectSettings(bot, true, entry)}>{tr('Use project settings')}</Button>
+      <Button kind="secondary" onClick={() => store.setProjectSettings(bot, false, entry)}>{tr('Not now')}</Button>
+    </HStack>
+  ) : offer === 'on' || offer === 'off' ? <Text size="caption" tone="tertiary">{tr(answerLine(offer))}</Text> : null
+  return (
+    <VStack gap={8} align="center">
+      <Text as="div" size="footnote" tone="secondary" className="chat-notice selectable">{text}</Text>
+      {actions}
     </VStack>
   )
 }
@@ -601,12 +633,13 @@ export function ReactionsRow({ entry }: { entry: Entry }) {
   )
 }
 
-/** Compact actions beside the bubble: a reaction strip, reply, and more (copy, what it did). */
-function MessageActions({ visible, className, reactions, reply, trace, copy }: {
+/** Compact actions beside the bubble: a reaction strip, reply, rewind (the user's own), and more (copy, what it did). */
+function MessageActions({ visible, className, reactions, reply, rewind, trace, copy }: {
   visible: boolean
   className: string
   reactions: ReactionPick
   reply?: () => void
+  rewind?: () => void
   trace?: () => void
   /** What its Copy is (`copyItems`). */
   copy: MenuItem[]
@@ -622,6 +655,7 @@ function MessageActions({ visible, className, reactions, reply, trace, copy }: {
         <Icon name="face.smiling" size={14} />
       </button>
       {reply ? <IconButton title="Reply" icon="arrowshape.turn.up.left" size={26} onClick={reply} /> : null}
+      {rewind ? <IconButton {...REWIND_ACTION} size={26} onClick={rewind} /> : null}
       <button ref={more} className="message-action" title={tr('More message actions')} aria-label={tr('More message actions')} onClick={() => setMenu('more')}>
         <Icon name="ellipsis" size={14} />
       </button>

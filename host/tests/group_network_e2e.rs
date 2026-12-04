@@ -4,8 +4,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
-mod common;
-
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::PathBuf;

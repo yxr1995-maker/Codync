@@ -11,9 +11,10 @@ use super::{
     parse_id_list, routines, save_routines, setup, setup_patch, text, writes,
 };
 use crate::agent::bot::Cmd;
+use crate::chat::own_action::OwnAction;
 use crate::hub::Hub;
 use crate::network::{ManageTarget, Slot};
-use crate::store::{AVATAR_COLORS, AVATAR_SHAPES, BotConfig, Permission};
+use crate::store::{AVATAR_COLORS, AVATAR_SHAPES, BotConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use codync_network::{ManageCaller, ManageRequest};
 use serde_json::{Map, Value, json};
@@ -264,7 +265,7 @@ pub(super) async fn call_remote(
             let (_, lines) = remote_routines_preview(args)?;
             let bot_name = fields.get("name").and_then(Value::as_str).unwrap_or("bot").to_owned();
             let detail = format!("Target host: {computer}\n{}", describe(&hub.store, &fields, &lines));
-            approve(hub, &manager.caller, format!("Create bot {bot_name} on {computer}"), detail, deadline).await?;
+            approve(hub, &manager.caller, OwnAction::Team, format!("Create bot {bot_name} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "create_bot",
                 "args": sanitize_create_args(args),
@@ -289,7 +290,7 @@ pub(super) async fn call_remote(
             }
             let detail =
                 format!("Target host: {computer}\nBot ID: {bot_id}\n{}", describe(&hub.store, &fields, &lines));
-            approve(hub, &manager.caller, format!("Change bot {bot_id} on {computer}"), detail, deadline).await?;
+            approve(hub, &manager.caller, OwnAction::Team, format!("Change bot {bot_id} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "update_bot",
                 "args": sanitize_update_args(args),
@@ -308,7 +309,7 @@ pub(super) async fn call_remote(
             if let Some(r) = &reason {
                 let _ = write!(detail, "\nReason: {r}");
             }
-            approve(hub, &manager.caller, format!("Delete bot {bot_id} on {computer}"), detail, deadline).await?;
+            approve(hub, &manager.caller, OwnAction::Team, format!("Delete bot {bot_id} on {computer}"), detail, deadline).await?;
             let payload = json!({
                 "op": "delete_bot",
                 "callerBotId": manager.bot.id,
@@ -454,7 +455,6 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     check_remote_skills(&hub.store, &skills)?;
     let (routines, lines) = routines(hub, "", args)?;
 
-    fields.insert("permission".into(), json!(Permission::Ask));
     fields.insert("mode".into(), codync_agent::modes::AUTO.into());
     fields.insert("manageTeam".into(), false.into());
     if computer_access {
@@ -475,7 +475,7 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     let name = cfg.name.clone();
     let seen = writes::roster(&hub.store)?;
     let approver = approver_bot(hub)?;
-    if req.access.is_ceiling() || approver.permission == Permission::Ask || computer_access {
+    if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) || computer_access {
         let mut detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
         if computer_access {
             detail.push_str("\nComputer access: true");
@@ -521,7 +521,7 @@ async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     check_model_options(hub, &target.backend, target.login_profile.as_deref(), model, &fields, deadline).await?;
     let seen = writes::Seen::of(hub, &target);
     let approver = approver_bot(hub)?;
-    if req.access.is_ceiling() || approver.permission == Permission::Ask {
+    if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) {
         let detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
         approve_remote(hub, &approver, format!("Remote change bot {}", target.name), detail, deadline).await?;
     }

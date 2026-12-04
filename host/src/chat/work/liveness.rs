@@ -177,7 +177,7 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
             };
             active_threads.insert(thread.clone());
             let rt = hub.runtime(&thread);
-            if !matches!(rt.status, BotStatus::Working | BotStatus::NeedsInput) {
+            if !matches!(rt.status, BotStatus::Working | BotStatus::NeedsYou) {
                 hub.work.liveness.locked().probes.remove(&thread);
                 continue;
             }

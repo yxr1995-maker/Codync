@@ -1,8 +1,6 @@
 //! End-to-end integration tests for the `project-blackboard` L4 plugin.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
-mod common;
-
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};

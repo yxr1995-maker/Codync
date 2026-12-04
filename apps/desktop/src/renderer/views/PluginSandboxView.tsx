@@ -22,7 +22,7 @@ import { Text } from '../components/Text'
 import { useModel } from '../lib/observable'
 import { useDark } from '../lib/theme'
 import { useTr } from '../lib/use-language'
-import type { BotRef } from '../store/app-model'
+import type { BotRef } from '../lib/bot-ref'
 import type { BotStore } from '../store/bot-store'
 import {
   enqueueDraftAttachments,

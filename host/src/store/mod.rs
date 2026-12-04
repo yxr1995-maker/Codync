@@ -21,8 +21,8 @@ pub use devices::{Device, DeviceAccount, DeviceSource, Scope};
 pub use entries::INTERRUPTED;
 pub use model::{
     AVATAR_COLORS, AVATAR_SHAPES, BotConfig, BotKind, BotRow, DEFAULT_THREADS, Entry, EntryKind, Fallback, Lane,
-    MAX_THREADS, Permission, ROOM_PREFIX, RemoteGroupWorkspace, RemoteWorkspaceAccess, THREAD_PREFIX, WorktreeMode,
-    is_room_id, is_thread_id, message_text, run_session_key,
+    MAX_THREADS, ProjectChoice, ROOM_PREFIX, RemoteGroupWorkspace, RemoteWorkspaceAccess, THREAD_PREFIX,
+    WorktreeMode, is_room_id, is_thread_id, message_text, run_session_key,
 };
 pub use plugins::PluginKvRecord;
 pub use schema::SCHEMA;
@@ -76,6 +76,16 @@ impl Store {
         let c = self.db.locked();
         c.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2", params![k, v])?;
         Ok(())
+    }
+
+    /// `k`'s value read as JSON; none when it's missing or doesn't read as `T`.
+    pub fn kv_get_json<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
+        serde_json::from_str(&self.kv_get(k)?).ok()
+    }
+
+    /// Keeps `value` under `k` as JSON.
+    pub fn kv_set_json(&self, k: &str, value: &impl serde::Serialize) -> Result<()> {
+        self.kv_set(k, &serde_json::to_string(value)?)
     }
 
     pub fn kv_delete(&self, k: &str) -> Result<()> {

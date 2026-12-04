@@ -56,6 +56,7 @@ const LOCAL_ONLY: &[&str] = &[
     "groupKanbanGet",
     "groupKanbanSave",
     "importBots",
+    "exportBots",
     "pairing",
     "computerCall",
     "computerTools",
@@ -70,9 +71,13 @@ const LOCAL_ONLY: &[&str] = &[
     "memoryCall",
     "routineCall",
     "workflowCall",
+    // A project MCP server Codync runs for a bot (`codync-host mcp project`) telling it didn't start.
+    "projectMcpFailed",
     "composioCall",
     "connectorTarget",
     "connectorRuntime",
+    // `codync-host mcp local` telling it couldn't start a connector.
+    "connectorFailed",
     "connectorCall",
     // It can point a connector that holds credentials at any program; no app edits connectors yet.
     "updateConnector",

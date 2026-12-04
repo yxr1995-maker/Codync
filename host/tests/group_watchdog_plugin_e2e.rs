@@ -8,8 +8,6 @@
 //! 5. Host shutdown → zero orphan plugin processes
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
-mod common;
-
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -411,3 +411,7 @@ button.member-row:hover {
   background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 
+/* Project agent settings: a group's files sit under its title. */
+.project-file-row {
+  padding-left: 12px;
+}

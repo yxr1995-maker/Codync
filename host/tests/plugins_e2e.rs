@@ -1,8 +1,6 @@
 //! End-to-end integration tests for Codync Plugin Host Runtime, sync protocol, security gates, and L2 hooks.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
-mod common;
-
 #[path = "../src/remote/crypto.rs"]
 #[allow(dead_code, reason = "the test uses only the device side of the host's crypto")]
 mod crypto;

@@ -7,10 +7,12 @@
 
 mod claude;
 mod reading;
+mod ring;
 mod services;
 
 pub use claude::{ingest_claude_rate_limit, ingest_statusline};
 pub use codync_agent::usage::Window;
+pub use ring::{Level, Ring};
 pub use services::{bots_changed, login_profiles_changed, set_order, set_shown};
 
 use crate::LockExt;
@@ -41,8 +43,8 @@ pub fn near_limit(hub: &Hub, cfg: &crate::store::BotConfig) -> bool {
     let profile = crate::agent::login_profiles::of_bot(&hub.store, &cfg.backend, cfg);
     let model = cfg.model.as_deref().unwrap_or_default();
     let usage = hub.usage.locked();
-    let windows = usage.plan(&cfg.backend, profile).map(|(windows, checked)| (for_model(windows, model), checked));
-    windows.is_some_and(|(windows, checked)| over_headroom(&windows, checked, crate::store::now_ms()))
+    let plan = usage.plan_for(&cfg.backend, profile, model);
+    plan.is_some_and(|(windows, checked)| over_headroom(&windows, checked, crate::store::now_ms()))
 }
 
 /// A login whose plan window is spent: usage read recently, at least 99.5% used, and a reset in the future.
@@ -58,15 +60,15 @@ pub fn spent(hub: &Hub, cfg: &crate::store::BotConfig) -> Option<Spent> {
     let model = cfg.model.as_deref().unwrap_or_default();
     let usage = hub.usage.locked();
     let (windows, checked) = usage.plan(&cfg.backend, profile)?;
-    spent_window(windows, checked, model, crate::store::now_ms())
+    spent_window(&cfg.backend, windows, checked, model, crate::store::now_ms())
 }
 
-fn spent_window(windows: &[Window], checked: Checked, model: &str, now: i64) -> Option<Spent> {
+fn spent_window(backend: &str, windows: &[Window], checked: Checked, model: &str, now: i64) -> Option<Spent> {
     let stale = checked.updated_at == 0 || (checked.failed_at.is_some() && now - checked.updated_at >= STALE_AFTER_MS);
     if stale {
         return None;
     }
-    for window in for_model(windows, model) {
+    for window in for_model(backend, windows, model) {
         if window.text.is_none() && window.percent >= 99.5 && window.resets_at.is_none_or(|at| at > now) {
             return Some(Spent { resets_at: window.resets_at, window_id: window.id });
         }
@@ -74,19 +76,48 @@ fn spent_window(windows: &[Window], checked: Checked, model: &str, now: i64) -> 
     None
 }
 
-/// The windows that hold back `model`: a model's own weekly window (Claude's `seven_day_opus`, `seven_day_sonnet`,
-/// `seven_day_fable`) only for that model, so a full Opus week doesn't slow a bot on Sonnet. A bot on its agent's
-/// default model can't tell which one it runs on: not knowing is not near.
-fn for_model(windows: &[Window], model: &str) -> Vec<Window> {
+/// The windows of `backend`'s plan that hold back `model`: a model's own weekly window (Claude's `seven_day_opus`,
+/// `seven_day_sonnet`, `seven_day_fable`) only for that model, so a full Opus week doesn't slow a bot on Sonnet; on
+/// Antigravity only the limits of the model's own family ([`antigravity_holds`]). A bot on its agent's default model
+/// can't tell which one it runs on: not knowing is not near.
+fn for_model(backend: &str, windows: &[Window], model: &str) -> Vec<Window> {
     let model = model.to_ascii_lowercase();
-    let applies = |w: &&Window| w.id.strip_prefix("seven_day_").is_none_or(|family| model.contains(family));
+    let antigravity = codync_agent::backends::agent_id(backend) == "antigravity";
+    let applies = |w: &&Window| {
+        if antigravity {
+            antigravity_holds(&w.id, &model)
+        } else {
+            w.id.strip_prefix("seven_day_").is_none_or(|family| model.contains(family))
+        }
+    };
     windows.iter().filter(applies).cloned().collect()
+}
+
+/// Whether Antigravity's limit `id` holds back `model` (lowercase): its Gemini limits (`five_hour`, `seven_day`) a
+/// Gemini model, the one Claude and GPT models share (`claude_five_hour`, `claude_seven_day`) those, and a quota of its
+/// own (`argon`, a model's label as its reader slugs it, `gemini_4__argon_`) the model it names, matched on letters and
+/// digits alone since the model's id spells it otherwise (`gemini-4-argon`). Its default model (empty) is none of them.
+fn antigravity_holds(id: &str, model: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    match id {
+        "five_hour" | "seven_day" => model.contains("gemini"),
+        "claude_five_hour" | "claude_seven_day" => model.contains("claude") || model.contains("gpt"),
+        _ => {
+            let (id, model) = (bare(id), bare(model));
+            !id.is_empty() && model.contains(&id)
+        }
+    }
+}
+
+/// Whether `w` is a limit still running at `now`: not a note (today's tokens, a dollar balance), nor a window that has
+/// reset since it was read. The usage guard and the header ring count only these.
+fn running(w: &Window, now: i64) -> bool {
+    w.text.is_none() && w.resets_at.is_none_or(|at| at > now)
 }
 
 fn over_headroom(windows: &[Window], checked: Checked, now: i64) -> bool {
     let stale = checked.updated_at == 0 || (checked.failed_at.is_some() && now - checked.updated_at >= STALE_AFTER_MS);
-    let counts = |w: &&Window| w.text.is_none() && w.resets_at.is_none_or(|at| at > now);
-    !stale && windows.iter().filter(counts).any(|w| w.percent > HEADROOM_PERCENT)
+    !stale && windows.iter().filter(|w| running(w, now)).any(|w| w.percent > HEADROOM_PERCENT)
 }
 
 /// Everything the apps show about limits (wire shape of the `usage` event).
@@ -180,10 +211,9 @@ impl Checked {
 impl Usage {
     /// What the apps get: without the readings of the agents the user doesn't show.
     pub fn visible(&self) -> Self {
-        let hidden = |id: &str| self.services.iter().any(|service| service.id == id && !service.shown);
         let rank = |id: &str| self.services.iter().position(|service| service.id == id).unwrap_or(usize::MAX);
         let mut providers: Vec<Provider> =
-            self.providers.iter().filter(|provider| !hidden(provider.id)).cloned().collect();
+            self.providers.iter().filter(|provider| !self.hidden(provider.id)).cloned().collect();
         providers.sort_by_key(|provider| rank(provider.id));
         Self { providers, services: self.services.clone() }
     }
@@ -191,6 +221,16 @@ impl Usage {
     /// The windows of `backend`'s login: `profile`'s, or the default one's.
     pub fn windows(&self, backend: &str, profile: Option<&str>) -> Option<&[Window]> {
         self.plan(backend, profile).map(|(windows, _)| windows)
+    }
+
+    /// Whether the user turned agent `id`'s usage off: the apps get none of its readings.
+    fn hidden(&self, id: &str) -> bool {
+        self.services.iter().any(|service| service.id == id && !service.shown)
+    }
+
+    /// The windows of `backend`'s login `profile` that hold back `model` ([`for_model`]), with when they were read.
+    fn plan_for(&self, backend: &str, profile: Option<&str>, model: &str) -> Option<(Vec<Window>, Checked)> {
+        self.plan(backend, profile).map(|(windows, checked)| (for_model(backend, windows, model), checked))
     }
 
     /// [`Self::windows`], with when they were read.
@@ -263,6 +303,14 @@ impl Usage {
     }
 }
 
+#[cfg(test)]
+impl Usage {
+    /// `id`'s default login read `windows`, all it shows.
+    pub fn land_for_test(&mut self, id: &str, windows: Vec<Window>) {
+        tests::land(self, id, "claude", None, Reading::All(windows));
+    }
+}
+
 /// How a reading changes the windows a login already shows.
 enum Reading {
     /// Some windows at a time, for Claude's status line and rate-limit events. The others stay.
@@ -305,6 +353,12 @@ impl Provider {
 pub async fn poll(hub: Arc<Hub>) {
     loop {
         read_all(&hub).await;
+        crate::chat::work::plan_ring::resend_moved(&hub, hub.usage.locked());
+        // A usage limit's rest ends when the reading says it resets (one begun without a reset time guessed an hour).
+        let retimed = crate::agent::fallback::rest::retime(&hub.store, &hub.usage.locked(), crate::store::now_ms());
+        for login in retimed {
+            crate::agent::fallback::tell_bots(&hub, &login);
+        }
         let next = tokio::time::Instant::now() + POLL_EVERY;
         // An agent that just became wanted (a new bot's, one the user turned on) reads right away.
         while tokio::time::timeout_at(next, hub.usage_wake.notified()).await.is_ok() {
@@ -408,7 +462,7 @@ mod tests {
         services::reader(id).expect("a reader")
     }
 
-    fn land(usage: &mut Usage, id: &str, source: &'static str, profile: Option<&str>, reading: Reading) {
+    pub(super) fn land(usage: &mut Usage, id: &str, source: &'static str, profile: Option<&str>, reading: Reading) {
         usage.land(reader(id), source, profile, reading);
     }
 
@@ -602,11 +656,11 @@ mod tests {
             ),
         ];
         for (windows, checked, expected) in cases {
-            let got = spent_window(&windows, checked, "", now);
+            let got = spent_window("claude", &windows, checked, "", now);
             assert_eq!(got.is_some(), expected, "{windows:?} {checked:?}");
         }
         assert_eq!(
-            spent_window(&[full], Checked { updated_at: now, failed_at: None }, "", now).unwrap().window_id,
+            spent_window("claude", &[full], Checked { updated_at: now, failed_at: None }, "", now).unwrap().window_id,
             "five_hour"
         );
     }
@@ -615,12 +669,13 @@ mod tests {
     fn spent_skips_exhausted_step_while_allowing_reset_window() {
         let now = crate::store::now_ms();
         let checked = Checked { updated_at: now, failed_at: None };
-        let spent = spent_window(&[Window::new("five_hour", "5-hour", 99.5, Some(now + 60_000))], checked, "", now)
+        let spent = spent_window("claude", &[Window::new("five_hour", "5-hour", 99.5, Some(now + 60_000))], checked, "", now)
             .expect("a fresh exhausted window is spent");
         assert_eq!(spent.window_id, "five_hour");
-        assert!(spent_window(&[Window::new("five_hour", "5-hour", 99.5, Some(now - 1))], checked, "", now).is_none());
+        assert!(spent_window("claude", &[Window::new("five_hour", "5-hour", 99.5, Some(now - 1))], checked, "", now).is_none());
         assert!(
             spent_window(
+                "claude",
                 &[Window::new("five_hour", "5-hour", 99.5, Some(now + 60_000))],
                 Checked { updated_at: now - STALE_AFTER_MS - 1, failed_at: Some(now) },
                 "",
@@ -650,9 +705,26 @@ mod tests {
     fn a_models_own_weekly_window_holds_back_only_that_model() {
         let windows =
             [Window::new("seven_day", "Weekly", 20.0, None), Window::new("seven_day_opus", "Opus", 95.0, None)];
-        let ids = |model| for_model(&windows, model).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        let ids = |model| for_model("claude", &windows, model).into_iter().map(|w| w.id).collect::<Vec<_>>();
         assert_eq!(ids("claude-opus-5-5"), ["seven_day", "seven_day_opus"]);
         assert_eq!(ids("sonnet"), ["seven_day"]);
         assert_eq!(ids(""), ["seven_day"], "the default model: not known to be Opus");
+    }
+
+    #[test]
+    fn antigravity_counts_only_the_limits_of_the_models_own_family() {
+        // `gemini_4__argon_`: the reader's slug of the label "Gemini 4 (Argon)".
+        let windows = ["five_hour", "seven_day", "claude_five_hour", "claude_seven_day", "argon", "gemini_4__argon_"]
+            .map(|id| Window::new(id, id, 10.0, None));
+        let ids = |model| for_model("antigravity", &windows, model).into_iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!(ids("Claude-Sonnet-4.5"), ["claude_five_hour", "claude_seven_day"]);
+        assert_eq!(ids("gpt-oss-120b"), ["claude_five_hour", "claude_seven_day"], "GPT shares Claude's limits");
+        assert_eq!(ids("gemini-3-pro"), ["five_hour", "seven_day"]);
+        assert_eq!(
+            ids("gemini-4-argon"),
+            ["five_hour", "seven_day", "argon", "gemini_4__argon_"],
+            "its quotas, however spelled"
+        );
+        assert!(ids("").is_empty(), "its default model: not known to be any of them");
     }
 }

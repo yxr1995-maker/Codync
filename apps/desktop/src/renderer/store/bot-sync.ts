@@ -208,13 +208,19 @@ export class BotSync extends BotMirror {
         if (this.isLoopback) {
           try {
             this.accessRequests = (await client.call<{ requests: AccessRequest[] }>('accessRequests')).requests
-          } catch {}
+          } catch (error) {
+            console.warn('accessRequests failed', error)
+          }
           try {
             this.pairingRequests = (await client.call<{ requests: PairingRequest[] }>('pairingRequests')).requests
-          } catch {}
+          } catch (error) {
+            console.warn('pairingRequests failed', error)
+          }
           try {
             this.cloud = await client.call<CloudStatus>('cloudStatus')
-          } catch {}
+          } catch (error) {
+            console.warn('cloudStatus failed', error)
+          }
           this.changed()
         }
         if (!alive()) return
@@ -399,6 +405,12 @@ export class BotSync extends BotMirror {
         break
       case 'autoOrder':
         this.showAutoOrder(event.enabled)
+        break
+      case 'botThreadStatus':
+        this.showBotThreadStatus(event.enabled)
+        break
+      case 'autoResend':
+        this.showAutoResend(event.enabled)
         break
       case 'threadKeepDays':
         this.showThreadKeepDays(event.days)
@@ -795,9 +807,8 @@ export class BotSync extends BotMirror {
       if (!client) return
       try {
         await client.call('markRead', { botId })
-      } catch {
-        // The visible scope is acknowledged again when the link recovers.
-      }
+      // eslint-disable-next-line no-restricted-syntax -- the visible scope is acknowledged again when the link recovers
+      } catch {}
     })()
   }
 

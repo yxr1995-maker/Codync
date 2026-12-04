@@ -17,6 +17,7 @@ import { StoreContext, useApp } from '../../store/context'
 import { SwitchRow } from '../bots/parts'
 import { ComputerBadge } from '../ComputerBadge'
 import { UpdateButton, useUpdates } from '../UpdateButton'
+import { appUpdateDetail } from '../../lib/host-update'
 import { ComputersView } from './ComputersView'
 import { NetworkView } from './NetworkView'
 import { errorText, isMac, thisMac } from './parts'
@@ -25,6 +26,7 @@ import { VoiceChatSettingsView } from './VoiceChatSettingsView'
 import { ComputerAccessView } from '../computer-access/ComputerAccessView'
 import { FormSheet } from '../marketplace/pieces'
 import { AnalyticsSheet } from './AnalyticsSheet'
+import { BotTransferSection } from './BotTransferSection'
 import { HiddenBotsSection } from './HiddenBotsSection'
 import { PluginsSettingsView } from './PluginsSettingsView'
 
@@ -254,6 +256,7 @@ function GeneralSettings() {
         </Switch>
       </CardSection>
       <PrivacySettings />
+      <BotTransferSection />
       <HiddenBotsSection />
       {/* One row a link, as the card's other rows: the card is their fill, so they need none of their own. */}
       <CardSection title="Support">
@@ -324,6 +327,7 @@ function UsageLimitsList() {
 /** The app's update check and preferences, the same as the menu bar's Updates menu. */
 function UpdateSettings() {
   const tr = useTr()
+  const app = useApp()
   const updates = useUpdates()
   if (!updates) return null
   const footer = updates.supported ? null : 'Updates are available in release builds.'
@@ -334,7 +338,7 @@ function UpdateSettings() {
     <CardForm>
       <CardSection title="Codync" footer={footer}>
         {[
-          <ValueRow key="version" label="Version" detail={lastChecked}>
+          <ValueRow key="version" label="Version" detail={appUpdateDetail(updates.availableVersion, app.local?.hello?.keepsWork === true, lastChecked)}>
             <HStack as="span" gap={10}>
               <span>{window.codync.appVersion}</span>
               <UpdateButton updates={updates} />

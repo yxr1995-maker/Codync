@@ -23,9 +23,12 @@ impl Hub {
         v["compaction"] = if compacts { v["compaction"].take() } else { Value::Null };
         let window = compacts.then(|| crate::agent::bot::context_window(&self.store, &cfg.id)).flatten();
         v["compactionTokens"] = json!(window.and_then(codync_mem::compaction::sizes));
+        // Where the agent compacts on its own by the user's settings, shown beside Auto ("Default · 400K").
+        v["agentCompactSize"] =
+            compacts.then(|| crate::agent::bot::agents_own_size(&self.store, &cfg.id)).flatten().into();
         // Which of its projects are in a git repository (`projectGitRepos`, in `projects`' order): where the
         // worktree mode matters, and a client shows it. `gitRepo`, for older apps: its default project is one
-        // (the bot's own folder never gets worktrees).
+        // (the bot's own folder never gets worktrees). Computed for groups too so bound rooms report git status.
         let repos: Vec<bool> = cfg.projects.iter().map(|p| crate::chat::work::in_repo(p)).collect();
         v["gitRepo"] = repos.first().copied().unwrap_or_default().into();
         v["projectGitRepos"] = repos.into();
@@ -36,6 +39,9 @@ impl Hub {
             v["devServers"] = self.dev_servers.wire(&cfg.id);
             // What the bot works on away from the chat, and what waits for it.
             v["work"] = crate::chat::work::wire(self, cfg);
+            // Its default project's own agent config and whether the chat uses it (`agent::project_settings`), as
+            // last built off this lock.
+            v["projectSettings"] = crate::agent::project_settings::snapshot(self, cfg);
             // Whether the host can run git at all: without it a repository gets no worktrees either.
             v["gitInstalled"] = crate::git::installed().into();
         }
@@ -66,6 +72,13 @@ impl Hub {
             let (status, started_at) = crate::chat::work::outside(self, cfg, &rt);
             v["outside"] = json!({"status": status, "startedAt": started_at});
             v["agentStep"] = json!(rt.agent_step);
+            if let Some(step) = &rt.agent_step {
+                // The step's model settings, for the message box's model panel; and whether the agent heading the
+                // chain stopped resting (`headBack`): its next turn goes back to it.
+                let on = crate::agent::fallback::effective(cfg, step.step);
+                v["agentStep"]["modelOptions"] = json!(on.model_options);
+                v["agentStep"]["headBack"] = crate::agent::fallback::head_back(&self.store, cfg).into();
+            }
             v["resting"] = json!(crate::agent::fallback::resting(&self.store, cfg, crate::store::now_ms()));
         }
         v["fastModeIssue"] = rt.fast_mode.issue().into();
