@@ -7,6 +7,8 @@ import {
   ATTACHMENT_CHUNK_BYTES,
   ATTACHMENT_PROXY_CONTENT_TYPE,
   ATTACHMENT_PROXY_CSP,
+  attachmentChunkBase64,
+  attachmentChunkTotalSize,
   attachmentProxyResponseHeaders,
   bridgeSessionKey,
   buildAttachmentHandleUrl,
@@ -87,6 +89,17 @@ test('assembleAttachmentChunks rebuilds sequential 384 KiB base64 parts under 32
       { data: Buffer.alloc(MAX_ATTACHMENT_BYTES - 1, 1).toString('base64') },
       { data: Buffer.alloc(16, 1).toString('base64') },
     ]),
+  )
+})
+
+test('attachment chunks read the host fields totalSize/dataBase64 and keep the older names working', () => {
+  assert.equal(attachmentChunkBase64({ dataBase64: 'aGk=' }), 'aGk=')
+  assert.equal(attachmentChunkBase64({ data: 'aGk=' }), 'aGk=')
+  assert.equal(attachmentChunkTotalSize({ totalSize: 129 }), 129)
+  assert.equal(attachmentChunkTotalSize({ size: 129 }), 129)
+  assert.deepEqual(
+    Array.from(assembleAttachmentChunks([{ dataBase64: Buffer.from('hello').toString('base64') }])),
+    Array.from(Buffer.from('hello')),
   )
 })
 

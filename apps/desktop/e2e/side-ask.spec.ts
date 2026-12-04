@@ -26,10 +26,10 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
     const transcript = page.locator('.transcript')
     const mainMessages = transcript.locator('.bubble.user')
     const before = await mainMessages.count()
-    const draft = page.locator('.composer textarea')
+    const draft = page.locator('.composer .composer-input')
     await draft.fill('/side')
     await draft.press('Enter')
-    await expect(draft).toHaveValue('')
+    await expect(draft).toHaveAttribute('data-value', '')
 
     const panel = page.locator('.floating-side-ask')
     await expect(panel).toBeVisible()
@@ -75,7 +75,7 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
     expect(await mainMessages.count()).toBe(before)
 
     await panel.getByRole('button', { name: 'Bring conclusion to chat' }).click()
-    await expect(draft).toHaveValue(/Question: TRY_ECHO second\?/)
+    await expect(draft).toHaveAttribute('data-value', /Question: TRY_ECHO second\?/)
     expect(await mainMessages.count()).toBe(before)
 
     await panel.getByRole('button', { name: 'Clear', exact: true }).click()
@@ -90,7 +90,7 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
     await expect(bar.getByRole('button', { name: 'Side question' })).toHaveCount(0)
     await draft.fill('/side')
     await draft.press('Enter')
-    await expect(draft).toHaveValue('')
+    await expect(draft).toHaveAttribute('data-value', '')
     await expect(panel).toBeVisible()
     await expect(panel.locator('.floating-side-ask-title')).toHaveText('Side question')
     await expect(panel.locator('.floating-side-ask-name')).toHaveText(`· ${name} group`)

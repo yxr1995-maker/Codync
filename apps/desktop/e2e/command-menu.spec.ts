@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test'
-import { api, attach } from './sandbox.ts'
+import { api, attach, useEnglish } from './sandbox.ts'
+
+useEnglish()
 
 test('typing / lists the bot\'s commands, and the keyboard moves, picks and hides', async () => {
   const { browser, page } = await attach()

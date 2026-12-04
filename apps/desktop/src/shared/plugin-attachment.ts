@@ -97,13 +97,31 @@ export function assertAttachmentHandleAccess(
 }
 
 export interface AttachmentChunk {
+  /** The host's `attachment.readChunk` field. */
+  dataBase64?: string
+  /** Older hosts' field name. */
   data?: string
   offset?: number
   length?: number
   eof?: boolean
+  /** The host's `attachment.readChunk` field. */
+  totalSize?: number
+  /** Older hosts' field name. */
   size?: number
   mimeType?: string
   name?: string
+}
+
+/** A chunk's base64 bytes, whichever field the host used. */
+export function attachmentChunkBase64(chunk: { dataBase64?: unknown; data?: unknown }): string | undefined {
+  if (typeof chunk.dataBase64 === 'string') return chunk.dataBase64
+  return typeof chunk.data === 'string' ? chunk.data : undefined
+}
+
+/** The attachment's full size from a probe chunk, whichever field the host used. */
+export function attachmentChunkTotalSize(chunk: { totalSize?: unknown; size?: unknown }): number {
+  if (typeof chunk.totalSize === 'number') return chunk.totalSize
+  return typeof chunk.size === 'number' ? chunk.size : 0
 }
 
 /** Assemble sequential 384 KiB base64 chunks into a Uint8Array (for tests / non-stream callers). */
@@ -119,8 +137,9 @@ export function assembleAttachmentChunks(chunks: readonly AttachmentChunk[], max
   const parts: Uint8Array[] = []
   let total = 0
   for (const chunk of chunks) {
-    if (typeof chunk.data !== 'string') continue
-    const bytes = decodeBase64(chunk.data)
+    const data = attachmentChunkBase64(chunk)
+    if (typeof data !== 'string') continue
+    const bytes = decodeBase64(data)
     total += bytes.byteLength
     if (total > maxBytes) throw new Error(`attachment exceeds the ${maxBytes} byte limit`)
     parts.push(bytes)

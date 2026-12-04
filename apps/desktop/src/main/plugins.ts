@@ -9,6 +9,8 @@ import {
   ATTACHMENT_CHUNK_BYTES,
   ATTACHMENT_HANDLE_TTL_MS,
   assertAttachmentHandleAccess,
+  attachmentChunkBase64,
+  attachmentChunkTotalSize,
   attachmentProxyResponseHeaders,
   bridgeSessionKey,
   buildAttachmentHandleUrl,
@@ -475,7 +477,7 @@ async function issueAttachmentHandle(
     length: 1,
   })
   const name = typeof probe.name === 'string' && probe.name ? probe.name : id
-  const size = typeof probe.size === 'number' ? probe.size : 0
+  const size = attachmentChunkTotalSize(probe)
   if (size > MAX_ATTACHMENT_BYTES) throw { status: 403, message: 'Attachment exceeds 32 MiB limit' } satisfies CallError
   const mimeType = typeof probe.mimeType === 'string' && probe.mimeType ? probe.mimeType : guessMimeType(name)
   const token = mintAttachmentToken()
@@ -534,7 +536,7 @@ async function streamAttachmentHandle(
           offset,
           length,
         })
-        const data = typeof chunk.data === 'string' ? chunk.data : ''
+        const data = attachmentChunkBase64(chunk) ?? ''
         const bytes = data ? new Uint8Array(Buffer.from(data, 'base64')) : new Uint8Array()
         const advance = advanceAttachmentStream({
           offset,
@@ -1066,7 +1068,7 @@ export function registerPlugins(account: AccountService) {
               offset,
               length,
             })
-            const data = typeof chunk.data === 'string' ? chunk.data : ''
+            const data = attachmentChunkBase64(chunk) ?? ''
             const bytes = data ? new Uint8Array(Buffer.from(data, 'base64')) : new Uint8Array()
             const advance = advanceAttachmentStream({
               offset,
