@@ -6,6 +6,7 @@ import {
   shouldFallbackAttachmentPreview,
   loadAttachmentPreview,
   parseXlsx,
+  buildFileCardSnippetFromBytes,
   pdfBlobUrl,
 } from './attachment-preview.ts'
 import { isDocxName, isPreviewableName } from '../../../shared/preview.ts'
@@ -180,6 +181,41 @@ test('the previewable list admits Word documents and nothing else new', () => {
   assert.equal(isPreviewableName('旧合同.doc'), false, 'the old binary format is not a zip')
   assert.equal(isDocxName('A.DOCX'), true)
   assert.equal(isDocxName('a.docx.bak'), false)
+})
+
+
+test('buildFileCardSnippetFromBytes builds mini sheet and docx snippets cleanly', async () => {
+  const csvSnippet = await buildFileCardSnippetFromBytes('metrics.csv', bytes('Region,Revenue\nEast,168000\nWest,92000\nNorth,44000'))
+  assert.equal(csvSnippet?.kind, 'sheet')
+  if (csvSnippet?.kind === 'sheet') {
+    assert.deepEqual(csvSnippet.sheetNames, ['metrics'])
+    assert.equal(csvSnippet.totalRows, 4)
+    assert.equal(csvSnippet.rows.length, 3)
+  }
+
+  const xlsxZip = zip(new Map([
+    ['xl/workbook.xml', bytes('<workbook><sheets><sheet name="Summary" r:id="rId1"/><sheet name="Details" r:id="rId2"/></sheets></workbook>')],
+    ['xl/_rels/workbook.xml.rels', bytes('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>')],
+    ['xl/worksheets/sheet1.xml', bytes('<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Rent</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>2026-01-01</t></is></c><c r="B2"><v>168000</v></c></row></sheetData></worksheet>')],
+    ['xl/worksheets/sheet2.xml', bytes('<worksheet><sheetData/></worksheet>')],
+  ]))
+  const xlsxSnippet = await buildFileCardSnippetFromBytes('lease.xlsx', xlsxZip)
+  assert.equal(xlsxSnippet?.kind, 'sheet')
+  if (xlsxSnippet?.kind === 'sheet') {
+    assert.deepEqual(xlsxSnippet.sheetNames, ['Summary', 'Details'])
+    assert.deepEqual(xlsxSnippet.rows, [['Date', 'Rent'], ['2026-01-01', '168000']])
+  }
+
+  const docxZip = zip(new Map([
+    ['word/document.xml', bytes('<w:document><w:body><w:p><w:r><w:t>Solar Lease Agreement</w:t></w:r></w:p><w:p><w:r><w:t>2400 sqm roof area</w:t></w:r></w:p></w:body></w:document>')],
+  ]))
+  const docxSnippet = await buildFileCardSnippetFromBytes('lease.docx', docxZip)
+  assert.equal(docxSnippet?.kind, 'doc')
+  if (docxSnippet?.kind === 'doc') {
+    assert.equal(docxSnippet.badge, 'DOCX')
+    assert.equal(docxSnippet.heading, 'Solar Lease Agreement')
+    assert.deepEqual(docxSnippet.lines, ['2400 sqm roof area'])
+  }
 })
 
 function zip(files: Map<string, Uint8Array>, spoofedPlainSize?: number, deflated = new Set<string>()): Uint8Array {

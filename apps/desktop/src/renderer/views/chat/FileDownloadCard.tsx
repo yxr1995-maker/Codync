@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { showsAsImage, showsAsVideo, type Entry, type SharedFile } from '@shared/models'
 import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { useStore } from '../../store/context'
@@ -9,7 +9,8 @@ import { IconButtonBase } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { AttachmentImage, AttachmentViewer, attachmentSymbol, type ImageSource } from './Attachments'
-import { cardActions, cardDetail, cardKeyAction, clickRunsFirstAction, downloadAction, downloadDetail } from './file-card'
+import { byteCount, cardActions, cardDetail, cardKeyAction, clickRunsFirstAction, downloadAction, downloadDetail } from './file-card'
+import { FilePreviewCardSurface, useFilePreviewSnippet } from './FilePreviewCard'
 import { prepareAndStartFileDrag, prepareSharedDragSource } from './drag-out.ts'
 import { ImageContextMenu } from './ImageContextMenu'
 import { imageCopyItems, type MessageMenu } from './use-image-actions'
@@ -112,26 +113,65 @@ export function VoiceNotePlayer({ entry, file, menu }: { entry: Entry; file: Sha
 function FileCard({ entry, file, menu, audio, toggle, seek, icon, onPreview }: {
   entry: Entry; file: SharedFile; menu: MessageMenu; audio?: AudioSnapshot; toggle?: () => void; seek?: (seconds: number) => void; icon?: React.ReactNode; onPreview?: (file: SharedFile) => void
 }) {
+  const store = useStore()
+  const cardRef = useRef<HTMLDivElement>(null)
   const stop = useFileStop(entry, file, menu, audio, toggle, seek, onPreview)
+  const previewCard = Boolean(!showsAsImage(file) && !audio && onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }))
+  const snippet = useFilePreviewSnippet({
+    cardRef,
+    cacheKey: `shared:${file.sha256 || file.id}`,
+    fileName: file.name,
+    size: file.size,
+    enabled: previewCard,
+    readBytes: () => store.sharedFileData(file, entry.id),
+  })
+  const downloadBtn = (
+    <IconButtonBase
+      title={downloadAction(stop.state)}
+      icon={stop.busy ? 'xmark' : 'arrow.down.to.line'}
+      size={36}
+      tabIndex={-1}
+      onClick={(event) => {
+        event.stopPropagation()
+        stop.download()
+      }}
+    />
+  )
   return <>
-    <div className="file-card" {...stop.props} aria-label={`${file.name}, ${stop.detail}`}>
-      <VStack gap={12} aria-hidden>
-        {showsAsImage(file) ? <ImageContextMenu source={stop.image} menu={menu} className="file-card-image-menu">
-          <button className="file-card-image" tabIndex={-1} onClick={stop.view}>
-            <AttachmentImage source={stop.image} fit="thumbnail" />
-          </button>
-        </ImageContextMenu> : null}
-        <HStack gap={12}>
-          {icon ?? <Icon name={attachmentSymbol(file.name)} size={24} color="var(--secondary)" />}
-          <VStack grow>
-            <Text as="div" size="subheadline" weight="semibold" truncate title={file.name}>{file.name}</Text>
-            <Text as="div" size="caption2" tone={stop.failed ? 'danger' : 'secondary'} className="file-card-detail">{stop.detail}</Text>
-            {audio && seek ? <AudioProgress snapshot={audio} seek={seek} /> : null}
-          </VStack>
-          <IconButtonBase title={downloadAction(stop.state)} icon={stop.busy ? 'xmark' : 'arrow.down.to.line'} size={36} tabIndex={-1}
-            onClick={(event) => { event.stopPropagation(); stop.download() }} />
-        </HStack>
-      </VStack>
+    <div
+      ref={cardRef}
+      className={previewCard ? 'file-card file-preview-card' : 'file-card'}
+      {...stop.props}
+      aria-label={`${file.name}, ${stop.detail}`}
+    >
+      {previewCard ? (
+        <FilePreviewCardSurface
+          fileName={file.name}
+          sizeLabel={byteCount(file.size)}
+          iconName={attachmentSymbol(file.name)}
+          detail={stop.detail}
+          failed={stop.failed}
+          snippet={snippet}
+          trailing={downloadBtn}
+        />
+      ) : (
+        <VStack gap={12} aria-hidden>
+          {showsAsImage(file) ? <ImageContextMenu source={stop.image} menu={menu} className="file-card-image-menu">
+            <button className="file-card-image" tabIndex={-1} onClick={stop.view}>
+              <AttachmentImage source={stop.image} fit="thumbnail" />
+            </button>
+          </ImageContextMenu> : null}
+          <HStack gap={12}>
+            {icon ?? <Icon name={attachmentSymbol(file.name)} size={24} color="var(--secondary)" />}
+            <VStack grow>
+              <Text as="div" size="subheadline" weight="semibold" truncate title={file.name}>{file.name}</Text>
+              <Text as="div" size="caption2" tone={stop.failed ? 'danger' : 'secondary'} className="file-card-detail">{stop.detail}</Text>
+              {audio && seek ? <AudioProgress snapshot={audio} seek={seek} /> : null}
+            </VStack>
+            {downloadBtn}
+          </HStack>
+        </VStack>
+      )}
     </div>
     {stop.overlays}
   </>

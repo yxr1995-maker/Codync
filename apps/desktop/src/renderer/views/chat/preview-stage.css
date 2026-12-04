@@ -21,6 +21,7 @@
 }
 
 .preview-toolbar-filename {
+  max-width: 168px;
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
@@ -31,33 +32,36 @@
 
 .preview-toolbar-page {
   flex: none;
-  padding: 1px 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-pill);
-  background: var(--window-chrome);
+  background: var(--surface);
   color: var(--tertiary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .preview-toolbar-controls {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .preview-tb-btn {
-  height: 26px;
-  min-width: 26px;
+  height: 28px;
+  min-width: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: var(--radius-xs);
   color: var(--secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+  transition: background var(--hover), color var(--hover);
 }
 
 .preview-tb-btn:hover:not(:disabled) {
@@ -66,8 +70,8 @@
 }
 
 .preview-tb-btn.active {
-  background: color-mix(in srgb, var(--accent-fill) 16%, transparent);
-  color: var(--accent-fill);
+  background: color-mix(in srgb, var(--accent-fill) 12%, transparent);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -75,10 +79,83 @@
   opacity: 0.35;
 }
 
+.preview-tb-btn:focus-visible {
+  outline: 2px solid var(--secondary);
+  outline-offset: 2px;
+}
+
+.preview-zoom-wrap {
+  position: relative;
+}
+
+.preview-zoom-btn {
+  width: auto;
+  min-width: 56px;
+  padding: 0 7px;
+}
+
+.preview-zoom-menu {
+  position: absolute;
+  z-index: 40;
+  top: 34px;
+  right: 0;
+  width: 176px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--panel);
+  box-shadow: var(--shadow-m);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.preview-zoom-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+}
+
+.preview-zoom-menu button:hover,
+.preview-zoom-menu button[aria-current="true"] {
+  background: var(--window-chrome);
+}
+
+.preview-zoom-menu button[aria-current="true"] {
+  font-weight: 600;
+}
+
+.preview-zoom-menu button:focus-visible {
+  outline: 2px solid var(--secondary);
+  outline-offset: -2px;
+}
+
+.preview-zoom-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.preview-zoom-menu .fit-item {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
 .preview-tb-divider {
   width: 1px;
-  height: 14px;
-  margin: 0 2px;
+  height: 16px;
+  margin: 0 3px;
   background: var(--border);
 }
 
@@ -114,6 +191,15 @@
   color: var(--tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+@container preview-panel (max-width: 480px) {
+  .preview-toolbar .preview-tb-optional {
+    display: none;
+  }
+  .preview-toolbar-filename {
+    max-width: 128px;
+  }
 }
 
 /* Floating selection popover ("批注 / 询问 ⇧⌘X") */

@@ -1,7 +1,7 @@
 import { unionPtRects, type PreviewPageAnchor, type PreviewPtRect } from '../../../shared/preview-annotations.ts'
 import { extractNearbyText, normalizeClientRectsToPt } from './selection-rects.ts'
 
-export const MIN_PREVIEW_ZOOM = 0.4
+export const MIN_PREVIEW_ZOOM = 0.25
 export const MAX_PREVIEW_ZOOM = 2.5
 export const DEFAULT_PDF_CSS_UNITS = 96 / 72
 export const DEFAULT_CROP_PADDING_PT = 18

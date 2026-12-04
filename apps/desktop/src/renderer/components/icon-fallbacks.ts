@@ -211,6 +211,7 @@ const map: Record<string, IconNode> = {
   'square.and.pencil': L.SquarePen,
   'square.grid.2x2': L.LayoutGrid,
   'square.grid.3x3': L.Grid3x3,
+  tablecells: L.Grid3x3,
   'square.on.square': L.Copy,
   star: L.Star,
   'star.fill': L.Star,

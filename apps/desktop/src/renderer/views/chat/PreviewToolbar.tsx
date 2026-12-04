@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
+import { formatZoomButtonLabel, isSpreadsheetFileName, PREVIEW_ZOOM_PRESETS } from './file-preview-snippet'
 import { isPreviewAnnotateShortcutEvent } from './preview-stage-utils'
 import './preview-stage.css'
 
@@ -8,69 +9,104 @@ export type PreviewZoomMode = 'fit' | 'percent'
 
 export interface PreviewToolbarProps {
   filename: string
+  fileIconName?: string
+  statusChip?: string
   pageCount?: number
   currentPage?: number
   zoomMode?: PreviewZoomMode
   zoomPercent?: number
   onZoomModeChange?: (mode: PreviewZoomMode) => void
   onZoomPercentChange?: (percent: number) => void
+  onLocate?: () => void
   searchQuery?: string
-  onSearchQueryChange?: (query: string) => void
+  onSearchQueryChange?: (q: string) => void
   searchMatchIndex?: number
   searchMatchCount?: number
-  onSearchStep?: (delta: 1 | -1) => void
-  selectionMode?: 'select' | 'area'
-  onSelectionModeChange?: (mode: 'select' | 'area') => void
-  commentsCount?: number
-  commentsOpen?: boolean
-  onToggleComments?: () => void
+  onSearchStep?: (delta: -1 | 1) => void
   onDownload?: () => void
   onClose?: () => void
 }
 
+function toolbarFileIcon(filename: string): string {
+  if (isSpreadsheetFileName(filename)) return 'tablecells'
+  if (/\.pdf$/i.test(filename)) return 'doc.richtext'
+  return 'doc.text'
+}
+
+function FitCornersIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" />
+    </svg>
+  )
+}
+
+function LocateTargetIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="6" />
+      <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+    </svg>
+  )
+}
+
 export function PreviewToolbar({
   filename,
+  fileIconName,
+  statusChip,
   pageCount,
   currentPage,
   zoomMode = 'fit',
   zoomPercent = 1,
   onZoomModeChange,
   onZoomPercentChange,
+  onLocate,
   searchQuery = '',
   onSearchQueryChange,
   searchMatchIndex = 0,
   searchMatchCount = 0,
   onSearchStep,
-  selectionMode,
-  onSelectionModeChange,
-  commentsCount = 0,
-  commentsOpen = false,
-  onToggleComments,
   onDownload,
   onClose,
 }: PreviewToolbarProps) {
   const tr = useTr()
   const [searchOpen, setSearchOpen] = useState(false)
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const zoomWrapRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus()
   }, [searchOpen])
 
-  const stepZoom = (delta: number) => {
-    const next = Math.max(0.4, Math.min(2.5, Math.round((zoomPercent + delta) * 100) / 100))
-    onZoomModeChange?.('percent')
-    onZoomPercentChange?.(next)
-  }
+  useEffect(() => {
+    if (!zoomMenuOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (zoomWrapRef.current?.contains(event.target as Node)) return
+      setZoomMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setZoomMenuOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [zoomMenuOpen])
+
+  const chipText = statusChip ?? (pageCount && pageCount > 0 ? `${currentPage ?? 1} / ${pageCount}` : '')
+  const zoomLabel = formatZoomButtonLabel(zoomMode, zoomPercent, 'Fit')
 
   return (
     <>
       <div className="preview-toolbar">
         <div className="preview-toolbar-left">
-          <Icon name="doc.text" size={14} color="var(--secondary)" />
+          <Icon name={fileIconName ?? toolbarFileIcon(filename)} size={14} color="var(--secondary)" />
           <span className="preview-toolbar-filename" title={filename}>{filename}</span>
-          {pageCount && pageCount > 0 ? (
-            <span className="preview-toolbar-page">{`${currentPage ?? 1} / ${pageCount}`}</span>
+          {chipText ? (
+            <span className="preview-toolbar-page preview-tb-optional">{chipText}</span>
           ) : null}
         </div>
         <div className="preview-toolbar-controls">
@@ -78,64 +114,90 @@ export function PreviewToolbar({
             <>
               <button
                 type="button"
-                className={`preview-tb-btn ${zoomMode === 'fit' ? 'active' : ''}`}
+                className={`preview-tb-btn preview-tb-fit ${zoomMode === 'fit' ? 'active' : ''}`}
                 title={tr('Zoom to fit')}
+                aria-label={tr('Zoom to fit')}
+                aria-pressed={zoomMode === 'fit'}
                 onClick={() => onZoomModeChange?.(zoomMode === 'fit' ? 'percent' : 'fit')}
               >
-                {tr('Zoom to fit')}
+                <FitCornersIcon />
               </button>
-              <button
-                type="button"
-                className="preview-tb-btn"
-                title={tr('Zoom out')}
-                aria-label={tr('Zoom out')}
-                onClick={() => stepZoom(-0.15)}
-              >
-                <Icon name="minus.circle" size={12} />
-              </button>
-              <button
-                type="button"
-                className="preview-tb-btn"
-                title={tr('Zoom')}
-                onClick={() => {
-                  onZoomModeChange?.('percent')
-                  onZoomPercentChange(1)
-                }}
-              >
-                {`${Math.round(zoomPercent * 100)}%`}
-              </button>
-              <button
-                type="button"
-                className="preview-tb-btn"
-                title={tr('Zoom in')}
-                aria-label={tr('Zoom in')}
-                onClick={() => stepZoom(0.15)}
-              >
-                <Icon name="plus.circle" size={12} />
-              </button>
-              <span className="preview-tb-divider" />
+
+              <div ref={zoomWrapRef} className="preview-zoom-wrap">
+                <button
+                  type="button"
+                  className={`preview-tb-btn preview-zoom-btn ${zoomMenuOpen ? 'active' : ''}`}
+                  title={tr('Zoom')}
+                  aria-label={tr('Zoom')}
+                  aria-haspopup="menu"
+                  aria-expanded={zoomMenuOpen}
+                  onClick={() => setZoomMenuOpen((open) => !open)}
+                >
+                  <span>{zoomLabel}</span>
+                  <Icon name="chevron.down" size={11} />
+                </button>
+                {zoomMenuOpen ? (
+                  <div className="preview-zoom-menu" role="menu" aria-label={tr('Zoom')}>
+                    {PREVIEW_ZOOM_PRESETS.map((preset) => {
+                      const pct = Math.round(preset * 100)
+                      const isCurrent = zoomMode === 'percent' && Math.round(zoomPercent * 100) === pct
+                      return (
+                        <button
+                          key={pct}
+                          type="button"
+                          role="menuitem"
+                          aria-current={isCurrent ? 'true' : undefined}
+                          onClick={() => {
+                            onZoomModeChange?.('percent')
+                            onZoomPercentChange(preset)
+                            setZoomMenuOpen(false)
+                          }}
+                        >
+                          <span>{`${pct}%`}</span>
+                          {isCurrent ? <Icon name="checkmark" size={11} /> : null}
+                        </button>
+                      )
+                    })}
+                    <div className="preview-zoom-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="fit-item"
+                      aria-current={zoomMode === 'fit' ? 'true' : undefined}
+                      onClick={() => {
+                        onZoomModeChange?.('fit')
+                        setZoomMenuOpen(false)
+                      }}
+                    >
+                      <FitCornersIcon />
+                      <span>{tr('Zoom to fit')}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              {(onLocate || onSearchQueryChange) ? (
+                <span className="preview-tb-divider preview-tb-optional" />
+              ) : null}
             </>
           ) : null}
 
-          {onSelectionModeChange && selectionMode ? (
-            <>
-              <button
-                type="button"
-                className={`preview-tb-btn ${selectionMode === 'area' ? 'active' : ''}`}
-                title={tr('Select')}
-                aria-label={tr('Select')}
-                onClick={() => onSelectionModeChange(selectionMode === 'select' ? 'area' : 'select')}
-              >
-                <Icon name="viewfinder" size={12} />
-              </button>
-              <span className="preview-tb-divider" />
-            </>
+          {onLocate ? (
+            <button
+              type="button"
+              className="preview-tb-btn preview-tb-optional"
+              title="Locate"
+              aria-label="Locate"
+              onClick={onLocate}
+            >
+              <LocateTargetIcon />
+            </button>
           ) : null}
 
           {onSearchQueryChange ? (
             <button
               type="button"
-              className={`preview-tb-btn ${searchOpen ? 'active' : ''}`}
+              className={`preview-tb-btn preview-tb-optional ${searchOpen ? 'active' : ''}`}
               title={tr('Search')}
               aria-label={tr('Search')}
               onClick={() => {
@@ -144,18 +206,6 @@ export function PreviewToolbar({
               }}
             >
               <Icon name="magnifyingglass" size={13} />
-            </button>
-          ) : null}
-
-          {commentsCount > 0 && onToggleComments ? (
-            <button
-              type="button"
-              className={`preview-tb-btn ${commentsOpen ? 'active' : ''}`}
-              title={tr('{count} comments').replace('{count}', String(commentsCount))}
-              onClick={onToggleComments}
-            >
-              <Icon name="bubble.left" size={12} />
-              <span>{commentsCount}</span>
             </button>
           ) : null}
 

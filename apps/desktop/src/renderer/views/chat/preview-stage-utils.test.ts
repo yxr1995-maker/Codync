@@ -33,12 +33,12 @@ test('isSafePreviewHref allows http(s), mailto, and #fragments but blocks script
 })
 
 test('clampZoom and computeFitScale stay within supported bounds', () => {
-  assert.equal(clampZoom(0.1), 0.4)
+  assert.equal(clampZoom(0.1), 0.25)
   assert.equal(clampZoom(5), 2.5)
   assert.equal(clampZoom(Number.NaN), 1)
   assert.equal(clampZoom(1.234), 1.23)
   assert.equal(computeFitScale(826, 794, 32), 1)
-  assert.equal(computeFitScale(50, 1000, 32), 0.4)
+  assert.equal(computeFitScale(50, 1000, 32), 0.25)
 })
 
 test('computeCropGeometry clamps edge selections inside page and canvas bounds', () => {

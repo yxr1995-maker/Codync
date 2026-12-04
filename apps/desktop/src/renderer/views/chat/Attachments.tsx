@@ -9,6 +9,7 @@ import { imageActionEvent } from '../../lib/image-analytics.ts'
 import { analytics } from '../../store/analytics'
 import { useStoreRef } from '../../store/context'
 import { byteCount } from './file-card'
+import { FilePreviewCardSurface, useFilePreviewSnippet } from './FilePreviewCard'
 import { ImageContextMenu } from './ImageContextMenu'
 import { leavingViewer } from './message-copy'
 import { imageBytes, useImageCopy, type MessageMenu } from './use-image-actions'
@@ -20,6 +21,8 @@ export function attachmentSymbol(name: string) {
   const ext = name.split('.').pop()?.toLowerCase() ?? ''
   if (isImageName(name)) return 'photo'
   if (ext === 'pdf') return 'doc.richtext'
+  if (['xlsx', 'xls', 'csv', 'tsv'].includes(ext)) return 'tablecells'
+  if (['doc', 'docx', 'md', 'markdown', 'txt', 'html', 'htm'].includes(ext)) return 'doc.text'
   if (['zip', 'gz', 'tar', '7z'].includes(ext)) return 'doc.zipper'
   if (['mov', 'mp4', 'm4v'].includes(ext)) return 'film'
   if (isAudioName(name)) return 'waveform'
@@ -40,20 +43,12 @@ export function AttachmentList({ attachments, botId, menu, onPreview }: { attach
             </button>
           </ImageContextMenu>
         ) : onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? (
-          <button
+          <AttachmentPreviewCard
             key={file.id}
-            type="button"
-            className="attachment-file attachment-file-preview"
-            title={file.name}
-            aria-label={file.name}
-            onClick={() => onPreview(file)}
-          >
-            <Icon name={attachmentSymbol(file.name)} size={16} color="var(--secondary)" />
-            <VStack gap={1} shrink>
-              <Text size="subheadline" tone="text" truncate className="attachment-file-name">{file.name}</Text>
-              <Text size="caption2" tone="tertiary">{byteCount(file.size)}</Text>
-            </VStack>
-          </button>
+            botId={botId}
+            file={file}
+            onPreview={() => onPreview(file)}
+          />
         ) : (
           <HStack key={file.id} gap={8} className="attachment-file">
             <Icon name={attachmentSymbol(file.name)} size={16} color="var(--secondary)" />
@@ -66,6 +61,37 @@ export function AttachmentList({ attachments, botId, menu, onPreview }: { attach
       )}
       <AttachmentViewer source={viewing && { file: viewing, botId }} close={() => setViewing(null)} menu={menu} />
     </VStack>
+  )
+}
+
+
+function AttachmentPreviewCard({ botId, file, onPreview }: { botId: string; file: Attachment; onPreview: () => void }) {
+  const store = useStoreRef()
+  const cardRef = useRef<HTMLButtonElement>(null)
+  const snippet = useFilePreviewSnippet({
+    cardRef,
+    cacheKey: `upload:${botId}:${file.id}`,
+    fileName: file.name,
+    size: file.size,
+    enabled: true,
+    readBytes: () => store.attachmentData(file.id, botId),
+  })
+  return (
+    <button
+      ref={cardRef}
+      type="button"
+      className="attachment-file-preview file-preview-card"
+      title={file.name}
+      aria-label={file.name}
+      onClick={onPreview}
+    >
+      <FilePreviewCardSurface
+        fileName={file.name}
+        sizeLabel={byteCount(file.size)}
+        iconName={attachmentSymbol(file.name)}
+        snippet={snippet}
+      />
+    </button>
   )
 }
 

@@ -1,4 +1,5 @@
 import { encodeBase64Bytes, parseDelimited, type PreviewContent, type PreviewDocxComment, type PreviewSheet } from '../../../shared/preview.ts'
+import { buildMiniSheetPreview, buildTextSnippet, estimatePdfPageCount, extractDocxTextFromXml, fileFormatBadge, stripHtmlForSnippet, type FileCardSnippet } from './file-preview-snippet.ts'
 
 /** The host's preview caps, mirrored so a fallback read cannot grow past them. */
 export const ATTACHMENT_PDF_LIMIT = 16 * 1024 * 1024
@@ -376,4 +377,62 @@ export async function extractDocxComments(bytes: Uint8Array): Promise<PreviewDoc
   if (!document) throw new Error('This Word document could not be read.')
   const commentsXml = new TextDecoder().decode(files.get('word/comments.xml') ?? new Uint8Array())
   return commentsXml ? commentsOf(commentsXml) : []
+}
+
+/** Extracts up to `maxParagraphs` readable paragraphs from a `.docx` archive for chat card thumbnails. */
+export async function extractDocxSnippet(bytes: Uint8Array, maxParagraphs = 5): Promise<string[]> {
+  const files = await unzip(bytes)
+  const document = new TextDecoder().decode(files.get('word/document.xml') ?? new Uint8Array())
+  if (!document) return []
+  return extractDocxTextFromXml(document, maxParagraphs)
+}
+
+/** Builds a lightweight bubble card preview snippet from raw attachment or shared-file bytes. */
+export async function buildFileCardSnippetFromBytes(fileName: string, bytes: Uint8Array): Promise<FileCardSnippet | null> {
+  const kind = attachmentPreviewKind(fileName)
+  if (!kind) return null
+  const badge = fileFormatBadge(fileName)
+  const ext = extensionOf(fileName)
+  if (kind === 'pdf') {
+    const pageCount = estimatePdfPageCount(bytes)
+    return {
+      kind: 'doc',
+      badge: 'PDF',
+      heading: fileName,
+      lines: ['Portable Document Format'],
+      ...(pageCount ? { pageCount } : {}),
+    }
+  }
+  if (kind === 'docx') {
+    const paragraphs = await extractDocxSnippet(bytes, 5)
+    return {
+      kind: 'doc',
+      badge: 'DOCX',
+      heading: paragraphs[0] ?? fileName,
+      lines: paragraphs.slice(1),
+    }
+  }
+  if (kind === 'html') {
+    return buildTextSnippet(stripHtmlForSnippet(new TextDecoder().decode(bytes)), 'HTML')
+  }
+  if (kind === 'document') {
+    return buildTextSnippet(new TextDecoder().decode(bytes), badge)
+  }
+  if (ext === 'csv' || ext === 'tsv') {
+    const rows = parseDelimited(new TextDecoder().decode(bytes), ext === 'tsv' ? '\t' : ',')
+    return buildMiniSheetPreview([sheetFromRows(fileName.replace(/\.(csv|tsv)$/i, '') || 'Sheet1', rows)])
+  }
+  if (ext === 'xlsx') {
+    const sheets = await parseXlsx(bytes)
+    return buildMiniSheetPreview(sheets)
+  }
+  // Legacy binary `.xls` has no in-browser fallback parser; show a crisp spreadsheet card skeleton.
+  return {
+    kind: 'sheet',
+    sheetNames: ['Sheet1'],
+    activeSheet: 'Sheet1',
+    rows: [],
+    totalRows: 0,
+    totalColumns: 4,
+  }
 }

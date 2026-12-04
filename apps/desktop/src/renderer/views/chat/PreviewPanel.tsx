@@ -1,15 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  decodeBase64Bytes,
-  isDocxName,
-  isTextTab,
-  parseDelimited,
-  type AttachmentPreviewTarget,
-  type PreviewContent,
-  type PreviewFile,
-  type PreviewFocus,
-  type PreviewSheet,
-} from '@shared/preview'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { decodeBase64Bytes, isDocxName, isTextTab, parseDelimited, type AttachmentPreviewTarget, type PreviewContent, type PreviewFile, type PreviewFocus, type PreviewSheet } from '@shared/preview'
 import {
   addAnnotation,
   annotationLocation,
@@ -17,7 +7,7 @@ import {
   type PreviewAnnotation,
   type PreviewAnnotationScreenshot,
 } from '@shared/preview-annotations'
-import type { SharedFile } from '@shared/models'
+import { type SharedFile } from '@shared/models'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { DocxPreviewStage } from './DocxPreviewStage'
@@ -27,7 +17,17 @@ import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
 import { enqueueDraftAttachments, validateAndDecodeDraftAttachments } from './draft-attachments'
 import { canonicalAnnotationFileId } from './drag-out.ts'
+import {
+  cellRef,
+  classifySheetCell,
+  colLetter,
+  isSpreadsheetFileName,
+  sanitizePreviewError,
+  serializeSheetToCsv,
+  type SheetCellKind,
+} from './file-preview-snippet'
 import { attachmentKeyOf, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
+import { clampZoom } from './preview-stage-utils'
 import './preview-panel.css'
 
 interface PreviewPanelProps {
@@ -44,17 +44,6 @@ interface PendingAnnotation {
   body: string
   anchor: PreviewAnnotation['anchor']
   screenshotPng?: PreviewAnnotationScreenshot
-}
-
-function cellName(column: number, row: number): string {
-  let name = ''
-  let value = column + 1
-  while (value > 0) {
-    const remainder = (value - 1) % 26
-    name = String.fromCharCode(65 + remainder) + name
-    value = Math.floor((value - 1) / 26)
-  }
-  return `${name}${row}`
 }
 
 function toWireAnchor(anchor: PreviewAnnotation['anchor']): Record<string, unknown> {
@@ -84,26 +73,30 @@ export const PreviewPanel = memo(function PreviewPanel({
   const tr = useTr()
   const store = useStore()
   const panelRef = useRef<HTMLDivElement>(null)
+  const sheetStageRef = useRef<HTMLDivElement>(null)
   const screenshotsRef = useRef(new Map<string, PreviewAnnotationScreenshot>())
 
   const [files, setFiles] = useState<PreviewFile[]>([])
   const [activePath, setActivePath] = useState<string | null>(initialPath)
   const [content, setContent] = useState<PreviewContent | null>(null)
   const [sheetIndex, setSheetIndex] = useState(0)
+  const [selectedCell, setSelectedCell] = useState<{ row: number; column: number }>({ row: 1, column: 0 })
+  const [sheetFitScale, setSheetFitScale] = useState(1)
   const [error, setError] = useState('')
+  const [reloadNonce, setReloadNonce] = useState(0)
   const [pending, setPending] = useState<PendingAnnotation | null>(null)
   const [annotations, setAnnotations] = useState<PreviewAnnotation[]>([])
   const [collapsed, setCollapsed] = useState(false)
   const [focused, setFocused] = useState<PreviewFocus | null>(focus)
   const [notice, setNotice] = useState('')
 
-  /** Unified stage toolbar states for PDF / DOCX */
+  /** Unified stage toolbar states for PDF / DOCX / Spreadsheet */
   const [zoomMode, setZoomMode] = useState<PreviewZoomMode>('fit')
   const [zoomPercent, setZoomPercent] = useState(1)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchMatchIndex, setSearchMatchIndex] = useState(0)
   const [searchMatchCount, setSearchMatchCount] = useState(0)
-  const [selectionMode, setSelectionMode] = useState<'select' | 'area'>('select')
+  const [selectionMode] = useState<'select' | 'area'>('select')
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [docxCommentsOpen, setDocxCommentsOpen] = useState(false)
@@ -129,7 +122,10 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!focus) return
     setFocused(focus)
     setActivePath(focus.relativePath)
-    if ('sheet' in focus) setError('')
+    if ('sheet' in focus) {
+      setError('')
+      setSelectedCell({ row: Math.max(1, focus.row), column: Math.max(0, focus.column - 1) })
+    }
   }, [focus])
 
   // Load workspace previewable files only when preview opens without a specific attachment or initial path.
@@ -152,7 +148,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       setContent(null)
     })
     return () => { alive = false }
-  }, [shownTarget, activePath, botId, store])
+  }, [shownTarget, activePath, botId, store, reloadNonce])
 
   useEffect(() => {
     if (shownTarget) return
@@ -164,6 +160,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     setError('')
     setPending(null)
     setSheetIndex(0)
+    setSelectedCell({ row: 1, column: 0 })
     setSearchQuery('')
     setSearchMatchIndex(0)
     setSearchMatchCount(0)
@@ -183,7 +180,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       setContent(null)
     })
     return () => { alive = false }
-  }, [shownTarget, activePath, botId, store])
+  }, [shownTarget, activePath, botId, store, reloadNonce])
 
   useEffect(() => {
     if (!shownTarget) {
@@ -197,6 +194,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     setPending(null)
     setDocxCommentsOpen(false)
     setSheetIndex(0)
+    setSelectedCell({ row: 1, column: 0 })
     setSearchQuery('')
     setSearchMatchIndex(0)
     setSearchMatchCount(0)
@@ -234,7 +232,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       if (alive) setError(String(reason))
     })
     return () => { alive = false }
-  }, [shownTarget, attachmentKey, store])
+  }, [shownTarget, attachmentKey, store, reloadNonce])
 
   const workspaceFile = useMemo(
     () => files.find((file) => file.relativePath === activePath) ?? (
@@ -310,6 +308,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         setSheetIndex(index)
         return
       }
+      setSelectedCell({ row: Math.max(1, focused.row), column: Math.max(0, focused.column - 1) })
       target = document.querySelector(`[data-preview-cell="${focused.row}-${focused.column}"]`)
     } else {
       return
@@ -318,6 +317,87 @@ export const PreviewPanel = memo(function PreviewPanel({
     target.scrollIntoView({ block: 'center' })
     setFocused(null)
   }, [activePath, shown, focused, sheetIndex])
+
+  const isSpreadsheet = Boolean(
+    shownFile && (
+      shownFile.kind === 'sheet'
+      || shown?.kind === 'sheet'
+      || isSpreadsheetFileName(shownFile.name)
+    ),
+  )
+
+  const sheetList: PreviewSheet[] = useMemo(() => {
+    if (!isSpreadsheet || !shownFile) return []
+    if (shown?.kind === 'sheet' && 'sheets' in shown) {
+      return shown.sheets.length
+        ? shown.sheets
+        : [{ name: shownFile.name, rows: [], totalRows: 0, totalColumns: 0 }]
+    }
+    if (shown && 'content' in shown) {
+      const rows = parseDelimited(shown.content, shownFile.name.toLowerCase().endsWith('.tsv') ? '\t' : ',')
+      return [{
+        name: shownFile.name.replace(/\.(csv|tsv)$/i, '') || 'Sheet1',
+        rows,
+        totalRows: rows.length,
+        totalColumns: Math.max(...rows.map((r) => r.length), 0),
+      }]
+    }
+    return []
+  }, [isSpreadsheet, shown, shownFile])
+
+  const activeSheetIndex = sheetList.length ? Math.min(sheetIndex, sheetList.length - 1) : 0
+  const activeSheet = shownSheet(sheetList, activeSheetIndex)
+  const activeSheetRows = activeSheet?.rows ?? []
+  const activeSheetCols = useMemo(
+    () => Math.max(activeSheet?.totalColumns ?? 0, ...activeSheetRows.map((row) => row.length), 0),
+    [activeSheet?.totalColumns, activeSheetRows],
+  )
+
+  // Fit-width computation for spreadsheets when zoomMode === 'fit'.
+  useEffect(() => {
+    const el = sheetStageRef.current
+    if (!el || !isSpreadsheet || activeSheetCols <= 0) return
+    const updateFit = () => {
+      const naturalWidth = 44 + activeSheetCols * 88
+      const usable = Math.max(180, el.clientWidth - 2)
+      const next = naturalWidth > usable ? clampZoom(usable / naturalWidth) : 1
+      setSheetFitScale(next)
+      if (zoomMode === 'fit') setZoomPercent(next)
+    }
+    updateFit()
+    const observer = new ResizeObserver(updateFit)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [isSpreadsheet, activeSheetCols, zoomMode])
+
+  const sheetSearchHits = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!isSpreadsheet || !q) return [] as { row: number; column: number }[]
+    const hits: { row: number; column: number }[] = []
+    for (let r = 0; r < activeSheetRows.length; r += 1) {
+      const row = activeSheetRows[r] ?? []
+      for (let c = 0; c < activeSheetCols; c += 1) {
+        const val = row[c] ?? ''
+        if (val.toLowerCase().includes(q)) hits.push({ row: r + 1, column: c })
+      }
+    }
+    return hits
+  }, [isSpreadsheet, searchQuery, activeSheetRows, activeSheetCols])
+
+  useEffect(() => {
+    if (!isSpreadsheet) return
+    setSearchMatchCount(sheetSearchHits.length)
+    setSearchMatchIndex((idx) => (sheetSearchHits.length > 0 ? Math.min(idx, sheetSearchHits.length - 1) : 0))
+  }, [isSpreadsheet, sheetSearchHits])
+
+  useEffect(() => {
+    if (!isSpreadsheet || !sheetSearchHits.length) return
+    const hit = sheetSearchHits[Math.min(searchMatchIndex, sheetSearchHits.length - 1)]
+    if (!hit) return
+    setSelectedCell({ row: hit.row, column: hit.column })
+    const el = panelRef.current?.querySelector(`[data-preview-cell="${hit.row}-${hit.column + 1}"]`)
+    el?.scrollIntoView({ block: 'center', inline: 'center' })
+  }, [isSpreadsheet, sheetSearchHits, searchMatchIndex])
 
   const saveAnnotation = useCallback(() => {
     if (!pending?.body.trim()) return
@@ -403,6 +483,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const handleDownload = useCallback(() => {
     if (!shownFile) return
     let blob: Blob | null = null
+    let downloadName = shownFile.name
     if (shown?.kind === 'pdf') {
       const bytes = decodeBase64Bytes(shown.data)
       blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/pdf' })
@@ -411,22 +492,38 @@ export const PreviewPanel = memo(function PreviewPanel({
       blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })
     } else if (shown && 'content' in shown) {
       blob = new Blob([shown.content], { type: shown.kind === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' })
+    } else if (shown?.kind === 'sheet' && 'sheets' in shown) {
+      const csv = serializeSheetToCsv(activeSheet?.rows ?? [])
+      blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+      if (/\.(xlsx|xls)$/i.test(downloadName)) downloadName = downloadName.replace(/\.(xlsx|xls)$/i, '.csv')
     }
     if (!blob) return
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = shownFile.name
+    link.download = downloadName
     document.body.appendChild(link)
     link.click()
     link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }, [shown, shownFile])
+  }, [shown, shownFile, activeSheet?.rows])
 
   const fileAnnotations = useMemo(
     () => annotations.filter((note) => note.fileId === activeFileId || note.relativePath === shownFile?.relativePath),
     [activeFileId, annotations, shownFile?.relativePath],
   )
+
+  const handleLocate = useCallback(() => {
+    if (isSpreadsheet) {
+      const selector = `[data-preview-cell="${selectedCell.row}-${selectedCell.column + 1}"]`
+      const el = panelRef.current?.querySelector(selector) ?? panelRef.current?.querySelector('[data-preview-cell="1-1"]')
+      el?.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' })
+      return
+    }
+    const pages = panelRef.current?.querySelectorAll('.pdf-page-frame, section.codync-docx')
+    const target = pages?.[Math.max(0, currentPage - 1)]
+    target?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [isSpreadsheet, selectedCell.row, selectedCell.column, currentPage])
 
   const renderDocument = () => {
     if (shown?.kind !== 'document') return null
@@ -465,64 +562,128 @@ export const PreviewPanel = memo(function PreviewPanel({
   }
 
   const renderSheet = () => {
-    let rows: string[][] = []
-    let sheets: PreviewSheet[] = []
-    let name = shownFile?.name ?? ''
-    if (shown?.kind === 'sheet' && 'sheets' in shown) {
-      sheets = shown.sheets
-    } else if (shown && 'content' in shown && isTextTab(shownFile ?? { name: '', relativePath: '', kind: 'document', size: 0 })) {
-      rows = parseDelimited(shown.content, shownFile?.name.toLowerCase().endsWith('.tsv') ? '\t' : ',')
-    }
-    const sheet = shownSheet(sheets, sheetIndex)
-    if (sheet) {
-      rows = sheet.rows
-      name = sheet.name
-    }
+    if (!shownFile || !activeSheet) return null
+    const rows = activeSheet.rows
+    const sheetName = activeSheet.name
     const header = rows[0] ?? []
+    const colCount = activeSheetCols
+    const selectedValue = rows[selectedCell.row - 1]?.[selectedCell.column] ?? ''
+    const sheetScale = zoomMode === 'fit' ? sheetFitScale : zoomPercent
+    const activeSearchHit = sheetSearchHits[searchMatchIndex]
+
     return (
-      <div className="preview-card">
-        <div className="preview-stage-meta-bar">
-          <span>{tr('{rows} rows × {columns} columns').replace('{rows}', String(sheet?.totalRows ?? rows.length)).replace('{columns}', String(sheet?.totalColumns ?? Math.max(...rows.map((row) => row.length), 0)))}</span>
+      <div
+        ref={sheetStageRef}
+        className="preview-sheet-stage"
+        style={{ '--sheet-scale': String(sheetScale) } as CSSProperties}
+      >
+        <div className="preview-sheet-tabs" role="tablist" aria-label="Sheets">
+          {sheetList.map((item, index) => (
+            <button
+              key={`${item.name}-${index}`}
+              type="button"
+              role="tab"
+              aria-selected={index === activeSheetIndex}
+              className={index === activeSheetIndex ? 'active' : ''}
+              onClick={() => {
+                setSheetIndex(index)
+                setSelectedCell({ row: 1, column: 0 })
+                setSearchMatchIndex(0)
+              }}
+            >
+              {item.name}
+            </button>
+          ))}
         </div>
-        {sheets.length > 1 ? (
-          <div className="preview-sheet-tabs">
-            {sheets.map((item, index) => (
-              <button key={item.name} type="button" className={index === sheetIndex ? 'active' : ''} onClick={() => setSheetIndex(index)}>{item.name}</button>
-            ))}
-          </div>
-        ) : null}
+
+        <div className="preview-formula-bar">
+          <span className="preview-cell-ref" data-testid="preview-cell-ref">
+            {cellRef(selectedCell.column, selectedCell.row)}
+          </span>
+          <span className="preview-formula-value" title={selectedValue}>
+            {selectedValue || '\u00a0'}
+          </span>
+          <span className="preview-sheet-dims">
+            {`${activeSheet.totalRows || rows.length} × ${activeSheet.totalColumns || colCount}`}
+          </span>
+        </div>
+
         <div className="preview-table-wrap">
-          <table className="preview-table">
-            <tbody>
-              {rows.map((row, rowIndex) => (
-                <tr key={rowIndex}>
-                  {row.map((value, columnIndex) => {
-                    const annotated = fileAnnotations.some((note) => 'sheet' in note.anchor && note.anchor.sheet === name && note.anchor.row === rowIndex + 1 && note.anchor.column === columnIndex + 1)
-                    return (
-                      <td key={columnIndex} className={`${rowIndex === 0 ? 'header' : ''} ${annotated ? 'annotated' : ''}`}>
-                        <button
-                          type="button"
-                          data-preview-cell={`${rowIndex + 1}-${columnIndex + 1}`}
-                          className="preview-cell"
-                          onClick={() => setPending({
-                            file: shownFile!,
-                            body: '',
-                            anchor: {
-                              sheet: name,
-                              row: rowIndex + 1,
-                              column: columnIndex + 1,
-                              header: header[columnIndex] ?? cellName(columnIndex, 1),
-                              value,
-                            },
-                          })}
-                        >{value}</button>
-                      </td>
-                    )
-                  })}
+          {rows.length === 0 ? (
+            <div className="preview-sheet-empty">No data in this sheet</div>
+          ) : (
+            <table className="preview-table preview-sheet-grid" role="grid" aria-label={shownFile.name}>
+              <thead>
+                <tr>
+                  <th className="preview-sheet-corner" aria-hidden="true" />
+                  {Array.from({ length: colCount }, (_, colIndex) => (
+                    <th key={colIndex} scope="col" className="preview-sheet-col">
+                      {colLetter(colIndex)}
+                    </th>
+                  ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rows.map((row, rowIndex) => (
+                  <tr key={rowIndex}>
+                    <th scope="row" className="preview-sheet-rownum">{rowIndex + 1}</th>
+                    {Array.from({ length: colCount }, (_, columnIndex) => {
+                      const value = row[columnIndex] ?? ''
+                      const cellKind: SheetCellKind = classifySheetCell(value)
+                      const isSelected = selectedCell.row === rowIndex + 1 && selectedCell.column === columnIndex
+                      const annotated = fileAnnotations.some((note) =>
+                        'sheet' in note.anchor
+                        && note.anchor.sheet === sheetName
+                        && note.anchor.row === rowIndex + 1
+                        && note.anchor.column === columnIndex + 1,
+                      )
+                      const isSearchHit = Boolean(
+                        searchQuery.trim() && value.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+                      )
+                      const isActiveSearchHit = Boolean(
+                        activeSearchHit
+                        && activeSearchHit.row === rowIndex + 1
+                        && activeSearchHit.column === columnIndex,
+                      )
+                      const classes = [
+                        rowIndex === 0 ? 'header' : '',
+                        isSelected ? 'selected' : '',
+                        annotated ? 'annotated' : '',
+                        isSearchHit ? 'search-hit' : '',
+                        isActiveSearchHit ? 'search-hit-active' : '',
+                        `cell-${cellKind}`,
+                      ].filter(Boolean).join(' ')
+                      return (
+                        <td key={columnIndex} className={classes}>
+                          <button
+                            type="button"
+                            data-preview-cell={`${rowIndex + 1}-${columnIndex + 1}`}
+                            className="preview-cell"
+                            onClick={() => {
+                              setSelectedCell({ row: rowIndex + 1, column: columnIndex })
+                              setPending({
+                                file: shownFile,
+                                body: '',
+                                anchor: {
+                                  sheet: sheetName,
+                                  row: rowIndex + 1,
+                                  column: columnIndex + 1,
+                                  header: header[columnIndex] ?? cellRef(columnIndex, 1),
+                                  value,
+                                },
+                              })
+                            }}
+                          >
+                            {value}
+                          </button>
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     )
@@ -604,48 +765,64 @@ export const PreviewPanel = memo(function PreviewPanel({
   }) : ''
 
   const isPagedStage = shown?.kind === 'pdf' || shown?.kind === 'docx'
-  const commentsCount = shown?.kind === 'docx' ? (shown.comments?.length ?? 0) : 0
+  const hasStageToolbar = isPagedStage || isSpreadsheet
   const toolbarFilename = shownFile?.name ?? shownTarget?.name ?? tr('Preview and annotate')
+  const sheetStatusChip = isSpreadsheet && sheetList.length > 0
+    ? (sheetList.length > 1
+        ? `${sheetList.length} sheets`
+        : `${activeSheet?.totalRows ?? activeSheetRows.length} rows`)
+    : undefined
 
   return (
     <div ref={panelRef} className="preview-panel" tabIndex={-1}>
       <PreviewToolbar
         filename={toolbarFilename}
+        statusChip={sheetStatusChip}
         pageCount={isPagedStage ? pageCount : undefined}
         currentPage={isPagedStage ? currentPage : undefined}
-        zoomMode={isPagedStage ? zoomMode : undefined}
-        zoomPercent={isPagedStage ? zoomPercent : undefined}
-        onZoomModeChange={isPagedStage ? setZoomMode : undefined}
-        onZoomPercentChange={isPagedStage ? setZoomPercent : undefined}
-        searchQuery={isPagedStage ? searchQuery : undefined}
-        onSearchQueryChange={isPagedStage ? (q) => {
+        zoomMode={hasStageToolbar ? zoomMode : undefined}
+        zoomPercent={hasStageToolbar ? zoomPercent : undefined}
+        onZoomModeChange={hasStageToolbar ? setZoomMode : undefined}
+        onZoomPercentChange={hasStageToolbar ? setZoomPercent : undefined}
+        onLocate={hasStageToolbar ? handleLocate : undefined}
+        searchQuery={hasStageToolbar ? searchQuery : undefined}
+        onSearchQueryChange={hasStageToolbar ? (q) => {
           setSearchQuery(q)
           setSearchMatchIndex(0)
         } : undefined}
-        searchMatchIndex={isPagedStage ? searchMatchIndex : undefined}
-        searchMatchCount={isPagedStage ? searchMatchCount : undefined}
-        onSearchStep={isPagedStage ? (delta) => {
+        searchMatchIndex={hasStageToolbar ? searchMatchIndex : undefined}
+        searchMatchCount={hasStageToolbar ? searchMatchCount : undefined}
+        onSearchStep={hasStageToolbar ? (delta) => {
           if (searchMatchCount <= 0) return
           setSearchMatchIndex((idx) => (idx + delta + searchMatchCount) % searchMatchCount)
         } : undefined}
-        selectionMode={shown?.kind === 'pdf' ? selectionMode : undefined}
-        onSelectionModeChange={shown?.kind === 'pdf' ? setSelectionMode : undefined}
-        commentsCount={commentsCount}
-        commentsOpen={docxCommentsOpen}
-        onToggleComments={commentsCount > 0 ? () => setDocxCommentsOpen((v) => !v) : undefined}
         onDownload={shown ? handleDownload : undefined}
         onClose={onClose}
       />
 
-      {error ? <div className="preview-error">{error}</div> : null}
+      {error ? (
+        <div className="preview-error-strip" role="alert">
+          <span className="preview-error-text">{sanitizePreviewError(error)}</span>
+          <button
+            type="button"
+            className="preview-error-retry"
+            onClick={() => {
+              setError('')
+              setReloadNonce((n) => n + 1)
+            }}
+          >
+            {tr('Retry')}
+          </button>
+        </div>
+      ) : null}
 
-      <div className={`preview-scroll ${isPagedStage || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
+      <div className={`preview-scroll ${isPagedStage || isSpreadsheet || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
         {!shownTarget && !shownFile ? (
           <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
         ) : null}
         {shownTarget && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
-        {shownFile && isTextTab(shownFile) && !(shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) ? renderDocument() : null}
-        {shownFile && ((isTextTab(shownFile) && shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) || shownFile.kind === 'sheet') ? renderSheet() : null}
+        {shownFile && isTextTab(shownFile) && !isSpreadsheet ? renderDocument() : null}
+        {shownFile && isSpreadsheet && activeSheet ? renderSheet() : null}
         {shown?.kind === 'docx' ? renderDocx() : null}
         {shown?.kind === 'pdf' ? renderPdf() : null}
         {shown?.kind === 'html' ? renderHtml() : null}
