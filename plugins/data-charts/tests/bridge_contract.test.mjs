@@ -7,6 +7,7 @@ import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -716,4 +717,65 @@ test('xlsx.js: DecompressionStream streaming guard aborts forged-header zip bomb
       globalThis.Response.prototype.arrayBuffer = origResponseArrayBuffer;
     }
   }
+});
+
+test('browser global wiring: xlsx.js exports CodyncXlsx and app.js resolves it without module.exports', async () => {
+  const xlsxCode = fs.readFileSync(path.join(PLUGIN_ROOT, 'ui/xlsx.js'), 'utf8');
+  const chartsCode = fs.readFileSync(path.join(PLUGIN_ROOT, 'ui/charts.js'), 'utf8');
+  const appCode = fs.readFileSync(path.join(PLUGIN_ROOT, 'ui/app.js'), 'utf8');
+
+  const sandbox = {
+    console,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    DecompressionStream,
+    CompressionStream,
+    Response,
+    Blob,
+    Promise,
+    Error,
+    Math,
+    Date,
+    RegExp,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    echarts: { init: () => ({ setOption() {}, resize() {}, on() {}, dispose() {} }) },
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(xlsxCode, ctx, { filename: 'ui/xlsx.js' });
+  vm.runInContext(chartsCode, ctx, { filename: 'ui/charts.js' });
+  vm.runInContext(appCode, ctx, { filename: 'ui/app.js' });
+
+  assert.equal(typeof sandbox.CodyncXlsx?.parseSpreadsheetBuffer, 'function');
+  assert.equal(sandbox.DataChartsXlsx, undefined);
+  assert.equal(typeof sandbox.DataChartsBridge?.loadAttachmentViaHandleWithApi, 'function');
+
+  const csvBytes = new TextEncoder().encode('month,revenue\nJan,100\nFeb,200\n');
+  const loaded = await sandbox.DataChartsBridge.loadAttachmentViaHandleWithApi(
+    { attachment: { async getHandle() { return { url: 'codync-plugin://handle/1', name: 'sales.csv' }; } } },
+    async () => ({ ok: true, status: 200, async arrayBuffer() { return csvBytes.buffer.slice(csvBytes.byteOffset, csvBytes.byteOffset + csvBytes.byteLength); } }),
+    { attachment: { id: 'att-1', name: 'sales.csv' } },
+    {},
+  );
+  assert.equal(loaded.fileName, 'sales.csv');
+  assert.equal(loaded.dataset.rows.length, 2);
+  assert.equal(loaded.dataset.rows[0].month, 'Jan');
+  assert.equal(loaded.dataset.rows[0].revenue, 100);
+  assert.equal(loaded.dataset.rows[1].month, 'Feb');
+  assert.equal(loaded.dataset.rows[1].revenue, 200);
 });

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import './sandboxed-html-frame.css'
 
 export type SandboxLeaveReason = 'navigation' | 'securitypolicyviolation'
@@ -11,13 +11,25 @@ export interface SandboxedHtmlFrameProps {
   onLeave?: (reason: SandboxLeaveReason, detail?: string) => void
 }
 
-const STRICT_INNER_CSP =
+export const STRICT_INNER_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; frame-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'"
 
-const OUTER_SHELL_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src about:srcdoc; base-uri 'none'; form-action 'none'; connect-src 'none'"
+export const OUTER_SHELL_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'"
 
-function serializeForInlineScript(value: unknown): string {
+export const SANDBOX_HOST_PATH = './sandboxed-html-host.html'
+
+export function resolveSandboxHostUrl(baseHref?: string): string {
+  const ref = baseHref ?? (typeof window !== 'undefined' ? window.location.href : undefined)
+  if (!ref) return SANDBOX_HOST_PATH
+  try {
+    return new URL('sandboxed-html-host.html', ref).href
+  } catch {
+    return SANDBOX_HOST_PATH
+  }
+}
+
+export function serializeForInlineScript(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
@@ -26,8 +38,8 @@ function serializeForInlineScript(value: unknown): string {
     .replace(/\u2029/g, '\\u2029')
 }
 
-function injectStrictCspAndMonitor(rawHtml: string, channelId: string): string {
-  const monitorScript = `<script>(function(){document.addEventListener('securitypolicyviolation',function(e){try{window.parent.postMessage({channelId:${serializeForInlineScript(channelId)},type:'csp',violatedDirective:e.violatedDirective||''},'*')}catch(_err){}},true);})();</script>`
+export function injectStrictCspAndMonitor(rawHtml: string, channelId: string): string {
+  const monitorScript = `<script>(function(){document.addEventListener('securitypolicyviolation',function(e){try{window.parent.postMessage({channelId:${serializeForInlineScript(channelId)},type:'csp',violatedDirective:e.violatedDirective||''},'*')}catch(_err){}},true);})();<\/script>`
   const headInjection = `<meta http-equiv="Content-Security-Policy" content="${STRICT_INNER_CSP}">${monitorScript}`
 
   if (/<head[\s>]/i.test(rawHtml)) {
@@ -39,53 +51,13 @@ function injectStrictCspAndMonitor(rawHtml: string, channelId: string): string {
   return `<!DOCTYPE html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`
 }
 
-function buildOuterHostDoc(innerHtml: string, channelId: string, title: string): string {
-  const safeTitle = title.replace(/[<>&"]/g, '')
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${OUTER_SHELL_CSP}">
-<title>${safeTitle}</title>
-<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}iframe{display:block;width:100%;height:100%;border:0;}</style>
-</head>
-<body>
-<iframe id="inner" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${safeTitle}"></iframe>
-<script>
-(function(){
-  var channelId = ${serializeForInlineScript(channelId)};
-  var inner = document.getElementById('inner');
-  var loads = 0;
-  function notifyParent(kind, detail) {
-    try {
-      window.parent.postMessage({ channelId: channelId, type: kind, detail: detail || '' }, '*');
-    } catch (_err) {}
-  }
-  document.addEventListener('securitypolicyviolation', function(e) {
-    notifyParent('csp', e.violatedDirective || '');
-  }, true);
-  window.addEventListener('message', function(ev) {
-    if (ev.source === inner.contentWindow && ev.data && ev.data.channelId === channelId && ev.data.type === 'csp') {
-      notifyParent('csp', ev.data.violatedDirective || '');
-    }
-  });
-  inner.addEventListener('load', function() {
-    loads += 1;
-    if (loads > 1) {
-      notifyParent('navigation', 'unexpected inner frame navigation');
-    }
-  });
-  inner.srcdoc = ${serializeForInlineScript(innerHtml)};
-})();
-</script>
-</body>
-</html>`
-}
-
 /**
  * Double-sandboxed HTML viewer modeled after n8n-io/nod `SandboxedFrame`.
- * Both outer and inner iframes enforce `sandbox="allow-scripts"` without same-origin privileges.
- * Unmounts immediately and triggers `onLeave` on unexpected navigation or CSP violations.
+ * Loads a standalone static host shell (`sandboxed-html-host.html`) inside an outer
+ * `sandbox="allow-scripts"` iframe so the renderer's `default-src 'self'` CSP is not
+ * inherited via `srcdoc` to block local HTML preview, while both outer and inner
+ * iframes enforce `sandbox="allow-scripts"` without `allow-same-origin` and strict
+ * `connect-src 'none'` / `frame-src 'none'` CSP.
  */
 export function SandboxedHtmlFrame({
   html,
@@ -97,28 +69,46 @@ export function SandboxedHtmlFrame({
   const channelId = useId()
   const outerIframeRef = useRef<HTMLIFrameElement>(null)
   const outerLoadsRef = useRef(0)
+  const outerReadyRef = useRef(false)
   const [blocked, setBlocked] = useState<{ reason: SandboxLeaveReason; detail?: string } | null>(null)
 
-  const outerSrcDoc = useMemo(() => {
-    const innerHtml = injectStrictCspAndMonitor(html, channelId)
-    return buildOuterHostDoc(innerHtml, channelId, title)
-  }, [html, channelId, title])
+  const innerHtml = useMemo(() => injectStrictCspAndMonitor(html, channelId), [html, channelId])
+  const hostUrl = useMemo(() => resolveSandboxHostUrl(), [])
+
+  const postRender = useCallback(() => {
+    const iframeWin = outerIframeRef.current?.contentWindow
+    if (!iframeWin || !outerReadyRef.current) return
+    iframeWin.postMessage({ channelId, type: 'render', title, html: innerHtml }, '*')
+  }, [channelId, innerHtml, title])
 
   useEffect(() => {
-    outerLoadsRef.current = 0
     setBlocked(null)
-  }, [outerSrcDoc])
+  }, [innerHtml, title])
+
+  useEffect(() => {
+    if (!blocked) postRender()
+  }, [blocked, postRender])
 
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
       const iframeWin = outerIframeRef.current?.contentWindow
       if (!iframeWin || event.source !== iframeWin) return
       const payload = event.data as { channelId?: unknown; type?: unknown; detail?: unknown } | null
-      if (!payload || typeof payload !== 'object' || payload.channelId !== channelId) return
+      if (!payload || typeof payload !== 'object') return
+
+      if (payload.type === 'ready') {
+        outerReadyRef.current = true
+        postRender()
+        return
+      }
+
+      if (payload.channelId !== channelId) return
 
       if (payload.type === 'navigation' || payload.type === 'csp') {
         const reason: SandboxLeaveReason = payload.type === 'csp' ? 'securitypolicyviolation' : 'navigation'
         const detail = typeof payload.detail === 'string' ? payload.detail : undefined
+        outerReadyRef.current = false
+        outerLoadsRef.current = 0
         setBlocked({ reason, detail })
         onLeave?.(reason, detail)
       }
@@ -126,7 +116,7 @@ export function SandboxedHtmlFrame({
 
     window.addEventListener('message', handleMessage)
     return () => window.removeEventListener('message', handleMessage)
-  }, [channelId, onLeave])
+  }, [channelId, onLeave, postRender])
 
   if (blocked) {
     return (
@@ -152,10 +142,12 @@ export function SandboxedHtmlFrame({
         title={title}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        srcDoc={outerSrcDoc}
+        src={hostUrl}
         onLoad={() => {
           outerLoadsRef.current += 1
           if (outerLoadsRef.current > 1) {
+            outerReadyRef.current = false
+            outerLoadsRef.current = 0
             setBlocked({ reason: 'navigation', detail: 'unexpected outer frame navigation' })
             onLeave?.('navigation', 'unexpected outer frame navigation')
           }

@@ -6,7 +6,7 @@
     : (root && root.DataChartsModel);
   var X = (typeof module !== 'undefined' && module.exports)
     ? require('./xlsx.js')
-    : (root && root.DataChartsXlsx);
+    : (root && root.CodyncXlsx);
 
   var ALLOWED_CHART_TYPES = ['bar', 'line', 'pie'];
   var MAX_PREVIEW_ROWS = 5000;
