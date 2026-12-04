@@ -373,3 +373,26 @@
   flex: 1;
   min-height: 360px;
 }
+
+/* Temporary single-instance Artifact Tab inside native PanelPane: hairline active tab, no pill. */
+.panel-pane[data-temp-artifact="true"] .panel-tabs {
+  min-height: 40px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.panel-pane[data-temp-artifact="true"] .panel-tabs-row {
+  --tab-max: 240px;
+}
+.panel-pane[data-temp-artifact="true"] .panel-tab {
+  height: 33px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  padding-right: 4px;
+}
+.panel-pane[data-temp-artifact="true"] .panel-tab.on {
+  background: var(--panel);
+  border-color: var(--border);
+  margin-bottom: -1px;
+}

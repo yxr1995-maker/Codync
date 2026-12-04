@@ -1,8 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   decodeBase64Bytes,
   isDocxName,
-  isPreviewableName,
   isTextTab,
   parseDelimited,
   type AttachmentPreviewTarget,
@@ -18,8 +17,7 @@ import {
   type PreviewAnnotation,
   type PreviewAnnotationScreenshot,
 } from '@shared/preview-annotations'
-import type { Entry, SharedFile } from '@shared/models'
-import { Icon } from '../../components/Icon'
+import type { SharedFile } from '@shared/models'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { DocxPreviewStage } from './DocxPreviewStage'
@@ -28,23 +26,8 @@ import { PreviewToolbar, type PreviewZoomMode } from './PreviewToolbar'
 import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
 import { enqueueDraftAttachments, validateAndDecodeDraftAttachments } from './draft-attachments'
-import {
-  canonicalAnnotationFileId,
-  prepareAndStartFileDrag,
-  prepareSharedDragSource,
-  prepareWorkspaceDragSource,
-} from './drag-out.ts'
-import {
-  collectGalleryItems,
-  shouldYieldGalleryArrowKey,
-  stepGalleryIndex,
-  type GalleryAttachmentInput,
-  type GalleryItem,
-  type GallerySharedFileInput,
-  type GalleryVisualInput,
-  type VerifiedFileInput,
-} from './gallery-items.ts'
-import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
+import { canonicalAnnotationFileId } from './drag-out.ts'
+import { attachmentKeyOf, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
 import './preview-panel.css'
 
 interface PreviewPanelProps {
@@ -52,7 +35,7 @@ interface PreviewPanelProps {
   initialPath?: string | null
   focus?: PreviewFocus | null
   attachment?: AttachmentPreviewTarget | null
-  onClose: () => void
+  onClose?: () => void
   onDraft: (text: string) => void
 }
 
@@ -89,74 +72,7 @@ function parsePersistedAnnotation(raw: Record<string, unknown>): PreviewAnnotati
   return { id, fileId, fileName, relativePath, anchor, body }
 }
 
-function collectEntryGalleryItems(entries: readonly Entry[], botId: string): GalleryItem[] {
-  const verifiedFiles: VerifiedFileInput[] = []
-  const attachments: GalleryAttachmentInput[] = []
-  const files: GallerySharedFileInput[] = []
-  const visuals: GalleryVisualInput[] = []
-
-  for (const entry of entries) {
-    if (entry.kind === 'user') {
-      for (const att of entry.data.attachments ?? []) {
-        if (!isPreviewableName(att.name)) continue
-        attachments.push({
-          id: att.id,
-          name: att.name,
-          size: att.size,
-          botId: entry.botId,
-          entryId: entry.id,
-          createdAt: entry.createdAt,
-        })
-      }
-    } else if (entry.kind === 'agent') {
-      for (const vf of entry.data.verifiedFiles ?? []) {
-        verifiedFiles.push({
-          ...vf,
-          botId: entry.data.author || entry.botId,
-          entryId: entry.id,
-          createdAt: entry.createdAt,
-        })
-      }
-      for (const sf of entry.data.files ?? []) {
-        if (!isPreviewableName(sf.name)) continue
-        files.push({
-          id: sf.id,
-          name: sf.name,
-          size: sf.size,
-          sha256: sf.sha256,
-          botId: entry.botId,
-          entryId: entry.id,
-          createdAt: entry.createdAt,
-        })
-      }
-      const rawVisuals = entry.data.visuals ?? []
-      for (let i = 0; i < rawVisuals.length; i += 1) {
-        const card = rawVisuals[i] as { title?: string; kind?: string; html?: string } | undefined
-        if (!card || typeof card.html !== 'string' || !card.html.trim()) continue
-        visuals.push({
-          id: `${entry.id}:vis:${i}`,
-          title: card.title || `${card.kind || 'visual'} #${i + 1}`,
-          kind: card.kind || 'html',
-          html: card.html,
-          botId: entry.botId,
-          entryId: entry.id,
-          createdAt: entry.createdAt,
-        })
-      }
-    }
-  }
-
-  return collectGalleryItems({
-    botId,
-    verifiedFiles,
-    attachments,
-    files,
-    visuals,
-    order: 'desc',
-  })
-}
-
-/** The unified right-hand preview workbench: Files & Visuals switcher, native stages, annotations, and chat draft reflow. */
+/** Single-instance right-hand preview workbench: native stages, annotations, and chat draft reflow. */
 export const PreviewPanel = memo(function PreviewPanel({
   botId,
   initialPath = null,
@@ -168,7 +84,6 @@ export const PreviewPanel = memo(function PreviewPanel({
   const tr = useTr()
   const store = useStore()
   const panelRef = useRef<HTMLDivElement>(null)
-  const galleryStripRef = useRef<HTMLDivElement>(null)
   const screenshotsRef = useRef(new Map<string, PreviewAnnotationScreenshot>())
 
   const [files, setFiles] = useState<PreviewFile[]>([])
@@ -195,74 +110,52 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   /** Read for one attachment, tagged with that attachment's key: a previous file never shows under a new one. */
   const [attachmentContent, setAttachmentContent] = useState<{ key: string; content: PreviewContent } | null>(null)
-  const [chatTargets, setChatTargets] = useState<AttachmentPreviewTarget[] | null>(null)
-  const [picked, setPicked] = useState<AttachmentPreviewTarget | null>(null)
-  const [overrideAttachment, setOverrideAttachment] = useState(false)
-  const [activeVisual, setActiveVisual] = useState<{ key: string; title: string; html: string } | null>(null)
-  const [galleryOpen, setGalleryOpen] = useState(true)
 
-  const entries = store.allEntries(botId)
-  const entryGalleryItems = useMemo(() => collectEntryGalleryItems(entries, botId), [entries, botId])
-
-  const shownTarget = picked ?? (overrideAttachment ? null : attachment)
+  const shownTarget = attachment
   const attachmentKey = attachmentKeyOf(shownTarget)
 
   useEffect(() => {
-    setPicked(null)
-    setOverrideAttachment(false)
-    setActiveVisual(null)
+    if (!attachment) return
+    setActivePath(null)
+    setContent(null)
   }, [attachment])
 
   useEffect(() => {
     if (!initialPath) return
-    setPicked(null)
-    setOverrideAttachment(true)
-    setActiveVisual(null)
     setActivePath(initialPath)
   }, [initialPath])
 
   useEffect(() => {
     if (!focus) return
-    setPicked(null)
-    setOverrideAttachment(true)
-    setActiveVisual(null)
     setFocused(focus)
     setActivePath(focus.relativePath)
     if ('sheet' in focus) setError('')
   }, [focus])
 
-  // Load workspace previewable files (falls back to chat targets when host has no bound workspace view).
+  // Load workspace previewable files only when preview opens without a specific attachment or initial path.
   useEffect(() => {
-    if (shownTarget && !files.length) {
-      // Keep workspace files populated in the background when possible so the Files switcher works smoothly.
-    }
+    if (shownTarget || activePath) return
     let alive = true
     store.ready().then((client) => client.previewFiles(botId)).then((result) => {
       if (!alive) return
-      setChatTargets(null)
       setFiles(result.files)
-      if (!shownTarget && !activeVisual) {
-        setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
-      }
+      setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
     }).catch((reason: unknown) => {
       if (!alive) return
       if (!isUnknownMethodError(reason)) {
-        if (!shownTarget) setError(String(reason))
+        setError(String(reason))
         return
       }
       setFiles([])
-      if (!shownTarget) {
-        setError('')
-        setActivePath(null)
-        setContent(null)
-      }
-      setChatTargets(chatPreviewTargets(store.allEntries(botId), botId))
+      setError('')
+      setActivePath(null)
+      setContent(null)
     })
     return () => { alive = false }
-  }, [shownTarget, activeVisual, botId, store])
+  }, [shownTarget, activePath, botId, store])
 
   useEffect(() => {
-    if (shownTarget || activeVisual) return
+    if (shownTarget) return
     if (!activePath) {
       setContent(null)
       return
@@ -288,13 +181,12 @@ export const PreviewPanel = memo(function PreviewPanel({
       setError('')
       setActivePath(null)
       setContent(null)
-      setChatTargets((current) => current ?? chatPreviewTargets(store.allEntries(botId), botId))
     })
     return () => { alive = false }
-  }, [shownTarget, activeVisual, activePath, botId, store])
+  }, [shownTarget, activePath, botId, store])
 
   useEffect(() => {
-    if (!shownTarget || activeVisual) {
+    if (!shownTarget) {
       setAttachmentContent(null)
       return
     }
@@ -342,7 +234,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       if (alive) setError(String(reason))
     })
     return () => { alive = false }
-  }, [shownTarget, activeVisual, attachmentKey, store])
+  }, [shownTarget, attachmentKey, store])
 
   const workspaceFile = useMemo(
     () => files.find((file) => file.relativePath === activePath) ?? (
@@ -366,12 +258,10 @@ export const PreviewPanel = memo(function PreviewPanel({
     [activePath, files],
   )
 
-  const shown = activeVisual ? null : shownPreview(shownTarget, attachmentKey, attachmentContent, content)
-  const shownFile: PreviewFile | undefined = activeVisual
-    ? { name: activeVisual.title, relativePath: activeVisual.key, kind: 'html', size: activeVisual.html.length }
-    : shownTarget
-      ? (shown ? { name: shownTarget.name, relativePath: shownTarget.name, kind: shown.kind, size: 0 } : undefined)
-      : workspaceFile
+  const shown = shownPreview(shownTarget, attachmentKey, attachmentContent, content)
+  const shownFile: PreviewFile | undefined = shownTarget
+    ? (shown ? { name: shownTarget.name, relativePath: shownTarget.name, kind: shown.kind, size: 0 } : undefined)
+    : workspaceFile
 
   const activeFileId = useMemo(
     () => (shownFile ? canonicalAnnotationFileId(shownTarget ? attachmentKey : shownFile.relativePath) : ''),
@@ -380,7 +270,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Hydrate persisted annotations for the active file from host KV (`chat.annotations.list`).
   useEffect(() => {
-    if (!activeFileId || activeVisual) return
+    if (!activeFileId) return
     let alive = true
     store.ready()
       .then((client) => client.chatAnnotationsList(botId, activeFileId))
@@ -402,163 +292,11 @@ export const PreviewPanel = memo(function PreviewPanel({
         if (!isUnknownMethodError(reason)) console.warn('[preview] chat.annotations.list failed', reason)
       })
     return () => { alive = false }
-  }, [activeFileId, activeVisual, botId, shownFile?.relativePath, store])
+  }, [activeFileId, botId, shownFile?.relativePath, store])
 
   const openFile = useCallback((path: string) => {
-    setPicked(null)
-    setOverrideAttachment(true)
-    setActiveVisual(null)
     setActivePath(path)
   }, [])
-
-  // Merge entry gallery items with workspace files into one unified Files & Visuals switcher list.
-  const galleryItems = useMemo(() => {
-    const merged: GalleryItem[] = [...entryGalleryItems]
-    const seenWorkspace = new Set(
-      merged
-        .filter((item) => item.relativePath)
-        .map((item) => item.relativePath!),
-    )
-    for (const wf of files) {
-      if (seenWorkspace.has(wf.relativePath)) continue
-      seenWorkspace.add(wf.relativePath)
-      merged.push({
-        key: `workspace:${wf.relativePath}`,
-        source: 'verifiedFile',
-        kind: wf.kind,
-        name: wf.name,
-        botId,
-        createdAt: 0,
-        size: wf.size,
-        relativePath: wf.relativePath,
-      })
-    }
-    return merged
-  }, [botId, entryGalleryItems, files])
-
-  const activeGalleryKey = useMemo(() => {
-    if (activeVisual) return activeVisual.key
-    if (shownTarget) {
-      const bySha = shownTarget.shared?.sha256
-        ? galleryItems.find((g) => g.source === 'sharedFile' && g.sha256 === shownTarget.shared!.sha256)
-        : undefined
-      if (bySha) return bySha.key
-      const byUpload = galleryItems.find((g) => g.uploadId === shownTarget.uploadId)
-      if (byUpload) return byUpload.key
-    }
-    if (activePath) {
-      const byPath = galleryItems.find((g) => g.relativePath === activePath)
-      if (byPath) return byPath.key
-    }
-    return galleryItems[0]?.key ?? null
-  }, [activePath, activeVisual, galleryItems, shownTarget])
-
-  const openGalleryItem = useCallback((item: GalleryItem) => {
-    setError('')
-    if (item.source === 'visual' && item.html) {
-      setPicked(null)
-      setOverrideAttachment(true)
-      setActiveVisual({ key: item.key, title: item.name, html: item.html })
-      return
-    }
-    if (item.source === 'verifiedFile' && item.relativePath) {
-      setActiveVisual(null)
-      setPicked(null)
-      setOverrideAttachment(true)
-      setActivePath(item.relativePath)
-      if (item.line || item.page || item.sheet) {
-        if (item.line) setFocused({ relativePath: item.relativePath, line: item.line })
-        else if (item.page) setFocused({ relativePath: item.relativePath, page: item.page })
-        else if (item.sheet) setFocused({ relativePath: item.relativePath, sheet: item.sheet, row: 1, column: 1 })
-      }
-      return
-    }
-    if (item.source === 'attachment' && item.uploadId) {
-      setActiveVisual(null)
-      setPicked({ botId: item.botId, uploadId: item.uploadId, name: item.name, entryId: item.entryId })
-      return
-    }
-    if (item.source === 'sharedFile' && item.uploadId && item.entryId && item.sha256) {
-      setActiveVisual(null)
-      setPicked({
-        botId: item.botId,
-        uploadId: item.uploadId,
-        name: item.name,
-        entryId: item.entryId,
-        shared: { entryId: item.entryId, size: item.size ?? 0, sha256: item.sha256 },
-        source: 'shared-files',
-      })
-    }
-  }, [])
-
-  const dragGalleryItem = useCallback((item: GalleryItem, event: DragEvent<HTMLElement>) => {
-    if (item.source === 'verifiedFile' && item.relativePath) {
-      event.preventDefault()
-      event.dataTransfer.effectAllowed = 'copy'
-      void prepareAndStartFileDrag(`ws:${botId}:${item.relativePath}`, async () => {
-        const client = await store.ready()
-        return prepareWorkspaceDragSource((bId, rel) => client.previewRaw(bId, rel), botId, item.relativePath!, item.name)
-      }).catch(() => undefined)
-      return
-    }
-    if (item.source === 'sharedFile' && item.uploadId && item.entryId && item.sha256) {
-      event.preventDefault()
-      event.dataTransfer.effectAllowed = 'copy'
-      const shared: SharedFile = {
-        id: item.uploadId,
-        name: item.name,
-        size: item.size ?? 0,
-        sha256: item.sha256,
-      }
-      void prepareAndStartFileDrag(`shared:${item.sha256}`, () =>
-        prepareSharedDragSource((f, eid) => store.sharedFileData(f, eid), shared, item.entryId!),
-      ).catch(() => undefined)
-    }
-  }, [botId, store])
-
-  const stepGallery = useCallback((direction: -1 | 1) => {
-    if (!galleryItems.length) return
-    const currentIdx = activeGalleryKey ? galleryItems.findIndex((item) => item.key === activeGalleryKey) : 0
-    const nextIdx = stepGalleryIndex(currentIdx < 0 ? 0 : currentIdx, direction, galleryItems.length)
-    const nextItem = galleryItems[nextIdx]
-    if (nextItem) openGalleryItem(nextItem)
-  }, [activeGalleryKey, galleryItems, openGalleryItem])
-
-  // Keyboard ArrowLeft/ArrowRight navigation gated by `shouldYieldGalleryArrowKey`.
-  useEffect(() => {
-    const el = panelRef.current
-    if (!el || galleryItems.length <= 1) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      const sel = typeof window !== 'undefined' ? window.getSelection()?.toString() ?? '' : ''
-      const activeEl = document.activeElement as HTMLElement | null
-      const strip = galleryStripRef.current
-      if (shouldYieldGalleryArrowKey({
-        key: event.key,
-        altKey: event.altKey,
-        ctrlKey: event.ctrlKey,
-        metaKey: event.metaKey,
-        shiftKey: event.shiftKey,
-        defaultPrevented: event.defaultPrevented,
-        selectionText: sel,
-        activeElement: activeEl
-          ? {
-              tagName: activeEl.tagName,
-              isContentEditable: activeEl.isContentEditable,
-              contentEditable: activeEl.getAttribute('contenteditable'),
-            }
-          : null,
-        horizontalScrollContainer: strip
-          ? { scrollWidth: strip.scrollWidth, clientWidth: strip.clientWidth }
-          : null,
-      })) {
-        return
-      }
-      event.preventDefault()
-      stepGallery(event.key === 'ArrowLeft' ? -1 : 1)
-    }
-    el.addEventListener('keydown', onKeyDown)
-    return () => el.removeEventListener('keydown', onKeyDown)
-  }, [galleryItems.length, stepGallery])
 
   useEffect(() => {
     if (!focused || focused.relativePath !== activePath) return
@@ -665,9 +403,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const handleDownload = useCallback(() => {
     if (!shownFile) return
     let blob: Blob | null = null
-    if (activeVisual) {
-      blob = new Blob([activeVisual.html], { type: 'text/html;charset=utf-8' })
-    } else if (shown?.kind === 'pdf') {
+    if (shown?.kind === 'pdf') {
       const bytes = decodeBase64Bytes(shown.data)
       blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/pdf' })
     } else if (shown?.kind === 'docx') {
@@ -685,7 +421,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     link.click()
     link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }, [activeVisual, shown, shownFile])
+  }, [shown, shownFile])
 
   const fileAnnotations = useMemo(
     () => annotations.filter((note) => note.fileId === activeFileId || note.relativePath === shownFile?.relativePath),
@@ -849,7 +585,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   }
 
   const renderHtml = () => {
-    const htmlContent = activeVisual?.html ?? (shown?.kind === 'html' ? shown.content : null)
+    const htmlContent = shown?.kind === 'html' ? shown.content : null
     if (!htmlContent || !shownFile) return null
     return (
       <div className="preview-stage-host preview-html-host">
@@ -897,76 +633,22 @@ export const PreviewPanel = memo(function PreviewPanel({
         commentsCount={commentsCount}
         commentsOpen={docxCommentsOpen}
         onToggleComments={commentsCount > 0 ? () => setDocxCommentsOpen((v) => !v) : undefined}
-        onDownload={shown || activeVisual ? handleDownload : undefined}
+        onDownload={shown ? handleDownload : undefined}
         onClose={onClose}
       />
-
-      {galleryItems.length > 0 || (chatTargets && chatTargets.length > 0) ? (
-        <div className="preview-tabs-row">
-          <button
-            type="button"
-            className={`preview-gallery-toggle ${galleryOpen ? 'active' : ''}`}
-            title={tr('Files')}
-            onClick={() => setGalleryOpen((v) => !v)}
-          >
-            <Icon name="folder" size={12} />
-            <span>{tr('{count} files').replace('{count}', String(galleryItems.length || chatTargets?.length || 0))}</span>
-          </button>
-          {galleryOpen ? (
-            <>
-              <div ref={galleryStripRef} className="preview-tabs">
-                {galleryItems.length
-                  ? galleryItems.map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      draggable={item.source === 'verifiedFile' || item.source === 'sharedFile'}
-                      className={item.key === activeGalleryKey ? 'active' : ''}
-                      title={item.relativePath ?? item.name}
-                      onClick={() => openGalleryItem(item)}
-                      onDragStart={(e) => dragGalleryItem(item, e)}
-                    >
-                      <Icon
-                        name={item.kind === 'sheet' ? 'tablecells' : item.kind === 'html' ? 'globe' : 'doc.text'}
-                        size={12}
-                      />
-                      <span>{item.name}</span>
-                    </button>
-                  ))
-                  : chatTargets?.map((item) => (
-                    <button key={attachmentKeyOf(item)} type="button" className={item === picked ? 'active' : ''} onClick={() => setPicked(item)}>
-                      <Icon name={/\.(xlsx|xls|csv|tsv)$/i.test(item.name) ? 'tablecells' : 'doc.text'} size={12} />
-                      <span>{item.name}</span>
-                    </button>
-                  ))}
-              </div>
-              {galleryItems.length > 1 ? (
-                <div className="preview-gallery-nav">
-                  <button type="button" className="preview-tb-btn" aria-label="‹" onClick={() => stepGallery(-1)}>
-                    <Icon name="chevron.left" size={11} />
-                  </button>
-                  <button type="button" className="preview-tb-btn" aria-label="›" onClick={() => stepGallery(1)}>
-                    <Icon name="chevron.right" size={11} />
-                  </button>
-                </div>
-              ) : null}
-            </>
-          ) : null}
-        </div>
-      ) : null}
 
       {error ? <div className="preview-error">{error}</div> : null}
 
       <div className={`preview-scroll ${isPagedStage || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
-        {!shownTarget && !shownFile && !activeVisual ? (
-          <div className="preview-empty">{chatTargets?.length ? tr('Choose a file from this chat to preview it.') : chatTargets ? tr('No files in this chat to preview.') : tr('No previewable files in this workspace')}</div>
+        {!shownTarget && !shownFile ? (
+          <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
         ) : null}
-        {shownTarget && !shown && !error && !activeVisual ? <div className="preview-empty">{tr('Loading…')}</div> : null}
-        {!activeVisual && shownFile && isTextTab(shownFile) && !(shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) ? renderDocument() : null}
-        {!activeVisual && shownFile && ((isTextTab(shownFile) && shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) || shownFile.kind === 'sheet') ? renderSheet() : null}
-        {!activeVisual && shown?.kind === 'docx' ? renderDocx() : null}
-        {!activeVisual && shown?.kind === 'pdf' ? renderPdf() : null}
-        {(activeVisual || shown?.kind === 'html') ? renderHtml() : null}
+        {shownTarget && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
+        {shownFile && isTextTab(shownFile) && !(shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) ? renderDocument() : null}
+        {shownFile && ((isTextTab(shownFile) && shown && 'content' in shown && /\.(csv|tsv)$/i.test(shownFile.name)) || shownFile.kind === 'sheet') ? renderSheet() : null}
+        {shown?.kind === 'docx' ? renderDocx() : null}
+        {shown?.kind === 'pdf' ? renderPdf() : null}
+        {shown?.kind === 'html' ? renderHtml() : null}
       </div>
 
       {pending ? (

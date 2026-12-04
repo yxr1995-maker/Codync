@@ -11,13 +11,15 @@ import { fitPanel, fitsBeside, PANEL_MIN } from './side-panel-width'
  * and a transform would leave them where the slide started, over the corner buttons. `filled`: the panel covers
  * the conversation (which keeps its layout under it) until it is restored.
  */
-export function ChatSidePanel({ open, filled, overlay = false, width, max, onResize, children }: {
+export function ChatSidePanel({ open, filled, overlay = false, width, min = PANEL_MIN, max, step, onResize, children }: {
   open: boolean
   filled: boolean
   /** No room to split: the panel covers the conversation's trailing edge without taking layout width. */
   overlay?: boolean
   width: number
+  min?: number
   max: number
+  step?: number
   onResize: (width: number) => void
   children: ReactNode
 }) {
@@ -34,7 +36,7 @@ export function ChatSidePanel({ open, filled, overlay = false, width, max, onRes
       <div className="side-panel-slot" style={{ width: open && !overlay ? panelWidth : 0 }} />
       {mounted ? (
         <div className="side-panel" inert={!open} style={{ width: filled ? '100%' : panelWidth, right: shown ? 0 : -panelWidth }}>
-          {filled ? null : <ResizeHandle label={tr('Resize panel')} width={content.width} min={PANEL_MIN} max={max} edge="leading" onResize={onResize} />}
+          {filled ? null : <ResizeHandle label={tr('Resize panel')} width={content.width} min={min} max={max} edge="leading" step={step} onResize={onResize} />}
           <div className="side-panel-content" style={{ width: filled ? '100%' : content.width }}>{content.children}</div>
         </div>
       ) : null}
@@ -46,7 +48,7 @@ export function ChatSidePanel({ open, filled, overlay = false, width, max, onRes
  * The panel's width beside the view `view` measures, which keeps `keep` of its width. The width is measured, not
  * rendered: a resize re-renders the view only when what the panel shows changes. Not `beside`: the panel covers the view.
  */
-export function useSidePanelWidth(view: RefObject<HTMLElement | null>, keep: number, wanted: number) {
+export function useSidePanelWidth(view: RefObject<HTMLElement | null>, keep: number, wanted: number, minWidth = PANEL_MIN, maxWidth = Infinity) {
   const room = useRef(1200)
   const want = useRef(wanted)
   want.current = wanted
@@ -56,11 +58,11 @@ export function useSidePanelWidth(view: RefObject<HTMLElement | null>, keep: num
     if (!el) return
     const observer = new ResizeObserver(([e]) => {
       room.current = e!.contentRect.width
-      setShown(`${fitsBeside(room.current, keep)} ${fitPanel(want.current, room.current, keep)}`)
+      setShown(`${fitsBeside(room.current, keep, minWidth)} ${fitPanel(want.current, room.current, keep + 1, minWidth, maxWidth)}`)
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [view, keep])
-  const fit = (w: number) => fitPanel(w, room.current, keep)
-  return { beside: fitsBeside(room.current, keep), width: fit(wanted), max: fit(Infinity), fit }
+  }, [view, keep, minWidth, maxWidth])
+  const fit = (w: number) => fitPanel(w, room.current, keep + 1, minWidth, maxWidth)
+  return { beside: fitsBeside(room.current, keep, minWidth), width: fit(wanted), max: fit(maxWidth), fit }
 }

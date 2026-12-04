@@ -73,17 +73,15 @@ class DataChartsTests(unittest.TestCase):
             self.assertEqual(tool["_meta"]["ui"]["resourceUri"], "ui://data-charts/card.html")
 
         slot_names = [s["slot"] for s in manifest["slots"]]
-        self.assertEqual(slot_names, ["attachment-viewer", "message-card"])
+        self.assertEqual(slot_names, ["message-card"])
+        self.assertNotIn("attachment-viewer", slot_names)
         self.assertNotIn("chat-right-panel", slot_names)
         self.assertNotIn("main-nav", slot_names)
-        self.assertEqual(manifest["ui"]["entry"], "viewer.html")
-        self.assertEqual(manifest["ui"]["slots"], ["attachment-viewer", "message-card"])
+        self.assertEqual(manifest["ui"]["entry"], "card.html")
+        self.assertEqual(manifest["ui"]["slots"], ["message-card"])
 
-        contributes = manifest["contributes"]
-        editors = contributes["attachmentEditors"]
-        self.assertEqual(len(editors), 1)
-        self.assertEqual(editors[0]["extensions"], ["csv", "tsv", "xlsx", "xls"])
-        self.assertEqual(editors[0]["priority"], 0)
+        contributes = manifest.get("contributes", {})
+        self.assertNotIn("attachmentEditors", contributes)
         self.assertNotIn("commands", contributes)
         self.assertNotIn("settings", contributes)
 

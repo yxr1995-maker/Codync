@@ -393,16 +393,18 @@ export function ProgressBar({ value, label, fill, className }: { value: number; 
  * A panel's resizable edge: a hairline that drags the panel's width, or steps it with ←/→ while
  * focused. `edge` is the side of the panel it sits on; `onResize` gets the proposed width.
  */
-export function ResizeHandle({ label, width, min, max, edge, onResize, onDragging }: {
+export function ResizeHandle({ label, width, min, max, edge, step = 16, onResize, onDragging }: {
   label: string
   width: number
   min: number
   max: number
   edge: 'leading' | 'trailing'
+  step?: number
   onResize: (width: number) => void
   onDragging?: (dragging: boolean) => void
 }) {
   const start = useRef<{ x: number; width: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
   useEffect(() => () => {
     if (start.current) document.documentElement.classList.remove('col-resizing')
   }, [])
@@ -411,6 +413,7 @@ export function ResizeHandle({ label, width, min, max, edge, onResize, onDraggin
   const end = () => {
     if (!start.current) return
     start.current = null
+    setDragging(false)
     document.documentElement.classList.remove('col-resizing')
     onDragging?.(false)
   }
@@ -418,6 +421,7 @@ export function ResizeHandle({ label, width, min, max, edge, onResize, onDraggin
     if (e.button !== 0) return
     e.currentTarget.setPointerCapture(e.pointerId)
     start.current = { x: e.clientX, width }
+    setDragging(true)
     // While dragging, the resize cursor stays wherever the pointer goes.
     document.documentElement.classList.add('col-resizing')
     onDragging?.(true)
@@ -428,11 +432,11 @@ export function ResizeHandle({ label, width, min, max, edge, onResize, onDraggin
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
     e.preventDefault()
-    onResize(width + grow * (e.key === 'ArrowRight' ? 16 : -16))
+    onResize(width + grow * (e.key === 'ArrowRight' ? step : -step))
   }
   return (
     <div
-      className="resize-handle"
+      className={dragging ? "resize-handle dragging" : "resize-handle"}
       role="separator"
       tabIndex={0}
       aria-label={label}

@@ -25,7 +25,7 @@ export interface PreviewToolbarProps {
   commentsOpen?: boolean
   onToggleComments?: () => void
   onDownload?: () => void
-  onClose: () => void
+  onClose?: () => void
 }
 
 export function PreviewToolbar({
@@ -171,15 +171,17 @@ export function PreviewToolbar({
             </button>
           ) : null}
 
-          <button
-            type="button"
-            className="preview-tb-btn"
-            title={tr('Close preview')}
-            aria-label={tr('Close preview')}
-            onClick={onClose}
-          >
-            <Icon name="xmark" size={13} />
-          </button>
+          {onClose ? (
+            <button
+              type="button"
+              className="preview-tb-btn"
+              title={tr('Close preview')}
+              aria-label={tr('Close preview')}
+              onClick={onClose}
+            >
+              <Icon name="xmark" size={13} />
+            </button>
+          ) : null}
         </div>
       </div>
 

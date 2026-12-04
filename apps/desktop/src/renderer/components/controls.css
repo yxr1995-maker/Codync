@@ -416,6 +416,29 @@
   position: relative;
   z-index: 7;
   touch-action: none;
+  cursor: col-resize;
+}
+.resize-handle::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 28px;
+  transform: translate(-50%, -50%);
+  border-radius: 99px;
+  background: transparent;
+  transition: background var(--hover);
+  pointer-events: none;
+}
+.resize-handle:hover::before,
+.resize-handle:focus-visible::before,
+.resize-handle.dragging::before {
+  background: var(--secondary);
+}
+.resize-handle:focus-visible {
+  outline: none;
+  background: var(--secondary);
 }
 .resize-handle::after {
   content: '';

@@ -79,11 +79,11 @@ test("a panel's tabs share its width, narrow ones hide their close button, and +
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 760, deviceScaleFactor: 2, mobile: false })
     botId = (await workBot(page, name)).id
     await holdTask(page, botId, title)
-    const check = async (where: string) => {
+    const check = async (where: string, widths: number[]) => {
       const panel = sidePanel(page)
       const row = panel.locator('.panel-tabs-row').first()
       await expect(row.getByRole('tab')).toHaveCount(tabs.length)
-      for (const width of [300, 440, 620]) {
+      for (const width of widths) {
         await setPref(page, 'detailsPanelWidth', width)
         await expect.poll(async () => Math.round((await panel.boundingBox())!.width)).toBe(width + 1)
         const box = (await panel.boundingBox())!
@@ -110,11 +110,11 @@ test("a panel's tabs share its width, narrow ones hide their close button, and +
     }
     await page.locator('.roster-row', { hasText: name }).click()
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
-    await check('bot')
+    await check('bot', [420, 440, 620])
     await openPage(page, 'Threads')
     await page.locator(`[data-thread-row="${title}"]`).click()
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
-    await check('thread')
+    await check('thread', [300, 440, 620])
   } finally {
     await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
     await restore()

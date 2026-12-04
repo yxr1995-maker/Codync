@@ -43,7 +43,7 @@ export function MultiTab({ bot, thread, tab }: { bot: Bot; thread?: string | nul
  * by its key while the pane has the focus. `flush`: the view shown fills the pane itself (a web page). `first`: the
  * pane the sheet gives the focus to, so the keys scroll it. `actions`: the panel's own buttons, at the end of the row.
  */
-export function PanelPane({ pane, views, show, close, choose, flush, first, actions, children }: {
+export function PanelPane({ pane, views, show, close, choose, flush, first, tempArtifact = false, actions, children }: {
   pane: Pane
   views: readonly PaneView[]
   show: (view: string) => void
@@ -51,6 +51,7 @@ export function PanelPane({ pane, views, show, close, choose, flush, first, acti
   choose: () => void
   flush: boolean
   first: boolean
+  tempArtifact?: boolean
   actions?: ReactNode
   children: ReactNode
 }) {
@@ -66,7 +67,7 @@ export function PanelPane({ pane, views, show, close, choose, flush, first, acti
     show(view.id)
   }
   return (
-    <section className="panel-pane" onKeyDown={onKey}>
+    <section className="panel-pane" data-temp-artifact={tempArtifact ? 'true' : undefined} onKeyDown={onKey}>
       <div className="panel-tabs">
         {/* Its tabs share its width (`--tabs` caps it at each one's widest), down to each one's narrowest, then scroll. */}
         <div className="panel-tabs-row" role="tablist" aria-label={tr('Conversation details')} style={{ '--tabs': pane.tabs.length } as CSSProperties}>
@@ -82,7 +83,7 @@ export function PanelPane({ pane, views, show, close, choose, flush, first, acti
             </span>
           ))}
         </div>
-        <IconButton title="Open a view" icon="plus" size={26} onClick={choose} />
+        {choices.length > 0 ? <IconButton title="Open a view" icon="plus" size={26} onClick={choose} /> : null}
         <span className="panel-tabs-space" />
         {actions}
       </div>

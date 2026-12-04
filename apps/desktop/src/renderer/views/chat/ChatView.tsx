@@ -33,8 +33,11 @@ import { draftWithConclusion, sideContext } from '@shared/side-ask'
 import { useSidePanelWidth } from './ChatSidePanel'
 import { CONVERSATION_MIN } from './side-panel-width'
 import { WindowBarSlots } from '../WindowBar'
+import { hasLibrary } from '@shared/artifacts'
+import { hasTerminal, PANEL_VIEWS } from '@shared/panel-layout'
 import { DetailsPanel, showPanelView, type DetailsTab } from './DetailsPanel'
 import { PanelBarButtons } from './PanelBarButtons'
+import { PanelPane, type PaneView } from './PanelPane'
 import { RightWorkbenchPane } from './RightWorkbenchPane'
 import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAskWindow'
 import { useSideAsk } from './use-side-ask'
@@ -67,11 +70,21 @@ import { PluginWorkbenchPanel } from './PluginWorkbenchPanel'
 import { PluginChatHostContext, type PluginPreviewAnchor, type PluginSlotOpenTarget } from '../plugin-chat-context'
 import {
   fileExtOf,
+  isTabularPreviewExt,
   readAttachmentViewerPreference,
   writeAttachmentViewerPreference,
   type PluginWorkbenchTarget,
 } from './plugin-workbench'
-import { toggleWorkbenchMode, type WorkbenchMode } from './workbench'
+import {
+  ARTIFACT_PLUGIN_TAB_ID,
+  ARTIFACT_PREVIEW_TAB_ID,
+  artifactPreviewTabIcon,
+  artifactPreviewTabLabel,
+  toggleWorkbenchMode,
+  WORKBENCH_MAX,
+  WORKBENCH_MIN,
+  type WorkbenchMode,
+} from './workbench'
 import { TraceView } from './TraceView'
 import { workingSteps } from './trace-turns'
 import { useReading } from './reading'
@@ -126,6 +139,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const [sentPickCards, setSentPickCards] = useState<Set<string>>(() => new Set())
   const [composerFocus, setComposerFocus] = useState(0)
   const [panelFilled, setPanelFilled] = useState(false)
+  const [previewChoosing, setPreviewChoosing] = useState(false)
   const [calling, setCalling] = useState(false)
   const [callSpeaking, setCallSpeaking] = useState(false)
   const interruptCall = useRef<(() => void) | null>(null)
@@ -140,7 +154,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const [detailsWidth, setDetailsWidth] = usePref(prefs.detailsPanelWidth)
   // Beside the conversation whenever both fit; otherwise the conversation keeps its width and the panel sits over its
   // trailing edge, never taking the whole window.
-  const panel = useSidePanelWidth(root, CONVERSATION_MIN, detailsWidth)
+  const panel = useSidePanelWidth(root, CONVERSATION_MIN, detailsWidth, WORKBENCH_MIN, WORKBENCH_MAX)
   const [floatingSideAsk, setFloatingSideAsk] = useState(false)
   // The chat window remounts this per conversation (`key`), so each one opened counts.
   useScreenViewed('chat')
@@ -178,6 +192,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const toggleWorkbench = useCallback((mode: WorkbenchMode) => {
     setArtifactId(null)
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setWorkbenchMode((current) => toggleWorkbenchMode(current, mode))
   }, [])
   const focusFromAnchor = (relativePath: string, anchor: PluginPreviewAnchor | null | undefined) => {
@@ -197,6 +212,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPreviewPath(relativePath)
     setPreviewFocus(focusFromAnchor(relativePath, anchor))
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setWorkbenchMode('preview')
   }, [])
   const openVisual = useCallback((card: BubbleVisualCard, entryId: string, index: number) => {
@@ -207,6 +223,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPluginTarget(null)
     setVisualTarget({ card, entryId, index })
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setWorkbenchMode('visual')
   }, [])
   const markPickSent = useCallback((key: string) => {
@@ -230,6 +247,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setVisualTarget(null)
     setAttachmentTarget(target)
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setWorkbenchMode('preview')
   }, [])
   const openPluginAttachment = useCallback(async (target: AttachmentPreviewTarget, choice: Extract<AttachmentViewerChoice, { kind: 'plugin' }>) => {
@@ -269,6 +287,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   }, [openNativeAttachment, store.computer.id])
   const openAttachment = useCallback((target: AttachmentPreviewTarget, anchor?: PluginPreviewAnchor) => {
     const ext = fileExtOf(target.name)
+    if (isTabularPreviewExt(ext)) {
+      openNativeAttachment(target, anchor)
+      return
+    }
     const pref = readAttachmentViewerPreference(ext)
     const preferNative = pref === 'native'
     const resolution = resolveAttachmentViewer({
@@ -297,6 +319,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setPreviewFocus(null)
     setAttachmentTarget(null)
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setPluginTarget({ kind: 'chat-right-panel', slot, remountKey: Date.now(), commandContext })
     setWorkbenchMode('plugin')
   }, [])
@@ -314,6 +337,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setAttachmentTarget(null)
     setVisualTarget(null)
     setPanelFilled(false)
+    setPreviewChoosing(false)
     setPluginTarget({
       kind: 'chat-right-panel',
       slot: {
@@ -478,6 +502,73 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   }), [botId, closePluginSlotTarget, expandPluginPreview, jumpToMessage, openAttachment, openPluginSlotTarget, openPreviewPath])
   const member = editingMember ? store.bots.get(editingMember) : undefined
 
+  const hostVersion = store.hostVersion?.version
+  const ownPanelViews = useMemo(
+    () => (group ? [] : PANEL_VIEWS.filter((v) => (v.id !== 'library' || hasLibrary(hostVersion)) && (v.id !== 'terminal' || hasTerminal(hostVersion)))),
+    [group, hostVersion],
+  )
+  const closeTempWorkbench = useCallback(() => {
+    setPreviewPath(null)
+    setPreviewFocus(null)
+    setAttachmentTarget(null)
+    setPluginTarget(null)
+    setPreviewChoosing(false)
+    setWorkbenchMode(null)
+  }, [])
+  const switchTempToPanelView = useCallback((id: string) => {
+    showPanelView(id as DetailsTab)
+    setPreviewPath(null)
+    setPreviewFocus(null)
+    setAttachmentTarget(null)
+    setPluginTarget(null)
+    setPreviewChoosing(false)
+    setWorkbenchMode('details')
+  }, [])
+
+  const renderTempPanelPane = (tempView: PaneView, content: React.ReactNode) => (
+    <div className="details-panel">
+      <div className="details-page">
+        <div className="details-panes">
+          <PanelPane
+            tempArtifact
+            pane={{ tabs: [tempView.id], shown: previewChoosing ? null : tempView.id }}
+            views={[tempView, ...ownPanelViews]}
+            first
+            flush
+            show={(id) => {
+              if (id === tempView.id) setPreviewChoosing(false)
+              else switchTempToPanelView(id)
+            }}
+            close={() => closeTempWorkbench()}
+            choose={() => setPreviewChoosing(true)}
+          >
+            {content}
+          </PanelPane>
+        </div>
+      </div>
+    </div>
+  )
+
+  const previewTabLabel = artifactPreviewTabLabel(previewPath, attachmentTarget, previewFocus, tr('Preview'))
+  const previewTabView: PaneView = {
+    id: ARTIFACT_PREVIEW_TAB_ID,
+    label: previewTabLabel,
+    icon: artifactPreviewTabIcon(previewTabLabel),
+    verbatim: true,
+  }
+  const pluginTabTitle = pluginTarget
+    ? (pluginTarget.kind === 'attachment-viewer' ? pluginTarget.viewer.title : pluginTarget.slot.title)
+    : ''
+  const pluginTabIcon = pluginTarget
+    ? ((pluginTarget.kind === 'attachment-viewer' ? pluginTarget.viewer.icon : pluginTarget.slot.icon) ?? 'puzzlepiece.extension')
+    : 'puzzlepiece.extension'
+  const pluginTabView: PaneView = {
+    id: ARTIFACT_PLUGIN_TAB_ID,
+    label: pluginTabTitle,
+    icon: pluginTabIcon,
+    verbatim: true,
+  }
+
   const shareBot = () => {
     if (bot) setTemplateDraft(draftOf(bot))
   }
@@ -640,67 +731,60 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         onResize={(w) => setDetailsWidth(panel.fit(w))}
       >
         {workbenchMode === 'preview' ? (
-          <PreviewPanel
-            botId={botId}
-            initialPath={previewPath}
-            focus={previewFocus}
-            attachment={attachmentTarget}
-            onClose={() => setWorkbenchMode(null)}
-            onDraft={(text) => {
-              store.composerDrafts.set(botId, text)
-              setComposerFocus((value) => value + 1)
-            }}
-          />
+          renderTempPanelPane(
+            previewTabView,
+            <PreviewPanel
+              botId={botId}
+              initialPath={previewPath}
+              focus={previewFocus}
+              attachment={attachmentTarget}
+              onDraft={(text) => {
+                store.composerDrafts.set(botId, text)
+                setComposerFocus((value) => value + 1)
+              }}
+            />,
+          )
         ) : workbenchMode === 'plugin' && pluginTarget ? (
-          <PluginWorkbenchPanel
-            botId={botId}
-            target={pluginTarget}
-            onClose={() => {
-              setPluginTarget(null)
-              setWorkbenchMode(null)
-            }}
-            onUseNativePreview={() => {
-              if (pluginTarget.kind === 'attachment-viewer') {
-                writeAttachmentViewerPreference(fileExtOf(pluginTarget.attachment.name), 'native')
-                openNativeAttachment(pluginTarget.attachment)
-              } else {
-                setPluginTarget(null)
-                setWorkbenchMode('preview')
-              }
-            }}
-            onDownload={
-              pluginTarget.kind === 'attachment-viewer'
-                ? () => {
-                    const target = pluginTarget.attachment
-                    const loadBytes = async () => {
-                      if (pluginTarget.handleUrl) {
-                        const bytes = await store.readPluginAttachmentHandle(pluginTarget.handleUrl)
-                        if (bytes) return bytes
+          renderTempPanelPane(
+            pluginTabView,
+            <PluginWorkbenchPanel
+              botId={botId}
+              target={pluginTarget}
+              onUseNativePreview={() => {
+                if (pluginTarget.kind === 'attachment-viewer') {
+                  writeAttachmentViewerPreference(fileExtOf(pluginTarget.attachment.name), 'native')
+                  openNativeAttachment(pluginTarget.attachment)
+                } else {
+                  setPluginTarget(null)
+                  setWorkbenchMode(null)
+                }
+              }}
+              onDownload={
+                pluginTarget.kind === 'attachment-viewer'
+                  ? () => {
+                      const target = pluginTarget.attachment
+                      const loadBytes = async () => {
+                        if (pluginTarget.handleUrl) {
+                          const bytes = await store.readPluginAttachmentHandle(pluginTarget.handleUrl)
+                          if (bytes) return bytes
+                        }
+                        return store.attachmentData(target.uploadId, target.botId)
                       }
-                      return store.attachmentData(target.uploadId, target.botId)
+                      void loadBytes().then((data) => {
+                        if (!data) return
+                        const blob = new Blob([data as BlobPart])
+                        const url = URL.createObjectURL(blob)
+                        const anchor = document.createElement('a')
+                        anchor.href = url
+                        anchor.download = target.name
+                        anchor.click()
+                        URL.revokeObjectURL(url)
+                      })
                     }
-                    void loadBytes().then((data) => {
-                      if (!data) return
-                      const blob = new Blob([data as BlobPart])
-                      const url = URL.createObjectURL(blob)
-                      const anchor = document.createElement('a')
-                      anchor.href = url
-                      anchor.download = target.name
-                      anchor.click()
-                      URL.revokeObjectURL(url)
-                    })
-                  }
-                : undefined
-            }
-            onSelectViewer={(choice) => {
-              if (pluginTarget.kind !== 'attachment-viewer') return
-              if (choice.kind === 'native') {
-                openNativeAttachment(pluginTarget.attachment)
-                return
+                  : undefined
               }
-              void openPluginAttachment(pluginTarget.attachment, choice)
-            }}
-          />
+            />,
+          )
         ) : workbenchMode === 'visual' && visualTarget ? (
           <VisualZoomPanel
             card={visualTarget.card}

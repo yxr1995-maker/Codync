@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { shouldFallbackAfterTimeout, toggleWorkbenchMode, type WorkbenchMode } from './workbench.ts'
+import { PANEL_VIEWS } from '../../../shared/panel-layout.ts'
+import {
+  ARTIFACT_PLUGIN_TAB_ID,
+  ARTIFACT_PREVIEW_TAB_ID,
+  artifactPreviewTabIcon,
+  artifactPreviewTabLabel,
+  clampWorkbenchWidth,
+  shouldFallbackAfterTimeout,
+  toggleWorkbenchMode,
+  WORKBENCH_KEYBOARD_STEP,
+  WORKBENCH_MAX,
+  WORKBENCH_MIN,
+  type WorkbenchMode,
+} from './workbench.ts'
 
 test('the workbench opens one mode, switches between modes, and closes on its own toggle', () => {
   assert.equal(toggleWorkbenchMode(null, 'details'), 'details')
@@ -44,4 +57,52 @@ test('SideAskPanel hides context chip and empty hint in floating mode', () => {
   const sideAskSource = readFileSync(new URL('./SideAskPanel.tsx', import.meta.url), 'utf8')
   assert.match(sideAskSource, /\{floating \? null : \(\s*<>[\s\S]*className="side-ask-header"[\s\S]*className="side-ask-context"/)
   assert.doesNotMatch(sideAskSource, /floating && empty/)
+})
+
+test('clampWorkbenchWidth strictly enforces 420-760px bounds', () => {
+  assert.equal(WORKBENCH_MIN, 420)
+  assert.equal(WORKBENCH_MAX, 760)
+  assert.equal(WORKBENCH_KEYBOARD_STEP, 24)
+  assert.deepEqual(clampWorkbenchWidth(200), { limit: 760, width: 420 })
+  assert.deepEqual(clampWorkbenchWidth(400), { limit: 760, width: 420 })
+  assert.deepEqual(clampWorkbenchWidth(560), { limit: 760, width: 560 })
+  assert.deepEqual(clampWorkbenchWidth(980), { limit: 760, width: 760 })
+  assert.deepEqual(clampWorkbenchWidth(700, 610), { limit: 610, width: 610 })
+  assert.deepEqual(clampWorkbenchWidth(500, 380), { limit: 420, width: 420 })
+})
+
+test('temporary Artifact Tab helpers keep PANEL_VIEWS untouched and resolve labels/icons', () => {
+  const ids: string[] = PANEL_VIEWS.map((v) => v.id)
+  assert.equal(ids.includes('preview'), false)
+  assert.equal(ids.includes(ARTIFACT_PREVIEW_TAB_ID), false)
+  assert.equal(ids.includes(ARTIFACT_PLUGIN_TAB_ID), false)
+
+  assert.equal(artifactPreviewTabLabel('reports/q4-budget.xlsx', null, null), 'q4-budget.xlsx')
+  assert.equal(
+    artifactPreviewTabLabel(null, { botId: 'b1', uploadId: 'u1', name: 'lease.docx', entryId: 'e1' }, null),
+    'lease.docx',
+  )
+  assert.equal(artifactPreviewTabIcon('table.xls'), 'tablecells')
+  assert.equal(artifactPreviewTabIcon('data.csv'), 'tablecells')
+  assert.equal(artifactPreviewTabIcon('report.html'), 'globe')
+  assert.equal(artifactPreviewTabIcon('lease.docx'), 'doc.text')
+})
+
+test('UI-1 removes preview-tabs-row and Plugin view bar while keeping PreviewPanel inside PanelPane without duplicate close', () => {
+  const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
+  const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  const pluginSource = readFileSync(new URL('./PluginWorkbenchPanel.tsx', import.meta.url), 'utf8')
+  const paneSource = readFileSync(new URL('./PanelPane.tsx', import.meta.url), 'utf8')
+  const rightSource = readFileSync(new URL('./RightWorkbenchPane.tsx', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(previewSource, /preview-tabs-row|preview-gallery-toggle/)
+  assert.doesNotMatch(pluginSource, /plugin-workbench-bar|Plugin view|plugin-workbench-viewer/)
+  assert.match(chatSource, /renderTempPanelPane\(/)
+  assert.match(chatSource, /isTabularPreviewExt\(ext\)/)
+  const previewMatch = chatSource.match(/<PreviewPanel[\s\S]*?\/>/)
+  assert.ok(previewMatch, 'PreviewPanel JSX expected')
+  assert.doesNotMatch(previewMatch[0], /\bonClose=/)
+  assert.match(paneSource, /choices = views\.filter\(\(v\) => v\.key\)/)
+  assert.match(rightSource, /WORKBENCH_MIN/)
+  assert.match(rightSource, /WORKBENCH_KEYBOARD_STEP/)
 })

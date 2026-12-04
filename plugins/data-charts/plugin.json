@@ -3,7 +3,7 @@
   "name": "Data Charts",
   "version": "0.2.0",
   "apiVersion": "codync/plugin/v2",
-  "description": "表格附件轻预览与图表卡片（仅保留 attachment-viewer 与 message-card：Bar/Line/Pie 切换、Sheet 切换与点击批注回填草稿）",
+  "description": "图表卡片（message-card：Bar/Line/Pie 切换与点击批注回填草稿）",
   "entry": "bin/run.sh",
   "scopes": [
     "workspace:read",
@@ -258,12 +258,6 @@
   ],
   "slots": [
     {
-      "slot": "attachment-viewer",
-      "title": "图表查看器",
-      "icon": "chart.bar.xaxis",
-      "entry": "viewer.html"
-    },
-    {
       "slot": "message-card",
       "title": "图表卡片",
       "icon": "chart.bar.xaxis",
@@ -272,46 +266,13 @@
   ],
   "ui": {
     "dir": "ui",
-    "entry": "viewer.html",
+    "entry": "card.html",
     "slots": [
-      "attachment-viewer",
       "message-card"
     ]
   },
   "activationEvents": [
-    "onAttachment:*.csv",
-    "onAttachment:*.tsv",
-    "onAttachment:*.xlsx",
-    "onAttachment:*.xls",
     "onToolUi:ui://data-charts/card.html",
-    "onSlot:attachment-viewer",
     "onSlot:message-card"
-  ],
-  "contributes": {
-    "attachmentEditors": [
-      {
-        "id": "tabular-chart-viewer",
-        "title": "数据图表查看器",
-        "icon": "chart.bar.xaxis",
-        "entry": "viewer.html",
-        "extensions": [
-          "csv",
-          "tsv",
-          "xlsx",
-          "xls"
-        ],
-        "mimeTypes": [
-          "text/csv",
-          "text/tab-separated-values",
-          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "application/vnd.ms-excel"
-        ],
-        "priority": 0,
-        "modes": [
-          "uploads",
-          "shared-files"
-        ]
-      }
-    ]
-  }
+  ]
 }
