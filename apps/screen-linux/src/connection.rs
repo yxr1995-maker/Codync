@@ -4,7 +4,12 @@ use crate::Helper;
 use gst::prelude::*;
 use std::sync::Arc;
 
-pub(super) fn observe(peer: &gst::Element, id: String, helper: &Arc<Helper>) {
+pub(super) fn observe(
+    peer: &gst::Element,
+    id: String,
+    helper: &Arc<Helper>,
+    encoder_sink: Option<gst::Pad>,
+) {
     let runtime = tokio::runtime::Handle::current();
     let helper = Arc::downgrade(helper);
     peer.connect_notify(Some("ice-connection-state"), move |peer, _| {
@@ -12,6 +17,13 @@ pub(super) fn observe(peer: &gst::Element, id: String, helper: &Arc<Helper>) {
         let Some(helper) = helper.upgrade() else {
             return;
         };
+        if matches!(
+            state,
+            gst_webrtc::WebRTCICEConnectionState::Connected
+                | gst_webrtc::WebRTCICEConnectionState::Completed
+        ) {
+            crate::stream::force_key_unit(encoder_sink.as_ref());
+        }
         let id = id.clone();
         let peer = peer.clone();
         runtime.spawn(async move { changed(&helper, &id, &peer, state).await });

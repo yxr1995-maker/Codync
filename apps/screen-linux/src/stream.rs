@@ -8,6 +8,7 @@ use crate::video::{h264_format, h264_payload};
 use crate::{Helper, input};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use futures_util::StreamExt;
 use gst::prelude::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,8 @@ pub struct Session {
     messages: mpsc::UnboundedSender<Incoming>,
     /// ICE connected once already (`Sessions::connected`).
     pub(super) connected: std::sync::atomic::AtomicBool,
+    /// Consumes the pipeline bus so its queue never overflows. None in a bare session.
+    bus_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Session {
@@ -41,6 +44,7 @@ impl Session {
             task: None,
             messages: mpsc::unbounded_channel().0,
             connected: std::sync::atomic::AtomicBool::default(),
+            bus_task: None,
         }
     }
 
@@ -69,7 +73,9 @@ impl Session {
         let queue = make("queue")?;
         queue.set_property_from_str("leaky", "downstream");
         queue.set_property("max-size-buffers", 2u32);
+        queue.set_property("max-size-time", gst::ClockTime::from_mseconds(200));
         let encoder = encoder(encoding.bitrate_kbps)?;
+        let encoder_sink = encoder.static_pad("sink");
         let parse = make("h264parse")?;
         let pay = make("rtph264pay")?;
         pay.set_property("config-interval", -1i32);
@@ -125,6 +131,7 @@ impl Session {
             frame: None,
             shown: None,
             fit: None,
+            encoder_sink: encoder_sink.clone(),
             encoder: encoder.clone(),
             rate: rate.clone(),
             encoding,
@@ -158,10 +165,12 @@ impl Session {
         if trickle {
             crate::candidates::observe(&webrtc, &id, helper);
         }
-        crate::connection::observe(&webrtc, id, helper);
+        crate::connection::observe(&webrtc, id, helper, encoder_sink.clone());
+        let bus = pipeline.bus().context("pipeline has no bus")?;
         pipeline
             .set_state(gst::State::Ready)
             .context("preparing the video pipeline")?;
+        let bus_task = spawn_bus(&bus, log_message);
         Ok(Self {
             pipeline,
             webrtc,
@@ -169,6 +178,7 @@ impl Session {
             task: Some(task),
             messages,
             connected: std::sync::atomic::AtomicBool::default(),
+            bus_task: Some(bus_task),
         })
     }
 
@@ -233,7 +243,65 @@ impl Drop for Session {
         if let Some(task) = &self.task {
             task.abort();
         }
+        if let Some(task) = &self.bus_task {
+            task.abort();
+        }
     }
+}
+
+/// Drains every bus message into a log, so the default 1024-message queue never overflows.
+/// The stream owns a sync handler; aborting its task on `Session::drop` drops the stream and unsets it.
+fn spawn_bus(
+    bus: &gst::Bus,
+    mut observe: impl FnMut(&gst::MessageRef) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let mut messages = bus.stream();
+    tokio::spawn(async move {
+        while let Some(message) = messages.next().await {
+            observe(&message);
+        }
+    })
+}
+
+fn log_message(message: &gst::MessageRef) {
+    match message.view() {
+        gst::MessageView::Error(err) => tracing::error!(
+            error = %err.error(),
+            debug = ?err.debug(),
+            source = ?message.src(),
+            "screen pipeline error"
+        ),
+        gst::MessageView::Warning(warn) => tracing::warn!(
+            warning = %warn.error(),
+            debug = ?warn.debug(),
+            source = ?message.src(),
+            "screen pipeline warning"
+        ),
+        gst::MessageView::Eos(_) => tracing::debug!("screen pipeline ended"),
+        gst::MessageView::StateChanged(changed) => tracing::debug!(
+            source = ?message.src(),
+            old = ?changed.old(),
+            current = ?changed.current(),
+            pending = ?changed.pending(),
+            "screen pipeline state"
+        ),
+        _ => {} // QoS, Tag and every other message are consumed here too.
+    }
+}
+
+/// Ask the encoder for an IDR carrying fresh SPS/PPS. Without it the viewer can stay black
+/// after ICE connects (the first parameter set was lost to DTLS setup) or after `resize()`
+/// changes the caps and x264 renegotiates a different SPS.
+pub(super) fn force_key_unit(pad: Option<&gst::Pad>) -> bool {
+    let Some(pad) = pad else { return false };
+    let structure = gst::Structure::builder("GstForceKeyUnit")
+        .field("timestamp", gst::ClockTime::NONE)
+        .field("stream-time", gst::ClockTime::NONE)
+        .field("running-time", gst::ClockTime::NONE)
+        .field("all-headers", true)
+        .field("count", 0u32)
+        .build();
+    pad.send_event(gst::event::CustomDownstream::new(structure))
 }
 
 /// What the session's task handles, in order.
@@ -283,6 +351,7 @@ struct View {
     shown: Option<(f64, f64, f64, f64)>,
     /// The longest and shortest side the viewer shows the picture at, once it said.
     fit: Option<(f64, f64)>,
+    encoder_sink: Option<gst::Pad>,
     encoder: gst::Element,
     rate: gst::Element,
     encoding: Encoding,
@@ -366,6 +435,7 @@ impl View {
                 .field("height", height)
                 .build(),
         );
+        force_key_unit(self.encoder_sink.as_ref());
     }
 }
 
@@ -507,6 +577,7 @@ pub async fn screenshot(src: gst::Element, width: u32, height: u32) -> Result<St
 mod tests {
     use super::*;
     use crate::candidates::Candidate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_long_edge_cap_bounds_the_picture_before_the_viewer_says_its_size() {
@@ -546,6 +617,84 @@ mod tests {
         })
         .await
         .expect("the task lets go of what it holds");
+    }
+
+    #[tokio::test]
+    async fn a_bus_watch_drains_messages_and_stops_with_its_session() {
+        gst::init().unwrap();
+        let bus = gst::Bus::new();
+        let held = Arc::new(());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mut session = Session::bare(
+            gst::Pipeline::new(),
+            gst::ElementFactory::make("webrtcbin").build().unwrap(),
+            None,
+        );
+        let count = seen.clone();
+        let guard = held.clone();
+        session.bus_task = Some(spawn_bus(&bus, move |message| {
+            let _ = message.view();
+            let _keep = guard.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        for _ in 0..2048 {
+            bus.post(gst::message::Application::new(gst::Structure::new_empty(
+                "drain",
+            )))
+            .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while seen.load(Ordering::SeqCst) < 2048 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the watcher consumed every message");
+        drop(session);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&held) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the session stops the bus watcher");
+    }
+
+    #[tokio::test]
+    async fn a_forced_key_unit_asks_for_all_headers() {
+        gst::init().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pipeline = gst::parse::launch("videotestsrc ! fakesink name=idr_sink")
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let sink = pipeline.by_name("idr_sink").unwrap();
+        let pad = sink.static_pad("sink").unwrap();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(event)) = &info.data
+                && event.type_() == gst::EventType::CustomDownstream
+                && let Some(structure) = event.structure()
+                && structure.name() == "GstForceKeyUnit"
+            {
+                let _ = tx.send((
+                    structure.get::<bool>("all-headers").unwrap_or(false),
+                    structure.get::<u32>("count").unwrap_or(1),
+                ));
+            }
+            gst::PadProbeReturn::Ok
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        force_key_unit(Some(&pad));
+        let (headers, count) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::task::spawn_blocking(move || rx.recv().unwrap())
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(headers, "the IDR must carry SPS/PPS");
+        assert_eq!(count, 0);
+        let _ = pipeline.set_state(gst::State::Null);
     }
 
     #[tokio::test]
