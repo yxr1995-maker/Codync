@@ -78,6 +78,9 @@ impl Session {
         let encoder_sink = encoder.static_pad("sink");
         let parse = make("h264parse")?;
         let pay = make("rtph264pay")?;
+        // Tailscale's tun MTU is 1280. A 1400-byte RTP packet becomes two IPv6 fragments,
+        // and losing either fragment loses the whole RTP packet. Keep each packet under it.
+        pay.set_property("mtu", 1180u32);
         pay.set_property("config-interval", -1i32);
         pay.set_property_from_str("aggregate-mode", "zero-latency");
         pay.set_property("pt", u32::try_from(payload)?);
