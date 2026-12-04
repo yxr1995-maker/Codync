@@ -3,13 +3,14 @@ import { registerAppearance } from './appearance'
 import { execFileSync } from 'node:child_process'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
-import { app, autoUpdater, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, session, shell, type IpcMainInvokeEvent, type OpenDialogOptions, type SaveDialogOptions } from 'electron'
+import { app, autoUpdater, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, protocol, session, shell, type IpcMainInvokeEvent, type OpenDialogOptions, type SaveDialogOptions } from 'electron'
 import type { HostSnapshot, TraySummary, WindowCommand } from '../shared/ipc'
 import { chatWindowMinHeight, chatWindowMinWidth } from '../shared/chat-layout'
 import { devPort, HostController } from './host-controller'
 import { registerFileSaves } from './file-saves'
-import { keepArtifactsInFrame, registerArtifacts, registerArtifactScheme } from './artifacts'
-import { keepPluginsInFrame, registerPlugins, registerPluginScheme } from './plugins'
+import { PRIVILEGED_SCHEMES } from '../shared/privileged-schemes'
+import { keepArtifactsInFrame, registerArtifacts } from './artifacts'
+import { keepPluginsInFrame, registerPlugins } from './plugins'
 import { registerRemoteKeyboard } from './remote-keyboard'
 import { registerHostProxy } from './host-proxy'
 import { readClipboardFiles, readFiles, registerDragFiles } from './files'
@@ -248,8 +249,7 @@ if (yieldsToInstall()) {
   app.quit()
 } else {
   registerSchemes()
-  registerArtifactScheme()
-  registerPluginScheme()
+  protocol.registerSchemesAsPrivileged(PRIVILEGED_SCHEMES)
   app.on('second-instance', (_e, argv) => {
     const url = urlFromArgv(argv)
     if (url) handleURL(url)

@@ -499,8 +499,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   return (
     <PluginChatHostContext.Provider value={pluginChatHostActions}>
     <div className="chat-view" ref={root}>
-      {/* The conversation is never unmounted; a maximized details panel or an artifact takes it out of the keyboard's reach. */}
-      <div className="conversation" inert={!!artifactId || covered}>
+      {/* The conversation is never unmounted; a maximized details panel takes it out of the keyboard's reach, while
+          an open artifact only inerts the chat underlay behind it so the artifact viewer itself stays interactive. */}
+      <div className="conversation" inert={covered}>
+        <div className="conversation-underlay" inert={!!artifactId}>
         <div className="top-chrome">
           <TopFade />
           {/* The window's bar holds the bot, what runs it, and the panel's toggle with the open panel's own buttons
@@ -626,6 +628,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             <CallView botId={botId} onSpeaking={setCallSpeaking} interrupt={interruptCall} onEnd={() => setCalling(false)} />
           </div>
         ) : null}
+        </div>
         {artifactId ? <ArtifactView botId={botId} artifactId={artifactId} close={() => setArtifactId(null)} /> : null}
       </div>
       <RightWorkbenchPane

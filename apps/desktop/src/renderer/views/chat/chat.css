@@ -18,6 +18,10 @@
   flex-direction: column;
   background: var(--background);
 }
+.conversation-underlay {
+  position: absolute;
+  inset: 0;
+}
 
 /* Grok's desktop chat: no title bar. The chat blurs and fades as it scrolls up, with the bot in
    a floating solid pill and the actions as frosted buttons on the right. */

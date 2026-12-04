@@ -11,11 +11,6 @@ import { ARTIFACT_SCHEME, followsUser, isArtifactURL, isArtifactViewer } from '.
 const KEPT = 50
 const shown = new Map<string, Uint8Array>()
 
-/** Before the app is ready. */
-export function registerArtifactScheme() {
-  protocol.registerSchemesAsPrivileged([{ scheme: ARTIFACT_SCHEME, privileges: { standard: true, secure: true } }])
-}
-
 export function registerArtifacts() {
   protocol.handle(ARTIFACT_SCHEME, (request) => {
     const html = shown.get(new URL(request.url).hostname)

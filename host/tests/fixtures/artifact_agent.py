@@ -32,7 +32,19 @@ def prompt(message):
             return request('tools/call', {'name':name, 'arguments':arguments})
         results = []
         if 'make-artifact' in text:
-            (cwd / 'report.html').write_text('<h1>Weekly report</h1>')
+            (cwd / 'report.html').write_text(
+                '<h1>Weekly report</h1>'
+                '<button id="toggle" type="button" aria-pressed="false">Toggle</button>'
+                '<span id="state">off</span>'
+                '<script>'
+                'document.getElementById("toggle").addEventListener("click", (e) => {'
+                ' const b = e.currentTarget;'
+                ' const next = b.getAttribute("aria-pressed") !== "true";'
+                ' b.setAttribute("aria-pressed", String(next));'
+                ' document.getElementById("state").textContent = next ? "on" : "off";'
+                '});'
+                '</script>'
+            )
             results.append(call('publish_artifact', {'path':'report.html', 'title':'Weekly report'}))
             results.append(call('publish_artifact', {'path':'report.html'}))
         elif 'quiet-new' in text:
