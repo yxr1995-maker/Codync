@@ -199,6 +199,22 @@ pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
     dispatch(hub, bot);
 }
 
+/// Finds the live task holding `request_id` in `bot`'s box (if any) and stops it via [`super::steer::stop`].
+pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
+    let task_id = {
+        let requests = hub.work.requests.locked();
+        requests.iter().find(|(_, req)| req.request_id() == request_id).map(|(task_id, _)| task_id.clone())
+    };
+    let Some(task_id) = task_id else {
+        return Ok(false);
+    };
+    match super::steer::stop(hub, bot, Some(&task_id)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.to_string().contains("already ended") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// A row's title from `text`: its first line, as long as a title may be.
 fn title(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Request");

@@ -92,6 +92,19 @@ pub fn tools() -> Value {
             "annotations": {"readOnlyHint": false, "idempotentHint": false},
             "_meta": {"anthropic/alwaysLoad": true},
         }),
+        json!({
+            "name": "cancel_request",
+            "description": "Cancel an in-flight cross-computer message_bot request by its requestId.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "requestId": {"type": "string", "description": "The requestId returned by message_bot."},
+                },
+                "required": ["requestId"],
+            },
+            "annotations": {"readOnlyHint": false, "idempotentHint": true},
+            "_meta": {"anthropic/alwaysLoad": true},
+        }),
     ];
     list.extend(groups::tools());
     Value::Array(list)
@@ -132,6 +145,19 @@ pub struct BotRequest {
 impl BotRequest {
     pub fn access(&self) -> Access {
         self.access
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.lifetime.request_id
+    }
+
+    pub fn cancel(mut self) {
+        let detail = if self.lifetime.started {
+            "Recipient stopped. Partial work may have happened."
+        } else {
+            "Cancelled before execution."
+        };
+        self.lifetime.end(RequestStatus::Cancelled, detail, None, Err(detail.to_owned()));
     }
 
     pub fn mark_started(&mut self) {
@@ -357,6 +383,9 @@ impl MessageLifetime {
         for id in &self.entries {
             finish_entry(&self.hub, id, status, detail, reply, None);
         }
+        if matches!(self.back, Back::Remote(_)) {
+            remote::mark_inbound_ended(&self.hub, &self.request_id, status);
+        }
         self.finished = true;
     }
 
@@ -563,6 +592,11 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
                 }
                 Recipient::Here(_) => call(hub, from, turn, name, args),
             }
+        }
+        "cancel_request" => {
+            visible_bot(hub, from)?;
+            let request_id = args["requestId"].as_str().ok_or_else(|| anyhow!("requestId is required"))?;
+            remote::cancel_request(hub, remote::CancelCaller::Bot(from), Some(from), request_id).await
         }
         "list_groups" | "create_group" | "update_group" | "message_group" => {
             visible_bot(hub, from)?;

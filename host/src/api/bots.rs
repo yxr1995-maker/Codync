@@ -750,6 +750,24 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             }
             json!({})
         }
+        "cancelBotRequest" => {
+            let authorized = match caller {
+                Caller::Local => true,
+                Caller::Device { scopes, .. } => scopes.contains(&crate::store::Scope::Control),
+                Caller::Pairing { .. } => false,
+            };
+            ensure!(authorized, "unauthorized to cancel bot request");
+            let request_id = str_arg(&b, "requestId")?.trim();
+            ensure!(!request_id.is_empty(), "requestId is required");
+            let bot_id = b["botId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            crate::chat::team::remote::cancel_request(
+                hub,
+                crate::chat::team::remote::CancelCaller::LocalUser,
+                bot_id,
+                request_id,
+            )
+            .await?
+        }
         // A message of the user's waiting for its turn: handled now (`steer`) or taken back (`unqueue`).
         "steer" | "unqueue" => {
             let (bot, entry_id) = (str_arg(&b, "botId")?, str_arg(&b, "entryId")?.to_owned());
@@ -1202,5 +1220,36 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(listed_after["annotations"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_bot_request_requires_local_or_control_scope() {
+        let fixture = Fixture::new();
+        let err_pairing =
+            call(&fixture.hub, &Caller::Pairing { key: "k".into() }, "cancelBotRequest", json!({"requestId": "req-1"}))
+                .await
+                .unwrap_err();
+        assert!(format!("{err_pairing:#}").contains("unauthorized"), "{err_pairing:#}");
+
+        let err_read_only = call(
+            &fixture.hub,
+            &Caller::Device { key: "k".into(), scopes: vec![crate::store::Scope::Screen] },
+            "cancelBotRequest",
+            json!({"requestId": "req-1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err_read_only:#}").contains("unauthorized"), "{err_read_only:#}");
+
+        // Caller::Local and Device with Scope::Control pass API auth and reach request validation.
+        let err_control = call(
+            &fixture.hub,
+            &Caller::Device { key: "k".into(), scopes: vec![crate::store::Scope::Control] },
+            "cancelBotRequest",
+            json!({"requestId": "req-missing"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err_control:#}").contains("unknown or inactive request"), "{err_control:#}");
     }
 }
