@@ -84,6 +84,7 @@ impl Actor {
                 work::add_request(&self.hub, &self.cfg.id, request);
             }
             Cmd::BotRequest(request) => self.enqueue(Queued::BotRequest(request), done_tx).await,
+            Cmd::CancelRequest { request_id } => self.cancel_request(&request_id).await,
             Cmd::BotReply(reply) => self.enqueue(Queued::BotReply(reply), done_tx).await,
             Cmd::Prompt { text, call } => self.enqueue(Queued::Prompt { text, call }, done_tx).await,
             Cmd::SendToUser { text, quote, reply } => {
@@ -304,6 +305,35 @@ impl Actor {
             self.hub.set_runtime(&self.id(), |r| r.background.clear());
             self.kill_agent().await;
             self.turn_over(Outcome::Stopped);
+        }
+    }
+
+    async fn cancel_request(&mut self, request_id: &str) {
+        if work::boxed(&self.base) {
+            if let Err(error) = work::stop_request(&self.hub, &self.cfg.id, request_id) {
+                tracing::warn!(
+                    bot = %self.cfg.id,
+                    request = request_id,
+                    error = format!("{error:#}"),
+                    "couldn't stop boxed bot request"
+                );
+            }
+            return;
+        }
+        let mut removed = Vec::new();
+        let mut kept = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(item) = self.queue.pop_front() {
+            match item {
+                Queued::BotRequest(req) if req.request_id() == request_id => removed.push(req),
+                other => kept.push_back(other),
+            }
+        }
+        self.queue = kept;
+        for req in removed {
+            req.cancel();
+        }
+        if self.active_request.as_ref().is_some_and(|req| req.request_id() == request_id) {
+            self.cancel_turn().await;
         }
     }
 
