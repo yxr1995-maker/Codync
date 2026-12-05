@@ -33,7 +33,14 @@ pub struct Service {
     pub shown: bool,
 }
 
-type ReadProfile = fn(Vec<(String, String)>) -> BoxFuture<'static, Option<Vec<Window>>>;
+type ReadFromCli = fn(Vec<(String, String)>) -> BoxFuture<'static, Option<Vec<Window>>>;
+type ReadFromApp = for<'a> fn(&'a Hub, &'a str) -> BoxFuture<'a, Option<Vec<Window>>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum ProfileRead {
+    Cli(ReadFromCli),
+    App(ReadFromApp),
+}
 
 pub(super) struct Reader {
     /// The agent's harness id (`backends::HARNESSES`), which also names it.
@@ -44,7 +51,7 @@ pub(super) struct Reader {
     pub(super) read: for<'a> fn(&'a Hub) -> BoxFuture<'a, Outcome>,
     /// The same reading for a login profile, given the variables that point the agent's CLI at the profile's
     /// folder. Without one, the agent's login profiles list with no reading.
-    pub(super) read_profile: Option<ReadProfile>,
+    pub(super) read_profile: Option<ProfileRead>,
 }
 
 fn blocking(read: fn() -> Option<Vec<Window>>) -> BoxFuture<'static, Outcome> {
@@ -58,21 +65,23 @@ pub(super) const READERS: &[Reader] = &[
         source: "claude",
         found_without_cli: None,
         read: |_| Box::pin(claude::collect(Vec::new()).map(Outcome::from)),
-        read_profile: Some(|env| Box::pin(claude::collect(env))),
+        read_profile: Some(ProfileRead::Cli(|env| Box::pin(claude::collect(env)))),
     },
     Reader {
         id: "codex",
         source: "Codex CLI",
         found_without_cli: None,
         read: |_| Box::pin(codex::collect(Vec::new(), CODEX_CLIENT).map(Outcome::from)),
-        read_profile: Some(|env| Box::pin(codex::collect(env, CODEX_CLIENT))),
+        read_profile: Some(ProfileRead::Cli(|env| Box::pin(codex::collect(env, CODEX_CLIENT)))),
     },
     Reader {
         id: "antigravity",
         source: "antigravity",
         found_without_cli: None,
         read: |hub| Box::pin(antigravity::collect(hub).map(Outcome::from)),
-        read_profile: None,
+        read_profile: Some(ProfileRead::App(|hub, profile| {
+            Box::pin(super::reading::read_antigravity_profile(hub, profile))
+        })),
     },
     Reader {
         id: "cursor",
@@ -511,6 +520,13 @@ pub(super) mod tests {
     #[test]
     fn every_reader_is_a_harness() {
         assert_eq!(READERS.iter().map(|reader| reader.id).find(|id| backends::harness(id).is_none()), None);
+    }
+
+    #[test]
+    fn antigravity_reads_each_login_profile_with_its_own_app() {
+        let reader = reader("antigravity").expect("a reader");
+        assert!(reader.read_profile.is_some(), "multi-slot Antigravity has no reading yet");
+        assert!(matches!(reader.read_profile, Some(ProfileRead::App(_))));
     }
 
     #[test]
