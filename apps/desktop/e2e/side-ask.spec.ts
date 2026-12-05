@@ -76,6 +76,23 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await back.focus()
     await expect(back).toBeFocused()
 
+    // The top resize hit zone must not cover the back button, including its top edge.
+    const topEdgeBackBox = await boxOf(back)
+    const topEdgeHit = await page.evaluate(({ x, y }) => {
+      const hit = document.elementFromPoint(x, y)
+      return { back: !!hit?.closest('.floating-side-ask-back'), resize: !!hit?.closest('[data-resize]'), close: !!hit?.closest('.icon-button') }
+    }, { x: topEdgeBackBox.x + 20, y: topEdgeBackBox.y + 1 })
+    expect(topEdgeHit.back).toBe(true)
+    expect(topEdgeHit.resize).toBe(false)
+
+    const topEdgeCloseBox = await boxOf(panel.locator('.icon-button'))
+    const topEdgeCloseHit = await page.evaluate(({ x, y }) => {
+      const hit = document.elementFromPoint(x, y)
+      return { close: !!hit?.closest('.icon-button'), resize: !!hit?.closest('[data-resize]') }
+    }, { x: topEdgeCloseBox.x + topEdgeCloseBox.width / 2, y: topEdgeCloseBox.y + 1 })
+    expect(topEdgeCloseHit.close).toBe(true)
+    expect(topEdgeCloseHit.resize).toBe(false)
+
     // Move the window into the middle so every edge has room to be dragged.
     const space = await boxOf(panel.locator('.floating-side-ask-space'))
     const spaceCenter = center(space)
@@ -107,6 +124,31 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await expect(panel).toHaveClass(/is-resizing/)
     await page.mouse.up()
     await expect(panel).not.toHaveClass(/is-resizing/)
+
+    // A lost pointer capture finishes the resize even when pointerup never arrives.
+    const lostCaptureHandle = await boxOf(panel.locator('[data-resize="se"]'))
+    const lostCaptureCenter = center(lostCaptureHandle)
+    await page.mouse.move(lostCaptureCenter.x, lostCaptureCenter.y)
+    await page.mouse.down()
+    await page.mouse.move(lostCaptureCenter.x + 8, lostCaptureCenter.y + 8, { steps: 3 })
+    await expect(panel).toHaveClass(/is-resizing/)
+    await page.evaluate(() => {
+      const handle = document.querySelector('[data-resize="se"]')
+      handle?.dispatchEvent(new PointerEvent('lostpointercapture', { bubbles: true }))
+    })
+    await expect(panel).not.toHaveClass(/is-resizing/)
+    await page.mouse.up()
+
+    // Losing the app window's focus finishes a resize too.
+    const windowBlurHandle = await boxOf(panel.locator('[data-resize="se"]'))
+    const windowBlurCenter = center(windowBlurHandle)
+    await page.mouse.move(windowBlurCenter.x, windowBlurCenter.y)
+    await page.mouse.down()
+    await page.mouse.move(windowBlurCenter.x + 8, windowBlurCenter.y + 8, { steps: 3 })
+    await expect(panel).toHaveClass(/is-resizing/)
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await expect(panel).not.toHaveClass(/is-resizing/)
+    await page.mouse.up()
 
     // Pressing the back entry never starts a titlebar move.
     const beforeButton = await boxOf(panel)
@@ -151,7 +193,7 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await drag(page, handleCenter, { x: handleCenter.x + 30, y: handleCenter.y })
     after = await boxOf(panel)
     approx(after.x + after.width, before.x + before.width)
-    expect(after.width).toBeLessThanOrEqual(320)
+    expect(after.width).toBeLessThanOrEqual(before.width - 20)
 
     before = after
     handle = await boxOf(panel.locator('[data-resize="n"]'))
@@ -159,7 +201,7 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await drag(page, handleCenter, { x: handleCenter.x, y: handleCenter.y + 25 })
     after = await boxOf(panel)
     approx(after.y + after.height, before.y + before.height)
-    expect(after.height).toBeLessThanOrEqual(300)
+    expect(after.height).toBeLessThanOrEqual(before.height - 15)
 
     // Right and bottom: the left/top origin stays put.
     before = after

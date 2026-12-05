@@ -78,6 +78,21 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
   }, [])
 
+  const stopGesture = useCallback(() => {
+    if (!gesture.current) return
+    gesture.current = null
+    setResizing(false)
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    window.addEventListener('blur', stopGesture)
+    return () => {
+      window.removeEventListener('blur', stopGesture)
+      stopGesture()
+    }
+  }, [open, stopGesture])
+
   const beginResize = useCallback((event: PointerEvent<HTMLDivElement>) => {
     const direction = resizeDirectionOf(event.target)
     if (!direction) return
@@ -93,6 +108,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
       style={box ? { left: box.x, top: box.y, width: box.width, height: box.height } : { visibility: 'hidden' }}
       role="dialog"
       aria-label={tr('Side question')}
+      onBlur={stopGesture}
     >
       <div
         className="floating-side-ask-titlebar"
@@ -101,6 +117,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
         onPointerMove={continueGesture}
         onPointerUp={end}
         onPointerCancel={end}
+        onLostPointerCapture={stopGesture}
       >
         <button
           type="button"
@@ -130,6 +147,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
           onPointerMove={continueGesture}
           onPointerUp={end}
           onPointerCancel={end}
+          onLostPointerCapture={stopGesture}
         />
       ))}
     </div>

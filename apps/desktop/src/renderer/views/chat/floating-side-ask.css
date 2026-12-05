@@ -49,10 +49,16 @@
   touch-action: none;
   user-select: none;
   min-width: 0;
+  position: relative;
 }
 
 .floating-side-ask-back {
   flex: none;
+  position: relative;
+  z-index: 3;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
   height: var(--side-ask-back-h);
   display: inline-flex;
   align-items: center;
@@ -64,6 +70,11 @@
   font-weight: 500;
   white-space: nowrap;
   transition: background 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+.floating-side-ask-titlebar > .icon-button {
+  position: relative;
+  z-index: 3;
 }
 
 .floating-side-ask-back:hover {
@@ -135,7 +146,7 @@
 
 .floating-side-ask-resize {
   position: absolute;
-  z-index: 3;
+  z-index: 2;
   touch-action: none;
 }
 
