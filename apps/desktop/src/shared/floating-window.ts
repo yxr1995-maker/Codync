@@ -11,6 +11,7 @@ export const FLOAT_MIN_HEIGHT = 300
 export const FLOAT_DEFAULT_WIDTH = 380
 /** An empty side question is a few lines, not a hole: it opens compact and grows with its turns. */
 export const FLOAT_DEFAULT_HEIGHT = 340
+export type FloatingResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 const EDGE = 12
 /** Space kept clear under the window: the chat's own message box. */
 const COMPOSER_CLEARANCE = 96
@@ -34,18 +35,42 @@ export function moveGeometry(box: FloatingGeometry, start: { x: number; y: numbe
   return { ...box, x: box.x + pointer.x - start.x, y: box.y + pointer.y - start.y }
 }
 
-/** Where a bottom-right resize from `start` to `pointer` leaves the window, before clamping. */
+/**
+ * Where a resize from `start` to `pointer` leaves the window, before the final clamp.
+ * A west/north handle moves the matching edge while the opposite edge stays fixed.
+ */
 export function resizeGeometry(
   box: FloatingGeometry,
   start: { x: number; y: number },
   pointer: { x: number; y: number },
   viewport: { width: number; height: number },
+  direction: FloatingResizeDirection = 'se',
 ): FloatingGeometry {
-  return {
-    ...box,
-    width: Math.max(FLOAT_MIN_WIDTH, Math.min(box.width + pointer.x - start.x, viewport.width - box.x - EDGE)),
-    height: Math.max(FLOAT_MIN_HEIGHT, Math.min(box.height + pointer.y - start.y, viewport.height - box.y - EDGE)),
+  const dx = pointer.x - start.x
+  const dy = pointer.y - start.y
+  const right = box.x + box.width
+  const bottom = box.y + box.height
+  const west = direction === 'w' || direction === 'nw' || direction === 'sw'
+  const north = direction === 'n' || direction === 'ne' || direction === 'nw'
+  const east = direction === 'e' || direction === 'ne' || direction === 'se'
+  const south = direction === 's' || direction === 'se' || direction === 'sw'
+
+  let x = box.x
+  let y = box.y
+  let width = box.width
+  let height = box.height
+
+  if (west || east) {
+    const maxWidth = Math.max(FLOAT_MIN_WIDTH, viewport.width - (west ? right : box.x) - EDGE)
+    width = Math.max(FLOAT_MIN_WIDTH, Math.min((west ? box.width - dx : box.width + dx), maxWidth))
+    if (west) x = right - width
   }
+  if (north || south) {
+    const maxHeight = Math.max(FLOAT_MIN_HEIGHT, viewport.height - (north ? bottom : box.y) - EDGE)
+    height = Math.max(FLOAT_MIN_HEIGHT, Math.min((north ? box.height - dy : box.height + dy), maxHeight))
+    if (north) y = bottom - height
+  }
+  return { x, y, width, height }
 }
 
 /** A fresh window at the chat's lower right, above its message box and below the window bar. */

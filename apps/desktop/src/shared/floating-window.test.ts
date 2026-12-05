@@ -31,3 +31,40 @@ test('a floating window opens at the chat’s lower right, above its message box
   // Never under the window bar, even in a short window.
   assert.ok(defaultGeometry({ width: 1600, height: 420 }).y >= 60)
 })
+
+test('every resize direction keeps the opposite edge fixed and clamps to the viewport', () => {
+  const box = { x: 100, y: 80, width: 400, height: 300 }
+  const large = { width: 900, height: 700 }
+  const right = box.x + box.width
+  const bottom = box.y + box.height
+  const west = resizeGeometry(box, { x: 0, y: 0 }, { x: 30, y: 0 }, large, 'w')
+  assert.equal(west.x + west.width, right)
+  assert.equal(west.width, 370)
+  const north = resizeGeometry(box, { x: 0, y: 0 }, { x: 0, y: 25 }, large, 'n')
+  assert.equal(north.y + north.height, bottom)
+  // The box starts at the minimum height, so a north drag cannot shrink below 300.
+  assert.equal(north.height, FLOAT_MIN_HEIGHT)
+  const east = resizeGeometry(box, { x: 0, y: 0 }, { x: 10_000, y: 0 }, large, 'e')
+  assert.equal(east.x, box.x)
+  assert.equal(east.x + east.width, large.width - 12)
+  const south = resizeGeometry(box, { x: 0, y: 0 }, { x: 0, y: 10_000 }, large, 's')
+  assert.equal(south.y, box.y)
+  assert.equal(south.y + south.height, large.height - 12)
+  const nw = resizeGeometry(box, { x: 0, y: 0 }, { x: -10_000, y: -10_000 }, large, 'nw')
+  assert.equal(nw.x + nw.width, right)
+  assert.equal(nw.y + nw.height, bottom)
+  assert.deepEqual([nw.width, nw.height], [large.width - right - 12, large.height - bottom - 12])
+  const ne = resizeGeometry(box, { x: 0, y: 0 }, { x: 10_000, y: -10_000 }, large, 'ne')
+  assert.equal(ne.x, box.x)
+  assert.equal(ne.y + ne.height, bottom)
+  assert.equal(ne.x + ne.width, large.width - 12)
+  const sw = resizeGeometry(box, { x: 0, y: 0 }, { x: -10_000, y: 10_000 }, large, 'sw')
+  assert.equal(sw.x + sw.width, right)
+  assert.equal(sw.y, box.y)
+  assert.equal(sw.y + sw.height, large.height - 12)
+  const se = resizeGeometry(box, { x: 0, y: 0 }, { x: 10_000, y: 10_000 }, large, 'se')
+  assert.equal(se.x, box.x)
+  assert.equal(se.y, box.y)
+  assert.equal(se.x + se.width, large.width - 12)
+  assert.equal(se.y + se.height, large.height - 12)
+})

@@ -1,17 +1,49 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Locator, type Page } from '@playwright/test'
+import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fixtureCommand } from './fixture-command.ts'
-import { api, attach, setPref } from './sandbox.ts'
+import { api, attach, frames, setViewport, useEnglish } from './sandbox.ts'
 
+const SHOTS = '/tmp/ui4-screenshots'
 const agent = join(resolve(__dirname, '../../..'), 'host/tests/fixtures/team_agent.py')
+const DIRECTIONS = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const
 
-test('a side question floats over the chat, moves and resizes, keeps its own turns, brings a conclusion to the draft, clears, and opens in a group', async () => {
+useEnglish()
+
+type Box = { x: number; y: number; width: number; height: number }
+type Point = { x: number; y: number }
+
+function center(box: Box): Point {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+}
+
+function approx(actual: number, expected: number, tolerance = 2) {
+  expect(Math.abs(actual - expected)).toBeLessThanOrEqual(tolerance)
+}
+
+async function boxOf(locator: Locator): Promise<Box> {
+  const box = await locator.boundingBox()
+  if (!box) throw new Error('locator has no bounding box')
+  return box
+}
+
+async function drag(page: Page, from: Point, to: Point, steps = 8) {
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x, to.y, { steps })
+  await page.mouse.up()
+  await frames(page, 2)
+}
+
+test('side ask has a back entry, eight resizable edges, hairline feedback and safe keyboard handling', async () => {
+  test.setTimeout(180_000)
   const { browser, page } = await attach()
+  const cdp = await page.context().newCDPSession(page)
+  mkdirSync(SHOTS, { recursive: true })
   let botId: string | undefined
   let groupId: string | undefined
   try {
-    await setPref(page, 'appLanguage', 'en')
-    await page.reload()
+    await setViewport(cdp, 1280, 900)
     const name = `Side ask e2e ${Date.now()}`
     const { bot } = await api<{ bot: { id: string } }>(page, 'createBot', {
       name, backend: 'custom', command: fixtureCommand(agent), connectors: [], skills: [], notify: false,
@@ -21,11 +53,9 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
 
     const bar = page.locator('.window-bar-end')
     await expect(bar.getByRole('button', { name: 'Side question' })).toHaveCount(0)
-    await expect(bar.getByRole('button', { name: 'Preview and annotate' })).toHaveCount(0)
-
     const transcript = page.locator('.transcript')
     const mainMessages = transcript.locator('.bubble.user')
-    const before = await mainMessages.count()
+    const beforeMessages = await mainMessages.count()
     const draft = page.locator('.composer .composer-input')
     await draft.fill('/side')
     await draft.press('Enter')
@@ -33,53 +63,207 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
 
     const panel = page.locator('.floating-side-ask')
     await expect(panel).toBeVisible()
-    await expect(panel.locator('.floating-side-ask-titlebar .floating-side-ask-title')).toHaveText('Side question')
-    await expect(panel.locator('.floating-side-ask-titlebar .floating-side-ask-name')).toHaveText(`· ${name}`)
+    await expect(panel.locator('.floating-side-ask-title')).toHaveText('Side question')
+    await expect(panel.locator('.floating-side-ask-name')).toHaveText(`· ${name}`)
     await expect(panel.locator('.side-ask-subtitle')).toHaveCount(0)
     await expect(panel.locator('.side-ask-context-chip')).toHaveCount(0)
-    await expect(panel.locator('.side-ask')).toBeVisible()
 
-    // Drag the blank spacer of the top titlebar to move the floating window away from the right edge first.
-    const spaceBox = (await panel.locator('.floating-side-ask-space').boundingBox())!
-    const beforeMove = (await panel.boundingBox())!
-    await page.mouse.move(spaceBox.x + spaceBox.width / 2, spaceBox.y + spaceBox.height / 2)
+    // The back entry is a real, secondary button: it is labelled, titled and keyboard reachable.
+    const back = panel.getByRole('button', { name: 'Back to main conversation' })
+    await expect(back).toBeVisible()
+    await expect(back).toHaveAttribute('title', 'Back to main conversation')
+    await expect(back.locator('.floating-side-ask-back-text')).toHaveText('Main conversation')
+    await back.focus()
+    await expect(back).toBeFocused()
+
+    // Move the window into the middle so every edge has room to be dragged.
+    const space = await boxOf(panel.locator('.floating-side-ask-space'))
+    const spaceCenter = center(space)
+    await drag(page, spaceCenter, { x: spaceCenter.x - 260, y: spaceCenter.y - 200 })
+
+    // Eight independent hit zones, no permanent corner arrow.
+    await expect(panel.locator('[data-resize]')).toHaveCount(8)
+    for (const dir of DIRECTIONS) await expect(panel.locator(`[data-resize="${dir}"]`)).toHaveCount(1)
+    await expect(panel.locator('[data-resize="n"]')).toHaveCSS('cursor', 'ns-resize')
+    await expect(panel.locator('[data-resize="e"]')).toHaveCSS('cursor', 'ew-resize')
+    await expect(panel.locator('[data-resize="ne"]')).toHaveCSS('cursor', 'nesw-resize')
+    await expect(panel.locator('[data-resize="nw"]')).toHaveCSS('cursor', 'nwse-resize')
+    const corner = await boxOf(panel.locator('[data-resize="se"]'))
+    expect(corner.width).toBe(14)
+    expect(corner.height).toBe(14)
+    expect(await panel.locator('[data-resize="se"]').evaluate((el) => getComputedStyle(el, '::after').content)).toBe('none')
+
+    // Hover hairline: quiet at rest, tinted on a handle, accent while resizing.
+    await page.mouse.move(6, 6)
+    await frames(page, 3)
+    const idleBorder = await panel.evaluate((el) => getComputedStyle(el).borderColor)
+    await panel.locator('[data-resize="e"]').hover()
+    await frames(page, 3)
+    expect(await panel.evaluate((el) => getComputedStyle(el).borderColor)).not.toBe(idleBorder)
+    const se = await boxOf(panel.locator('[data-resize="se"]'))
+    await page.mouse.move(center(se).x, center(se).y)
     await page.mouse.down()
-    await page.mouse.move(spaceBox.x + spaceBox.width / 2 - 140, spaceBox.y + spaceBox.height / 2 - 80, { steps: 5 })
+    await page.mouse.move(center(se).x + 10, center(se).y + 10, { steps: 3 })
+    await expect(panel).toHaveClass(/is-resizing/)
     await page.mouse.up()
-    const afterMove = (await panel.boundingBox())!
-    expect(afterMove.x).toBeLessThan(beforeMove.x - 100)
-    expect(afterMove.y).toBeLessThan(beforeMove.y - 50)
+    await expect(panel).not.toHaveClass(/is-resizing/)
 
-    // Drag the bottom-right corner handle to resize both width and height cleanly.
-    const handleBox = (await panel.locator('.floating-side-ask-resize').boundingBox())!
-    await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2)
+    // Pressing the back entry never starts a titlebar move.
+    const beforeButton = await boxOf(panel)
+    const backBox = await boxOf(back)
+    await page.mouse.move(center(backBox).x, center(backBox).y)
     await page.mouse.down()
-    await page.mouse.move(handleBox.x + handleBox.width / 2 + 80, handleBox.y + handleBox.height / 2 + 60, { steps: 5 })
+    await page.mouse.move(center(backBox).x + 60, center(backBox).y + 40, { steps: 5 })
     await page.mouse.up()
-    const afterResize = (await panel.boundingBox())!
-    expect(afterResize.width).toBeGreaterThan(afterMove.width + 50)
-    expect(afterResize.height).toBeGreaterThan(afterMove.height + 40)
+    await expect(panel).toBeVisible()
+    const afterButton = await boxOf(panel)
+    approx(afterButton.x, beforeButton.x)
+    approx(afterButton.y, beforeButton.y)
 
+    // Bottom-right: fixed origin, both dimensions grow.
+    let before = await boxOf(panel)
+    let handle = await boxOf(panel.locator('[data-resize="se"]'))
+    let handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x + 80, y: handleCenter.y + 60 })
+    let after = await boxOf(panel)
+    expect(after.width).toBeGreaterThan(before.width + 60)
+    expect(after.height).toBeGreaterThan(before.height + 40)
+    approx(after.x, before.x)
+    approx(after.y, before.y)
+    await page.screenshot({ path: `${SHOTS}/04-side-ask-resize-se.png` })
+
+    // Top-left: the right and bottom edges stay put.
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="nw"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x + 40, y: handleCenter.y + 30 })
+    after = await boxOf(panel)
+    expect(after.width).toBeLessThan(before.width - 30)
+    expect(after.height).toBeLessThan(before.height - 20)
+    approx(after.x + after.width, before.x + before.width)
+    approx(after.y + after.height, before.y + before.height)
+    await page.screenshot({ path: `${SHOTS}/03-side-ask-resize-nw.png` })
+
+    // Left and top: only their own edge moves.
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="w"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x + 30, y: handleCenter.y })
+    after = await boxOf(panel)
+    approx(after.x + after.width, before.x + before.width)
+    expect(after.width).toBeLessThanOrEqual(320)
+
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="n"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x, y: handleCenter.y + 25 })
+    after = await boxOf(panel)
+    approx(after.y + after.height, before.y + before.height)
+    expect(after.height).toBeLessThanOrEqual(300)
+
+    // Right and bottom: the left/top origin stays put.
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="e"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x + 25, y: handleCenter.y })
+    after = await boxOf(panel)
+    approx(after.x, before.x)
+    expect(after.width).toBeGreaterThan(before.width + 15)
+
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="s"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x, y: handleCenter.y + 20 })
+    after = await boxOf(panel)
+    approx(after.y, before.y)
+    expect(after.height).toBeGreaterThan(before.height + 10)
+
+    // The other two corners keep their opposite edges fixed.
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="ne"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x + 20, y: handleCenter.y - 20 })
+    after = await boxOf(panel)
+    approx(after.x, before.x)
+    approx(after.y + after.height, before.y + before.height)
+
+    before = after
+    handle = await boxOf(panel.locator('[data-resize="sw"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: handleCenter.x - 20, y: handleCenter.y + 20 })
+    after = await boxOf(panel)
+    approx(after.x + after.width, before.x + before.width)
+    approx(after.y, before.y)
+
+    // A huge drag clamps to the viewport, with the 12px breathing room kept.
+    handle = await boxOf(panel.locator('[data-resize="se"]'))
+    handleCenter = center(handle)
+    await drag(page, handleCenter, { x: 5000, y: 5000 })
+    after = await boxOf(panel)
+    const viewportWidth = await page.evaluate(() => window.innerWidth)
+    const viewportHeight = await page.evaluate(() => window.innerHeight)
+    expect(after.x).toBeGreaterThanOrEqual(11)
+    expect(after.y).toBeGreaterThanOrEqual(11)
+    expect(after.x + after.width).toBeLessThanOrEqual(viewportWidth - 11)
+    expect(after.y + after.height).toBeLessThanOrEqual(viewportHeight - 11)
+
+    // Turns stay in the side window and its conclusion goes to the main draft, never the transcript.
     await panel.locator('.side-ask-input').fill('TRY_ECHO first?')
     await panel.locator('.side-ask-send').click()
     await expect(panel.locator('.side-ask-bubble.answer').first()).toContainText('Question: TRY_ECHO first?')
-
     await panel.locator('.side-ask-input').fill('TRY_ECHO second?')
     await panel.locator('.side-ask-send').click()
     await expect(panel.locator('.side-ask-bubble.answer').last()).toContainText('Q: TRY_ECHO first?')
-
     await panel.locator('.side-ask-input').fill('TRY_ECHO third?')
     await panel.locator('.side-ask-send').click()
     await expect(panel.locator('.side-ask-bubble.answer').last()).toContainText('Q: TRY_ECHO second?')
     await expect(transcript).not.toContainText('TRY_ECHO')
-    expect(await mainMessages.count()).toBe(before)
+    expect(await mainMessages.count()).toBe(beforeMessages)
+
+    // Back closes the window but keeps its draft and its questions for the next open.
+    await panel.locator('.side-ask-input').fill('draft kept')
+    const turns = await panel.locator('.side-ask-turn').count()
+    await back.click()
+    await expect(panel).toHaveCount(0)
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
+    await expect(panel.locator('.side-ask-input')).toHaveValue('draft kept')
+    await expect(panel.locator('.side-ask-turn')).toHaveCount(turns)
 
     await panel.getByRole('button', { name: 'Bring conclusion to chat' }).click()
     await expect(draft).toHaveAttribute('data-value', /Question: TRY_ECHO second\?/)
-    expect(await mainMessages.count()).toBe(before)
-
+    expect(await mainMessages.count()).toBe(beforeMessages)
     await panel.getByRole('button', { name: 'Clear', exact: true }).click()
     await expect(panel.locator('.side-ask-bubble')).toHaveCount(0)
+
+    // Esc closes; a composing IME keeps its own Escape.
+    await page.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, keyCode: 229, bubbles: true }))
+    })
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(panel).toHaveCount(0)
+
+    // Both appearances use the same tokens; the narrow title folds to the arrow only.
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
+    await page.emulateMedia({ colorScheme: 'light' })
+    await frames(page, 3)
+    const lightBackground = await panel.evaluate((el) => getComputedStyle(el).backgroundColor)
+    await page.screenshot({ path: `${SHOTS}/01-side-ask-light.png` })
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await frames(page, 3)
+    expect(await panel.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(lightBackground)
+    await page.screenshot({ path: `${SHOTS}/02-side-ask-dark.png` })
+    await page.emulateMedia({ colorScheme: null })
+
+    await setViewport(cdp, 340, 600)
+    await expect(panel.locator('.floating-side-ask-back-text')).toHaveCSS('display', 'none')
+    await expect(panel.getByRole('button', { name: 'Back to main conversation' })).toBeVisible()
+    await page.screenshot({ path: `${SHOTS}/05-side-ask-narrow.png` })
+    await setViewport(cdp, 1280, 900)
 
     await panel.getByRole('button', { name: 'Close side question' }).click()
     await expect(panel).toHaveCount(0)
@@ -96,10 +280,10 @@ test('a side question floats over the chat, moves and resizes, keeps its own tur
     await expect(panel.locator('.floating-side-ask-name')).toHaveText(`· ${name} group`)
     await expect(panel.locator('.side-ask-input')).toBeEnabled()
   } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
+    await page.emulateMedia({ colorScheme: null }).catch(() => {})
     if (groupId) await api(page, 'deleteBot', { botId: groupId }).catch(() => {})
     if (botId) await api(page, 'deleteBot', { botId }).catch(() => {})
-    await page.evaluate(() => localStorage.removeItem('appLanguage'))
-    await page.reload()
     await browser.close()
   }
 })
