@@ -374,7 +374,7 @@
   min-height: 360px;
 }
 
-/* Temporary single-instance Artifact Tab inside native PanelPane: hairline active tab, no pill. */
+/* Temporary Artifact Tabs inside native PanelPane: fill steps, no pill outline. */
 .panel-pane[data-temp-artifact="true"] .panel-tabs {
   min-height: 40px;
   padding: 6px 10px 0;
@@ -386,13 +386,15 @@
 }
 .panel-pane[data-temp-artifact="true"] .panel-tab {
   height: 33px;
-  border: 1px solid transparent;
-  border-bottom: 0;
   border-radius: 8px 8px 0 0;
   padding-right: 4px;
 }
+.panel-pane[data-temp-artifact="true"] .panel-tab:hover {
+  background: var(--field);
+}
 .panel-pane[data-temp-artifact="true"] .panel-tab.on {
   background: var(--panel);
-  border-color: var(--border);
-  margin-bottom: -1px;
+}
+.panel-pane[data-temp-artifact="true"] .panel-tab-close:hover {
+  background: var(--field);
 }
