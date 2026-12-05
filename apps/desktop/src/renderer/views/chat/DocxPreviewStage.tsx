@@ -69,7 +69,6 @@ export interface DocxPreviewStageProps {
   onPageCountChange?: (count: number) => void
   onCurrentPageChange?: (page: number) => void
   onAnnotateAnchor?: (anchor: PreviewPageAnchor, anchorRectPx?: RectBoxPx) => void
-  onRequestEditAnchor?: (anchor: PreviewPageAnchor) => void
   onEditAnnotation?: (note: PreviewAnnotation, anchorRectPx: RectBoxPx) => void
 }
 
@@ -99,7 +98,6 @@ export function DocxPreviewStage({
   onPageCountChange,
   onCurrentPageChange,
   onAnnotateAnchor,
-  onRequestEditAnchor,
   onEditAnnotation,
 }: DocxPreviewStageProps) {
   const tr = useTr()
@@ -734,11 +732,6 @@ export function DocxPreviewStage({
             setPendingSelection(null)
             onAnnotateAnchor(picked.anchor, computeLiveAnchorRectPx(picked.anchor, picked.anchorRectPx))
           }}
-          onRequestEdit={onRequestEditAnchor ? () => {
-            const picked = pendingSelection
-            setPendingSelection(null)
-            onRequestEditAnchor(picked.anchor)
-          } : undefined}
           onCopy={() => {
             if (pendingSelection.anchor.selectedText) {
               window.codync.app.copy(pendingSelection.anchor.selectedText)

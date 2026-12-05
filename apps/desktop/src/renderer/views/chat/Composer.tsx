@@ -26,6 +26,7 @@ import { DictationEngineMenu } from './DictationEngineMenu'
 import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions'
 import { builtInCommand, chipSkills, matching, offeredAt, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, type SlashCommand } from './slash-commands'
 import { removedChip, skillInsert, slashTrigger, type Caret } from './skill-chips'
+import { clearPendingReviewNotes, removePendingReviewNote, usePendingReviewNotes, type PendingReviewNote } from './review-note-drafts'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
@@ -102,7 +103,9 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const canAttach = thread ? !!thread.files : !!bot
   const attach = useComposerFiles(canAttach, thread?.keepFiles, !thread && !about ? botId : undefined)
   const files = attach.files
-  const empty = !draft.trim() && !files.length
+  const reviewNotes = usePendingReviewNotes(botId)
+  // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
+  const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
   const [starting, setStarting] = useState(false)
   const canSend = !empty && !starting && (store.connection.kind === 'online' || (!thread && store.canQueue && !files.length))
@@ -241,12 +244,17 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       cancelReply?.()
       pasted.current = []
       setDraft('')
+      clearPendingReviewNotes(botId)
       attach.clear()
       field.current?.focus()
     }
     if (!thread) {
       const targeting = bot && isGroup(bot) ? extractMentions(draft, members) : undefined
-      store.send(draft, botId, {
+      const lines = reviewNotes.map((note) => note.markdown)
+      const message = lines.length
+        ? [draft.trimEnd(), '请在当前工作区的预览中处理以下修改意见：', ...lines].filter(Boolean).join('\n\n')
+        : draft
+      store.send(message, botId, {
         files,
         pasted: pasted.current,
         replyTo: reply ?? (about && artifactQuote(about)),
@@ -284,6 +292,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
               </HStack>
             ) : null}
           </ComposerReveal>
+          <ComposerReviewNotes botId={botId} notes={reviewNotes} />
           <ComposerFiles files={files} remove={attach.remove} />
           <div className="composer-box">
             {/* The field on top; under it a row of what it sends with: files, what the bot runs on, the mic and send /
@@ -364,6 +373,25 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
         <VoiceChatSettingsView />
       </Sheet>
     </VStack>
+  )
+}
+
+/** Review notes waiting above the field as small removable chips, never as raw preview URLs in the draft. */
+function ComposerReviewNotes({ botId, notes }: { botId: string; notes: readonly PendingReviewNote[] }) {
+  const tr = useTr()
+  return (
+    <ComposerReveal open={notes.length > 0}>
+      <div className="review-note-chips" aria-label={tr('Annotation')}>
+        {notes.map((pending) => (
+          <span key={pending.id} className="review-note-chip" title={`${pending.note.fileName} · ${pending.note.body}`}>
+            <Icon name="doc.text" size={12} color="var(--secondary)" />
+            <span className="review-note-chip-label">{pending.note.fileName}</span>
+            <span className="review-note-chip-location">{pending.location}</span>
+            <IconButton title={tr('Clear')} icon="xmark" size={18} onClick={() => removePendingReviewNote(botId, pending.id)} />
+          </span>
+        ))}
+      </div>
+    </ComposerReveal>
   )
 }
 

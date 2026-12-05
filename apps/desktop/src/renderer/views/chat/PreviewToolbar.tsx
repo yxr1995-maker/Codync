@@ -305,7 +305,6 @@ export function PreviewSelectionPopover({
   bottomY,
   hasText,
   onAnnotate,
-  onRequestEdit,
   onCopy,
   onDismiss,
 }: {
@@ -314,7 +313,6 @@ export function PreviewSelectionPopover({
   bottomY?: number
   hasText: boolean
   onAnnotate: () => void
-  onRequestEdit?: () => void
   onCopy?: () => void
   onDismiss?: () => void
 }) {
@@ -357,9 +355,7 @@ export function PreviewSelectionPopover({
       >
         {tr('Annotation')}
       </button>
-      {onRequestEdit ? (
-        <button type="button" onClick={onRequestEdit}>Request edit</button>
-      ) : hasText && onCopy ? (
+      {hasText && onCopy ? (
         <button type="button" onClick={onCopy}>{tr('Copy')}</button>
       ) : null}
     </div>

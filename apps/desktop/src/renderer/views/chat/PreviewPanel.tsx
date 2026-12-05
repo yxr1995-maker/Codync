@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { decodeBase64Bytes, isDocxName, isTextTab, parseDelimited, type AttachmentPreviewTarget, type PreviewContent, type PreviewFile, type PreviewFocus, type PreviewSheet } from '@shared/preview'
 import {
   annotationLocation,
-  buildAnnotationReflow,
   type PreviewAnnotation,
   type PreviewAnnotationScreenshot,
   type PreviewPageAnchor,
@@ -10,6 +9,8 @@ import {
 import { type SharedFile } from '@shared/models'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
+import { addPendingReviewNotes } from './review-note-drafts'
+import { annotationReflowAttachments } from '@shared/preview-annotations'
 import { DocxPreviewStage } from './DocxPreviewStage'
 import { PdfPreviewCanvas } from './PdfPreviewCanvas'
 import { PreviewToolbar, type PreviewZoomMode } from './PreviewToolbar'
@@ -43,7 +44,6 @@ interface PreviewPanelProps {
   focus?: PreviewFocus | null
   attachment?: AttachmentPreviewTarget | null
   onClose?: () => void
-  onDraft: (text: string) => void
 }
 
 interface PendingAnnotation {
@@ -77,7 +77,6 @@ export const PreviewPanel = memo(function PreviewPanel({
   focus = null,
   attachment = null,
   onClose,
-  onDraft,
 }: PreviewPanelProps) {
   const tr = useTr()
   const store = useStore()
@@ -109,6 +108,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [docxCommentsOpen, setDocxCommentsOpen] = useState(false)
+  const [focusAnchor, setFocusAnchor] = useState<PreviewPageAnchor | null>(null)
   const [jumpTarget, setJumpTarget] = useState<{ page: number; nonce: number } | null>(null)
   const [panelBox, setPanelBox] = useState<RectBoxPx>({ left: 0, top: 0, right: 560, bottom: 720 })
 
@@ -125,14 +125,18 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [attachment])
 
   useEffect(() => {
-    if (!initialPath) return
-    setActivePath(initialPath)
-  }, [initialPath])
-
-  useEffect(() => {
     if (!focus) return
     setFocused(focus)
     setActivePath(focus.relativePath)
+    setFocusAnchor('page' in focus && focus.selectionRectsPt?.length
+      ? {
+          page: focus.page,
+          excerpt: '',
+          selectionRectsPt: focus.selectionRectsPt,
+          ...(focus.pageWidthPt ? { pageWidthPt: focus.pageWidthPt } : {}),
+          ...(focus.pageHeightPt ? { pageHeightPt: focus.pageHeightPt } : {}),
+        }
+      : null)
     if ('sheet' in focus) {
       setError('')
       setSelectedCell({ row: Math.max(1, focus.row), column: Math.max(0, focus.column - 1) })
@@ -178,6 +182,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     setPageCount(0)
     setCurrentPage(1)
     setDocxCommentsOpen(false)
+    setFocusAnchor(null)
     setJumpTarget(null)
     store.ready().then((client) => client.previewRead(botId, activePath)).then((result) => {
       if (alive) setContent(result)
@@ -499,13 +504,12 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const sendToChat = useCallback(() => {
     if (!annotations.length) return
-    const existingDraft = store.composerDrafts.get(botId) ?? ''
     const withShots = annotations.map((note) => {
       const shot = note.screenshotPng ?? screenshotsRef.current.get(note.id)
       return shot ? { ...note, screenshotPng: shot } : note
     })
-    const reflow = buildAnnotationReflow(existingDraft, withShots)
-    onDraft(reflow.text)
+    const reflow = annotationReflowAttachments(withShots)
+    addPendingReviewNotes(botId, withShots)
     if (reflow.attachments.length > 0) {
       const decoded = validateAndDecodeDraftAttachments(reflow.attachments)
       if (decoded.ok && decoded.files.length > 0) {
@@ -523,7 +527,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         )
       })
       .catch(() => undefined)
-  }, [annotations, botId, onDraft, store, tr])
+  }, [annotations, botId, store, tr])
 
   const openEditAnnotation = useCallback((note: PreviewAnnotation, anchorRect?: RectBoxPx) => {
     const targetFile: PreviewFile = shownFile ?? {
@@ -545,31 +549,6 @@ export const PreviewPanel = memo(function PreviewPanel({
       ...(shot ? { screenshotPng: shot } : {}),
     })
   }, [shownFile])
-
-  const requestEditAnchor = useCallback((anchor: PreviewAnnotation['anchor'], screenshotPng?: PreviewAnnotationScreenshot) => {
-    if (!shownFile) return
-    const id = crypto.randomUUID()
-    const fileId = canonicalAnnotationFileId(shownTarget ? attachmentKey : shownFile.relativePath)
-    const note: PreviewAnnotation = {
-      id,
-      fileId,
-      fileName: shownFile.name,
-      relativePath: shownFile.relativePath,
-      anchor,
-      body: 'Please revise the selected passage.',
-      ...(screenshotPng ? { screenshotPng } : {}),
-    }
-    const existingDraft = store.composerDrafts.get(botId) ?? ''
-    const reflow = buildAnnotationReflow(existingDraft, [note])
-    onDraft(reflow.text)
-    if (reflow.attachments.length > 0) {
-      const decoded = validateAndDecodeDraftAttachments(reflow.attachments)
-      if (decoded.ok && decoded.files.length > 0) {
-        enqueueDraftAttachments(botId, decoded.files, 'append')
-      }
-    }
-    setNotice(tr('Review notes are in the chat draft'))
-  }, [attachmentKey, botId, onDraft, shownFile, shownTarget, store, tr])
 
   const handleDownload = useCallback(() => {
     if (!shownFile) return
@@ -781,7 +760,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   }
 
   const activeDraftAnchor: PreviewPageAnchor | null =
-    pending && 'page' in pending.anchor ? pending.anchor : null
+    pending && 'page' in pending.anchor ? pending.anchor : focusAnchor
 
   const activeFocusPage = jumpTarget?.page
     ?? (focused && 'page' in focused && focused.relativePath === activePath ? focused.page : null)
@@ -816,7 +795,6 @@ export const PreviewPanel = memo(function PreviewPanel({
             anchor,
             ...(anchorRect ? { anchorRect } : {}),
           })}
-          onRequestEditAnchor={(anchor) => requestEditAnchor(anchor)}
           onEditAnnotation={(note, anchorRect) => openEditAnnotation(note, anchorRect)}
         />
       </div>
@@ -852,7 +830,6 @@ export const PreviewPanel = memo(function PreviewPanel({
             ...(screenshotPng ? { screenshotPng } : {}),
             ...(anchorRect ? { anchorRect } : {}),
           })}
-          onRequestEditAnchor={(anchor, screenshotPng) => requestEditAnchor(anchor, screenshotPng)}
           onEditAnnotation={(note, anchorRect) => openEditAnnotation(note, anchorRect)}
         />
       </div>

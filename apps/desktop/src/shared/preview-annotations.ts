@@ -191,7 +191,10 @@ export function draftWithAnnotations(existing: string, annotations: readonly Pre
   return before ? `${before}\n\n${message}` : message
 }
 
-/** Builds both Markdown draft text and in-memory PNG screenshot attachments for single or batch chat reflow. */
+/**
+ * Builds both Markdown reflow text and in-memory PNG screenshot attachments. `existing` is kept for callers that
+ * deliberately assemble a whole draft; the composer's pending-note path uses `annotationReflowAttachments` instead.
+ */
 export function buildAnnotationReflow(existing: string, annotations: readonly PreviewAnnotation[]): AnnotationReflowPayload {
   const text = draftWithAnnotations(existing, annotations)
   const attachments: AnnotationReflowAttachment[] = []
@@ -199,6 +202,26 @@ export function buildAnnotationReflow(existing: string, annotations: readonly Pr
   for (let index = 0; index < annotations.length; index += 1) {
     if (attachments.length >= MAX_REFLOW_ATTACHMENTS) break
     const shot = annotations[index]?.screenshotPng
+    if (!shot || !shot.dataBase64 || shot.mimeType !== 'image/png') continue
+    if (seen.has(shot.dataBase64)) continue
+    seen.add(shot.dataBase64)
+    attachments.push({
+      name: shot.name || `annotation-${index + 1}.png`,
+      mimeType: 'image/png',
+      dataBase64: shot.dataBase64,
+    })
+  }
+  return { text, attachments }
+}
+
+/** Separates Markdown reflow text from its in-memory PNG attachments, without touching the composer draft. */
+export function annotationReflowAttachments(annotations: readonly PreviewAnnotation[]): AnnotationReflowPayload {
+  const text = draftWithAnnotations('', annotations)
+  const attachments: AnnotationReflowAttachment[] = []
+  const seen = new Set<string>()
+  for (const [index, note] of annotations.entries()) {
+    if (attachments.length >= MAX_REFLOW_ATTACHMENTS) break
+    const shot = note.screenshotPng
     if (!shot || !shot.dataBase64 || shot.mimeType !== 'image/png') continue
     if (seen.has(shot.dataBase64)) continue
     seen.add(shot.dataBase64)

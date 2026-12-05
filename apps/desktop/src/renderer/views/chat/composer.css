@@ -72,6 +72,36 @@
   margin: -6px -8px -6px -4px;
 }
 
+/* Review notes waiting to be sent: compact chips, not raw preview URLs in the editable field. */
+.review-note-chips {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px 0;
+  overflow-x: auto;
+}
+.review-note-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 4px 6px 4px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--secondary);
+}
+.review-note-chip-label {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.review-note-chip-location {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
 /* Files, as a round + at the row's start. */
 .composer-add {
   width: 25px;

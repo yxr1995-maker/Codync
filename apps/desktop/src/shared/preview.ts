@@ -31,7 +31,13 @@ export type PreviewContent =
 export type PreviewFocus =
   | { relativePath: string; line: number }
   | { relativePath: string; sheet: string; row: number; column: number }
-  | { relativePath: string; page: number }
+  | {
+      relativePath: string
+      page: number
+      selectionRectsPt?: Array<{ x: number; y: number; width: number; height: number }>
+      pageWidthPt?: number
+      pageHeightPt?: number
+    }
 
 /** A chat attachment opened directly in the right-hand preview, without a file-list detour. */
 export interface AttachmentPreviewTarget {

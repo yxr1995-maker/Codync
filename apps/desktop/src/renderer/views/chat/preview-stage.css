@@ -204,7 +204,7 @@
   }
 }
 
-/* Compact floating selection action bar ("批注 / Request edit") */
+/* Compact floating selection action bar (one Annotation action) */
 .preview-selection-popover {
   position: fixed;
   z-index: 40;
