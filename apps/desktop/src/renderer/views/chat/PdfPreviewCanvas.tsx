@@ -268,7 +268,6 @@ export interface PdfPreviewCanvasProps {
   onPageCountChange?: (count: number) => void
   onCurrentPageChange?: (page: number) => void
   onAnnotateAnchor?: (anchor: PreviewPageAnchor, screenshotPng?: PreviewAnnotationScreenshot, anchorRectPx?: RectBoxPx) => void
-  onRequestEditAnchor?: (anchor: PreviewPageAnchor, screenshotPng?: PreviewAnnotationScreenshot) => void
   onEditAnnotation?: (note: PreviewAnnotation, anchorRectPx: RectBoxPx) => void
 }
 
@@ -288,7 +287,6 @@ export function PdfPreviewCanvas({
   onPageCountChange,
   onCurrentPageChange,
   onAnnotateAnchor,
-  onRequestEditAnchor,
   onEditAnnotation,
 }: PdfPreviewCanvasProps) {
   const tr = useTr()
@@ -687,10 +685,8 @@ export function PdfPreviewCanvas({
   const emitWithCrop = useCallback(async (
     anchor: PreviewPageAnchor,
     fallbackRectPx?: RectBoxPx,
-    mode: 'annotate' | 'request-edit' = 'annotate',
   ) => {
-    const targetCb = mode === 'request-edit' ? onRequestEditAnchor : onAnnotateAnchor
-    if (!targetCb) return
+    if (!onAnnotateAnchor) return
     const liveRect = computeLiveAnchorRectPx(anchor, fallbackRectPx)
     const bounds = boundsOfAnchor(anchor)
     let cropped: PreviewAnnotationScreenshot | undefined
@@ -708,12 +704,8 @@ export function PdfPreviewCanvas({
       // eslint-disable-next-line no-restricted-syntax -- crop failure degrades gracefully to anchor-only annotation
       } catch {}
     }
-    if (mode === 'request-edit') {
-      onRequestEditAnchor?.(anchor, cropped)
-    } else {
-      onAnnotateAnchor?.(anchor, cropped, liveRect)
-    }
-  }, [annotations.length, computeLiveAnchorRectPx, onAnnotateAnchor, onRequestEditAnchor, pdfDoc, relativePath])
+    onAnnotateAnchor?.(anchor, cropped, liveRect)
+  }, [annotations.length, computeLiveAnchorRectPx, onAnnotateAnchor, pdfDoc, relativePath])
 
   const captureTextSelection = useCallback((): {
     anchor: PreviewPageAnchor
@@ -1100,13 +1092,8 @@ export function PdfPreviewCanvas({
           onAnnotate={() => {
             const picked = pendingSelection
             setPendingSelection(null)
-            void emitWithCrop(picked.anchor, picked.anchorRectPx, 'annotate')
+            void emitWithCrop(picked.anchor, picked.anchorRectPx)
           }}
-          onRequestEdit={onRequestEditAnchor ? () => {
-            const picked = pendingSelection
-            setPendingSelection(null)
-            void emitWithCrop(picked.anchor, picked.anchorRectPx, 'request-edit')
-          } : undefined}
           onCopy={() => {
             if (pendingSelection.anchor.selectedText) {
               window.codync.app.copy(pendingSelection.anchor.selectedText)

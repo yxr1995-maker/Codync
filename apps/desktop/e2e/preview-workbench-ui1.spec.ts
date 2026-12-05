@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
-import { api, attach, echoBot, setPref, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
+import { api, attach, echoBot, openPage, setPref, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
 
 const SHOTS = '/tmp/ui1-screenshots'
 
@@ -19,7 +19,7 @@ async function attachFileToComposer(page: Page, name: string, mime: string, cont
   )
 }
 
-test('UI-1: single temp Artifact Tab in PanelPane, tabular native preview, role=separator clamp 420-760, and clean close', async () => {
+test('UI-1: multiple temp Artifact Tabs in PanelPane, tabular native preview, role=separator clamp 420-760, and clean close', async () => {
   test.setTimeout(120_000)
   mkdirSync(SHOTS, { recursive: true })
   const { browser, page } = await attach()
@@ -71,23 +71,44 @@ test('UI-1: single temp Artifact Tab in PanelPane, tabular native preview, role=
     await expect.poll(async () => Math.round((await page.locator('.side-panel-slot').boundingBox())!.width)).toBeGreaterThanOrEqual(420)
     await page.screenshot({ path: `${SHOTS}/01-preview-md-open.png` })
 
-    // 2. + chooser contains permanent PANEL_VIEWS only, never Preview / temp tab / tabular viewer.
-    await panel.getByRole('button', { name: 'Open a view', exact: true }).click()
-    await expect(panel.locator('.panel-chooser')).toBeVisible()
-    const choices = await panel.locator('.panel-choice').allTextContents()
+    // 2. + opens a native menu with documents (verbatim names) and permanent PANEL_VIEWS, never a temp tab id.
+    await panel.getByRole('button', { name: 'Open a document or view' }).click()
+    const menu = page.locator('.anchored-panel')
+    await expect(menu).toBeVisible()
+    const choices = await menu.locator('.menu-row').allTextContents()
     expect(choices.some((c) => c.includes('Details'))).toBe(true)
-    expect(choices.some((c) => /report\.md|metrics\.csv|Preview|Chart|图表/i.test(c))).toBe(false)
-    // Click the temp tab again to return to preview.
+    expect(choices.some((c) => c.includes('report.md'))).toBe(true)
+    expect(choices.some((c) => c.includes('__artifact_preview__'))).toBe(false)
+    // Picking the same document in + returns to its tab instead of opening a third one.
+    await menu.getByRole('menuitemradio', { name: /report\.md/ }).click()
+    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(1)
+    await expect(panel.locator('.panel-tabs-row [role="tab"][aria-selected="true"]')).toContainText('report.md')
+    await expect(panel.locator('.preview-panel')).toBeVisible()
     await panel.locator('.panel-tabs-row [role="tab"]').first().click()
     await expect(panel.locator('.preview-panel')).toBeVisible()
 
-    // 3. Click metrics.csv -> reuses exact same single tab, opens native PreviewPanel spreadsheet (not data-charts).
+    // 3. Click metrics.csv -> adds a second tab and shows its native spreadsheet preview (not data-charts).
     await page.locator('.attachment-file-preview', { hasText: 'metrics.csv' }).click()
-    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(1)
-    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toContainText('metrics.csv')
+    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(2)
+    await expect(panel.locator('.panel-tabs-row [role="tab"]').last()).toContainText('metrics.csv')
     await expect(panel.locator('[data-plugin-workbench="data-charts"]')).toHaveCount(0)
     await expect(panel.locator('.preview-table')).toContainText('168000')
-    await page.screenshot({ path: `${SHOTS}/02-preview-csv-reused.png` })
+    await page.screenshot({ path: `${SHOTS}/02-preview-csv-new-tab.png` })
+
+    // Clicking report.md again returns to its existing tab rather than opening a third one.
+    await page.locator('.attachment-file-preview', { hasText: 'report.md' }).click()
+    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(2)
+    await expect(panel.locator('.panel-tabs-row [role="tab"][aria-selected="true"]')).toContainText('report.md')
+    await expect(panel.locator('.preview-document')).toContainText('Contract Summary')
+    await page.locator('.panel-tabs-row [role="tab"]').last().click()
+    await expect(panel.locator('.preview-table')).toContainText('168000')
+
+    // Switching away to another app view and back keeps both tabs and the active one in memory.
+    await openPage(page, 'Settings')
+    await openPage(page, 'Bots')
+    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(2)
+    await expect(panel.locator('.panel-tabs-row [role="tab"][aria-selected="true"]')).toContainText('metrics.csv')
+    await expect(panel.locator('.preview-table')).toContainText('168000')
 
     // 4. Resize via role="separator" (drag & keyboard), clamped strictly in [420, 760].
     const sep = panel.locator('[role="separator"][aria-orientation="vertical"]')
@@ -116,8 +137,11 @@ test('UI-1: single temp Artifact Tab in PanelPane, tabular native preview, role=
     await page.keyboard.press('ArrowLeft')
     await expect.poll(async () => Math.round((await panel.boundingBox())!.width)).toBe(445)
 
-    // 5. Close via tab x -> destroys PreviewPanel instance and never pollutes panelLayout.
+    // 5. Close via tab x -> adjacent tab takes over; closing the last tab destroys the panel, no panelLayout pollution.
     await panel.getByRole('button', { name: 'Close metrics.csv', exact: true }).click()
+    await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(1)
+    await expect(panel.locator('.preview-document')).toContainText('Contract Summary')
+    await panel.getByRole('button', { name: 'Close report.md', exact: true }).click()
     await expect(page.locator('.preview-panel')).toHaveCount(0)
     await expect(panel).toHaveCount(0)
     await expect(page.locator('.side-panel-slot')).toHaveCSS('width', '0px')

@@ -191,7 +191,9 @@ export function draftWithAnnotations(existing: string, annotations: readonly Pre
   return before ? `${before}\n\n${message}` : message
 }
 
-/** Builds both Markdown draft text and in-memory PNG screenshot attachments for single or batch chat reflow. */
+/**
+ * Builds the Markdown reflow text and in-memory PNG screenshot attachments for a batch of notes.
+ */
 export function buildAnnotationReflow(existing: string, annotations: readonly PreviewAnnotation[]): AnnotationReflowPayload {
   const text = draftWithAnnotations(existing, annotations)
   const attachments: AnnotationReflowAttachment[] = []

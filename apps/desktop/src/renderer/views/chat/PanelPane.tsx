@@ -17,6 +17,8 @@ export interface PaneView {
   icon: string
   key?: string
   verbatim?: boolean
+  /** The complete source path, when the tab shows only a file name. */
+  title?: string
 }
 
 /** The tabs of browsers and terminals among `tabs`, each named after its view (`base`), numbered from the second on
@@ -42,17 +44,19 @@ export function MultiTab({ bot, thread, tab }: { bot: Bot; thread?: string | nul
  * narrowest scroll sideways), then `+`, which shows the chooser in place of a view: every view of the bot, opened by a click or
  * by its key while the pane has the focus. `flush`: the view shown fills the pane itself (a web page). `first`: the
  * pane the sheet gives the focus to, so the keys scroll it. `actions`: the panel's own buttons, at the end of the row.
+ * `menu`: what the `+` opens instead of the chooser, for a pane whose own documents are its tabs.
  */
-export function PanelPane({ pane, views, show, close, choose, flush, first, tempArtifact = false, actions, children }: {
+export function PanelPane({ pane, views, show, close, choose, flush, first, tempArtifact = false, actions, menu, children }: {
   pane: Pane
   views: readonly PaneView[]
   show: (view: string) => void
   close: (view: string) => void
-  choose: () => void
+  choose?: () => void
   flush: boolean
   first: boolean
   tempArtifact?: boolean
   actions?: ReactNode
+  menu?: ReactNode
   children: ReactNode
 }) {
   const tr = useTr()
@@ -73,7 +77,7 @@ export function PanelPane({ pane, views, show, close, choose, flush, first, temp
         <div className="panel-tabs-row" role="tablist" aria-label={tr('Conversation details')} style={{ '--tabs': pane.tabs.length } as CSSProperties}>
           {pane.tabs.flatMap((id) => views.find((v) => v.id === id) ?? []).map((v) => (
             <span key={v.id} className={v.id === pane.shown ? 'panel-tab on' : 'panel-tab'}>
-              <button role="tab" aria-selected={v.id === pane.shown} className="panel-tab-pick" title={v.verbatim ? v.label : undefined} onClick={() => show(v.id)}>
+              <button role="tab" aria-selected={v.id === pane.shown} className="panel-tab-pick" title={v.title ?? (v.verbatim ? v.label : undefined)} onClick={() => show(v.id)}>
                 {v.verbatim ? <Icon name={v.icon} size={11} color="var(--secondary)" className="panel-tab-icon" /> : null}
                 <span className="panel-tab-name">{name(v)}</span>
               </button>
@@ -83,7 +87,7 @@ export function PanelPane({ pane, views, show, close, choose, flush, first, temp
             </span>
           ))}
         </div>
-        {choices.length > 0 ? <IconButton title="Open a view" icon="plus" size={26} onClick={choose} /> : null}
+        {menu ?? (choices.length > 0 ? <IconButton title="Open a view" icon="plus" size={26} onClick={choose} /> : null)}
         <span className="panel-tabs-space" />
         {actions}
       </div>

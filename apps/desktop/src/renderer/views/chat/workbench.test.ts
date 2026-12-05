@@ -8,6 +8,7 @@ import {
   artifactPreviewTabIcon,
   artifactPreviewTabLabel,
   clampWorkbenchWidth,
+  effectiveWorkbenchMode,
   shouldFallbackAfterTimeout,
   toggleWorkbenchMode,
   WORKBENCH_KEYBOARD_STEP,
@@ -28,6 +29,22 @@ test('the workbench opens one mode, switches between modes, and closes on its ow
 test('workbench mode includes plugin and visual', () => {
   const modes: WorkbenchMode[] = ['details', 'preview', 'plugin', 'visual']
   assert.deepEqual(modes, ['details', 'preview', 'plugin', 'visual'])
+})
+
+test('a rebuilt chat cannot show an empty plugin, visual or preview pane', () => {
+  const backed = { hasPreviewDocuments: true, hasPluginTarget: true, hasVisualTarget: true }
+  assert.equal(effectiveWorkbenchMode('plugin', { ...backed, hasPluginTarget: false }), null)
+  assert.equal(effectiveWorkbenchMode('visual', { ...backed, hasVisualTarget: false }), null)
+  assert.equal(effectiveWorkbenchMode('preview', { ...backed, hasPreviewDocuments: false }), null)
+  assert.equal(effectiveWorkbenchMode('details', backed), 'details')
+  assert.equal(effectiveWorkbenchMode(null, backed), null)
+  assert.equal(effectiveWorkbenchMode('plugin', backed), 'plugin')
+  assert.equal(effectiveWorkbenchMode('visual', backed), 'visual')
+  assert.equal(effectiveWorkbenchMode('preview', backed), 'preview')
+
+  const chat = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
+  assert.match(chat, /const panelOpen = effectiveWorkbenchMode !== null/)
+  assert.match(chat, /mode={effectiveWorkbenchMode}/)
 })
 
 test('shouldFallbackAfterTimeout waits for the budget', () => {
@@ -86,6 +103,13 @@ test('temporary Artifact Tab helpers keep PANEL_VIEWS untouched and resolve labe
   assert.equal(artifactPreviewTabIcon('data.csv'), 'tablecells')
   assert.equal(artifactPreviewTabIcon('report.html'), 'globe')
   assert.equal(artifactPreviewTabIcon('lease.docx'), 'doc.text')
+})
+
+test('a plain workspace preview link switches an already open pane through initialPath', () => {
+  const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  const effect = previewSource.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
+  assert.ok(effect, 'initialPath must resynchronize activePath when the panel is already mounted')
+  assert.match(effect![0], /\[initialPath\]/)
 })
 
 test('UI-1 removes preview-tabs-row and Plugin view bar while keeping PreviewPanel inside PanelPane without duplicate close', () => {

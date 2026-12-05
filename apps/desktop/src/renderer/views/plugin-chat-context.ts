@@ -7,6 +7,9 @@ export interface PluginPreviewAnchor {
   row?: number
   column?: number
   page?: number
+  selectionRectsPt?: Array<{ x: number; y: number; width: number; height: number }>
+  pageWidthPt?: number
+  pageHeightPt?: number
 }
 
 export type PluginSlotOpenTarget = 'chat-right-panel' | 'floating-window' | 'fullscreen' | 'pip'

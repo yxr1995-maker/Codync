@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { decodeBase64Bytes, isDocxName, isTextTab, parseDelimited, type AttachmentPreviewTarget, type PreviewContent, type PreviewFile, type PreviewFocus, type PreviewSheet } from '@shared/preview'
 import {
   annotationLocation,
-  buildAnnotationReflow,
   type PreviewAnnotation,
   type PreviewAnnotationScreenshot,
   type PreviewPageAnchor,
@@ -10,12 +9,12 @@ import {
 import { type SharedFile } from '@shared/models'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
+import { addPendingReviewNotes } from './review-note-drafts'
 import { DocxPreviewStage } from './DocxPreviewStage'
 import { PdfPreviewCanvas } from './PdfPreviewCanvas'
 import { PreviewToolbar, type PreviewZoomMode } from './PreviewToolbar'
 import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
-import { enqueueDraftAttachments, validateAndDecodeDraftAttachments } from './draft-attachments'
 import { canonicalAnnotationFileId } from './drag-out.ts'
 import {
   cellRef,
@@ -43,7 +42,6 @@ interface PreviewPanelProps {
   focus?: PreviewFocus | null
   attachment?: AttachmentPreviewTarget | null
   onClose?: () => void
-  onDraft: (text: string) => void
 }
 
 interface PendingAnnotation {
@@ -77,7 +75,6 @@ export const PreviewPanel = memo(function PreviewPanel({
   focus = null,
   attachment = null,
   onClose,
-  onDraft,
 }: PreviewPanelProps) {
   const tr = useTr()
   const store = useStore()
@@ -499,23 +496,15 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const sendToChat = useCallback(() => {
     if (!annotations.length) return
-    const existingDraft = store.composerDrafts.get(botId) ?? ''
     const withShots = annotations.map((note) => {
       const shot = note.screenshotPng ?? screenshotsRef.current.get(note.id)
       return shot ? { ...note, screenshotPng: shot } : note
     })
-    const reflow = buildAnnotationReflow(existingDraft, withShots)
-    onDraft(reflow.text)
-    if (reflow.attachments.length > 0) {
-      const decoded = validateAndDecodeDraftAttachments(reflow.attachments)
-      if (decoded.ok && decoded.files.length > 0) {
-        enqueueDraftAttachments(botId, decoded.files, 'append')
-      }
-    }
+    addPendingReviewNotes(botId, withShots)
     const flushed = [...annotations]
     screenshotsRef.current.clear()
     setAnnotations([])
-    setNotice(tr('Review notes are in the chat draft'))
+    setNotice(tr('{count} review notes ready to send').replace('{count}', String(withShots.length)))
     void store.ready()
       .then(async (client) => {
         await Promise.allSettled(
@@ -523,7 +512,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         )
       })
       .catch(() => undefined)
-  }, [annotations, botId, onDraft, store, tr])
+  }, [annotations, botId, store, tr])
 
   const openEditAnnotation = useCallback((note: PreviewAnnotation, anchorRect?: RectBoxPx) => {
     const targetFile: PreviewFile = shownFile ?? {
@@ -545,31 +534,6 @@ export const PreviewPanel = memo(function PreviewPanel({
       ...(shot ? { screenshotPng: shot } : {}),
     })
   }, [shownFile])
-
-  const requestEditAnchor = useCallback((anchor: PreviewAnnotation['anchor'], screenshotPng?: PreviewAnnotationScreenshot) => {
-    if (!shownFile) return
-    const id = crypto.randomUUID()
-    const fileId = canonicalAnnotationFileId(shownTarget ? attachmentKey : shownFile.relativePath)
-    const note: PreviewAnnotation = {
-      id,
-      fileId,
-      fileName: shownFile.name,
-      relativePath: shownFile.relativePath,
-      anchor,
-      body: 'Please revise the selected passage.',
-      ...(screenshotPng ? { screenshotPng } : {}),
-    }
-    const existingDraft = store.composerDrafts.get(botId) ?? ''
-    const reflow = buildAnnotationReflow(existingDraft, [note])
-    onDraft(reflow.text)
-    if (reflow.attachments.length > 0) {
-      const decoded = validateAndDecodeDraftAttachments(reflow.attachments)
-      if (decoded.ok && decoded.files.length > 0) {
-        enqueueDraftAttachments(botId, decoded.files, 'append')
-      }
-    }
-    setNotice(tr('Review notes are in the chat draft'))
-  }, [attachmentKey, botId, onDraft, shownFile, shownTarget, store, tr])
 
   const handleDownload = useCallback(() => {
     if (!shownFile) return
@@ -780,8 +744,17 @@ export const PreviewPanel = memo(function PreviewPanel({
     )
   }
 
+  const focusAnchor: PreviewPageAnchor | null = focused && 'page' in focused && focused.relativePath === shownFile?.relativePath && focused.selectionRectsPt?.length
+    ? {
+        page: focused.page,
+        excerpt: '',
+        selectionRectsPt: focused.selectionRectsPt,
+        ...(focused.pageWidthPt ? { pageWidthPt: focused.pageWidthPt } : {}),
+        ...(focused.pageHeightPt ? { pageHeightPt: focused.pageHeightPt } : {}),
+      }
+    : null
   const activeDraftAnchor: PreviewPageAnchor | null =
-    pending && 'page' in pending.anchor ? pending.anchor : null
+    pending && 'page' in pending.anchor ? pending.anchor : focusAnchor
 
   const activeFocusPage = jumpTarget?.page
     ?? (focused && 'page' in focused && focused.relativePath === activePath ? focused.page : null)
@@ -816,7 +789,6 @@ export const PreviewPanel = memo(function PreviewPanel({
             anchor,
             ...(anchorRect ? { anchorRect } : {}),
           })}
-          onRequestEditAnchor={(anchor) => requestEditAnchor(anchor)}
           onEditAnnotation={(note, anchorRect) => openEditAnnotation(note, anchorRect)}
         />
       </div>
@@ -852,7 +824,6 @@ export const PreviewPanel = memo(function PreviewPanel({
             ...(screenshotPng ? { screenshotPng } : {}),
             ...(anchorRect ? { anchorRect } : {}),
           })}
-          onRequestEditAnchor={(anchor, screenshotPng) => requestEditAnchor(anchor, screenshotPng)}
           onEditAnnotation={(note, anchorRect) => openEditAnnotation(note, anchorRect)}
         />
       </div>
