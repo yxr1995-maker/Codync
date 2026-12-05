@@ -2847,5 +2847,13 @@
   "Sent": "Gesendet",
   "Add a note or custom option…": "Notiz oder eigene Option hinzufügen…",
   "No additional details": "Keine weiteren Details",
-  "Clear selection": "Auswahl aufheben"
+  "Clear selection": "Auswahl aufheben",
+  "Set this week's goal": "Wochenziel festlegen",
+  "Shared tasks": "Geteilte Aufgaben",
+  "All assignees": "Alle Zuständigen",
+  "Assignee": "Zuständig",
+  "No tasks yet": "Noch keine Aufgaben",
+  "Move to": "Verschieben nach",
+  "Extension views": "Erweiterungsansichten",
+  "Group settings": "Gruppeneinstellungen"
 }

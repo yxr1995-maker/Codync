@@ -2847,5 +2847,13 @@
   "Sent": "已發送",
   "Add a note or custom option…": "新增備註或自訂選項…",
   "No additional details": "暫無更多說明",
-  "Clear selection": "取消選取"
+  "Clear selection": "取消選取",
+  "Set this week's goal": "設定本週目標",
+  "Shared tasks": "共享待辦",
+  "All assignees": "全部負責人",
+  "Assignee": "負責人",
+  "No tasks yet": "還沒有任務",
+  "Move to": "移動到",
+  "Extension views": "擴充檢視",
+  "Group settings": "群組設定"
 }

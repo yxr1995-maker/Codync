@@ -2847,5 +2847,13 @@
   "Sent": "전송됨",
   "Add a note or custom option…": "메모 또는 직접 입력 추가…",
   "No additional details": "추가 설명이 없습니다",
-  "Clear selection": "선택 해제"
+  "Clear selection": "선택 해제",
+  "Set this week's goal": "이번 주 목표 설정",
+  "Shared tasks": "공유 할 일",
+  "All assignees": "모든 담당자",
+  "Assignee": "담당자",
+  "No tasks yet": "아직 할 일이 없습니다",
+  "Move to": "이동",
+  "Extension views": "확장 보기",
+  "Group settings": "그룹 설정"
 }

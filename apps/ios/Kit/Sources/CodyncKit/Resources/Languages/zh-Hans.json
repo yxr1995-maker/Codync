@@ -2847,5 +2847,13 @@
   "Sent": "已发送",
   "Add a note or custom option…": "添加备注或自定义选项…",
   "No additional details": "暂无更多说明",
-  "Clear selection": "取消选择"
+  "Clear selection": "取消选择",
+  "Set this week's goal": "设定本周目标",
+  "Shared tasks": "共享待办",
+  "All assignees": "全部负责人",
+  "Assignee": "负责人",
+  "No tasks yet": "还没有任务",
+  "Move to": "移动到",
+  "Extension views": "扩展视图",
+  "Group settings": "群设置"
 }

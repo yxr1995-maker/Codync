@@ -2847,5 +2847,13 @@
   "Sent": "送信済み",
   "Add a note or custom option…": "メモやカスタム項目を追加…",
   "No additional details": "詳細情報はありません",
-  "Clear selection": "選択を解除"
+  "Clear selection": "選択を解除",
+  "Set this week's goal": "今週の目標を設定",
+  "Shared tasks": "共有タスク",
+  "All assignees": "すべての担当者",
+  "Assignee": "担当者",
+  "No tasks yet": "タスクはまだありません",
+  "Move to": "移動",
+  "Extension views": "拡張ビュー",
+  "Group settings": "グループ設定"
 }

@@ -2847,5 +2847,13 @@
   "Sent": "Отправлено",
   "Add a note or custom option…": "Добавить заметку или свой вариант…",
   "No additional details": "Дополнительных сведений нет",
-  "Clear selection": "Снять выделение"
+  "Clear selection": "Снять выделение",
+  "Set this week's goal": "Задать цель на неделю",
+  "Shared tasks": "Общие задачи",
+  "All assignees": "Все исполнители",
+  "Assignee": "Исполнитель",
+  "No tasks yet": "Задач пока нет",
+  "Move to": "Переместить в",
+  "Extension views": "Представления расширений",
+  "Group settings": "Настройки группы"
 }

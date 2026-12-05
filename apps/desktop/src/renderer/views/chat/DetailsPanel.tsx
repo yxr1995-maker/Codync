@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { hasLibrary } from '@shared/artifacts'
-import { selectGroupTab, type KanbanTab } from '@shared/group-kanban'
-import { extractGroupDetailsTabs } from '@shared/plugin-slots'
+import { fill } from '@shared/fill'
+import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, threadTab, toggleSplit, type PanelView } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
@@ -9,11 +9,12 @@ import type { WorkTask } from '@shared/work'
 import type { ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
-import { IconButton } from '../../components/Controls'
+import { CardSection, IconButton, RowLabel } from '../../components/Controls'
+import { Dialog, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { analytics, useScreenViewed } from '../../store/analytics'
 import { LeadAgentBadge } from '../../components/LeadAgentBadge'
 import { Icon } from '../../components/Icon'
-import { VStack } from '../../components/Stack'
+import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
 import { BotSettingsPanel } from '../bots/BotEditorView'
@@ -32,6 +33,7 @@ import './details-panel.css'
 import { prefs, usePref } from '../../lib/prefs'
 import { useTr } from '../../lib/use-language'
 import { GroupKanbanPanel } from './GroupKanbanPanel'
+import { hasGroupExtensionViews } from './group-kanban-view'
 
 export type DetailsTab = PanelView
 
@@ -58,8 +60,8 @@ export function splitPanel() {
  * tab, so opening it in a pane takes it from the other. The layout is the same for every bot on this device. Docked,
  * the window's bar holds the panel's buttons; as a sheet (`docked` false) they end its first row. A row of a task a
  * thread has opens that thread as a tab of its pane, named by the task, beside the views; it closes like them and goes
- * when its task leaves the box. A group has no bot views of its own: its avatar, workspace and bots are the content of
- * the same workbench a bot's panel uses. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
+ * when its task leaves the box. A group renders as a single scrollable flow: its avatar, goal, shared tasks, members,
+ * any extension views, and group settings. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
  * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view.
  */
 export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat }: {
@@ -92,8 +94,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   const threads = (bot?.work ?? []).filter((t) => t.thread && t.id !== thread?.id)
   const fixed: PaneView[] = [...own, ...(sideChat ? [SIDE_CHAT] : []), ...threads.map((t) => ({ id: threadTab(t.id), label: t.title, icon: 'arrow.triangle.branch', verbatim: true }))]
   const [stored, setStored] = usePref(prefs.panelLayout)
-  const [groupTab, setGroupTab] = useState<KanbanTab>('members')
-  const [groupPluginTabKey, setGroupPluginTabKey] = useState<string | null>(null)
+  const [openedPluginTab, setOpenedPluginTab] = useState<PluginGroupDetailsTabEntry | null>(null)
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<Bot | null>(null)
   const groupPluginTabs = useMemo(
     () =>
       group
@@ -101,12 +103,9 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
         : [],
     [botId, group, store.computer.id, store.plugins],
   )
-  const activeGroupPluginTab = groupPluginTabKey
-    ? groupPluginTabs.find((tab) => tab.key === groupPluginTabKey) ?? null
-    : null
   useEffect(() => {
-    setGroupPluginTabKey(null)
-    setGroupTab('members')
+    setOpenedPluginTab(null)
+    setConfirmDeleteGroup(null)
   }, [botId])
   const layout = panelLayout(stored, (tab) => fixed.some((v) => v.id === tab))
   // Browsers and terminals open as many tabs as are picked.
@@ -135,76 +134,56 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
             {docked ? null : <div className="details-actions"><IconButton title="Close details" icon="xmark" size={26} onClick={close} /></div>}
             <div className="details-scroll" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
-              <div className="details-segmented" role="tablist" aria-label={tr('Group details tabs')}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!activeGroupPluginTab && groupTab === 'members'}
-                  className={!activeGroupPluginTab && groupTab === 'members' ? 'selected' : ''}
-                  onClick={() => {
-                    setGroupPluginTabKey(null)
-                    setGroupTab(selectGroupTab(groupTab, 'members'))
-                  }}
-                >
-                  {tr('Members & settings')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!activeGroupPluginTab && groupTab === 'board'}
-                  className={!activeGroupPluginTab && groupTab === 'board' ? 'selected' : ''}
-                  onClick={() => {
-                    setGroupPluginTabKey(null)
-                    setGroupTab(selectGroupTab(groupTab, 'board'))
-                  }}
-                >
-                  {tr('Project kanban')}
-                </button>
-                {groupPluginTabs.map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeGroupPluginTab?.key === tab.key}
-                    className={activeGroupPluginTab?.key === tab.key ? 'selected' : ''}
-                    onClick={() => setGroupPluginTabKey(tab.key)}
-                  >
-                    {tab.title}
-                  </button>
-                ))}
-              </div>
-              {activeGroupPluginTab ? (
-                <div className="group-details-plugin-tab" key={activeGroupPluginTab.key}>
-                  <PluginSlotFrame
-                    key={activeGroupPluginTab.key}
-                    computerId={activeGroupPluginTab.computerId}
-                    pluginId={activeGroupPluginTab.pluginId}
-                    entry={activeGroupPluginTab.entry}
-                    boundBotId={botId}
-                    store={store}
-                  />
-                </div>
-              ) : groupTab === 'board' ? (
+              <div className="group-details-flow">
                 <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
-              ) : (
-                <div className="group-details-members">
-                  {bot.projects[0] ? (
-                    <div className="details-members">
-                      <button className="member-row press" title={bot.projects[0]} onClick={editGroup}>
-                        <span className="member-add-icon">
-                          <Icon name={bot.projectGitRepos[0] ? 'arrow.triangle.branch' : 'folder'} size={16} color="var(--secondary)" />
-                        </span>
-                        <VStack gap={2} align="flex-start" grow shrink>
-                          <Text size="caption" tone="secondary">{tr('Workspace')}</Text>
-                          <Text truncate title={bot.projects[0]} className="member-name">{bot.projects[0]}</Text>
-                        </VStack>
-                      </button>
-                    </div>
-                  ) : null}
-                  <GroupMembersList group={bot} editGroup={editGroup} />
-                </div>
-              )}
+                <GroupMembersList group={bot} editGroup={editGroup} />
+                {hasGroupExtensionViews(groupPluginTabs) ? (
+                  <GroupExtensionViews tabs={groupPluginTabs} onOpen={setOpenedPluginTab} />
+                ) : null}
+                <GroupSettingsSection
+                  group={bot}
+                  editGroup={editGroup}
+                  onRequestDelete={() => setConfirmDeleteGroup(bot)}
+                />
+              </div>
             </div>
+            <Sheet open={openedPluginTab !== null} onClose={() => setOpenedPluginTab(null)} width={680} height={560}>
+              {openedPluginTab ? (
+                <SheetPage>
+                  <ModalHeader
+                    icon={openedPluginTab.icon || 'puzzlepiece'}
+                    title={openedPluginTab.title}
+                  />
+                  <div className="group-plugin-sheet-body">
+                    <PluginSlotFrame
+                      key={openedPluginTab.key}
+                      computerId={openedPluginTab.computerId}
+                      pluginId={openedPluginTab.pluginId}
+                      entry={openedPluginTab.entry}
+                      boundBotId={botId}
+                      store={store}
+                      onEscape={() => setOpenedPluginTab(null)}
+                    />
+                  </div>
+                </SheetPage>
+              ) : null}
+            </Sheet>
+            <Dialog
+              open={confirmDeleteGroup !== null}
+              title={fill(tr('Delete {name}?'), { name: confirmDeleteGroup?.name ?? 'bot' })}
+              message={tr('Its bots and their own chats stay.')}
+              actions={[
+                {
+                  title: 'Delete bot and its conversation',
+                  destructive: true,
+                  action: () => {
+                    if (confirmDeleteGroup) store.delete(confirmDeleteGroup)
+                    close()
+                  },
+                },
+              ]}
+              onClose={() => setConfirmDeleteGroup(null)}
+            />
           </>
         ) : bot ? (
           <>
@@ -274,7 +253,7 @@ function GroupMembersList({ group, editGroup }: { group: Bot; editGroup: () => v
   const tr = useTr()
   const store = useStore()
   return (
-    <div className="details-members">
+    <CardSection title="Members">
       {store.members(group).map((bot) => {
         const remote = store.remoteMember(bot.id)
         const content = (
@@ -293,11 +272,11 @@ function GroupMembersList({ group, editGroup }: { group: Bot; editGroup: () => v
           </>
         )
         return (
-          <div key={bot.id} className="member-row removable">
+          <div key={bot.id} className="member-row removable group-member-row">
             {remote ? (
               <div className="member-open">{content}</div>
             ) : (
-              <button className="member-open press" title={tr("Open {name}'s own chat").replaceAll('{name}', () => bot.name)} onClick={() => store.setSelection(bot.id)}>
+              <button type="button" className="member-open press" title={tr("Open {name}'s own chat").replaceAll('{name}', () => bot.name)} onClick={() => store.setSelection(bot.id)}>
                 {content}
               </button>
             )}
@@ -305,12 +284,58 @@ function GroupMembersList({ group, editGroup }: { group: Bot; editGroup: () => v
           </div>
         )
       })}
-      <button className="member-row press" onClick={editGroup}>
+      <button type="button" className="member-row press group-member-row group-member-add" onClick={editGroup}>
         <span className="member-add-icon">
           <Icon name="plus" size={16} color="var(--secondary)" />
         </span>
-        <Text tone="secondary" className="member-name">{tr(`Add Member`)}</Text>
+        <Text tone="secondary" className="member-name">{tr('Add Member')}</Text>
       </button>
-    </div>
+    </CardSection>
+  )
+}
+
+function GroupExtensionViews({ tabs, onOpen }: {
+  tabs: readonly PluginGroupDetailsTabEntry[]
+  onOpen: (tab: PluginGroupDetailsTabEntry) => void
+}) {
+  return (
+    <CardSection title="Extension views">
+      {tabs.map((tab) => (
+        <button key={tab.key} type="button" className="group-card-action-row" onClick={() => onOpen(tab)}>
+          <Icon name={tab.icon || 'puzzlepiece'} size={15} color="var(--secondary)" />
+          <Text size="body" tone="text" truncate grow>{tab.title}</Text>
+          <Icon name="chevron.right" size={10} weight="semibold" color="var(--tertiary)" />
+        </button>
+      ))}
+    </CardSection>
+  )
+}
+
+function GroupSettingsSection({ group, editGroup, onRequestDelete }: {
+  group: Bot
+  editGroup: () => void
+  onRequestDelete: () => void
+}) {
+  const tr = useTr()
+  return (
+    <CardSection title="Group settings">
+      <button type="button" className="group-card-action-row" onClick={editGroup}>
+        <HStack as="span" gap={12} align="center" grow shrink>
+          <Text size="body" tone="text">{tr('Name')}</Text>
+          <Spacer min={12} />
+          <Text size="body" tone="secondary" truncate>{group.name}</Text>
+        </HStack>
+        <Icon name="chevron.right" size={10} weight="semibold" color="var(--tertiary)" />
+      </button>
+      {group.projects[0] ? (
+        <button type="button" className="group-card-action-row" title={group.projects[0]} onClick={editGroup}>
+          <RowLabel label="Workspace" detail={group.projects[0]} grow />
+          <Icon name="chevron.right" size={10} weight="semibold" color="var(--tertiary)" />
+        </button>
+      ) : null}
+      <button type="button" className="group-card-action-row" onClick={onRequestDelete}>
+        <Text size="body" tone="attention">{tr('Delete group chat')}</Text>
+      </button>
+    </CardSection>
   )
 }

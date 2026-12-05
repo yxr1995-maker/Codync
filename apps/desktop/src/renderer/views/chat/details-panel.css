@@ -139,36 +139,6 @@
   padding-bottom: 24px;
 }
 
-/* A group's own two tabs, above its avatar-free details body. */
-.details-segmented {
-  flex: none;
-  display: flex;
-  gap: 2px;
-  margin: 12px 16px 4px;
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--chat-user);
-}
-.details-segmented button {
-  flex: 1;
-  height: 28px;
-  border-radius: var(--radius-pill);
-  color: var(--tertiary);
-  font: var(--text-callout);
-  transition: background-color var(--hover), color var(--hover);
-}
-.details-segmented button:hover { color: var(--text); }
-.details-segmented button.selected {
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--shadow-s);
-}
-.group-details-members {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-}
 /* Its bottom edge sits at the pane's edge: a sticky edge stops short of the padding, which would leave a clear strip
    under the fade. */
 .details-panel .details-scroll::after {
@@ -355,23 +325,95 @@
   content: none;
 }
 
-.details-members {
-  padding: 0 20px;
+/* Group sidebar: unified 4px spacing scale aligned with top chrome (16px horizontal inset, no negative margins). */
+.details-page:has(.group-details-flow) .details-actions {
+  top: 12px;
+  right: 16px;
 }
-
-.group-details-plugin-tab {
+.details-page:has(.group-details-flow) .details-identity {
+  padding: 28px 16px 16px;
+}
+.modal-content > .details-panel .details-page:has(.group-details-flow) .details-identity {
+  padding-top: 20px;
+}
+.group-details-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 0 16px;
+}
+.group-details-flow .card-section {
+  gap: 0;
+}
+.group-details-flow .card-section-title + .card-section-rows,
+.group-details-flow .card-section-title + .card-section-body {
+  margin-top: 8px;
+}
+.group-details-flow .card-section.folded .card-section-title + .card-section-body {
+  margin-top: 0;
+}
+.group-details-flow .card-section-rows {
+  overflow: hidden;
+}
+.group-details-flow .hairline.inset {
+  margin: 0 14px;
+}
+.group-details-flow .card-row {
+  min-height: 52px;
+  padding: 12px 14px;
+  transition: background-color var(--hover);
+}
+.group-details-flow .card-row:has(> .kanban-goal-row),
+.group-details-flow .card-row:has(> .kanban-goal-input),
+.group-details-flow .card-row:has(> .kanban-task-row),
+.group-details-flow .card-row:has(> .group-member-row),
+.group-details-flow .card-row:has(> .group-card-action-row) {
+  min-height: 0;
+  padding: 0;
+}
+.group-details-flow .card-row:has(button.member-open:hover),
+.group-details-flow .card-row:has(.group-member-add:hover),
+.group-details-flow .card-row:has(.group-card-action-row:hover),
+.group-details-flow .card-row:has(.kanban-goal-row:hover),
+.group-details-flow .card-row:has(.kanban-task-main:hover) {
+  background: var(--field);
+}
+.group-details-flow .member-row {
+  width: 100%;
+  min-height: 52px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 0;
+}
+.group-details-flow .member-open {
+  min-height: 0;
+}
+.group-details-flow button.member-row:hover,
+.group-details-flow .member-row.removable:hover {
+  background: transparent;
+}
+.group-card-action-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  margin: 0;
+  padding: 12px 14px;
+  text-align: left;
+}
+.group-plugin-sheet-body {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 360px;
-  margin: 8px 16px 16px;
-  border-radius: var(--radius-m);
-  overflow: hidden;
-  border: 1px solid var(--border);
+  padding: 0 16px 16px;
 }
-.group-details-plugin-tab > .plugin-slot-frame {
+.group-plugin-sheet-body > .plugin-slot-frame {
   flex: 1;
   min-height: 360px;
+  border-radius: var(--radius-m);
+  overflow: hidden;
 }
 
 /* Temporary Artifact Tabs inside native PanelPane: fill steps, no pill outline. */
