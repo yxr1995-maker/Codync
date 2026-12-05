@@ -223,6 +223,7 @@ pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
                 requester_id: Some(saved.sender_bot_id.clone()),
                 remote_route: load_request(&hub.store, id)
                     .and_then(|row| row.to.parse::<Address>().ok().map(|to| (row.network, row.from, to))),
+                cancel_requested: false,
             },
         );
     }
@@ -488,6 +489,7 @@ struct Waiter {
     last_heartbeat_ms: Option<i64>,
     requester_id: Option<String>,
     remote_route: Option<(String, String, Address)>,
+    cancel_requested: bool,
 }
 
 enum TerminalTake {
@@ -1161,6 +1163,7 @@ fn open_request(
         last_heartbeat_ms: None,
         requester_id: Some(source.id.clone()),
         remote_route,
+        cancel_requested: false,
     };
     hub.waiting.insert(id.to_owned(), waiter);
     Ok((entry, heading))
@@ -1372,6 +1375,7 @@ fn awaits_in_replies_with_route(
             last_heartbeat_ms: None,
             requester_id,
             remote_route,
+            cancel_requested: false,
         },
     );
 }
@@ -1551,6 +1555,7 @@ pub(crate) fn ask_group_member(
             last_heartbeat_ms: None,
             requester_id: None,
             remote_route: None,
+            cancel_requested: false,
         },
     );
     let (hub, node) = (hub.clone(), slot.node);
@@ -1745,7 +1750,8 @@ fn requested(
 }
 
 enum CancelPlan {
-    Send { network: String, from: String, to: Address, entry: Option<String>, peer: String },
+    Send { network: String, from: String, to: Address, entry: Option<String>, peer: String, rollback_waiter: bool },
+    AlreadyCancelling,
     AlreadyTerminal { status: RequestStatus },
 }
 
@@ -1786,8 +1792,8 @@ fn prepare_cancel(
     request_id: &str,
 ) -> Result<CancelPlan> {
     {
-        let all = hub.waiting.all.locked();
-        if let Some(w) = all.get(request_id) {
+        let mut all = hub.waiting.all.locked();
+        if let Some(w) = all.get_mut(request_id) {
             authorize_cancel(
                 actor,
                 expected_bot,
@@ -1799,6 +1805,9 @@ fn prepare_cancel(
                 w.session.is_none(),
                 "request {request_id} is to a local coding agent session, not a remote computer"
             );
+            if w.cancel_requested {
+                return Ok(CancelPlan::AlreadyCancelling);
+            }
             let route = w.remote_route.clone().or_else(|| {
                 load_request(&hub.store, request_id)
                     .and_then(|row| row.to.parse::<Address>().ok().map(|to| (row.network, row.from, to)))
@@ -1808,7 +1817,9 @@ fn prepare_cancel(
                 ReplyTo::Bot { entry, .. } => Some(entry.clone()),
                 ReplyTo::Group { .. } | ReplyTo::Replies => None,
             };
-            return Ok(CancelPlan::Send { network, from, to, entry, peer: w.peer.clone() });
+            let peer = w.peer.clone();
+            w.cancel_requested = true;
+            return Ok(CancelPlan::Send { network, from, to, entry, peer, rollback_waiter: true });
         }
         if let Some(ended) = hub.waiting.remote_ended.locked().iter().find(|e| e.id == request_id) {
             authorize_cancel(actor, expected_bot, ended.requester_id.as_deref(), false, request_id)?;
@@ -1827,14 +1838,21 @@ fn prepare_cancel(
             to: to.clone(),
             entry: None,
             peer: to.to_string(),
+            rollback_waiter: false,
         });
     }
     anyhow::bail!("unknown or inactive request {request_id}")
 }
 
+fn clear_cancel_requested(hub: &Hub, request_id: &str) {
+    if let Some(w) = hub.waiting.all.locked().get_mut(request_id) {
+        w.cancel_requested = false;
+    }
+}
+
 /// Explicitly cancels an in-flight cross-computer `message_bot` request from the original requester
 /// or local user, rejecting unauthorized callers before any letter leaves the host and smoothly
-/// ignoring requests that already reached a terminal state.
+/// ignoring requests that already reached a terminal state or already have a cancel in flight.
 pub(crate) async fn cancel_request(
     hub: &Arc<Hub>,
     actor: CancelCaller<'_>,
@@ -1851,8 +1869,22 @@ pub(crate) async fn cancel_request(
             "ignored": true,
             "note": "Request already reached a terminal state; cancel ignored.",
         })),
-        CancelPlan::Send { network, from, to, entry, peer } => {
-            let slot = hub.network.slot(Some(&network))?;
+        CancelPlan::AlreadyCancelling => Ok(json!({
+            "requestId": request_id,
+            "status": "cancelling",
+            "ignored": true,
+            "note": "Cancel already requested; waiting for the final receipt.",
+        })),
+        CancelPlan::Send { network, from, to, entry, peer, rollback_waiter } => {
+            let slot = match hub.network.slot(Some(&network)) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    if rollback_waiter {
+                        clear_cancel_requested(hub, request_id);
+                    }
+                    return Err(error);
+                }
+            };
             let body = truncate(&format!("[cancel] Request {request_id} cancelled."), codync_network::MAX_BODY);
             let letter = Letter::new(from, to, body).notice().reply_to(request_id.to_owned()).meta(json!({
                 "codync": {
@@ -1860,7 +1892,15 @@ pub(crate) async fn cancel_request(
                     "requestId": request_id,
                 }
             }));
-            let sent = slot.node.send(letter).await?;
+            let sent = match slot.node.send(letter).await {
+                Ok(sent) => sent,
+                Err(error) => {
+                    if rollback_waiter {
+                        clear_cancel_requested(hub, request_id);
+                    }
+                    return Err(error);
+                }
+            };
             if let Some(entry_id) = entry.as_deref() {
                 let _ = hub.edit_entry(entry_id, |e| {
                     if super::is_terminal_status(&e.data["status"]) {
@@ -2292,6 +2332,7 @@ mod waiting_tests {
             last_heartbeat_ms: None,
             requester_id: None,
             remote_route: None,
+            cancel_requested: false,
         };
         waiting.insert("bot".into(), waiter(None));
         waiting.insert("session".into(), waiter(Some(100)));
@@ -2329,6 +2370,7 @@ mod waiting_tests {
             last_heartbeat_ms: None,
             requester_id: None,
             remote_route: None,
+            cancel_requested: false,
         };
         waiting.insert("gone".into(), to_bot);
         assert!(matches!(waiting.answer("gone", "codex:t", "b", "b", |_| false), Answer::Ended(false)));
@@ -2832,10 +2874,9 @@ all done",
         req_task["thread"] = json!("thread-req");
         desk_hub.store.kv_set("work.reviewer", &tasks.to_string()).unwrap();
 
-        // Dispatch cancel from the original requester, and send a second duplicate cancel immediately.
+        // Dispatch cancel from the original requester.
         let c1 = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
         assert_eq!(c1["status"], "cancelling");
-        let _c2 = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
 
         // Local stop path (`Cmd::Stop`) fires on the working thread exactly once.
         let first_cmd = tokio::time::timeout(Duration::from_secs(5), thread_rx.recv())
@@ -2859,10 +2900,12 @@ all done",
         assert_eq!(load_request(&laptop_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
         assert_eq!(load_outbox(&desk_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
 
-        // Give any duplicate cancel frames a brief window to arrive and confirm 0 extra stops or replies.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(thread_rx.try_recv().is_err(), "duplicate cancel must not trigger a second Cmd::Stop");
-        assert!(mika_rx.try_recv().is_err(), "duplicate cancel must not emit a second BotReply");
+        // Calling cancel again after terminal Cancelled receipt is ignored and emits 0 extra stops or replies.
+        let after = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
+        assert_eq!(after["ignored"], true);
+        assert_eq!(after["status"], "cancelled");
+        assert!(thread_rx.try_recv().is_err(), "post-terminal cancel must not trigger a second Cmd::Stop");
+        assert!(mika_rx.try_recv().is_err(), "post-terminal cancel must not emit a second BotReply");
 
         laptop_slot.node.shutdown().await;
         desk_slot.node.shutdown().await;
@@ -2924,6 +2967,218 @@ all done",
         assert!(reviewer_rx.try_recv().is_err(), "no outbound cancel letter or stop cmd should arrive on desk");
         assert!(load_outbox(&desk_hub.store, &req_id).is_none(), "request remains uncancelled on desk");
         assert_eq!(load_request(&laptop_hub.store, &req_id).unwrap().outcome, RequestStatus::Sent);
+
+        laptop_slot.node.shutdown().await;
+        desk_slot.node.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn sender_repeat_cancel_while_in_flight_is_idempotent_without_resending() {
+        let root = std::env::temp_dir().join(format!("codync-w6-2b-idem-send-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("desk")).unwrap();
+        std::fs::create_dir_all(root.join("laptop")).unwrap();
+
+        let desk_store = Store::open(&root.join("desk/codync.db")).unwrap();
+        let reviewer = crate::chat::calls::context::tests::bot("reviewer", "Reviewer", "/tmp");
+        desk_store.save_bot(&reviewer).unwrap();
+        let desk_id = crate::remote::identity::Identity::load_or_create(&root.join("desk")).unwrap();
+        let desk_hub = Hub::new(desk_store, "desk-host".into(), desk_id, "tok-d".into(), 0);
+
+        let laptop_store = Store::open(&root.join("laptop/codync.db")).unwrap();
+        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        laptop_store.save_bot(&mika).unwrap();
+        let laptop_id = crate::remote::identity::Identity::load_or_create(&root.join("laptop")).unwrap();
+        let laptop_hub = Hub::new(laptop_store, "laptop-host".into(), laptop_id, "tok-l".into(), 0);
+
+        let (desk_node, mut desk_inbox) =
+            Node::start(&root.join("desk/net"), &codync_network::Connector::Private).await.unwrap();
+        desk_node.create("desk").unwrap();
+        let invite = desk_node.invite().unwrap();
+
+        let (laptop_node, laptop_inbox) =
+            Node::start(&root.join("laptop/net"), &codync_network::Connector::Private).await.unwrap();
+        laptop_node.join(&invite, "laptop").await.unwrap();
+
+        let desk_slot = crate::network::attach_test_node(&desk_hub, "home", "home", desk_node);
+        let laptop_slot = crate::network::attach_test_node(&laptop_hub, "home", "home", laptop_node);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let peers = laptop_slot.node.peers().await.unwrap_or_default();
+                if peers.iter().any(|p| p.name == "desk" && p.agents.iter().any(|a| a.id == "reviewer")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("paired network directory should sync");
+
+        let mut mika_rx = laptop_hub.attach_bot_for_test("mika");
+        let mut reviewer_rx = desk_hub.attach_bot_for_test("reviewer");
+        laptop_hub.team.start_turn("mika", crate::chat::team::Turn::Chat(0));
+        tokio::spawn(listen(laptop_hub.clone(), "home".into(), laptop_inbox));
+
+        let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {
+            crate::network::Recipient::There(t) => t,
+            crate::network::Recipient::Here(_) => panic!("expected remote target"),
+        };
+
+        // 1. Send initial request; hold desk_inbox manually so no Cancelled receipt returns yet.
+        let sent = message(&laptop_hub, &mika, "mika", &to, "in-flight task").await.unwrap();
+        let req_id = sent["requestId"].as_str().unwrap().to_owned();
+        let req_msg = tokio::time::timeout(Duration::from_secs(5), desk_inbox.recv())
+            .await
+            .expect("desk receives initial request")
+            .expect("inbox open");
+        take(&desk_hub, "home", &req_msg).unwrap();
+        let req = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("reviewer receives BotRequest");
+
+        // 2. First cancel_request while in-flight emits exactly 1 outbound cancel letter.
+        let c1 = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
+        assert_eq!(c1["status"], "cancelling");
+        assert!(c1.get("ignored").is_none());
+        let cancel_msg = tokio::time::timeout(Duration::from_secs(5), desk_inbox.recv())
+            .await
+            .expect("desk receives first cancel letter")
+            .expect("inbox open");
+        assert!(matches!(parse_codync_meta(cancel_msg.meta.as_ref()), CodyncMeta::Cancel { .. }));
+
+        // 3. Second cancel_request BEFORE any Cancelled receipt returns deterministically returns Ok(ignored: true)
+        //    and sends 0 additional outbound letters (no Guard::admit Repeat refusal).
+        let c2 = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
+        assert_eq!(c2["requestId"], req_id);
+        assert_eq!(c2["status"], "cancelling");
+        assert_eq!(c2["ignored"], true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(desk_inbox.try_recv().is_err(), "repeat cancel while in-flight must send 0 extra letters");
+
+        // 4. Verify send failure rolls back Waiter.cancel_requested so caller can retry.
+        let retry_id = "req-rollback";
+        let retry_entry = seed_remote_request(&laptop_hub, &mika, retry_id);
+        assert!(!retry_entry.is_empty());
+        laptop_hub.waiting.all.locked().get_mut(retry_id).unwrap().remote_route =
+            Some(("missing-network".into(), "mika".into(), "reviewer@desk".parse().unwrap()));
+        assert!(cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), retry_id).await.is_err());
+        assert!(
+            !laptop_hub.waiting.all.locked().get(retry_id).unwrap().cancel_requested,
+            "send failure must roll back cancel_requested"
+        );
+
+        // Drain desk cancel_msg -> reviewer completes/cancels -> laptop settles once.
+        take(&desk_hub, "home", &cancel_msg).unwrap();
+        let cancel_cmd = tokio::time::timeout(Duration::from_secs(5), reviewer_rx.recv())
+            .await
+            .expect("reviewer receives Cmd::CancelRequest")
+            .expect("channel open");
+        assert!(matches!(cancel_cmd, Cmd::CancelRequest { request_id } if request_id == req_id));
+        req.cancel();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotReply(r) = mika_rx.recv().await.expect("mika cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("mika receives Cancelled BotReply");
+        assert_eq!(reply.request_id, req_id);
+        assert!(reply.outcome.is_err());
+
+        laptop_slot.node.shutdown().await;
+        desk_slot.node.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn recipient_duplicate_cancel_while_inbound_hits_duplicate_and_stops_once() {
+        let (root, laptop_hub, desk_hub, mut mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
+            paired_remote_hosts().await;
+        let req_id = "req-inbound-dup";
+
+        // Deliver the initial remote request directly via take() so it sits in `hub.waiting.inbound`
+        // and `reviewer_rx` holds `Cmd::BotRequest` (simulating queued/unboxed request before end).
+        let initial_msg = Message {
+            id: req_id.into(),
+            from: "mika@laptop".parse().unwrap(),
+            to: "reviewer".into(),
+            body: "do slow work".into(),
+            wake: true,
+            reply_to: None,
+            hops: 1,
+            meta: Some(json!({"codync": {"ack": 1}})),
+            access: codync_network::Access::Allow,
+        };
+        take(&desk_hub, "home", &initial_msg).unwrap();
+        assert!(desk_hub.waiting.inbound.locked().contains_key(req_id));
+
+        let req = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("reviewer receives BotRequest");
+
+        // First valid cancel letter (m.id = "cancel-1") hits InboundCancel::Stop and queues 1 Cmd::CancelRequest.
+        let cancel_1 = Message {
+            id: "cancel-1".into(),
+            from: "mika@laptop".parse().unwrap(),
+            to: "reviewer".into(),
+            body: "[cancel]".into(),
+            wake: false,
+            reply_to: Some(req_id.into()),
+            hops: 0,
+            meta: Some(json!({"codync": {"action": "cancel", "requestId": req_id}})),
+            access: codync_network::Access::Allow,
+        };
+        take(&desk_hub, "home", &cancel_1).unwrap();
+
+        // Second valid cancel letter with a different m.id ("cancel-2") while request_id is STILL in `inbound`
+        // deterministically hits `InboundCancel::Duplicate` and triggers 0 additional local stops.
+        assert!(desk_hub.waiting.inbound.locked().contains_key(req_id));
+        assert!(matches!(
+            desk_hub.waiting.claim_inbound_cancel("home", &"mika@laptop".parse().unwrap(), Some("reviewer"), req_id),
+            Ok(InboundCancel::Duplicate)
+        ));
+        let cancel_2 = Message { id: "cancel-2".into(), ..cancel_1 };
+        take(&desk_hub, "home", &cancel_2).unwrap();
+
+        // Only ONE Cmd::CancelRequest was sent to reviewer.
+        let cmd = reviewer_rx.try_recv().expect("exactly one Cmd::CancelRequest");
+        assert!(matches!(cmd, Cmd::CancelRequest { request_id } if request_id == req_id));
+        assert!(reviewer_rx.try_recv().is_err(), "duplicate cancel must not trigger a second Cmd::CancelRequest");
+
+        // Seed sender waiter on laptop_hub and settle the single local request -> exactly 1 Cancelled receipt.
+        let _entry = seed_remote_request(&laptop_hub, &laptop_hub.store.bot("mika").unwrap().unwrap().config, req_id);
+        req.cancel();
+        assert!(!desk_hub.waiting.inbound.locked().contains_key(req_id));
+        assert_eq!(load_outbox(&desk_hub.store, req_id).unwrap().outcome, RequestStatus::Cancelled);
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotReply(r) = mika_rx.recv().await.expect("mika cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("mika receives single Cancelled BotReply");
+        assert_eq!(reply.request_id, req_id);
+        assert!(reply.outcome.is_err());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(mika_rx.try_recv().is_err(), "must emit exactly one Cancelled BotReply");
 
         laptop_slot.node.shutdown().await;
         desk_slot.node.shutdown().await;
