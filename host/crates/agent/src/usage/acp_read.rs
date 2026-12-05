@@ -43,7 +43,18 @@ pub(super) async fn command_reading(
     command: &str,
     parse: fn(&str) -> Option<Vec<Window>>,
 ) -> Option<Vec<Window>> {
-    reading::guarded(app, backend, async {
+    command_reading_for(app, backend, backend, command, parse).await
+}
+
+/// The same reading under `guard_key`: separate login profiles of one agent must not share its guard.
+pub(super) async fn command_reading_for(
+    app: &dyn App,
+    backend: &str,
+    guard_key: &str,
+    command: &str,
+    parse: fn(&str) -> Option<Vec<Window>>,
+) -> Option<Vec<Window>> {
+    reading::guarded(app, guard_key, async {
         let text = ask(app, backend, command).await?;
         parse(&text).ok_or(Stage::Parse)
     })
@@ -175,6 +186,18 @@ mod tests {
         assert!(can_resume(&json!({"agentCapabilities": {"sessionCapabilities": {"resume": {}}}})));
         assert!(!can_resume(&json!({"agentCapabilities": {"sessionCapabilities": {"list": {}}}})));
         assert!(!can_resume(&json!({})));
+    }
+
+    #[test]
+    fn separate_guard_keys_of_one_backend_can_read_together() {
+        let first = reading::test_guard("antigravity").expect("the default login isn't reading");
+        let second = reading::test_guard("profile:one").expect("another profile isn't reading");
+        assert!(reading::test_guard("antigravity").is_none(), "the default login is still guarded");
+        assert!(reading::test_guard("profile:one").is_none(), "that profile is still guarded");
+        drop(first);
+        assert!(reading::test_guard("antigravity").is_some(), "the default login is free again");
+        drop(second);
+        assert!(reading::test_guard("profile:one").is_some(), "the profile is free again");
     }
 
     /// A fake agent's scratch folder, and the app's memory of its session.
