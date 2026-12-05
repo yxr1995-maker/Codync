@@ -622,7 +622,11 @@ impl Actor {
         });
         // Its task goes on with what it left running: nothing is done yet.
         let waits = goes_on == Some(Held::Background);
+        let prompt_turn = self.turn;
         self.turn = None;
+        if self.cfg.is_thread() {
+            tracing::info!(bot_id = %self.cfg.id, turn = ?prompt_turn, "thread prompt turn ended");
+        }
         self.reply_hops = None;
         let host_turn = self.end_host_turn(done.is_ok() && !stopped && stop_reason == "end_turn");
         if self.routine_completion.is_none() {

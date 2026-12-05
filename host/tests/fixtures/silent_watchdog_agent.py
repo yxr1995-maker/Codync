@@ -63,6 +63,21 @@ def tool_call_update(tool_id, status):
     update({"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": status})
 
 
+def background_started(task_id, name):
+    update(
+        {
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": task_id,
+            "name": name,
+            "taskType": "shell",
+        }
+    )
+
+
+def background_ended(task_id):
+    update({"sessionUpdate": "async_task_state_update", "asyncTaskId": task_id, "state": "completed"})
+
+
 def card(pid, options):
     event = threading.Event()
     pending[pid] = event
@@ -108,9 +123,11 @@ def turn(rid):
         if NAME == "joined-turn":
             self_turn(rid, True)
         else:
+            background_started("work-1", "Background work")
             reply(rid, "Prompt done")
             while not pathlib.Path("release-own-turn").exists():
                 time.sleep(0.05)
+            background_ended("work-1")
             self_turn(rid, False)
     elif NAME == "silent":
         text_chunk("Part way")

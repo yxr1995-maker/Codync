@@ -108,6 +108,55 @@ impl WatchdogHost {
         }
     }
 
+    fn host_log_line(&self, thread: &str, mode: &str) -> Option<String> {
+        let log = std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default();
+        log.lines()
+            .find(|line| {
+                line.contains("thread agent turn began")
+                    && line.contains(&format!("bot_id={thread}"))
+                    && line.contains("task_id=turn-1")
+                    && (line.contains(&format!("mode={mode}")) || line.contains(&format!("mode=\"{mode}\"")))
+            })
+            .map(str::to_owned)
+    }
+
+    fn host_prompt_ended(&self, thread: &str) -> bool {
+        let log = std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default();
+        log.lines().any(|line| line.contains("thread prompt turn ended") && line.contains(&format!("bot_id={thread}")))
+    }
+
+    async fn wait_host_prompt_end(&self, thread: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self.host_prompt_ended(thread) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the host never ended {thread}'s initial prompt turn");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn assert_host_agent_turn(&self, thread: &str, mode: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(line) = self.host_log_line(thread, mode) {
+                eprintln!("Host evidence: {line}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let log = std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default();
+                let lines: Vec<_> = log
+                    .lines()
+                    .filter(|line| {
+                        line.contains("thread agent turn began") || line.contains("thread prompt turn ended")
+                    })
+                    .collect();
+                panic!("the host never logged AgentTurn::{mode} for {thread}: {lines:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn assert_thread_agent_turn(&self, bot: &str, thread: &str, mode: &str) {
         // Only a thread asks its ACP agent for `asyncTasks`; this chat stays an ordinary one.
         let init = self.inner.log(bot, "initialize.jsonl");
@@ -138,6 +187,7 @@ impl WatchdogHost {
                 || thread_turn_modes.iter().any(|entry| entry["mode"] == expected),
             "{mode}: the fixture must enter AgentTurn::{expected}: bot={turn_modes:?} thread={thread_turn_modes:?}"
         );
+        self.assert_host_agent_turn(thread, if expected == "Own" { "own" } else { "joined" }).await;
         let history = self.history(thread).await;
         assert!(
             history.iter().any(says_containing("Partial own turn")),
@@ -300,12 +350,34 @@ async fn an_agent_turn_the_thread_began_still_times_out_after_a_partial_reply() 
         let task = started["taskId"].as_str().expect("startThread answers with a task id").to_owned();
         let thread = host.thread_of(&bot, &task).await;
         if mode == "own-turn" {
+            host.wait_for(&thread, "the initial prompt's final reply", |entry| {
+                entry["kind"] == "agent"
+                    && entry["data"]["final"] == true
+                    && entry["data"]["text"].as_str().is_some_and(|text| text.contains("Prompt done"))
+            })
+            .await;
+            host.wait_host_prompt_end(&thread).await;
+            let snapshot = host.inner.snapshot().await;
+            let work = common::bot(&snapshot, &bot)["work"].as_array().expect("the bot lists its work");
+            assert!(
+                work.iter().any(|item| {
+                    item["id"].as_str() == Some(task.as_str())
+                        && item["background"]
+                            .as_array()
+                            .is_some_and(|background| background.iter().any(|task| task["id"] == "work-1"))
+                }),
+                "{mode}: the initial prompt must leave Host-visible background work: {work:?}"
+            );
+            eprintln!("{mode}: Host ended the prompt turn; background keeps the thread alive");
             std::fs::write(host.inner.workspace(&bot).join("release-own-turn"), "").expect("release the own turn");
         }
         if mode == "joined-turn" {
             eprintln!("{mode}: joined turn begins before the initial prompt ends");
         }
         host.wait_for(&thread, "the agent turn's partial text", says_containing("Partial own turn")).await;
+        if mode == "joined-turn" {
+            assert!(!host.host_prompt_ended(&thread), "a Joined turn must begin before the initial prompt ends");
+        }
         host.assert_thread_agent_turn(&bot, &thread, mode).await;
         host.wait_for(&thread, "the agent turn's timeout", timeout_notice).await;
         host.wait_terminal(&thread, true).await;

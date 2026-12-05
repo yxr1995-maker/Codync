@@ -94,9 +94,11 @@ impl Actor {
             return;
         }
         if self.turn.is_some() {
+            tracing::info!(bot_id = %self.cfg.id, task_id = %id, mode = "joined", "thread agent turn began");
             self.agent_turn = Some(AgentTurn::Joined(id));
             return;
         }
+        tracing::info!(bot_id = %self.cfg.id, task_id = %id, mode = "own", "thread agent turn began");
         let turn = self.hub.store.max_turn(&self.lane.chat) + 1;
         self.turn = Some(turn);
         self.agent_turn = Some(AgentTurn::Own(id));
