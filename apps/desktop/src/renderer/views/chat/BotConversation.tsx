@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { BotAvatar } from '../../components/Avatar'
 import { Icon } from '../../components/Icon'
 import { ModalHeader } from '../../components/Overlay'
@@ -19,7 +19,7 @@ import { fill } from '@shared/fill'
 export function BotMessageRow({ exchanges, open }: { exchanges: BotExchange[]; open: (peerId: string) => void }) {
   const tr = useTr()
   const store = useStore()
-  const { peerId, peerName, count, failed } = groupSummary(exchanges)
+  const { peerId, peerName, count, failed } = useMemo(() => groupSummary(exchanges), [exchanges])
   const peer = store.bots.get(peerId)
   const name = store.authorName(peerId, peerName)
   const lead = count > 1 ? `${count} messages with` : verbOf(exchanges[0]!)

@@ -223,7 +223,12 @@ export function parsePreviewAnchor(href: string): {
 } | null {
   const match = /^codync-preview:([^?\s]+)\?([^\s)]+)$/.exec(href)
   if (!match) return null
-  const relativePath = decodeURIComponent(match[1])
+  let relativePath: string
+  try {
+    relativePath = decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
   const params = new URLSearchParams(match[2])
   const line = Number(params.get('line'))
   const row = Number(params.get('row'))

@@ -121,3 +121,7 @@ test('page pt-rect anchors and memory PNG screenshots round-trip into chat reflo
     dataBase64: note.screenshotPng!.dataBase64,
   })
 })
+
+test('parsePreviewAnchor returns null instead of throwing on malformed percent-encoding', () => {
+  assert.equal(parsePreviewAnchor('codync-preview:%E7%A7...?line=1'), null)
+})

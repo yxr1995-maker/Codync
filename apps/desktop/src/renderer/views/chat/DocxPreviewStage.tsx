@@ -488,7 +488,13 @@ export function DocxPreviewStage({
     }
     if (href.startsWith('#')) {
       event.preventDefault()
-      const targetId = decodeURIComponent(href.slice(1))
+      const rawFragment = href.slice(1)
+      let targetId: string
+      try {
+        targetId = decodeURIComponent(rawFragment)
+      } catch {
+        targetId = rawFragment
+      }
       const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(targetId) : targetId
       const target = bodyRef.current?.querySelector(`[id="${escaped}"], a[name="${escaped}"]`)
       target?.scrollIntoView({ behavior: 'smooth', block: 'center' })

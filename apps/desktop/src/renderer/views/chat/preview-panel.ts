@@ -36,7 +36,16 @@ export function shownSheet(sheets: PreviewSheet[], index: number): PreviewSheet 
  */
 export function previewLinks(text: string): { target: string; label: string }[] {
   return [...text.match(/codync-preview:[^\s)\]]+/g) ?? []]
-    .map((target) => ({ target, label: decodeURIComponent(target.slice('codync-preview:'.length).split('?')[0]) }))
+    .map((target) => {
+      const path = target.slice('codync-preview:'.length).split('?')[0]
+      let label = path
+      try {
+        label = decodeURIComponent(path)
+      } catch {
+        label = path.replace(/%(?![0-9A-Fa-f]{2})/g, '%25')
+      }
+      return { target, label }
+    })
     .filter((item, index, all) => all.findIndex((other) => other.target === item.target) === index)
 }
 

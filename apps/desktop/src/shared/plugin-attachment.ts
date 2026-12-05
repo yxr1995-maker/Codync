@@ -71,7 +71,12 @@ export function parseCodyncVirtualPath(
   const raw = pathname.replace(/^\/+/, '')
   if (raw === PLUGIN_BASE_CSS_PATH || raw === `${PLUGIN_BASE_CSS_PATH}/`) return { kind: 'baseCss' }
   if (raw.startsWith(PLUGIN_ATTACHMENT_PATH_PREFIX)) {
-    const token = decodeURIComponent(raw.slice(PLUGIN_ATTACHMENT_PATH_PREFIX.length).split('/')[0] ?? '')
+    let token = ''
+    try {
+      token = decodeURIComponent(raw.slice(PLUGIN_ATTACHMENT_PATH_PREFIX.length).split('/')[0] ?? '')
+    } catch {
+      return null
+    }
     if (!token || token.includes('/') || token.includes('..')) return null
     return { kind: 'attachment', token }
   }

@@ -74,6 +74,12 @@ test('only a deliberate preview link is a button, and a bracketed one ends at it
   ])
 })
 
+test('a malformed preview link is shown literally instead of crashing the chat', () => {
+  assert.deepEqual(previewLinks('见 codync-preview:%E7%A7... 。'), [
+    { target: 'codync-preview:%E7%A7...', label: '%E7%A7...' },
+  ])
+})
+
 test('the chat list is every file the chat can open, newest first, one row per name, sharing each file is asked from', () => {
   const entries = [
     entryOf('user', 'u1', { attachments: [{ id: 'a1', name: 'lease.pdf', size: 4 }, { id: 'a2', name: 'photo.png', size: 9 }] }),
