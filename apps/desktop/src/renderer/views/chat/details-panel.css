@@ -377,7 +377,7 @@
 /* Temporary Artifact Tabs inside native PanelPane: fill steps, no pill outline. */
 .panel-pane[data-temp-artifact="true"] .panel-tabs {
   min-height: 40px;
-  padding: 6px 10px 0;
+  padding: 8px 12px 0;
   border-bottom: 1px solid var(--border);
   background: var(--background);
 }
@@ -385,7 +385,7 @@
   --tab-max: 240px;
 }
 .panel-pane[data-temp-artifact="true"] .panel-tab {
-  height: 33px;
+  height: 32px;
   border-radius: 8px 8px 0 0;
   padding-right: 4px;
 }

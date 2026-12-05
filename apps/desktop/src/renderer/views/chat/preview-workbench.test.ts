@@ -134,7 +134,8 @@ test('leaving the conversation and coming back keeps its tabs, active document a
   // ChatView unmounts when the view switches; the workbench store does not.
   const chatView = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
   assert.match(chatView, /const workbench = usePreviewWorkbench\(\)/, 'tabs must come from window memory, not ChatView')
-  assert.match(chatView, /const workbenchMode = workbench\.getMode\(botId\)/, 'the open panel must come back too')
+  assert.match(chatView, /const storedWorkbenchMode = workbench\.getMode\(botId\)/, 'the open panel must come back too')
+  assert.match(chatView, /const effectiveWorkbenchMode = deriveWorkbenchMode\(/)
   assert.doesNotMatch(chatView, /useState<WorkbenchMode \| null>/, 'mode must not be local view state')
 
   assert.equal(workbench.getMode('bot-1'), 'preview')

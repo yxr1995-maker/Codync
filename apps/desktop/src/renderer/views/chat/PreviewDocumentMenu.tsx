@@ -59,12 +59,12 @@ export function PreviewDocumentMenu({ botId, documents, activeId, views, openDoc
       verbatim: true,
       action: () => openDocument(file.relativePath),
     })),
-    ...(!files.length && !documents.length ? [{ title: loading ? tr('Loading…') : error || tr('No previewable files in this workspace'), disabled: true, action: () => {} }] : []),
+    ...(!files.length && !documents.length ? [{ title: loading ? tr('Loading…') : error || tr('No previewable files in this workspace'), verbatim: true, disabled: true, action: () => {} }] : []),
     ...views.map((view, index) => ({
       title: view.label,
       icon: view.icon,
       verbatim: view.verbatim,
-      divider: index === 0 || documents.length > 0 || files.length > 0,
+      divider: index === 0,
       action: () => openView(view.id),
     })),
   ]

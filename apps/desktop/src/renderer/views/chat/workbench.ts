@@ -39,6 +39,18 @@ export function artifactPreviewTabIcon(filename: string): 'tablecells' | 'globe'
   return 'doc.text'
 }
 
+/** The mode a rebuilt chat can actually show: stale plugin/visual/preview state must not open an empty pane. */
+export function effectiveWorkbenchMode(mode: WorkbenchMode | null, state: {
+  hasPreviewDocuments: boolean
+  hasPluginTarget: boolean
+  hasVisualTarget: boolean
+}): WorkbenchMode | null {
+  if (mode === 'preview') return state.hasPreviewDocuments ? 'preview' : null
+  if (mode === 'plugin') return state.hasPluginTarget ? 'plugin' : null
+  if (mode === 'visual') return state.hasVisualTarget ? 'visual' : null
+  return mode
+}
+
 /** The toolbar toggle's next state: open `mode`, switch to it, or close it when it is already showing. */
 export function toggleWorkbenchMode(current: WorkbenchMode | null, mode: WorkbenchMode): WorkbenchMode | null {
   return current === mode ? null : mode

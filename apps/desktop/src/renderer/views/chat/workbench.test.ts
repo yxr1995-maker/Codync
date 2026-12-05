@@ -8,6 +8,7 @@ import {
   artifactPreviewTabIcon,
   artifactPreviewTabLabel,
   clampWorkbenchWidth,
+  effectiveWorkbenchMode,
   shouldFallbackAfterTimeout,
   toggleWorkbenchMode,
   WORKBENCH_KEYBOARD_STEP,
@@ -28,6 +29,22 @@ test('the workbench opens one mode, switches between modes, and closes on its ow
 test('workbench mode includes plugin and visual', () => {
   const modes: WorkbenchMode[] = ['details', 'preview', 'plugin', 'visual']
   assert.deepEqual(modes, ['details', 'preview', 'plugin', 'visual'])
+})
+
+test('a rebuilt chat cannot show an empty plugin, visual or preview pane', () => {
+  const backed = { hasPreviewDocuments: true, hasPluginTarget: true, hasVisualTarget: true }
+  assert.equal(effectiveWorkbenchMode('plugin', { ...backed, hasPluginTarget: false }), null)
+  assert.equal(effectiveWorkbenchMode('visual', { ...backed, hasVisualTarget: false }), null)
+  assert.equal(effectiveWorkbenchMode('preview', { ...backed, hasPreviewDocuments: false }), null)
+  assert.equal(effectiveWorkbenchMode('details', backed), 'details')
+  assert.equal(effectiveWorkbenchMode(null, backed), null)
+  assert.equal(effectiveWorkbenchMode('plugin', backed), 'plugin')
+  assert.equal(effectiveWorkbenchMode('visual', backed), 'visual')
+  assert.equal(effectiveWorkbenchMode('preview', backed), 'preview')
+
+  const chat = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
+  assert.match(chat, /const panelOpen = effectiveWorkbenchMode !== null/)
+  assert.match(chat, /mode={effectiveWorkbenchMode}/)
 })
 
 test('shouldFallbackAfterTimeout waits for the budget', () => {
