@@ -27,6 +27,7 @@ import { extractMentions, mentionSuggestions, returnMentions, withMention } from
 import { builtInCommand, chipSkills, matching, offeredAt, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, type SlashCommand } from './slash-commands'
 import { removedChip, skillInsert, slashTrigger, type Caret } from './skill-chips'
 import { clearPendingReviewNotes, removePendingReviewNote, usePendingReviewNotes, type PendingReviewNote } from './review-note-drafts'
+import { MAX_DRAFT_ATTACHMENTS, validateAndDecodeDraftAttachments } from './draft-attachments'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
@@ -103,7 +104,8 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const canAttach = thread ? !!thread.files : !!bot
   const attach = useComposerFiles(canAttach, thread?.keepFiles, !thread && !about ? botId : undefined)
   const files = attach.files
-  const reviewNotes = usePendingReviewNotes(botId)
+  const pendingNotes = usePendingReviewNotes(botId)
+  const reviewNotes = thread ? [] : pendingNotes
   // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
   const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
@@ -254,8 +256,11 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       const message = lines.length
         ? [draft.trimEnd(), '请在当前工作区的预览中处理以下修改意见：', ...lines].filter(Boolean).join('\n\n')
         : draft
+      const noteFiles = validateAndDecodeDraftAttachments(
+        reviewNotes.flatMap((note) => note.attachments).slice(0, Math.max(0, MAX_DRAFT_ATTACHMENTS - files.length)),
+      )
       store.send(message, botId, {
-        files,
+        files: [...files, ...(noteFiles.ok ? noteFiles.files.map((file) => ({ id: crypto.randomUUID(), name: file.name, data: file.data })) : [])],
         pasted: pasted.current,
         replyTo: reply ?? (about && artifactQuote(about)),
         ...(targeting?.mentions.length ? targeting : {}),
@@ -269,7 +274,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const submitLater = useSubmitAfterRender(submit)
   useVoiceShortcut(dictation, draft, submitLater, () => field.current?.focus())
 
-  const trailing: Trailing = onInterrupt && !draft && !files.length ? 'interrupt' : working && !draft && !files.length ? 'stop' : onCall && !draft && !files.length ? 'call' : 'send'
+  const trailing: Trailing = onInterrupt && !draft && !files.length && !pendingNotes.length ? 'interrupt' : working && !draft && !files.length && !pendingNotes.length ? 'stop' : onCall && !draft && !files.length && !pendingNotes.length ? 'call' : 'send'
   const [symbol, label] = ({
     interrupt: ['stop.fill', 'Interrupt'],
     stop: ['stop.fill', tr('Stop')],

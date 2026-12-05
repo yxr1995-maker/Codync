@@ -10,13 +10,11 @@ import { type SharedFile } from '@shared/models'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { addPendingReviewNotes } from './review-note-drafts'
-import { annotationReflowAttachments } from '@shared/preview-annotations'
 import { DocxPreviewStage } from './DocxPreviewStage'
 import { PdfPreviewCanvas } from './PdfPreviewCanvas'
 import { PreviewToolbar, type PreviewZoomMode } from './PreviewToolbar'
 import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
 import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
-import { enqueueDraftAttachments, validateAndDecodeDraftAttachments } from './draft-attachments'
 import { canonicalAnnotationFileId } from './drag-out.ts'
 import {
   cellRef,
@@ -108,7 +106,6 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [pageCount, setPageCount] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [docxCommentsOpen, setDocxCommentsOpen] = useState(false)
-  const [focusAnchor, setFocusAnchor] = useState<PreviewPageAnchor | null>(null)
   const [jumpTarget, setJumpTarget] = useState<{ page: number; nonce: number } | null>(null)
   const [panelBox, setPanelBox] = useState<RectBoxPx>({ left: 0, top: 0, right: 560, bottom: 720 })
 
@@ -128,15 +125,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!focus) return
     setFocused(focus)
     setActivePath(focus.relativePath)
-    setFocusAnchor('page' in focus && focus.selectionRectsPt?.length
-      ? {
-          page: focus.page,
-          excerpt: '',
-          selectionRectsPt: focus.selectionRectsPt,
-          ...(focus.pageWidthPt ? { pageWidthPt: focus.pageWidthPt } : {}),
-          ...(focus.pageHeightPt ? { pageHeightPt: focus.pageHeightPt } : {}),
-        }
-      : null)
     if ('sheet' in focus) {
       setError('')
       setSelectedCell({ row: Math.max(1, focus.row), column: Math.max(0, focus.column - 1) })
@@ -182,7 +170,6 @@ export const PreviewPanel = memo(function PreviewPanel({
     setPageCount(0)
     setCurrentPage(1)
     setDocxCommentsOpen(false)
-    setFocusAnchor(null)
     setJumpTarget(null)
     store.ready().then((client) => client.previewRead(botId, activePath)).then((result) => {
       if (alive) setContent(result)
@@ -508,18 +495,11 @@ export const PreviewPanel = memo(function PreviewPanel({
       const shot = note.screenshotPng ?? screenshotsRef.current.get(note.id)
       return shot ? { ...note, screenshotPng: shot } : note
     })
-    const reflow = annotationReflowAttachments(withShots)
     addPendingReviewNotes(botId, withShots)
-    if (reflow.attachments.length > 0) {
-      const decoded = validateAndDecodeDraftAttachments(reflow.attachments)
-      if (decoded.ok && decoded.files.length > 0) {
-        enqueueDraftAttachments(botId, decoded.files, 'append')
-      }
-    }
     const flushed = [...annotations]
     screenshotsRef.current.clear()
     setAnnotations([])
-    setNotice(tr('Review notes are in the chat draft'))
+    setNotice(tr('{count} review notes ready to send').replace('{count}', String(withShots.length)))
     void store.ready()
       .then(async (client) => {
         await Promise.allSettled(
@@ -759,6 +739,15 @@ export const PreviewPanel = memo(function PreviewPanel({
     )
   }
 
+  const focusAnchor: PreviewPageAnchor | null = focused && 'page' in focused && focused.relativePath === shownFile?.relativePath && focused.selectionRectsPt?.length
+    ? {
+        page: focused.page,
+        excerpt: '',
+        selectionRectsPt: focused.selectionRectsPt,
+        ...(focused.pageWidthPt ? { pageWidthPt: focused.pageWidthPt } : {}),
+        ...(focused.pageHeightPt ? { pageHeightPt: focused.pageHeightPt } : {}),
+      }
+    : null
   const activeDraftAnchor: PreviewPageAnchor | null =
     pending && 'page' in pending.anchor ? pending.anchor : focusAnchor
 

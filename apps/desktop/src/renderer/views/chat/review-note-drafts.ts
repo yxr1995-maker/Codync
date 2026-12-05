@@ -13,6 +13,7 @@ export interface PendingReviewNote {
   note: PreviewAnnotation
   location: string
   markdown: string
+  attachments: readonly PreviewAnnotationScreenshot[]
 }
 
 const byBot = new Map<string, PendingReviewNote[]>()
@@ -53,6 +54,7 @@ function build(notes: readonly PreviewAnnotation[]): PendingReviewNote[] {
     },
     location: annotationLocation(note),
     markdown: annotationMarkdown(note, index),
+    attachments: note.screenshotPng ? [note.screenshotPng as PreviewAnnotationScreenshot] : [],
   }))
 }
 
@@ -62,7 +64,7 @@ export function addPendingReviewNotes(botId: string, notes: readonly PreviewAnno
   emit(botId)
 }
 
-/** Removes one chip, leaving the typed draft and the other chips alone. */
+/** Removes one chip without changing the typed draft or the other chips. */
 export function removePendingReviewNote(botId: string, id: string): void {
   const current = pendingReviewNotes(botId)
   const next = current.filter((pending) => pending.id !== id)

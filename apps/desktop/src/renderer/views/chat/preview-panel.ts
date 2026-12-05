@@ -52,8 +52,13 @@ export function previewLinks(text: string): { target: string; label: string }[] 
 /** Whether a failed host call means "this computer's host has no workspace view for this bot", not a real failure. */
 export function isUnknownMethodError(reason: unknown): boolean {
   const status = typeof reason === 'object' && reason !== null && 'status' in reason ? (reason as { status?: unknown }).status : null
-  if (status === 404) return true
-  return /unknown method|unknown bot|has no bound project workspace/i.test(reason instanceof Error ? reason.message : String(reason))
+  const message = reason instanceof Error
+    ? reason.message
+    : typeof reason === 'object' && reason !== null && 'message' in reason && typeof reason.message === 'string'
+      ? reason.message
+      : String(reason)
+  return /unknown method|unknown bot|has no bound project workspace/i.test(message)
+    || (status === 404 && !/not found|no such|missing/i.test(message))
 }
 
 /**

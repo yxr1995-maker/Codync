@@ -311,8 +311,12 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     const anchor = explicitAnchor ?? parsed ?? undefined
     const relativePath = explicitAnchor ? target : (parsed?.relativePath ?? target)
     const fileName = relativePath.split(/[\\/]/).at(-1) ?? relativePath
-    const attachment = chatPreviewTargets(chatEntries, botId)
-      .find((item) => item.name === fileName || item.name === relativePath)
+    const targets = chatPreviewTargets(chatEntries, botId)
+    // A preview link written from an attachment uses that file's name; a workspace link keeps its full relative
+    // path. Only a bare filename may fall back to a same-named attachment, so a workspace path cannot be hijacked
+    // by an unrelated uploaded file with the same leaf name.
+    const attachment = targets.find((item) => item.name === relativePath)
+      ?? (relativePath === fileName ? targets.find((item) => item.name === fileName) : undefined)
     if (attachment) {
       openAttachment(attachment, anchor)
       return
