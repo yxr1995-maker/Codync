@@ -5,6 +5,8 @@ partial text then silence, an active tool that finishes or stays stuck, a card
 the user answers, or a thread turn the agent starts by itself. The `own-turn`
 mode waits for `release-own-turn` before starting that turn, after the initial
 user prompt has ended.
+The `usage-heartbeat` mode keeps sending usage updates; `background-heartbeat`
+then sends only background-task reports after its first reply chunk.
 """
 
 import json
@@ -63,6 +65,10 @@ def tool_call_update(tool_id, status):
     update({"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": status})
 
 
+def usage_update(used):
+    update({"sessionUpdate": "usage_update", "used": used, "size": 128000})
+
+
 def background_started(task_id, name):
     update(
         {
@@ -76,6 +82,11 @@ def background_started(task_id, name):
 
 def background_ended(task_id):
     update({"sessionUpdate": "async_task_state_update", "asyncTaskId": task_id, "state": "completed"})
+
+
+def background_progress(task_id):
+    # Some adapters send progress without a description; those reports parse as Other.
+    update({"sessionUpdate": "async_task_progress", "asyncTaskId": task_id})
 
 
 def card(pid, options):
@@ -133,6 +144,19 @@ def turn(rid):
         text_chunk("Part way")
         time.sleep(60)
         reply(rid)
+    elif NAME == "usage-heartbeat":
+        text_chunk("Part way")
+        for used in range(7611, 7611 + int(SECONDS)):
+            time.sleep(1)
+            usage_update(used)
+        reply(rid)
+    elif NAME == "background-heartbeat":
+        text_chunk("Part way")
+        background_started("t1", "Background work")
+        for _ in range(int(SECONDS) + 1):
+            time.sleep(1)
+            background_progress("t1")
+        reply(rid, "Done")
     elif NAME == "tool":
         tool_call("t1", "in_progress")
         time.sleep(SECONDS)

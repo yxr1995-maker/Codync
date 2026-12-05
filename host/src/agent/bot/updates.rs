@@ -35,10 +35,20 @@ impl Actor {
                 self.background_lost();
             }
             Some(Incoming::Update(update)) => {
-                if !self.on_session_wide(&update)
-                    && update.session.as_deref() == self.turn_session.as_deref()
-                    && self.turn.is_some()
-                {
+                let in_turn = self.turn.is_some() && update.session.as_deref() == self.turn_session.as_deref();
+                let background = match &update.event {
+                    Event::Task(_) => true,
+                    Event::Other(value) => codync_agent::events::is_background_update(value),
+                    _ => false,
+                };
+                // Background work shares the prompt session and lives on after this turn. Its updates must not hold
+                // this turn's watchdog open; every other update on the turn session is activity, including ones
+                // that produce no chat entry (usage, compaction, mode changes, or a later adapter event).
+                if in_turn && !background {
+                    self.touch_progress();
+                }
+                let session_wide = self.on_session_wide(&update);
+                if !session_wide && in_turn {
                     self.on_update(update.event);
                 }
             }
@@ -87,18 +97,15 @@ impl Actor {
                     self.agent_error = Some(error.to_owned());
                     return;
                 }
-                self.touch_progress();
                 self.unheard.clear();
                 self.append(SegKind::Text, &text);
                 self.set_activity("Writing a reply…");
             }
             Event::Thought { text } => {
-                self.touch_progress();
                 self.append(SegKind::Thought, &text);
                 self.set_activity("Thinking…");
             }
             Event::ToolStarted(call) => {
-                self.touch_progress();
                 let call = *call;
                 self.unheard.clear();
                 self.close_seg();
@@ -123,7 +130,6 @@ impl Actor {
                 self.set_activity(&working);
             }
             Event::ToolUpdated(call) => {
-                self.touch_progress();
                 let call = *call;
                 let Some(entry_id) = self.tools.get(&call.id).cloned() else { return };
                 let Some(mut e) = self.hub.store.entry(&entry_id) else { return };
@@ -164,7 +170,6 @@ impl Actor {
                 }
             }
             Event::Plan { entries } => {
-                self.touch_progress();
                 let data = json!({"entries": entries, "author": self.author()});
                 match &self.plan_entry {
                     Some(id) => {
