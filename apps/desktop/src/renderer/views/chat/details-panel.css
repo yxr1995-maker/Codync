@@ -329,8 +329,14 @@
 .group-details-flow {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 20px;
   padding: 0 16px;
+}
+.group-details-flow .card-section {
+  gap: 7px;
+}
+.group-details-flow .card-section.folded .card-section-body {
+  margin-top: -7px;
 }
 .group-details-flow .card-section-rows {
   overflow: hidden;

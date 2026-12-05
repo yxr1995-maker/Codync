@@ -42,7 +42,7 @@
 .kanban-section {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 7px;
 }
 
 .kanban-toolbar {
@@ -89,7 +89,11 @@
 .kanban-groups {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
+}
+.kanban-toolbar + .kanban-groups,
+.kanban-toolbar + .kanban-empty {
+  margin-top: 6px;
 }
 .kanban-group-toggle {
   gap: 6px;
