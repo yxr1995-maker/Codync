@@ -417,17 +417,35 @@ async fn read(hub: &Hub, readers: Vec<&'static Reader>) {
         }));
         for profile in listed_profiles(hub, reader) {
             readings.push(Box::pin(async move {
-                let guard_key = format!("{}:{profile}", reader.name());
-                let reading = if profile == reader.name() || usage::busy(&guard_key) {
+                let guard_key = format!("{}:{profile}", reader.id);
+                let Some(reading) = profile_reading(hub, reader, &profile, &guard_key).await else {
                     return;
-                } else {
-                    read_profile(hub, reader, &profile).await.map_or(Reading::Unknown, Reading::All)
                 };
                 hub.update_usage(|usage| usage.land(reader, reader.source, Some(&profile), reading));
             }));
         }
     }
     while readings.next().await.is_some() {}
+}
+
+/// One profile's reading, or `None` to land nothing: a check that found nothing while the same profile's reading
+/// is still under way is that reading's to tell.
+async fn profile_reading(hub: &Hub, reader: &Reader, profile: &str, guard_key: &str) -> Option<Reading> {
+    profile_reading_with(hub, reader, profile, |key| usage::busy(key), guard_key).await
+}
+
+async fn profile_reading_with<F: Fn(&str) -> bool>(
+    hub: &Hub,
+    reader: &Reader,
+    profile: &str,
+    busy: F,
+    guard_key: &str,
+) -> Option<Reading> {
+    match read_profile(hub, reader, profile).await {
+        Some(windows) => Some(Reading::All(windows)),
+        None if busy(guard_key) => None,
+        None => Some(Reading::Unknown),
+    }
 }
 
 /// The login profiles listed under `reader`'s agent, when it can read one.
@@ -474,6 +492,40 @@ mod tests {
 
     fn reader(id: &str) -> &'static Reader {
         services::reader(id).expect("a reader")
+    }
+
+    #[tokio::test]
+    async fn a_busy_profile_reading_is_left_to_the_reader_in_flight() {
+        use services::ProfileRead;
+        static SAME_NAME: Reader = Reader {
+            id: "antigravity",
+            source: "antigravity",
+            found_without_cli: None,
+            read: |_| Box::pin(async { Outcome::Failed }),
+            read_profile: Some(ProfileRead::App(|_hub, profile| {
+                let profile = profile.to_owned();
+                Box::pin(async move {
+                    (profile == "antigravity").then(|| vec![Window::new("seven_day", "Weekly", 10.0, None)])
+                })
+            })),
+        };
+        let hub = services::tests::hub();
+        login_profiles::tests::insert(&hub.store, &[("busy", "antigravity"), ("antigravity", "antigravity")]);
+        login_profiles::note_signed_in(&hub.store, "busy", true);
+        login_profiles::note_signed_in(&hub.store, "antigravity", true);
+        set_shown(&hub, "antigravity", true).expect("the agent is wanted");
+        services::sync(&hub);
+        let busy = |key: &str| key == "antigravity:busy" || usage::busy(key);
+        assert!(profile_reading_with(&hub, &SAME_NAME, "busy", &busy, "antigravity:busy").await.is_none());
+        assert!(matches!(
+            profile_reading_with(&hub, &SAME_NAME, "antigravity", &busy, "antigravity:antigravity").await,
+            Some(Reading::All(windows)) if windows == vec![Window::new("seven_day", "Weekly", 10.0, None)]
+        ));
+        let no_busy = |_: &str| false;
+        assert!(matches!(
+            profile_reading_with(&hub, &SAME_NAME, "busy", no_busy, "antigravity:busy").await,
+            Some(Reading::Unknown)
+        ));
     }
 
     #[tokio::test]
