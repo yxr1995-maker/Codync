@@ -227,7 +227,7 @@ mod tests {
         }
 
         let app = Reporter(Mutex::new(Vec::new()));
-        let _ = command_reading_for(&app, "antigravity", "antigravity:profile", "usage", |_| None).await;
+        let _ = command_reading_for(&app, "antigravity", "antigravity:report-only-profile", "usage", |_| None).await;
         assert_eq!(app.0.locked().as_slice(), ["antigravity"]);
     }
 
