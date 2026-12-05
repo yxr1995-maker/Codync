@@ -90,6 +90,9 @@ run('npm', ['run', 'build'])
 const base = parse(readFileSync(join(root, 'electron-builder.yml'), 'utf8'))
 const dev = parse(readFileSync(join(root, 'electron-builder.dev.yml'), 'utf8'))
 const isDev = env === 'dev'
+const screenPlist = isDev ? 'com.pokai.Codync.dev.screen.plist' : 'com.pokai.Codync.screen.plist'
+const screenPlistSrc = join(root, 'resources/mac', screenPlist)
+if (!existsSync(screenPlistSrc)) throw new Error(`missing screen LaunchAgent plist at ${screenPlistSrc}`)
 const config = {
   ...base,
   ...(isDev ? dev : {}),
@@ -108,7 +111,10 @@ const config = {
       { from: join(native, 'codync-host'), to: 'codync-host' },
       { from: join(native, 'codync-speech'), to: 'codync-speech' },
     ],
-    extraFiles: [{ from: join(native, 'CodyncScreen.app'), to: 'Library/LoginItems/CodyncScreen.app' }],
+    extraFiles: [
+      { from: join(native, 'CodyncScreen.app'), to: 'Library/LoginItems/CodyncScreen.app' },
+      { from: screenPlistSrc, to: `Library/LaunchAgents/${screenPlist}` },
+    ],
   },
 }
 delete config.mac.signIgnore
@@ -141,6 +147,9 @@ for (const path of ['out/main/index.js', 'out/preload/index.js', 'out/renderer/i
 }
 if (!entry('node_modules/electron-updater')) throw new Error('Gate 1: app.asar node_modules is missing electron-updater')
 console.log('  ok node_modules/electron-updater')
+const bundledPlist = join(appDir, 'Contents/Library/LaunchAgents', screenPlist)
+if (!existsSync(bundledPlist)) throw new Error(`Gate 1: app bundle is missing Library/LaunchAgents/${screenPlist}`)
+console.log(`  ok Library/LaunchAgents/${screenPlist}`)
 console.log('[GATE 1] PASS')
 
 // ---------------- Gate 2: an Electron cold start on an isolated home, port and user data ----------------
