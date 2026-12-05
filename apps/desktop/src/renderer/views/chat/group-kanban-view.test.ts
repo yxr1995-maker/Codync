@@ -101,24 +101,26 @@ test('v3 single-flow group sidebar removes segmented tabs, grid columns, flag ic
   assert.match(kanbanCss, /\.kanban-review-dot/)
 })
 
-test('v3 group sidebar CSS enforces proximity rhythm (top gap >= 2.5x title-to-card gap)', () => {
+test('v3 group sidebar CSS enforces unified 4px spacing scale without negative margins', () => {
   const detailsCss = readFileSync(new URL('./details-panel.css', import.meta.url), 'utf8')
   const kanbanCss = readFileSync(new URL('./group-kanban.css', import.meta.url), 'utf8')
+  const groupSectionCss = detailsCss.slice(detailsCss.indexOf('/* Group sidebar:'), detailsCss.indexOf('.group-plugin-sheet-body'))
 
-  const flowGap = Number(detailsCss.match(/\.group-details-flow\s*\{[^}]*?gap:\s*(\d+)px/)?.[1])
-  const sectionGap = Number(detailsCss.match(/\.group-details-flow\s+\.card-section\s*\{[^}]*?gap:\s*(\d+)px/)?.[1])
-  const foldedMargin = Number(detailsCss.match(/\.group-details-flow\s+\.card-section\.folded\s+\.card-section-body\s*\{[^}]*?margin-top:\s*(-?\d+)px/)?.[1])
-  const kanbanSectionGap = Number(kanbanCss.match(/\.kanban-section\s*\{[^}]*?gap:\s*(\d+)px/)?.[1])
-  const kanbanGroupsGap = Number(kanbanCss.match(/\.kanban-groups\s*\{[^}]*?gap:\s*(\d+)px/)?.[1])
-  const toolbarToGroupsMargin = Number(kanbanCss.match(/\.kanban-toolbar\s*\+\s*\.kanban-groups[^}]*?margin-top:\s*(\d+)px/)?.[1])
+  assert.doesNotMatch(kanbanCss, /margin[^;]*:-/)
+  assert.doesNotMatch(groupSectionCss, /margin[^;]*:-/)
 
-  assert.ok(flowGap >= 16 && flowGap <= 20, `expected flowGap 16-20px, got ${flowGap}`)
-  assert.ok(kanbanGroupsGap >= 16 && kanbanGroupsGap <= 20, `expected kanbanGroupsGap 16-20px, got ${kanbanGroupsGap}`)
-  assert.ok(sectionGap >= 6 && sectionGap <= 8, `expected sectionGap 6-8px, got ${sectionGap}`)
-  assert.ok(kanbanSectionGap >= 6 && kanbanSectionGap <= 8, `expected kanbanSectionGap 6-8px, got ${kanbanSectionGap}`)
-  assert.equal(foldedMargin, -sectionGap)
-  assert.ok(flowGap >= sectionGap * 2.5)
-  assert.ok(kanbanGroupsGap >= sectionGap * 2.5)
-  const toolbarToFirstGroup = kanbanSectionGap + toolbarToGroupsMargin
-  assert.ok(toolbarToFirstGroup >= 12 && toolbarToFirstGroup <= 14, `expected toolbar->first-group 12-14px, got ${toolbarToFirstGroup}`)
+  assert.match(groupSectionCss, /\.details-identity\s*\{[^}]*?padding:\s*28px 16px 16px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s*\{[^}]*?gap:\s*20px;[^}]*?padding:\s*0 16px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.card-section-title\s*\+\s*\.card-section-rows,[\s\S]*?margin-top:\s*8px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.card-section\.folded\s+\.card-section-title\s*\+\s*\.card-section-body\s*\{[^}]*?margin-top:\s*0;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.hairline\.inset\s*\{[^}]*?margin:\s*0 14px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.card-row\s*\{[^}]*?padding:\s*12px 14px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.member-row\s*\{[^}]*?padding:\s*12px 14px;/)
+  assert.match(groupSectionCss, /\.group-card-action-row\s*\{[^}]*?padding:\s*12px 14px;/)
+
+  assert.match(kanbanCss, /\.kanban-section\s*>\s*\.card-section-title\s*\+\s*\*\s*\{[^}]*?margin-top:\s*8px;/)
+  assert.match(kanbanCss, /\.kanban-groups\s*\{[^}]*?gap:\s*16px;/)
+  assert.match(kanbanCss, /\.kanban-toolbar\s*\+\s*\.kanban-groups,[\s\S]*?margin-top:\s*12px;/)
+  assert.match(kanbanCss, /\.kanban-goal-row\s*\{[^}]*?padding:\s*12px 14px;/)
+  assert.match(kanbanCss, /\.kanban-task-row\s*\{[^}]*?padding:\s*12px 14px;/)
 })

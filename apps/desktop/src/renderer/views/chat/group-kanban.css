@@ -1,6 +1,6 @@
 /* Group-details goal & shared tasks: single-flow vertical groups in native Codync tokens. */
 .kanban-goal-edit {
-  padding: 2px 4px;
+  padding: 0 4px;
   border-radius: var(--radius-xs);
   transition: background-color var(--hover);
 }
@@ -13,10 +13,10 @@
 .kanban-goal-row {
   display: flex;
   align-items: center;
-  width: calc(100% + 32px);
+  width: 100%;
   min-height: 52px;
-  margin: -12px -16px;
-  padding: 12px 16px;
+  margin: 0;
+  padding: 12px 14px;
   text-align: left;
 }
 .kanban-goal-row:disabled {
@@ -25,13 +25,14 @@
 .kanban-goal-input {
   width: 100%;
   min-width: 0;
+  min-height: 52px;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--text);
   font-size: var(--text-body);
   line-height: 1.4;
-  padding: 0;
+  padding: 12px 14px;
 }
 .kanban-goal-input::placeholder,
 .kanban-sheet-input::placeholder,
@@ -42,7 +43,10 @@
 .kanban-section {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 0;
+}
+.kanban-section > .card-section-title + * {
+  margin-top: 8px;
 }
 
 .kanban-toolbar {
@@ -89,14 +93,14 @@
 .kanban-groups {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 .kanban-toolbar + .kanban-groups,
 .kanban-toolbar + .kanban-empty {
-  margin-top: 6px;
+  margin-top: 12px;
 }
 .kanban-group-toggle {
-  gap: 6px;
+  gap: 8px;
 }
 .kanban-review-dot {
   width: 6px;
@@ -110,10 +114,10 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  width: calc(100% + 32px);
+  width: 100%;
   min-height: 52px;
-  margin: -12px -16px;
-  padding: 12px 12px 12px 16px;
+  margin: 0;
+  padding: 12px 14px;
 }
 .kanban-task-main {
   flex: 1;
