@@ -49,6 +49,12 @@ pub fn digest(parts: &[&str]) -> u64 {
     hasher.finish()
 }
 
+fn refill(pair: &mut Pair, now: Instant) {
+    let refilled = now.duration_since(pair.at).as_secs_f64() / REFILL.as_secs_f64();
+    pair.tokens = (pair.tokens + refilled).min(BURST);
+    pair.at = now;
+}
+
 /// A chain of handoffs ends after `limit`, on the sending computer and the receiving one.
 pub fn check_hops(hops: u8, limit: u8) -> Result<(), String> {
     if hops > limit {
@@ -84,9 +90,7 @@ impl Guard {
             let ago = now.duration_since(at).as_secs();
             return Err(format!("the same message arrived {ago}s ago; it isn't delivered twice"));
         }
-        let refilled = now.duration_since(p.at).as_secs_f64() / REFILL.as_secs_f64();
-        p.tokens = (p.tokens + refilled).min(BURST);
-        p.at = now;
+        refill(p, now);
         if p.tokens < 1.0 {
             let wait = REFILL.mul_f64(1.0 - p.tokens).as_secs();
             return Err(format!("too many messages between these two agents; slow down (next one in {wait}s)"));
@@ -110,7 +114,7 @@ impl Guard {
             let ago = now.duration_since(at).as_secs();
             return Err(format!("the same stage heartbeat arrived {ago}s ago; it isn't delivered twice"));
         }
-        p.at = now;
+        refill(p, now);
         p.last_heartbeat = Some((said, now));
         Ok(())
     }
@@ -202,5 +206,18 @@ mod tests {
         for n in 100..105 {
             guard.admit("a>b".into(), 0, n, t).unwrap();
         }
+    }
+
+    #[test]
+    fn heartbeats_do_not_starve_burst_tokens_after_a_refill() {
+        let mut guard = Guard::default();
+        let t = Instant::now();
+        for seq in 0..5 {
+            guard.admit("a>b".into(), 0, seq, t).unwrap();
+        }
+        assert!(guard.admit("a>b".into(), 0, 5, t).is_err());
+        guard.admit_heartbeat("a>b".into(), 0, 100, t + REFILL / 4).unwrap();
+        guard.admit_heartbeat("a>b".into(), 0, 101, t + REFILL / 2).unwrap();
+        guard.admit("a>b".into(), 0, 6, t + REFILL).unwrap();
     }
 }
