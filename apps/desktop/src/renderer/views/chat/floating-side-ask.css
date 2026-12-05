@@ -50,7 +50,6 @@
   user-select: none;
   min-width: 0;
   position: relative;
-  z-index: 1;
 }
 
 .floating-side-ask-back {
@@ -71,6 +70,11 @@
   font-weight: 500;
   white-space: nowrap;
   transition: background 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+.floating-side-ask-titlebar > .icon-button {
+  position: relative;
+  z-index: 3;
 }
 
 .floating-side-ask-back:hover {

@@ -84,6 +84,15 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
     setResizing(false)
   }, [])
 
+  useEffect(() => {
+    if (!open) return
+    window.addEventListener('blur', stopGesture)
+    return () => {
+      window.removeEventListener('blur', stopGesture)
+      stopGesture()
+    }
+  }, [open, stopGesture])
+
   const beginResize = useCallback((event: PointerEvent<HTMLDivElement>) => {
     const direction = resizeDirectionOf(event.target)
     if (!direction) return
@@ -108,6 +117,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
         onPointerMove={continueGesture}
         onPointerUp={end}
         onPointerCancel={end}
+        onLostPointerCapture={stopGesture}
       >
         <button
           type="button"
@@ -137,6 +147,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
           onPointerMove={continueGesture}
           onPointerUp={end}
           onPointerCancel={end}
+          onLostPointerCapture={stopGesture}
         />
       ))}
     </div>
