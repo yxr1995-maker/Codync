@@ -105,7 +105,9 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const attach = useComposerFiles(canAttach, thread?.keepFiles, !thread && !about ? botId : undefined)
   const files = attach.files
   const pendingNotes = usePendingReviewNotes(botId)
-  const reviewNotes = thread ? [] : pendingNotes
+  // Notes are staged for the main chat only: a thread or an artifact reply has its own destination and must not
+  // show, send or clear what is waiting in the main composer.
+  const reviewNotes = thread || about ? [] : pendingNotes
   // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
   const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
@@ -246,7 +248,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       cancelReply?.()
       pasted.current = []
       setDraft('')
-      clearPendingReviewNotes(botId)
+      if (!thread && !about) clearPendingReviewNotes(botId)
       attach.clear()
       field.current?.focus()
     }
@@ -274,7 +276,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const submitLater = useSubmitAfterRender(submit)
   useVoiceShortcut(dictation, draft, submitLater, () => field.current?.focus())
 
-  const trailing: Trailing = onInterrupt && !draft && !files.length && !pendingNotes.length ? 'interrupt' : working && !draft && !files.length && !pendingNotes.length ? 'stop' : onCall && !draft && !files.length && !pendingNotes.length ? 'call' : 'send'
+  const trailing: Trailing = onInterrupt && !draft && !files.length && !reviewNotes.length ? 'interrupt' : working && !draft && !files.length && !reviewNotes.length ? 'stop' : onCall && !draft && !files.length && !reviewNotes.length ? 'call' : 'send'
   const [symbol, label] = ({
     interrupt: ['stop.fill', 'Interrupt'],
     stop: ['stop.fill', tr('Stop')],
