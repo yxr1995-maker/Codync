@@ -18,6 +18,13 @@ import {
   usePreviewAnnotateShortcut,
 } from './PreviewToolbar'
 import {
+  anchorViewportRectFromPt,
+  computeLazyThumbnailPages,
+  extractDocxPageSummaryLines,
+  type RectBoxPx,
+} from './preview-doc-utils'
+
+import {
   clientRectsToPageAnchor,
   computeFitScale,
   extractNearbyContext,
@@ -51,6 +58,8 @@ export interface DocxPreviewStageProps {
   commentsOpen?: boolean
   onToggleComments?: () => void
   annotations?: readonly PreviewAnnotation[]
+  activeDraftAnchor?: PreviewPageAnchor | null
+  focusPage?: number | null
   zoomMode?: PreviewZoomMode
   zoomPercent?: number
   onZoomPercentChange?: (scale: number) => void
@@ -59,7 +68,9 @@ export interface DocxPreviewStageProps {
   onSearchStatsChange?: (count: number) => void
   onPageCountChange?: (count: number) => void
   onCurrentPageChange?: (page: number) => void
-  onAnnotateAnchor?: (anchor: PreviewPageAnchor) => void
+  onAnnotateAnchor?: (anchor: PreviewPageAnchor, anchorRectPx?: RectBoxPx) => void
+  onRequestEditAnchor?: (anchor: PreviewPageAnchor) => void
+  onEditAnnotation?: (note: PreviewAnnotation, anchorRectPx: RectBoxPx) => void
 }
 
 /**
@@ -77,6 +88,8 @@ export function DocxPreviewStage({
   commentsOpen = false,
   onToggleComments,
   annotations = [],
+  activeDraftAnchor = null,
+  focusPage = null,
   zoomMode = 'fit',
   zoomPercent = 1,
   onZoomPercentChange,
@@ -86,13 +99,20 @@ export function DocxPreviewStage({
   onPageCountChange,
   onCurrentPageChange,
   onAnnotateAnchor,
+  onRequestEditAnchor,
+  onEditAnnotation,
 }: DocxPreviewStageProps) {
   const tr = useTr()
   const viewportRef = useRef<HTMLDivElement>(null)
+  const thumbRailRef = useRef<HTMLElement>(null)
+  const thumbButtonRefs = useRef(new Map<number, HTMLButtonElement>())
   const styleRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
 
   const [renderedPages, setRenderedPages] = useState<RenderedDocxPage[]>([])
+  const [activePage, setActivePage] = useState(1)
+  const [visibleThumbPages, setVisibleThumbPages] = useState<Set<number>>(() => new Set([1, 2]))
+  const [thumbSummaries, setThumbSummaries] = useState<Record<number, string[]>>({})
   const [fitScale, setFitScale] = useState(1)
   const [loading, setLoading] = useState(true)
   const [renderError, setRenderError] = useState('')
@@ -100,6 +120,8 @@ export function DocxPreviewStage({
     anchor: PreviewPageAnchor
     popoverX: number
     popoverY: number
+    bottomY: number
+    anchorRectPx: RectBoxPx
   } | null>(null)
   const [contextMenu, setContextMenu] = useState<{
     x: number
@@ -119,6 +141,9 @@ export function DocxPreviewStage({
     setLoading(true)
     setRenderError('')
     setRenderedPages([])
+    setThumbSummaries({})
+    setActivePage(1)
+    setVisibleThumbPages(new Set([1, 2]))
     setPendingSelection(null)
     setContextMenu(null)
     bodyEl.innerHTML = ''
@@ -166,6 +191,8 @@ export function DocxPreviewStage({
           }
         })
         setRenderedPages(pages)
+        setActivePage(pages.length > 0 ? 1 : 0)
+        setVisibleThumbPages(new Set([1, Math.min(2, pages.length)]))
         onPageCountChange?.(pages.length)
         onCurrentPageChange?.(pages.length > 0 ? 1 : 0)
         setLoading(false)
@@ -217,11 +244,63 @@ export function DocxPreviewStage({
           bestPage = p.page
         }
       }
+      setActivePage(bestPage)
       onCurrentPageChange?.(bestPage)
     }
     viewport.addEventListener('scroll', onScroll, { passive: true })
     return () => viewport.removeEventListener('scroll', onScroll)
   }, [renderedPages, onCurrentPageChange])
+
+  // Lazy thumbnail visibility & summary extraction for multi-page DOCX documents
+  useEffect(() => {
+    const rail = thumbRailRef.current
+    if (!rail || !renderedPages.length) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setVisibleThumbPages((prev) => {
+          const next = new Set(prev)
+          for (const entry of entries) {
+            const pageNo = Number((entry.target as HTMLElement).dataset.thumbPage)
+            if (Number.isInteger(pageNo) && pageNo > 0 && entry.isIntersecting) {
+              next.add(pageNo)
+            }
+          }
+          return next
+        })
+      },
+      { root: rail, rootMargin: '200px 0px', threshold: 0.01 },
+    )
+    for (const p of renderedPages) {
+      const btn = thumbButtonRefs.current.get(p.page)
+      if (btn) observer.observe(btn)
+    }
+    return () => observer.disconnect()
+  }, [renderedPages])
+
+  useEffect(() => {
+    if (!renderedPages.length) return
+    const batch = computeLazyThumbnailPages(renderedPages.length, visibleThumbPages, 2)
+    setThumbSummaries((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const pageNo of batch) {
+        if (next[pageNo]) continue
+        const page = renderedPages.find((p) => p.page === pageNo)
+        if (!page) continue
+        next[pageNo] = extractDocxPageSummaryLines(page.section.innerText || page.section.textContent || '', 4)
+        changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [renderedPages, visibleThumbPages])
+
+  useEffect(() => {
+    if (!focusPage || focusPage < 1 || !renderedPages.length) return
+    const target = renderedPages.find((p) => p.page === focusPage)
+    if (!target) return
+    setActivePage(focusPage)
+    target.section.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [focusPage, renderedPages])
 
   // Compute keyword search highlight boxes in physical pt coordinates inside each section.
   useEffect(() => {
@@ -277,10 +356,25 @@ export function DocxPreviewStage({
     activeHitRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [activeMatchIndex, searchHits])
 
+  const computeLiveAnchorRectPx = useCallback((anchor: PreviewPageAnchor, fallback?: RectBoxPx): RectBoxPx | undefined => {
+    const pageMeta = renderedPages.find((p) => p.page === anchor.page)
+    if (pageMeta && anchor.selectionRectsPt?.length) {
+      const box = anchorViewportRectFromPt({
+        rectsPt: anchor.selectionRectsPt,
+        pagePt: { width: anchor.pageWidthPt ?? pageMeta.widthPt, height: anchor.pageHeightPt ?? pageMeta.heightPt },
+        pageRectPx: pageMeta.section.getBoundingClientRect(),
+      })
+      if (box) return box
+    }
+    return fallback
+  }, [renderedPages])
+
   const captureCurrentSelection = useCallback((): {
     anchor: PreviewPageAnchor
     popoverX: number
     popoverY: number
+    bottomY: number
+    anchorRectPx: RectBoxPx
   } | null => {
     const sel = window.getSelection()
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null
@@ -296,7 +390,7 @@ export function DocxPreviewStage({
     if (!pageMeta) return null
 
     const pageRectPx = section.getBoundingClientRect()
-    const clientRects = [...range.getClientRects()]
+    const clientRects = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5)
     if (!clientRects.length || pageRectPx.width <= 0 || pageRectPx.height <= 0) return null
 
     const anchor = clientRectsToPageAnchor({
@@ -308,11 +402,17 @@ export function DocxPreviewStage({
       nearbyText: extractNearbyContext(section.textContent ?? '', text),
     })
     if (!anchor) return null
-    const first = clientRects[0]
+    const first = clientRects[0]!
+    const minLeft = Math.min(...clientRects.map((r) => r.left))
+    const minTop = Math.min(...clientRects.map((r) => r.top))
+    const maxRight = Math.max(...clientRects.map((r) => r.right))
+    const maxBottom = Math.max(...clientRects.map((r) => r.bottom))
     return {
       anchor,
-      popoverX: first.left + first.width / 2,
+      popoverX: (minLeft + maxRight) / 2,
       popoverY: first.top - 8,
+      bottomY: maxBottom,
+      anchorRectPx: { left: minLeft, top: minTop, right: maxRight, bottom: maxBottom },
     }
   }, [renderedPages])
 
@@ -361,7 +461,7 @@ export function DocxPreviewStage({
   const triggerAnnotateFromShortcut = useCallback(() => {
     const captured = captureCurrentSelection() ?? pendingSelection
     if (captured) {
-      onAnnotateAnchor?.(captured.anchor)
+      onAnnotateAnchor?.(captured.anchor, computeLiveAnchorRectPx(captured.anchor, captured.anchorRectPx))
       setPendingSelection(null)
       return
     }
@@ -403,9 +503,57 @@ export function DocxPreviewStage({
     [annotations, relativePath],
   )
 
+  const jumpToPage = useCallback((pageNo: number) => {
+    const target = renderedPages.find((p) => p.page === pageNo)
+    if (!target) return
+    setActivePage(pageNo)
+    onCurrentPageChange?.(pageNo)
+    target.section.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [renderedPages, onCurrentPageChange])
+
+  const activeHighlightAnchor = pendingSelection?.anchor ?? activeDraftAnchor
+
   return (
     <div className="preview-stage-shell">
       <div className="preview-stage-body">
+        {renderedPages.length > 0 ? (
+          <aside ref={thumbRailRef} className="preview-thumb-rail" aria-label="Page thumbnails">
+            {renderedPages.map((p) => {
+              const isActive = p.page === activePage
+              const lines = thumbSummaries[p.page]
+              return (
+                <button
+                  key={p.page}
+                  ref={(el) => {
+                    if (el) thumbButtonRefs.current.set(p.page, el)
+                    else thumbButtonRefs.current.delete(p.page)
+                  }}
+                  type="button"
+                  data-thumb-page={p.page}
+                  className={isActive ? 'preview-thumb active' : 'preview-thumb'}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => jumpToPage(p.page)}
+                >
+                  <span className="preview-thumb-num">{p.page}</span>
+                  <span className="preview-thumb-sheet preview-thumb-sheet-docx">
+                    {lines && lines.length > 0 ? (
+                      lines.map((line, idx) => (
+                        <span key={idx} className={idx === 0 ? 'preview-thumb-line heading' : 'preview-thumb-line'}>
+                          {line}
+                        </span>
+                      ))
+                    ) : (
+                      <>
+                        <i /><i /><i /><i /><i /><i />
+                      </>
+                    )}
+                  </span>
+                </button>
+              )
+            })}
+          </aside>
+        ) : null}
+
         <div
           ref={viewportRef}
           className="preview-stage-viewport"
@@ -479,28 +627,90 @@ export function DocxPreviewStage({
                 />
               )
             })}
-            {pageAnnotations.map((note, annIdx) => {
+            {activeHighlightAnchor && activeHighlightAnchor.page === p.page && activeHighlightAnchor.selectionRectsPt?.length
+                ? activeHighlightAnchor.selectionRectsPt.map((rect, rectIdx) => {
+                    const pagePt = {
+                      width: activeHighlightAnchor.pageWidthPt ?? p.widthPt,
+                      height: activeHighlightAnchor.pageHeightPt ?? p.heightPt,
+                    }
+                    const pct = rectPtToPercent(rect, pagePt)
+                    return (
+                      <div
+                        key={`pending-sel-${rectIdx}`}
+                        className="preview-pt-highlight pending-selection"
+                        style={{
+                          left: `${pct.leftPct}%`,
+                          top: `${pct.topPct}%`,
+                          width: `${pct.widthPct}%`,
+                          height: `${pct.heightPct}%`,
+                        }}
+                      />
+                    )
+                  })
+                : null}
+            {pageAnnotations.map((note) => {
               if (!('page' in note.anchor) || !note.anchor.selectionRectsPt?.length) return null
+              const globalIdx = docAnnotations.findIndex((item) => item.id === note.id) + 1
               const pagePt = {
                 width: note.anchor.pageWidthPt ?? p.widthPt,
                 height: note.anchor.pageHeightPt ?? p.heightPt,
               }
-              return note.anchor.selectionRectsPt.map((rect, rectIdx) => {
-                const pct = rectPtToPercent(rect, pagePt)
-                return (
-                  <div
-                    key={`${note.id}-${rectIdx}`}
-                    className={`preview-pt-highlight ${rectIdx === 0 ? 'badge' : ''}`}
-                    data-badge={rectIdx === 0 ? String(annIdx + 1) : undefined}
-                    style={{
-                      left: `${pct.leftPct}%`,
-                      top: `${pct.topPct}%`,
-                      width: `${pct.widthPct}%`,
-                      height: `${pct.heightPct}%`,
-                    }}
-                  />
-                )
-              })
+              const firstRect = note.anchor.selectionRectsPt[0]
+              const firstPct = firstRect ? rectPtToPercent(firstRect, pagePt) : null
+              const alignRight = firstPct ? firstPct.leftPct > 52 : false
+              return (
+                <div key={note.id}>
+                  {note.anchor.selectionRectsPt.map((rect, rectIdx) => {
+                    const pct = rectPtToPercent(rect, pagePt)
+                    return (
+                      <div
+                        key={`${note.id}-${rectIdx}`}
+                        className="preview-pt-highlight"
+                        style={{
+                          left: `${pct.leftPct}%`,
+                          top: `${pct.topPct}%`,
+                          width: `${pct.widthPct}%`,
+                          height: `${pct.heightPct}%`,
+                        }}
+                      />
+                    )
+                  })}
+                  {firstPct ? (
+                    <div
+                      className={`preview-marker-wrap ${alignRight ? 'align-right' : ''}`}
+                      style={{
+                        left: `clamp(4px, calc(${firstPct.leftPct + firstPct.widthPct}% + 4px), calc(100% - 26px))`,
+                        top: `clamp(4px, ${firstPct.topPct}%, calc(100% - 26px))`,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="preview-comment-marker"
+                        data-comment-marker={note.id}
+                        aria-label={tr('Comment {number}').replace('{number}', String(globalIdx))}
+                        title={note.body}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          const fallback = (event.currentTarget as HTMLElement).getBoundingClientRect()
+                          const live = computeLiveAnchorRectPx(note.anchor as PreviewPageAnchor, {
+                            left: fallback.left,
+                            top: fallback.top,
+                            right: fallback.right,
+                            bottom: fallback.bottom,
+                          })
+                          onEditAnnotation?.(note, live ?? fallback)
+                        }}
+                      >
+                        {globalIdx}
+                      </button>
+                      <div className="preview-annotation-card" role="tooltip">
+                        <strong>{tr('Comment {number}').replace('{number}', String(globalIdx))}</strong>
+                        <p>{note.body}</p>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )
             })}
           </>,
           p.overlayHost,
@@ -511,16 +721,24 @@ export function DocxPreviewStage({
         <PreviewSelectionPopover
           x={pendingSelection.popoverX}
           y={pendingSelection.popoverY}
+          bottomY={pendingSelection.bottomY}
           hasText={Boolean(pendingSelection.anchor.selectedText)}
           onAnnotate={() => {
-            onAnnotateAnchor(pendingSelection.anchor)
+            const picked = pendingSelection
             setPendingSelection(null)
+            onAnnotateAnchor(picked.anchor, computeLiveAnchorRectPx(picked.anchor, picked.anchorRectPx))
           }}
+          onRequestEdit={onRequestEditAnchor ? () => {
+            const picked = pendingSelection
+            setPendingSelection(null)
+            onRequestEditAnchor(picked.anchor)
+          } : undefined}
           onCopy={() => {
             if (pendingSelection.anchor.selectedText) {
               window.codync.app.copy(pendingSelection.anchor.selectedText)
             }
           }}
+          onDismiss={() => { setPendingSelection(null); window.getSelection()?.removeAllRanges() }}
         />
       ) : null}
 
@@ -529,7 +747,12 @@ export function DocxPreviewStage({
           x={contextMenu.x}
           y={contextMenu.y}
           hasText={Boolean(contextMenu.anchor.selectedText)}
-          onAnnotate={() => onAnnotateAnchor(contextMenu.anchor)}
+          onAnnotate={() => onAnnotateAnchor(contextMenu.anchor, computeLiveAnchorRectPx(contextMenu.anchor, {
+            left: contextMenu.x - 24,
+            top: contextMenu.y - 10,
+            right: contextMenu.x + 24,
+            bottom: contextMenu.y + 10,
+          }))}
           onCopy={
             contextMenu.anchor.selectedText
               ? () => window.codync.app.copy(contextMenu.anchor.selectedText ?? '')

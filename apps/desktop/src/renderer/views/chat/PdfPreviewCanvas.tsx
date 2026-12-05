@@ -17,6 +17,11 @@ import {
   usePreviewAnnotateShortcut,
 } from './PreviewToolbar'
 import {
+  anchorViewportRectFromPt,
+  computeLazyThumbnailPages,
+  type RectBoxPx,
+} from './preview-doc-utils'
+import {
   boundsOfAnchor,
   clientRectsToPageAnchor,
   computeCropGeometry,
@@ -259,9 +264,12 @@ export interface PdfPreviewCanvasProps {
   searchQuery?: string
   activeMatchIndex?: number
   onSearchStatsChange?: (count: number) => void
+  activeDraftAnchor?: PreviewPageAnchor | null
   onPageCountChange?: (count: number) => void
   onCurrentPageChange?: (page: number) => void
-  onAnnotateAnchor?: (anchor: PreviewPageAnchor, screenshotPng?: PreviewAnnotationScreenshot) => void
+  onAnnotateAnchor?: (anchor: PreviewPageAnchor, screenshotPng?: PreviewAnnotationScreenshot, anchorRectPx?: RectBoxPx) => void
+  onRequestEditAnchor?: (anchor: PreviewPageAnchor, screenshotPng?: PreviewAnnotationScreenshot) => void
+  onEditAnnotation?: (note: PreviewAnnotation, anchorRectPx: RectBoxPx) => void
 }
 
 export function PdfPreviewCanvas({
@@ -276,16 +284,23 @@ export function PdfPreviewCanvas({
   searchQuery = '',
   activeMatchIndex = 0,
   onSearchStatsChange,
+  activeDraftAnchor = null,
   onPageCountChange,
   onCurrentPageChange,
   onAnnotateAnchor,
+  onRequestEditAnchor,
+  onEditAnnotation,
 }: PdfPreviewCanvasProps) {
   const tr = useTr()
   const viewportRef = useRef<HTMLDivElement>(null)
+  const thumbRailRef = useRef<HTMLElement>(null)
   const pdfjsRef = useRef<PdfJsModule | null>(null)
   const pageFrameRefs = useRef(new Map<number, HTMLDivElement>())
   const canvasRefs = useRef(new Map<number, HTMLCanvasElement>())
   const textLayerRefs = useRef(new Map<number, HTMLDivElement>())
+  const thumbButtonRefs = useRef(new Map<number, HTMLButtonElement>())
+  const thumbCanvasRefs = useRef(new Map<number, HTMLCanvasElement>())
+  const renderedThumbPagesRef = useRef(new Set<number>())
   const renderGenerationRef = useRef(0)
 
   const [pdfDoc, setPdfDoc] = useState<PdfDocumentProxy | null>(null)
@@ -293,11 +308,15 @@ export function PdfPreviewCanvas({
   const [fitScale, setFitScale] = useState(1)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [activePage, setActivePage] = useState(1)
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([1]))
+  const [visibleThumbPages, setVisibleThumbPages] = useState<Set<number>>(() => new Set([1, 2]))
   const [pendingSelection, setPendingSelection] = useState<{
     anchor: PreviewPageAnchor
     popoverX: number
     popoverY: number
+    bottomY: number
+    anchorRectPx: RectBoxPx
   } | null>(null)
   const [contextMenu, setContextMenu] = useState<{
     x: number
@@ -361,7 +380,10 @@ export function PdfPreviewCanvas({
         }
         if (cancelled) return
         setDimensions(dims)
+        renderedThumbPagesRef.current.clear()
+        setActivePage(doc.numPages > 0 ? 1 : 0)
         setVisiblePages(new Set([1, Math.min(2, doc.numPages)]))
+        setVisibleThumbPages(new Set([1, Math.min(2, doc.numPages)]))
         setPdfDoc(doc)
         onPageCountChange?.(doc.numPages)
         onCurrentPageChange?.(doc.numPages > 0 ? 1 : 0)
@@ -442,6 +464,7 @@ export function PdfPreviewCanvas({
           bestPage = dim.page
         }
       }
+      setActivePage(bestPage)
       onCurrentPageChange?.(bestPage)
     }
     viewport.addEventListener('scroll', onScroll, { passive: true })
@@ -451,6 +474,7 @@ export function PdfPreviewCanvas({
   // Jump to requested focusPage
   useEffect(() => {
     if (!focusPage || focusPage < 1) return
+    setActivePage(focusPage)
     setVisiblePages((prev) => {
       const next = new Set(prev)
       next.add(focusPage)
@@ -527,6 +551,79 @@ export function PdfPreviewCanvas({
     }
   }, [pdfDoc, dimensions, visiblePages, cssScale])
 
+  // Track visible thumbnails inside the left rail so large PDFs rasterize thumbnails lazily.
+  useEffect(() => {
+    const rail = thumbRailRef.current
+    if (!rail || !dimensions.length) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setVisibleThumbPages((prev) => {
+          const next = new Set(prev)
+          for (const entry of entries) {
+            const pageNo = Number((entry.target as HTMLElement).dataset.thumbPage)
+            if (Number.isInteger(pageNo) && pageNo > 0 && entry.isIntersecting) {
+              next.add(pageNo)
+            }
+          }
+          return next
+        })
+      },
+      { root: rail, rootMargin: '200px 0px', threshold: 0.01 },
+    )
+    for (const dim of dimensions) {
+      const btn = thumbButtonRefs.current.get(dim.page)
+      if (btn) observer.observe(btn)
+    }
+    return () => observer.disconnect()
+  }, [dimensions])
+
+  useEffect(() => {
+    if (!pdfDoc || !dimensions.length) return
+    let cancelled = false
+    const activeThumbRenders: Array<{ cancel(): void }> = []
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5)
+    const batch = computeLazyThumbnailPages(dimensions.length, visibleThumbPages, 2)
+
+    void (async () => {
+      for (const pageNo of batch) {
+        if (cancelled) return
+        if (renderedThumbPagesRef.current.has(pageNo)) continue
+        const canvas = thumbCanvasRefs.current.get(pageNo)
+        const dim = dimensions.find((d) => d.page === pageNo)
+        if (!canvas || !dim) continue
+        try {
+          const page = await pdfDoc.getPage(pageNo)
+          if (cancelled) return
+          const targetWidth = 108
+          const thumbScale = targetWidth / Math.max(1, dim.widthPt)
+          const vp = page.getViewport({ scale: thumbScale })
+          canvas.width = Math.max(1, Math.floor(vp.width * dpr))
+          canvas.height = Math.max(1, Math.floor(vp.height * dpr))
+          const ctx = canvas.getContext('2d')
+          if (!ctx) continue
+          const task = page.render({
+            canvasContext: ctx,
+            viewport: vp,
+            transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+          })
+          activeThumbRenders.push(task)
+          await task.promise
+          if (cancelled) return
+          renderedThumbPagesRef.current.add(pageNo)
+        // eslint-disable-next-line no-restricted-syntax -- thumbnail render cancel/failure falls back cleanly to paper skeleton
+        } catch {}
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      for (const task of activeThumbRenders) {
+        // eslint-disable-next-line no-restricted-syntax -- Pdf.js thumbnail renderTask cancel
+        try { task.cancel() } catch {}
+      }
+    }
+  }, [pdfDoc, dimensions, visibleThumbPages])
+
   // Search across all PDF pages using getTextContent (cached)
   useEffect(() => {
     const q = searchQuery.trim()
@@ -573,13 +670,34 @@ export function PdfPreviewCanvas({
     pageFrameRefs.current.get(hit.page)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [activeMatchIndex, searchHits])
 
-  const emitWithCrop = useCallback(async (anchor: PreviewPageAnchor) => {
-    if (!onAnnotateAnchor) return
+  const computeLiveAnchorRectPx = useCallback((anchor: PreviewPageAnchor, fallback?: RectBoxPx): RectBoxPx | undefined => {
+    const frame = pageFrameRefs.current.get(anchor.page)
+    const dim = dimensions.find((d) => d.page === anchor.page)
+    if (frame && dim && anchor.selectionRectsPt?.length) {
+      const box = anchorViewportRectFromPt({
+        rectsPt: anchor.selectionRectsPt,
+        pagePt: { width: anchor.pageWidthPt ?? dim.widthPt, height: anchor.pageHeightPt ?? dim.heightPt },
+        pageRectPx: frame.getBoundingClientRect(),
+      })
+      if (box) return box
+    }
+    return fallback
+  }, [dimensions])
+
+  const emitWithCrop = useCallback(async (
+    anchor: PreviewPageAnchor,
+    fallbackRectPx?: RectBoxPx,
+    mode: 'annotate' | 'request-edit' = 'annotate',
+  ) => {
+    const targetCb = mode === 'request-edit' ? onRequestEditAnchor : onAnnotateAnchor
+    if (!targetCb) return
+    const liveRect = computeLiveAnchorRectPx(anchor, fallbackRectPx)
     const bounds = boundsOfAnchor(anchor)
+    let cropped: PreviewAnnotationScreenshot | undefined
     if (pdfDoc && bounds) {
       try {
         const badgeNumber = annotations.length + 1
-        const cropped = await cropPdfPageRegionToPng({
+        cropped = await cropPdfPageRegionToPng({
           pdfDoc,
           pageNumber: anchor.page,
           rectPt: bounds,
@@ -587,18 +705,22 @@ export function PdfPreviewCanvas({
           filename: `${relativePath.split('/').pop() ?? 'page'}-p${anchor.page}-${badgeNumber}.png`,
           existingCanvas: canvasRefs.current.get(anchor.page) ?? null,
         })
-        onAnnotateAnchor(anchor, cropped)
-        return
       // eslint-disable-next-line no-restricted-syntax -- crop failure degrades gracefully to anchor-only annotation
       } catch {}
     }
-    onAnnotateAnchor(anchor)
-  }, [annotations.length, onAnnotateAnchor, pdfDoc, relativePath])
+    if (mode === 'request-edit') {
+      onRequestEditAnchor?.(anchor, cropped)
+    } else {
+      onAnnotateAnchor?.(anchor, cropped, liveRect)
+    }
+  }, [annotations.length, computeLiveAnchorRectPx, onAnnotateAnchor, onRequestEditAnchor, pdfDoc, relativePath])
 
   const captureTextSelection = useCallback((): {
     anchor: PreviewPageAnchor
     popoverX: number
     popoverY: number
+    bottomY: number
+    anchorRectPx: RectBoxPx
   } | null => {
     const sel = window.getSelection()
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null
@@ -615,7 +737,7 @@ export function PdfPreviewCanvas({
     if (!dim) return null
 
     const pageRectPx = frame.getBoundingClientRect()
-    const clientRects = [...range.getClientRects()]
+    const clientRects = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5)
     if (!clientRects.length || pageRectPx.width <= 0 || pageRectPx.height <= 0) return null
 
     const anchor = clientRectsToPageAnchor({
@@ -627,11 +749,17 @@ export function PdfPreviewCanvas({
       nearbyText: extractNearbyContext(textLayerRefs.current.get(pageNo)?.textContent ?? '', text),
     })
     if (!anchor) return null
-    const first = clientRects[0]
+    const first = clientRects[0]!
+    const minLeft = Math.min(...clientRects.map((r) => r.left))
+    const minTop = Math.min(...clientRects.map((r) => r.top))
+    const maxRight = Math.max(...clientRects.map((r) => r.right))
+    const maxBottom = Math.max(...clientRects.map((r) => r.bottom))
     return {
       anchor,
-      popoverX: first.left + first.width / 2,
+      popoverX: (minLeft + maxRight) / 2,
       popoverY: first.top - 8,
+      bottomY: maxBottom,
+      anchorRectPx: { left: minLeft, top: minTop, right: maxRight, bottom: maxBottom },
     }
   }, [dimensions])
 
@@ -689,7 +817,13 @@ export function PdfPreviewCanvas({
       pageHeightPt: dim.heightPt,
       selectionRectsPt: [rectPt],
     }
-    void emitWithCrop(anchor)
+    const anchorRectPx: RectBoxPx = {
+      left: pageRectPx.left + left,
+      top: pageRectPx.top + top,
+      right: pageRectPx.left + left + width,
+      bottom: pageRectPx.top + top + height,
+    }
+    void emitWithCrop(anchor, anchorRectPx)
   }, [dragBox, dimensions, emitWithCrop])
 
   const handleContextMenu = useCallback((pageNo: number, event: React.MouseEvent<HTMLDivElement>) => {
@@ -729,7 +863,7 @@ export function PdfPreviewCanvas({
   const triggerShortcut = useCallback(() => {
     const captured = captureTextSelection() ?? pendingSelection
     if (captured) {
-      void emitWithCrop(captured.anchor)
+      void emitWithCrop(captured.anchor, captured.anchorRectPx)
       setPendingSelection(null)
       return
     }
@@ -751,17 +885,68 @@ export function PdfPreviewCanvas({
     [annotations, relativePath],
   )
 
+  const jumpToPage = useCallback((pageNo: number) => {
+    setActivePage(pageNo)
+    onCurrentPageChange?.(pageNo)
+    setVisiblePages((prev) => {
+      if (prev.has(pageNo)) return prev
+      const next = new Set(prev)
+      next.add(pageNo)
+      return next
+    })
+    pageFrameRefs.current.get(pageNo)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [onCurrentPageChange])
+
+  const activeHighlightAnchor = pendingSelection?.anchor ?? activeDraftAnchor
+
   return (
     <div className="preview-stage-shell">
-      <div
-        ref={viewportRef}
-        className="preview-stage-viewport"
-        onMouseUp={handleMouseUp}
-      >
-        {loading ? <div className="preview-stage-status">{tr('Loading…')}</div> : null}
-        {error ? <div className="preview-error">{error}</div> : null}
+      <div className="preview-stage-body">
+        {dimensions.length > 0 ? (
+          <aside ref={thumbRailRef} className="preview-thumb-rail" aria-label="Page thumbnails">
+            {dimensions.map((dim) => {
+              const isActive = dim.page === activePage
+              return (
+                <button
+                  key={dim.page}
+                  ref={(el) => {
+                    if (el) thumbButtonRefs.current.set(dim.page, el)
+                    else thumbButtonRefs.current.delete(dim.page)
+                  }}
+                  type="button"
+                  data-thumb-page={dim.page}
+                  className={isActive ? 'preview-thumb active' : 'preview-thumb'}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => jumpToPage(dim.page)}
+                >
+                  <span className="preview-thumb-num">{dim.page}</span>
+                  <span
+                    className="preview-thumb-sheet preview-thumb-sheet-pdf"
+                    style={{ aspectRatio: `${dim.widthPt} / ${dim.heightPt}` }}
+                  >
+                    <canvas
+                      ref={(el) => {
+                        if (el) thumbCanvasRefs.current.set(dim.page, el)
+                        else thumbCanvasRefs.current.delete(dim.page)
+                      }}
+                      className="preview-thumb-canvas"
+                    />
+                  </span>
+                </button>
+              )
+            })}
+          </aside>
+        ) : null}
 
-        <div className="pdf-pages-stack">
+        <div
+          ref={viewportRef}
+          className="preview-stage-viewport"
+          onMouseUp={handleMouseUp}
+        >
+          {loading ? <div className="preview-stage-status">{tr('Loading…')}</div> : null}
+          {error ? <div className="preview-error">{error}</div> : null}
+
+          <div className="pdf-pages-stack">
           {dimensions.map((dim) => {
             const frameW = Math.round(dim.widthPt * cssScale)
             const frameH = Math.round(dim.heightPt * cssScale)
@@ -799,8 +984,30 @@ export function PdfPreviewCanvas({
                   className="textLayer"
                 />
                 <div className="preview-page-overlay">
-                  {pageAnnotations.map((note, annIdx) => {
+                  {activeHighlightAnchor && activeHighlightAnchor.page === dim.page && activeHighlightAnchor.selectionRectsPt?.length
+                    ? activeHighlightAnchor.selectionRectsPt.map((rect, rectIdx) => {
+                        const pagePt = {
+                          width: activeHighlightAnchor.pageWidthPt ?? dim.widthPt,
+                          height: activeHighlightAnchor.pageHeightPt ?? dim.heightPt,
+                        }
+                        const pct = rectPtToPercent(rect, pagePt)
+                        return (
+                          <div
+                            key={`pending-sel-${rectIdx}`}
+                            className="preview-pt-highlight pending-selection"
+                            style={{
+                              left: `${pct.leftPct}%`,
+                              top: `${pct.topPct}%`,
+                              width: `${pct.widthPct}%`,
+                              height: `${pct.heightPct}%`,
+                            }}
+                          />
+                        )
+                      })
+                    : null}
+                  {pageAnnotations.map((note) => {
                     if (!('page' in note.anchor) || !note.anchor.selectionRectsPt?.length) return null
+                    const globalIdx = docAnnotations.findIndex((item) => item.id === note.id) + 1
                     const pagePt = {
                       width: note.anchor.pageWidthPt ?? dim.widthPt,
                       height: note.anchor.pageHeightPt ?? dim.heightPt,
@@ -808,22 +1015,62 @@ export function PdfPreviewCanvas({
                     const isArea = !note.anchor.selectedText
                     const union = isArea ? unionPtRects(note.anchor.selectionRectsPt) : null
                     const rects = union ? [union] : note.anchor.selectionRectsPt
-                    return rects.map((rect, rectIdx) => {
-                      const pct = rectPtToPercent(rect, pagePt)
-                      return (
-                        <div
-                          key={`${note.id}-${rectIdx}`}
-                          className={`preview-pt-highlight ${isArea ? 'area' : ''} ${rectIdx === 0 ? 'badge' : ''}`}
-                          data-badge={rectIdx === 0 ? String(annIdx + 1) : undefined}
-                          style={{
-                            left: `${pct.leftPct}%`,
-                            top: `${pct.topPct}%`,
-                            width: `${pct.widthPct}%`,
-                            height: `${pct.heightPct}%`,
-                          }}
-                        />
-                      )
-                    })
+                    const firstRect = rects[0]
+                    const firstPct = firstRect ? rectPtToPercent(firstRect, pagePt) : null
+                    const alignRight = firstPct ? firstPct.leftPct > 52 : false
+                    return (
+                      <div key={note.id}>
+                        {rects.map((rect, rectIdx) => {
+                          const pct = rectPtToPercent(rect, pagePt)
+                          return (
+                            <div
+                              key={`${note.id}-${rectIdx}`}
+                              className={`preview-pt-highlight ${isArea ? 'area' : ''}`}
+                              style={{
+                                left: `${pct.leftPct}%`,
+                                top: `${pct.topPct}%`,
+                                width: `${pct.widthPct}%`,
+                                height: `${pct.heightPct}%`,
+                              }}
+                            />
+                          )
+                        })}
+                        {firstPct ? (
+                          <div
+                            className={`preview-marker-wrap ${alignRight ? 'align-right' : ''}`}
+                            style={{
+                              left: `clamp(4px, calc(${firstPct.leftPct + firstPct.widthPct}% + 4px), calc(100% - 26px))`,
+                              top: `clamp(4px, ${firstPct.topPct}%, calc(100% - 26px))`,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="preview-comment-marker"
+                              data-comment-marker={note.id}
+                              aria-label={tr('Comment {number}').replace('{number}', String(globalIdx))}
+                              title={note.body}
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                const fallback = (event.currentTarget as HTMLElement).getBoundingClientRect()
+                                const live = computeLiveAnchorRectPx(note.anchor as PreviewPageAnchor, {
+                                  left: fallback.left,
+                                  top: fallback.top,
+                                  right: fallback.right,
+                                  bottom: fallback.bottom,
+                                })
+                                onEditAnnotation?.(note, live ?? fallback)
+                              }}
+                            >
+                              {globalIdx}
+                            </button>
+                            <div className="preview-annotation-card" role="tooltip">
+                              <strong>{tr('Comment {number}').replace('{number}', String(globalIdx))}</strong>
+                              <p>{note.body}</p>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    )
                   })}
                 </div>
                 {activeDrag ? (
@@ -840,6 +1087,7 @@ export function PdfPreviewCanvas({
               </div>
             )
           })}
+          </div>
         </div>
       </div>
 
@@ -847,16 +1095,24 @@ export function PdfPreviewCanvas({
         <PreviewSelectionPopover
           x={pendingSelection.popoverX}
           y={pendingSelection.popoverY}
+          bottomY={pendingSelection.bottomY}
           hasText={Boolean(pendingSelection.anchor.selectedText)}
           onAnnotate={() => {
-            void emitWithCrop(pendingSelection.anchor)
+            const picked = pendingSelection
             setPendingSelection(null)
+            void emitWithCrop(picked.anchor, picked.anchorRectPx, 'annotate')
           }}
+          onRequestEdit={onRequestEditAnchor ? () => {
+            const picked = pendingSelection
+            setPendingSelection(null)
+            void emitWithCrop(picked.anchor, picked.anchorRectPx, 'request-edit')
+          } : undefined}
           onCopy={() => {
             if (pendingSelection.anchor.selectedText) {
               window.codync.app.copy(pendingSelection.anchor.selectedText)
             }
           }}
+          onDismiss={() => { setPendingSelection(null); window.getSelection()?.removeAllRanges() }}
         />
       ) : null}
 

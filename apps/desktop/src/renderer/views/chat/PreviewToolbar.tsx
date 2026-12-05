@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { formatZoomButtonLabel, isSpreadsheetFileName, PREVIEW_ZOOM_PRESETS } from './file-preview-snippet'
+import { isPreviewEscapeEvent } from './preview-doc-utils'
 import { isPreviewAnnotateShortcutEvent } from './preview-stage-utils'
 import './preview-stage.css'
 
@@ -301,30 +302,64 @@ export function PreviewToolbar({
 export function PreviewSelectionPopover({
   x,
   y,
+  bottomY,
   hasText,
   onAnnotate,
+  onRequestEdit,
   onCopy,
+  onDismiss,
 }: {
   x: number
   y: number
+  bottomY?: number
   hasText: boolean
   onAnnotate: () => void
+  onRequestEdit?: () => void
   onCopy?: () => void
+  onDismiss?: () => void
 }) {
   const tr = useTr()
-  const clampedX = Math.max(110, Math.min(typeof window !== 'undefined' ? window.innerWidth - 110 : x, x))
-  const clampedY = Math.max(48, y)
+  useEffect(() => {
+    if (!onDismiss) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isPreviewEscapeEvent(event)) {
+        event.preventDefault()
+        onDismiss()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onDismiss])
+
+  const winW = typeof window !== 'undefined' ? window.innerWidth : 1200
+  const toolbarBottom = typeof document !== 'undefined'
+    ? document.querySelector('.preview-toolbar')?.getBoundingClientRect().bottom ?? 44
+    : 44
+  const aboveMinY = toolbarBottom + 38
+  const flipBelow = typeof bottomY === 'number' && y < aboveMinY
+  const clampedX = Math.max(96, Math.min(winW - 96, x))
+  const clampedY = flipBelow
+    ? Math.max(toolbarBottom + 6, bottomY! + 8)
+    : Math.max(aboveMinY, y)
   return (
     <div
       className="preview-selection-popover"
+      role="toolbar"
+      aria-label={tr('Annotation')}
+      data-placement={flipBelow ? 'below' : 'above'}
       style={{ left: `${clampedX}px`, top: `${clampedY}px` }}
       onMouseDown={(event) => event.preventDefault()}
     >
-      <button type="button" className="primary" onClick={onAnnotate}>
-        <span>{`${tr('Annotation')} / ${tr('Ask')}`}</span>
-        <span className="preview-context-shortcut">⇧⌘X</span>
+      <button
+        type="button"
+        title={`${tr('Annotation')} (⇧⌘X)`}
+        onClick={onAnnotate}
+      >
+        {tr('Annotation')}
       </button>
-      {hasText && onCopy ? (
+      {onRequestEdit ? (
+        <button type="button" onClick={onRequestEdit}>Request edit</button>
+      ) : hasText && onCopy ? (
         <button type="button" onClick={onCopy}>{tr('Copy')}</button>
       ) : null}
     </div>

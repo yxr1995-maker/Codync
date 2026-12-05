@@ -1,8 +1,11 @@
 :root {
   --preview-surface: #ffffff;
+  --preview-paper: #ffffff;
   --grid-header-bg: #f1f1f1;
   --grid-selection-bg: rgba(26, 28, 31, 0.08);
   --grid-line: rgba(26, 28, 31, 0.1);
+  --selection-highlight: rgba(197, 138, 0, 0.22);
+  --selection-highlight-border: rgba(197, 138, 0, 0.62);
   --card-accent: var(--accent-fill);
   --comment-marker: #c58a00;
 }
@@ -10,9 +13,13 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --preview-surface: #1e1e1e;
+    --preview-paper: #ffffff;
     --grid-header-bg: #2b2b2b;
     --grid-selection-bg: rgba(255, 255, 255, 0.1);
     --grid-line: rgba(255, 255, 255, 0.1);
+    --selection-highlight: rgba(212, 160, 23, 0.26);
+    --selection-highlight-border: rgba(212, 160, 23, 0.72);
+    --comment-marker: #d4a017;
   }
 }
 
@@ -696,4 +703,50 @@
 
 .preview-summary-delete:hover {
   color: var(--text) !important;
+}
+
+/* Fixed 294x208 comment editor layered cleanly inside .preview-panel */
+.preview-comment-editor {
+  position: absolute;
+  right: auto;
+  bottom: auto;
+  z-index: 45;
+  width: 294px;
+  height: 208px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--panel);
+  box-shadow: var(--shadow-m);
+  outline: 1px solid var(--outline);
+}
+
+.preview-comment-editor .preview-popover-head span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.preview-comment-editor textarea {
+  flex: 1;
+  min-height: 0;
+  resize: none;
+}
+
+.preview-comment-editor .preview-popover-shot {
+  flex: none;
+  max-height: 44px;
+}
+
+.preview-comment-editor .preview-popover-shot img {
+  max-height: 44px;
+}
+
+.preview-popover-delete {
+  margin-right: auto;
+  color: var(--danger) !important;
 }
