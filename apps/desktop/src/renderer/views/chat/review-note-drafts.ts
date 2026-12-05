@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { annotationLocation, annotationMarkdown, type PreviewAnnotation, type PreviewAnnotationScreenshot } from '@shared/preview-annotations'
+import { annotationLocation, annotationMarkdown, type PreviewAnnotation, type PreviewAnnotationScreenshot } from '../../../shared/preview-annotations.ts'
 
 /**
  * Review notes waiting in a chat's composer. The draft text holds only the user's own words: these notes are chips

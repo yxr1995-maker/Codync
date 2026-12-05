@@ -112,7 +112,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
   const [starting, setStarting] = useState(false)
-  const canSend = !empty && !starting && (store.connection.kind === 'online' || (!thread && store.canQueue && !files.length))
+  const canSend = !empty && !starting && (store.connection.kind === 'online' || (!thread && store.canQueue && !files.length && !reviewNotes.some((note) => note.attachments.length > 0)))
 
   const members = bot && isGroup(bot) ? store.members(bot) : []
 

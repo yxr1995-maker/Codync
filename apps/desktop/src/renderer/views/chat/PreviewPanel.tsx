@@ -122,6 +122,11 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [attachment])
 
   useEffect(() => {
+    if (!initialPath) return
+    setActivePath(initialPath)
+  }, [initialPath])
+
+  useEffect(() => {
     if (!focus) return
     setFocused(focus)
     setActivePath(focus.relativePath)

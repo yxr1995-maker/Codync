@@ -88,6 +88,13 @@ test('temporary Artifact Tab helpers keep PANEL_VIEWS untouched and resolve labe
   assert.equal(artifactPreviewTabIcon('lease.docx'), 'doc.text')
 })
 
+test('a plain workspace preview link switches an already open pane through initialPath', () => {
+  const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  const effect = previewSource.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
+  assert.ok(effect, 'initialPath must resynchronize activePath when the panel is already mounted')
+  assert.match(effect![0], /\[initialPath\]/)
+})
+
 test('UI-1 removes preview-tabs-row and Plugin view bar while keeping PreviewPanel inside PanelPane without duplicate close', () => {
   const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
   const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
