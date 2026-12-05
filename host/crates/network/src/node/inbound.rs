@@ -298,11 +298,18 @@ impl Inner {
         let meta = envelope.meta.as_ref().map(ToString::to_string).unwrap_or_default();
         // Two answers to two different letters may well say the same thing ("Done.").
         let said = digest(&[&envelope.body, &meta, envelope.reply_to.as_deref().unwrap_or_default()]);
-        if let Err(reason) = locked(&self.guard).admit(pair.clone(), envelope.hops, said, Instant::now()) {
+        let is_heartbeat = answers && !envelope.wake && crate::types::is_stage_heartbeat_meta(envelope.meta.as_ref());
+        let admitted = if is_heartbeat {
+            locked(&self.guard).admit_heartbeat(pair.clone(), envelope.hops, said, Instant::now())
+        } else {
+            locked(&self.guard).admit(pair.clone(), envelope.hops, said, Instant::now())
+        };
+        if let Err(reason) = admitted {
             return refuse(reason);
         }
-        // An answer that says how the request ended (`meta`) is the last one past the rules.
-        let ended = envelope.reply_to.clone().filter(|_| answers && envelope.meta.is_some());
+        // An answer that says how the request ended (`meta`) is the last one past the rules;
+        // non-terminal stage heartbeats keep the request open until the terminal receipt arrives.
+        let ended = envelope.reply_to.clone().filter(|_| answers && envelope.meta.is_some() && !is_heartbeat);
         // A recipient can reply as soon as delivery wakes it, before the handoff returns.
         // Keep this bounded metadata even on failure: a harness may already have seen the letter.
         self.heard(&envelope.id, envelope.hops);
@@ -317,7 +324,11 @@ impl Inner {
             }
             Err(e) => {
                 // Not delivered, so the same words may come again.
-                locked(&self.guard).forget(&pair);
+                if is_heartbeat {
+                    locked(&self.guard).forget_heartbeat(&pair);
+                } else {
+                    locked(&self.guard).forget(&pair);
+                }
                 refuse(format!("{e:#}"))
             }
         }
@@ -763,7 +774,8 @@ mod tests {
             let mut map = locked(&desk.inner.workspace_semaphores);
             map.entry(peer_id).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_OPS_PER_PEER))).clone()
         };
-        let held = sem.clone().acquire_many_owned(u32::try_from(MAX_CONCURRENT_OPS_PER_PEER - 1).unwrap()).await.unwrap();
+        let held =
+            sem.clone().acquire_many_owned(u32::try_from(MAX_CONCURRENT_OPS_PER_PEER - 1).unwrap()).await.unwrap();
 
         let resp = desk
             .inner

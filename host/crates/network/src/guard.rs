@@ -38,6 +38,8 @@ struct Pair {
     at: Instant,
     /// What it said last, and when.
     last: Option<(u64, Instant)>,
+    /// What non-terminal stage heartbeat it sent last, and when.
+    last_heartbeat: Option<(u64, Instant)>,
 }
 
 /// What a message says, for spotting repeats.
@@ -45,6 +47,12 @@ pub fn digest(parts: &[&str]) -> u64 {
     let mut hasher = DefaultHasher::new();
     parts.hash(&mut hasher);
     hasher.finish()
+}
+
+fn refill(pair: &mut Pair, now: Instant) {
+    let refilled = now.duration_since(pair.at).as_secs_f64() / REFILL.as_secs_f64();
+    pair.tokens = (pair.tokens + refilled).min(BURST);
+    pair.at = now;
 }
 
 /// A chain of handoffs ends after `limit`, on the sending computer and the receiving one.
@@ -74,7 +82,7 @@ impl Guard {
         // A pair quiet for this long says nothing a new one wouldn't.
         let forget = REFILL.mul_f64(BURST).max(REPEAT_WINDOW);
         self.pairs.retain(|_, p| now.duration_since(p.at) < forget);
-        let p = self.pairs.entry(pair).or_insert(Pair { tokens: BURST, at: now, last: None });
+        let p = self.pairs.entry(pair).or_insert(Pair { tokens: BURST, at: now, last: None, last_heartbeat: None });
         if let Some((last, at)) = p.last
             && last == said
             && now.duration_since(at) < REPEAT_WINDOW
@@ -82,9 +90,7 @@ impl Guard {
             let ago = now.duration_since(at).as_secs();
             return Err(format!("the same message arrived {ago}s ago; it isn't delivered twice"));
         }
-        let refilled = now.duration_since(p.at).as_secs_f64() / REFILL.as_secs_f64();
-        p.tokens = (p.tokens + refilled).min(BURST);
-        p.at = now;
+        refill(p, now);
         if p.tokens < 1.0 {
             let wait = REFILL.mul_f64(1.0 - p.tokens).as_secs();
             return Err(format!("too many messages between these two agents; slow down (next one in {wait}s)"));
@@ -94,10 +100,36 @@ impl Guard {
         Ok(())
     }
 
+    /// Admits a non-waking stage heartbeat without deducting reply/request burst tokens, while
+    /// still enforcing the hop limit and rejecting exact duplicates within [`REPEAT_WINDOW`].
+    pub fn admit_heartbeat(&mut self, pair: String, hops: u8, said: u64, now: Instant) -> Result<(), String> {
+        self.check_hops(hops)?;
+        let forget = REFILL.mul_f64(BURST).max(REPEAT_WINDOW);
+        self.pairs.retain(|_, p| now.duration_since(p.at) < forget);
+        let p = self.pairs.entry(pair).or_insert(Pair { tokens: BURST, at: now, last: None, last_heartbeat: None });
+        if let Some((last, at)) = p.last_heartbeat
+            && last == said
+            && now.duration_since(at) < REPEAT_WINDOW
+        {
+            let ago = now.duration_since(at).as_secs();
+            return Err(format!("the same stage heartbeat arrived {ago}s ago; it isn't delivered twice"));
+        }
+        refill(p, now);
+        p.last_heartbeat = Some((said, now));
+        Ok(())
+    }
+
     /// The last message couldn't be delivered: saying it again isn't a repeat.
     pub fn forget(&mut self, pair: &str) {
         if let Some(p) = self.pairs.get_mut(pair) {
             p.last = None;
+        }
+    }
+
+    /// The last stage heartbeat couldn't be delivered: saying it again isn't a repeat.
+    pub fn forget_heartbeat(&mut self, pair: &str) {
+        if let Some(p) = self.pairs.get_mut(pair) {
+            p.last_heartbeat = None;
         }
     }
 }
@@ -159,5 +191,33 @@ mod tests {
         guard.admit("a>b".into(), 0, 1, t).unwrap();
         guard.admit("c>d".into(), 0, 1, t + REPEAT_WINDOW).unwrap();
         assert_eq!(guard.pairs.len(), 1);
+    }
+
+    #[test]
+    fn heartbeats_do_not_consume_burst_tokens_but_still_dedupe_and_bound_hops() {
+        let mut guard = Guard::default();
+        let t = Instant::now();
+        for seq in 0..8 {
+            guard.admit_heartbeat("a>b".into(), 1, seq, t).unwrap();
+        }
+        assert!(guard.admit_heartbeat("a>b".into(), 1, 7, t).unwrap_err().contains("isn't delivered twice"));
+        assert!(guard.admit_heartbeat("a>b".into(), DEFAULT_MAX_HOPS + 1, 99, t).is_err());
+        // The full burst of real messages/replies is still available.
+        for n in 100..105 {
+            guard.admit("a>b".into(), 0, n, t).unwrap();
+        }
+    }
+
+    #[test]
+    fn heartbeats_do_not_starve_burst_tokens_after_a_refill() {
+        let mut guard = Guard::default();
+        let t = Instant::now();
+        for seq in 0..5 {
+            guard.admit("a>b".into(), 0, seq, t).unwrap();
+        }
+        assert!(guard.admit("a>b".into(), 0, 5, t).is_err());
+        guard.admit_heartbeat("a>b".into(), 0, 100, t + REFILL / 4).unwrap();
+        guard.admit_heartbeat("a>b".into(), 0, 101, t + REFILL / 2).unwrap();
+        guard.admit("a>b".into(), 0, 6, t + REFILL).unwrap();
     }
 }

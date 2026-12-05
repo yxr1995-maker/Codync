@@ -327,6 +327,54 @@ async fn the_receiving_computers_rules_decide_but_answers_to_the_asker_pass() {
 }
 
 #[tokio::test]
+async fn non_terminal_stage_heartbeats_keep_asked_open_until_terminal_receipt() {
+    use codync_network::{Access, Rule};
+    let (desk_dir, laptop_dir) = (temp_dir("desk-hb"), temp_dir("laptop-hb"));
+    let (desk, mut desk_inbox) = Node::start(&desk_dir, &Connector::Private).await.unwrap();
+    desk.create("desk").unwrap();
+    desk.set_agents([(agent("reviewer"), Reach::App)]);
+    let (laptop, mut laptop_inbox) = Node::start(&laptop_dir, &Connector::Private).await.unwrap();
+    laptop.set_agents([(agent("lead"), Reach::App)]);
+    laptop.join(&desk.invite().unwrap(), "laptop").await.unwrap();
+
+    let ask = Letter::new("reviewer", to("lead@laptop"), "check this");
+    let asked = ask.id.clone();
+    desk.send(ask).await.unwrap();
+    next(&mut laptop_inbox).await;
+
+    // Even under Deny, answers (heartbeats + final receipt) pass as Ask until terminal receipt.
+    desk.set_rules(vec![Rule::new(Access::Deny, "*@laptop", "*").unwrap()]).unwrap();
+
+    for (stage, seq) in [("queued", 1), ("running", 2)] {
+        let hb = Letter::new("lead", to("reviewer@desk"), format!("[stage:{stage}]"))
+            .notice()
+            .reply_to(asked.clone())
+            .meta(serde_json::json!({"codync": {"stage": stage, "seq": seq}}));
+        assert_eq!(laptop.send(hb).await.unwrap(), Sent::Delivered);
+        let got = next(&mut desk_inbox).await;
+        assert!(!got.wake);
+        assert_eq!(got.reply_to.as_deref(), Some(asked.as_str()));
+    }
+
+    let terminal = Letter::new("lead", to("reviewer@desk"), "all good")
+        .reply_to(asked.clone())
+        .meta(serde_json::json!({"codync": "completed"}));
+    assert_eq!(laptop.send(terminal).await.unwrap(), Sent::Delivered);
+    assert_eq!(next(&mut desk_inbox).await.body, "all good");
+
+    // Once terminal receipt arrives, `asked` closes and another letter on the same id is refused.
+    let late = Letter::new("lead", to("reviewer@desk"), "late")
+        .notice()
+        .reply_to(asked)
+        .meta(serde_json::json!({"codync": {"stage": "running", "seq": 3}}));
+    assert!(laptop.send(late).await.is_err());
+
+    for dir in [desk_dir, laptop_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
 async fn a_letter_under_a_ceiling_says_so_and_only_reaches_an_agent_the_app_runs() {
     use codync_network::{Access, Rule};
     let (desk_dir, cloud_dir) = (temp_dir("desk12"), temp_dir("cloud12"));

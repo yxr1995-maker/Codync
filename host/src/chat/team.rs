@@ -319,21 +319,41 @@ impl MessageLifetime {
     }
 
     fn start(&mut self) {
+        if self.finished {
+            return;
+        }
         self.started = true;
-        if let Back::Assistant { request } = &self.back {
-            self.hub.assistant.started(request);
+        match &self.back {
+            Back::Assistant { request } => self.hub.assistant.started(request),
+            Back::Remote(to) => {
+                remote::heartbeat(
+                    &self.hub,
+                    to,
+                    remote::HeartbeatStage::Running,
+                    2,
+                    self.hops,
+                    Some(&self.target_name),
+                );
+            }
+            Back::Local { .. } => {}
         }
         for id in &self.entries {
-            if let Some(mut e) = self.hub.store.entry(id) {
-                let heading = e.data["heading"].as_str().unwrap_or("Bot request");
+            let _ = self.hub.edit_entry(id, |e| {
+                if is_terminal_status(&e.data["status"]) {
+                    return Ok(false);
+                }
+                let heading = e.data["heading"].as_str().unwrap_or("Bot request").to_owned();
                 e.data["text"] = format!("{heading}\nRunning in {}'s chat…", self.target_name).into();
                 e.data["status"] = json!(RequestStatus::Sent);
-                self.hub.set_entry(id, &e.data);
-            }
+                Ok(true)
+            });
         }
     }
 
     fn finish(&mut self, status: RequestStatus, detail: &str, reply: Option<&str>) {
+        if self.finished {
+            return;
+        }
         for id in &self.entries {
             finish_entry(&self.hub, id, status, detail, reply, None);
         }
@@ -343,6 +363,9 @@ impl MessageLifetime {
     /// Ends the request: its notices say how, and `outcome` goes back to whoever asked. A local sender gets it as a
     /// reply turn, also when the user stopped the recipient, so a request never ends without its sender hearing.
     fn end(&mut self, status: RequestStatus, detail: &str, reply: Option<&str>, outcome: Result<String, String>) {
+        if self.finished {
+            return;
+        }
         let Back::Local { sender } = &self.back else {
             self.finish(status, detail, reply);
             match &self.back {
@@ -378,6 +401,13 @@ impl MessageLifetime {
 /// Ends one exchange notice: its status, the reply it keeps or why it ended. `relaying`: it is a local sender's,
 /// whose reply turn hasn't taken this outcome yet; it keeps the whole reply (the notice shows only its start) so a
 /// restart sends that.
+fn is_terminal_status(status: &Value) -> bool {
+    matches!(
+        serde_json::from_value::<RequestStatus>(status.clone()),
+        Ok(RequestStatus::Completed | RequestStatus::Failed | RequestStatus::Cancelled)
+    )
+}
+
 fn finish_entry(
     hub: &Hub,
     id: &str,
@@ -386,30 +416,34 @@ fn finish_entry(
     reply: Option<&str>,
     relaying: Option<&std::result::Result<String, String>>,
 ) {
-    let Some(mut e) = hub.store.entry(id) else { return };
-    if let Some(message) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {
-        if let Some(reply) = reply {
-            message.insert("reply".into(), reply.into());
+    let _ = hub.edit_entry(id, |e| {
+        if is_terminal_status(&e.data["status"]) {
+            return Ok(false);
         }
-        if matches!(status, RequestStatus::Failed | RequestStatus::Cancelled) {
-            message.insert("detail".into(), detail.into());
+        if let Some(message) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {
+            if let Some(reply) = reply {
+                message.insert("reply".into(), reply.into());
+            }
+            if matches!(status, RequestStatus::Failed | RequestStatus::Cancelled) {
+                message.insert("detail".into(), detail.into());
+            }
         }
-    }
-    e.data["status"] = json!(status);
-    let heading = e.data["heading"].as_str().unwrap_or("Bot request");
-    e.data["text"] = format!("{heading}\n{detail}").into();
-    if !matches!(status, RequestStatus::Completed) {
-        e.data["style"] = "error".into();
-    }
-    if let Some(outcome) = relaying {
-        e.data[RELAYING] = true.into();
-        if let Ok(whole) = outcome
-            && let Err(error) = hub.store.kv_set(&relaying_key(id), whole)
-        {
-            tracing::warn!(entry = id, error = format!("{error:#}"), "couldn't keep a reply for its sender's turn");
+        e.data["status"] = json!(status);
+        let heading = e.data["heading"].as_str().unwrap_or("Bot request").to_owned();
+        e.data["text"] = format!("{heading}\n{detail}").into();
+        if !matches!(status, RequestStatus::Completed) {
+            e.data["style"] = "error".into();
         }
-    }
-    hub.set_entry(id, &e.data);
+        if let Some(outcome) = relaying {
+            e.data[RELAYING] = true.into();
+            if let Ok(whole) = outcome
+                && let Err(error) = hub.store.kv_set(&relaying_key(id), whole)
+            {
+                tracing::warn!(entry = id, error = format!("{error:#}"), "couldn't keep a reply for its sender's turn");
+            }
+        }
+        Ok(true)
+    });
 }
 
 impl Drop for MessageLifetime {

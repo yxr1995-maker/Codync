@@ -148,6 +148,16 @@ impl Letter {
     }
 }
 
+/// Whether `meta` marks a non-terminal stage heartbeat (`{"codync": {"stage": "..."}}`) rather
+/// than a final reply, so the network keeps the request open for subsequent heartbeats and the
+/// terminal receipt.
+pub(crate) fn is_stage_heartbeat_meta(meta: Option<&Value>) -> bool {
+    let Some(codync) = meta.and_then(|m| m.get("codync")).and_then(Value::as_object) else {
+        return false;
+    };
+    codync.get("stage").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) && !codync.contains_key("status")
+}
+
 /// A message that reached one of this computer's agents.
 #[derive(Clone, Debug)]
 pub struct Message {

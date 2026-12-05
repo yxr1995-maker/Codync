@@ -31,6 +31,95 @@ const REQUEST_OUTBOX: &str = "outbox.request.";
 const SEEN: &str = "inbox.seen.";
 const WAITING_REMOTE: &str = "waiting.remote.";
 const PUMP_EVERY: Duration = Duration::from_secs(30);
+/// How many settled remote requests `Waiting` remembers for idempotent duplicate/late handling.
+const REMOTE_ENDED_KEPT: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum HeartbeatStage {
+    Received = 1,
+    Queued = 2,
+    Running = 3,
+}
+
+impl HeartbeatStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Received => "received",
+            Self::Queued => "queued",
+            Self::Running => "running",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StageHeartbeat {
+    stage: Option<HeartbeatStage>,
+    raw_stage: String,
+    seq: u64,
+    at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodyncMeta {
+    Heartbeat(StageHeartbeat),
+    Terminal(RequestStatus),
+    LegacyReply,
+}
+
+fn is_terminal(status: RequestStatus) -> bool {
+    matches!(status, RequestStatus::Completed | RequestStatus::Failed | RequestStatus::Cancelled)
+}
+
+fn supports_ack(meta: Option<&Value>) -> bool {
+    let Some(meta) = meta else { return false };
+    meta.get("codync").and_then(|v| v.get("ack")).and_then(Value::as_u64).is_some_and(|v| v >= 1)
+        || meta.get("codyncAck").and_then(Value::as_u64).is_some_and(|v| v >= 1)
+}
+
+fn parse_codync_meta(meta: Option<&Value>) -> CodyncMeta {
+    let Some(codync) = meta.and_then(|m| m.get("codync")) else {
+        return CodyncMeta::LegacyReply;
+    };
+    if codync.is_string() {
+        return match serde_json::from_value::<RequestStatus>(codync.clone()) {
+            Ok(status) if is_terminal(status) => CodyncMeta::Terminal(status),
+            Ok(RequestStatus::Queued) => CodyncMeta::Heartbeat(StageHeartbeat {
+                stage: Some(HeartbeatStage::Queued),
+                raw_stage: "queued".into(),
+                seq: 0,
+                at_ms: None,
+            }),
+            Ok(RequestStatus::Sent) => CodyncMeta::Heartbeat(StageHeartbeat {
+                stage: Some(HeartbeatStage::Running),
+                raw_stage: "running".into(),
+                seq: 0,
+                at_ms: None,
+            }),
+            _ => CodyncMeta::LegacyReply,
+        };
+    }
+    if let Some(obj) = codync.as_object() {
+        if let Some(status_val) = obj.get("status")
+            && let Ok(status) = serde_json::from_value::<RequestStatus>(status_val.clone())
+            && is_terminal(status)
+        {
+            return CodyncMeta::Terminal(status);
+        }
+        if let Some(raw_stage) = obj.get("stage").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let stage = match raw_stage {
+                "received" | "accepted" => Some(HeartbeatStage::Received),
+                "queued" => Some(HeartbeatStage::Queued),
+                "running" | "executing" => Some(HeartbeatStage::Running),
+                _ => None,
+            };
+            let seq = obj.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let at_ms = obj.get("atMs").and_then(Value::as_i64);
+            return CodyncMeta::Heartbeat(StageHeartbeat { stage, raw_stage: raw_stage.to_owned(), seq, at_ms });
+        }
+    }
+    CodyncMeta::LegacyReply
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +193,9 @@ pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
                 session: None,
                 hops: saved.hops,
                 until: saved.until,
+                stage: None,
+                stage_seq: 0,
+                last_heartbeat_ms: None,
             },
         );
     }
@@ -142,9 +234,22 @@ fn record_request(store: &Store, network: &str, letter: &Letter) -> Result<()> {
     )
 }
 
+fn load_request(store: &Store, id: &str) -> Option<OutboxRow> {
+    store.kv_get(&request_key(id)).and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn is_request_terminal(store: &Store, id: &str) -> bool {
+    load_request(store, id).is_some_and(|row| is_terminal(row.outcome))
+}
+
 fn update_request(store: &Store, id: &str, outcome: RequestStatus, status: OutboxStatus) {
-    let Some(raw) = store.kv_get(&request_key(id)) else { return };
-    let Ok(mut row) = serde_json::from_str::<OutboxRow>(&raw) else { return };
+    let Some(mut row) = load_request(store, id) else { return };
+    if is_terminal(row.outcome) {
+        return;
+    }
+    if row.outcome == RequestStatus::Sent && outcome == RequestStatus::Queued {
+        return;
+    }
     row.outcome = outcome;
     row.status = status;
     if let Err(error) = store.kv_set(&request_key(id), &serde_json::to_string(&row).unwrap_or_default()) {
@@ -282,6 +387,9 @@ pub struct Waiting {
     /// the request expired is refused, rather than either becoming a new request.
     /// The bot that asked and the address its letter was signed with, when it was answered.
     ended: Mutex<std::collections::VecDeque<Ended>>,
+    /// Settled remote requests by `request_id`, so duplicate terminal receipts or late heartbeats
+    /// stay idempotent instead of overwriting terminal state or re-emitting replies.
+    remote_ended: Mutex<std::collections::VecDeque<(String, RequestStatus)>>,
 }
 
 /// A request to a session here that ended: `(session key, id, the names its answer may give if
@@ -305,6 +413,22 @@ struct Waiter {
     /// When it stops waiting (Unix ms): a request to an agent that isn't a Codync bot (a coding
     /// agent's session) may never be answered. `None` for a bot, which always answers.
     until: Option<i64>,
+    stage: Option<HeartbeatStage>,
+    stage_seq: u64,
+    last_heartbeat_ms: Option<i64>,
+}
+
+enum TerminalTake {
+    Taken(Box<Waiter>),
+    AlreadyEnded(RequestStatus),
+    NotFound,
+}
+
+enum HeartbeatApply {
+    Update { entry: Option<String>, peer: String, replies: bool },
+    Stale,
+    AlreadyEnded,
+    NotFound,
 }
 
 /// How long a request to an agent that isn't a Codync bot waits for its answer.
@@ -369,7 +493,7 @@ impl Waiting {
         let answered = (!gone).then(|| vec![asker.clone(), signed.clone(), to.to_owned()]);
         let waiter = all.remove(id).expect("found above, under the same lock");
         self.mark_ended(key, id, answered);
-        if gone { Answer::Ended(false) } else { Answer::Ends(waiter) }
+        if gone { Answer::Ended(false) } else { Answer::Ends(Box::new(waiter)) }
     }
 
     /// The request `id`, taken when it went to the session `key` (`None`: to another computer).
@@ -411,6 +535,79 @@ impl Waiting {
         }
     }
 
+    /// Atomically settles and removes a remote (`session: None`) waiter on terminal receipt, or
+    /// reports that `id` has already settled so duplicate terminal receipts stay idempotent.
+    fn take_remote_terminal(&self, id: &str, status: RequestStatus) -> TerminalTake {
+        let mut all = self.all.locked();
+        if let Some((_, prev)) = self.remote_ended.locked().iter().find(|(k, _)| k == id) {
+            return TerminalTake::AlreadyEnded(*prev);
+        }
+        let fits = all.get(id).is_some_and(|w| w.session.is_none());
+        if !fits {
+            return TerminalTake::NotFound;
+        }
+        let Some(waiter) = all.remove(id) else {
+            return TerminalTake::NotFound;
+        };
+        self.record_remote_ended(id, status);
+        TerminalTake::Taken(Box::new(waiter))
+    }
+
+    /// Applies a non-terminal stage heartbeat to an open remote waiter without popping it, keeping
+    /// stage progression monotonic and ignoring heartbeats after terminal settlement.
+    fn heartbeat_remote(&self, id: &str, hb: &StageHeartbeat) -> HeartbeatApply {
+        let mut all = self.all.locked();
+        if self.remote_ended.locked().iter().any(|(k, _)| k == id) {
+            return HeartbeatApply::AlreadyEnded;
+        }
+        let Some(w) = all.get_mut(id) else {
+            return HeartbeatApply::NotFound;
+        };
+        if w.session.is_some() {
+            return HeartbeatApply::NotFound;
+        }
+        if let (Some(cur), Some(next)) = (w.stage, hb.stage)
+            && next < cur
+        {
+            return HeartbeatApply::Stale;
+        }
+        let stage_advances = match (w.stage, hb.stage) {
+            (None, Some(_)) => true,
+            (Some(cur), Some(next)) => next > cur,
+            _ => false,
+        };
+        let seq_advances = hb.seq > 0 && hb.seq > w.stage_seq;
+        let first_unknown = w.last_heartbeat_ms.is_none() && hb.stage.is_none();
+        if !stage_advances && !seq_advances && !first_unknown {
+            return HeartbeatApply::Stale;
+        }
+        if stage_advances {
+            w.stage = hb.stage;
+        }
+        if hb.seq > w.stage_seq {
+            w.stage_seq = hb.seq;
+        }
+        w.last_heartbeat_ms = Some(hb.at_ms.unwrap_or_else(now_ms));
+        let (entry, replies) = match &w.to {
+            ReplyTo::Bot { entry, .. } => (Some(entry.clone()), false),
+            ReplyTo::Replies => (None, true),
+            ReplyTo::Group { .. } => (None, false),
+        };
+        HeartbeatApply::Update { entry, peer: w.peer.clone(), replies }
+    }
+
+    /// Request `id` to another computer ended. Called with `all` locked.
+    fn record_remote_ended(&self, id: &str, status: RequestStatus) {
+        let mut remote_ended = self.remote_ended.locked();
+        if remote_ended.iter().any(|(k, _)| k == id) {
+            return;
+        }
+        remote_ended.push_back((id.to_owned(), status));
+        if remote_ended.len() > REMOTE_ENDED_KEPT {
+            remote_ended.pop_front();
+        }
+    }
+
     /// The requests whose wait is over, taken.
     fn expired(&self, now: i64) -> Vec<(String, Waiter)> {
         let mut all = self.all.locked();
@@ -420,6 +617,8 @@ impl Waiting {
         for (id, w) in &taken {
             if let Some((key, ..)) = &w.session {
                 self.mark_ended(key, id, None);
+            } else {
+                self.record_remote_ended(id, RequestStatus::Failed);
             }
         }
         taken
@@ -429,7 +628,7 @@ impl Waiting {
 /// What an answer from a session here is to (`Waiting::answer`).
 enum Answer {
     /// The request it ends, now taken.
-    Ends(Waiter),
+    Ends(Box<Waiter>),
     /// A request to it that ended lately: answered (a retry), or not (it expired).
     Ended(bool),
     /// A request to another session.
@@ -468,6 +667,7 @@ fn wait_until(hub: &Hub, to: &Target) -> Option<i64> {
 }
 
 /// Where the outcome of a request from another computer goes.
+#[derive(Clone)]
 pub(crate) struct Return {
     /// The network the request came through (`network::Slot::id`).
     network: String,
@@ -475,6 +675,8 @@ pub(crate) struct Return {
     request: String,
     /// The answering bot's address name when the request came.
     from: String,
+    /// Whether the sender opted into lightweight ACK / stage heartbeats.
+    ack: bool,
 }
 
 /// The letters that reach this computer's bots.
@@ -492,13 +694,80 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
         tracing::debug!(letter = %m.id, "dropping a letter this computer already took");
         return Ok(());
     }
-    if let Some((id, waiter)) = m.reply_to.as_deref().and_then(|id| Some((id, hub.waiting.take_for(id, None)?))) {
-        let status = m.meta.as_ref().and_then(|meta| serde_json::from_value(meta["codync"].clone()).ok());
-        replied(hub, id, waiter, &m.body, status, m.hops, m.access);
-        mark_seen(&hub.store, &m.id);
-        return Ok(());
+    if let Some(reply_to) = m.reply_to.as_deref() {
+        match parse_codync_meta(m.meta.as_ref()) {
+            CodyncMeta::Heartbeat(hb) => {
+                if let HeartbeatApply::Update { entry, peer, replies } = hub.waiting.heartbeat_remote(reply_to, &hb) {
+                    if replies && hb.stage == Some(HeartbeatStage::Running) {
+                        hub.assistant.started(reply_to);
+                    }
+                    if let Some(entry_id) = entry {
+                        apply_heartbeat_entry(hub, &entry_id, &peer, &hb);
+                    }
+                    let next_outcome = match hb.stage {
+                        Some(HeartbeatStage::Received | HeartbeatStage::Queued) => RequestStatus::Queued,
+                        Some(HeartbeatStage::Running) | None => RequestStatus::Sent,
+                    };
+                    update_request(&hub.store, reply_to, next_outcome, OutboxStatus::Sent);
+                }
+                mark_seen(&hub.store, &m.id);
+                return Ok(());
+            }
+            CodyncMeta::Terminal(status) => match hub.waiting.take_remote_terminal(reply_to, status) {
+                TerminalTake::Taken(waiter) => {
+                    replied(hub, reply_to, *waiter, &m.body, Some(status), m.hops, m.access);
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::AlreadyEnded(existing) => {
+                    tracing::debug!(
+                        request = reply_to,
+                        existing = ?existing,
+                        letter = %m.id,
+                        "ignoring duplicate terminal receipt"
+                    );
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::NotFound if is_request_terminal(&hub.store, reply_to) => {
+                    tracing::debug!(request = reply_to, letter = %m.id, "ignoring terminal receipt already settled in ledger");
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::NotFound => {}
+            },
+            CodyncMeta::LegacyReply => match hub.waiting.take_remote_terminal(reply_to, RequestStatus::Completed) {
+                TerminalTake::Taken(waiter) => {
+                    replied(hub, reply_to, *waiter, &m.body, None, m.hops, m.access);
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::AlreadyEnded(existing) => {
+                    tracing::debug!(
+                        request = reply_to,
+                        existing = ?existing,
+                        letter = %m.id,
+                        "ignoring duplicate legacy reply"
+                    );
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::NotFound if is_request_terminal(&hub.store, reply_to) => {
+                    tracing::debug!(request = reply_to, letter = %m.id, "ignoring legacy reply already settled in ledger");
+                    mark_seen(&hub.store, &m.id);
+                    return Ok(());
+                }
+                TerminalTake::NotFound => {}
+            },
+        }
     }
-    let back = Return { network: network.to_owned(), to: m.from.clone(), request: m.id.clone(), from: m.to.clone() };
+    let back = Return {
+        network: network.to_owned(),
+        to: m.from.clone(),
+        request: m.id.clone(),
+        from: m.to.clone(),
+        ack: supports_ack(m.meta.as_ref()),
+    };
     if let Some(session) = hub.network.sessions.by_address(&hub.store, &m.to) {
         return to_session(hub, &session, m, &back);
     }
@@ -518,8 +787,13 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
             let Some(raw_meta) = group_meta else {
                 unreachable!("checked is_some above");
             };
-            let err_back =
-                Return { network: network.to_owned(), to: m.from.clone(), request: m.id.clone(), from: m.to.clone() };
+            let err_back = Return {
+                network: network.to_owned(),
+                to: m.from.clone(),
+                request: m.id.clone(),
+                from: m.to.clone(),
+                ack: false,
+            };
             match take_group(hub, network, &target, access, m, raw_meta, back) {
                 Ok(()) => {
                     mark_seen(&hub.store, &m.id);
@@ -629,7 +903,7 @@ pub(super) async fn message(
     let from = hub.network.handle_of(&source.id).ok_or_else(|| anyhow!("this bot isn't on the network"))?;
     let hops = super::reserve(hub, &source.id, turn)?;
     // ponytail: the slot covers sending only; the other computer bounds the work it takes on.
-    let letter = Letter::new(from, to.address.clone(), message).hops(hops);
+    let letter = Letter::new(from, to.address.clone(), message).hops(hops).meta(json!({"codync": {"ack": 1}}));
     let result = send(hub, &node, source, to, letter).await;
     hub.team.release_message(&source.id);
     result
@@ -700,14 +974,26 @@ fn open_request(
         session.map_or((None, 0), |(to, hops, signed)| (Some((to.key.clone(), signed, to.kind)), hops));
     // A session may never answer: its request stops waiting after a while.
     let until = session.is_some().then(|| now_ms() + SESSION_WAIT_MS);
-    let waiter = Waiter { to, quote: truncate(body, REQUEST_QUOTE_BYTES), peer: peer.to_owned(), session, hops, until };
+    let waiter = Waiter {
+        to,
+        quote: truncate(body, REQUEST_QUOTE_BYTES),
+        peer: peer.to_owned(),
+        session,
+        hops,
+        until,
+        stage: None,
+        stage_seq: 0,
+        last_heartbeat_ms: None,
+    };
     hub.waiting.insert(id.to_owned(), waiter);
     Ok((entry, heading))
 }
 
 /// Request `id` couldn't go: it waits no more and its notice ends failed.
 fn fail_request(hub: &Hub, id: &str, entry: &str, error: anyhow::Error) -> anyhow::Error {
-    hub.waiting.take(id);
+    if matches!(hub.waiting.take_remote_terminal(id, RequestStatus::Failed), TerminalTake::NotFound) {
+        hub.waiting.take(id);
+    }
     let _ = hub.store.kv_delete(&waiting_remote_key(id));
     finish_entry(hub, entry, RequestStatus::Failed, &format!("{error:#}"), None, None);
     error
@@ -759,7 +1045,7 @@ pub(super) fn session_replied(hub: &Hub, session: &Session, reply_to: &str, to: 
     // Still there, hidden or not: a hidden bot still runs and takes its replies.
     let alive = |bot: &str| hub.store.bot(bot).ok().flatten().is_some();
     let waiter = match hub.waiting.answer(reply_to, &session.key, &named, to, alive) {
-        Answer::Ends(waiter) => waiter,
+        Answer::Ends(waiter) => *waiter,
         // Sent again after it went through (a retry): delivered already, not a new request.
         Answer::Ended(true) => return Ok(true),
         Answer::Ended(false) => anyhow::bail!(
@@ -831,7 +1117,9 @@ pub(super) fn ask_for_replies(
             Ok(Sent::Delivered) => hub.assistant.started(&request),
             Ok(Sent::Queued) => {}
             Err(error) => {
-                hub.waiting.take(&request);
+                if matches!(hub.waiting.take_remote_terminal(&request, RequestStatus::Failed), TerminalTake::NotFound) {
+                    hub.waiting.take(&request);
+                }
                 crate::analytics::network_failed(&hub, NetworkStage::Send);
                 super::assistant::answered(&hub, &request, Err(format!("{error:#}")));
             }
@@ -874,19 +1162,68 @@ pub(super) fn awaits_in_replies(hub: &Hub, id: &str, peer: &str, message: &str, 
     let quote = truncate(message, REQUEST_QUOTE_BYTES);
     hub.waiting.insert(
         id.to_owned(),
-        Waiter { to: ReplyTo::Replies, quote, peer: peer.to_owned(), session: None, hops: 0, until },
+        Waiter {
+            to: ReplyTo::Replies,
+            quote,
+            peer: peer.to_owned(),
+            session: None,
+            hops: 0,
+            until,
+            stage: None,
+            stage_seq: 0,
+            last_heartbeat_ms: None,
+        },
     );
 }
 
-/// Says where a request waits, unless its reply already came (a quick one can beat this).
+/// Says where a request waits, unless a remote heartbeat or reply already arrived.
 fn waiting(hub: &Hub, id: &str, text: &str, status: RequestStatus) {
-    // Checked and changed together: a reply as quick as this must not be overwritten with the old copy.
+    // Checked and changed together: a reply or stage heartbeat as quick as this must not be overwritten.
     let _ = hub.edit_entry(id, |e| {
-        if e.data["status"] != json!(RequestStatus::Queued) {
+        if e.data["status"] != json!(RequestStatus::Queued) || e.data["botMessage"]["stage"].is_string() {
             return Ok(false);
         }
         e.data["text"] = text.into();
         e.data["status"] = json!(status);
+        Ok(true)
+    });
+}
+
+fn apply_heartbeat_entry(hub: &Hub, entry_id: &str, peer: &str, hb: &StageHeartbeat) {
+    let _ = hub.edit_entry(entry_id, |e| {
+        if super::is_terminal_status(&e.data["status"]) {
+            return Ok(false);
+        }
+        let heading = e.data["heading"].as_str().unwrap_or("Bot request").to_owned();
+        let current = serde_json::from_value::<RequestStatus>(e.data["status"].clone()).ok();
+        let next_status = match hb.stage {
+            Some(HeartbeatStage::Received | HeartbeatStage::Queued) if current != Some(RequestStatus::Sent) => {
+                RequestStatus::Queued
+            }
+            _ => RequestStatus::Sent,
+        };
+        let stage_label = match hb.stage {
+            Some(s) => s.as_str(),
+            None => hb.raw_stage.as_str(),
+        };
+        let detail = match hb.stage {
+            Some(HeartbeatStage::Received | HeartbeatStage::Queued) => {
+                format!("Accepted by {peer}; queued for reply…")
+            }
+            Some(HeartbeatStage::Running) => format!("Running in {peer}'s chat…"),
+            None => format!("Active on {peer} ({stage_label})…"),
+        };
+        e.data["status"] = json!(next_status);
+        e.data["text"] = format!("{heading}\n{detail}").into();
+        if let Some(bm) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {
+            bm.insert("stage".into(), json!(stage_label));
+            if hb.seq > 0 {
+                bm.insert("stageSeq".into(), json!(hb.seq));
+            }
+            if let Some(at_ms) = hb.at_ms {
+                bm.insert("heartbeatAtMs".into(), json!(at_ms));
+            }
+        }
         Ok(true)
     });
 }
@@ -1009,6 +1346,9 @@ pub(crate) fn ask_group_member(
             session: None,
             hops: 0,
             until: None,
+            stage: None,
+            stage_seq: 0,
+            last_heartbeat_ms: None,
         },
     );
     let (hub, node) = (hub.clone(), slot.node);
@@ -1135,6 +1475,8 @@ fn requested_group(
 ) -> Result<()> {
     let peer = peer_name(hub, &back.network, &m.from);
     let from = m.from.to_string();
+    let mut back = back;
+    back.ack = false;
     let mut lifetime = MessageLifetime::new(hub, &m.id, &m.body, Back::Remote(back), &target.name, m.hops);
     let exchange = Exchange {
         request: &m.id,
@@ -1171,6 +1513,7 @@ fn requested(
 ) -> Result<()> {
     let peer = peer_name(hub, network, &m.from);
     let from = m.from.to_string();
+    let ack = back.ack.then(|| (back.clone(), m.hops, target.name.clone()));
     let mut lifetime = MessageLifetime::new(hub, &m.id, &m.body, Back::Remote(back), &target.name, m.hops);
     let exchange = Exchange {
         request: &m.id,
@@ -1182,7 +1525,68 @@ fn requested(
     };
     lifetime.entries.push(exchange.notice(hub, &target.id, &format!("Message from {peer}: {}", m.body), true)?);
     let who = format!("{peer}, an agent on another of the user's computers,");
-    lifetime.deliver(&target.id, access, request_prompt(&who, &peer, access, &m.body))
+    lifetime.deliver(&target.id, access, request_prompt(&who, &peer, access, &m.body))?;
+    if let Some((to, hops, name)) = ack {
+        heartbeat(hub, &to, HeartbeatStage::Queued, 1, hops, Some(&name));
+    }
+    Ok(())
+}
+
+fn heartbeat_letter(
+    to: &Return,
+    stage: HeartbeatStage,
+    seq: u32,
+    hops: u8,
+    target_name: Option<&str>,
+    at_ms: i64,
+) -> Letter {
+    let stage_str = stage.as_str();
+    let label = target_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| format!("[stage:{stage_str}]"), |name| format!("[stage:{stage_str}] {name}"));
+    let body = truncate(&label, codync_network::MAX_BODY);
+    Letter::new(to.from.clone(), to.to.clone(), body).notice().reply_to(to.request.clone()).hops(hops).meta(json!({
+        "codync": {
+            "stage": stage_str,
+            "seq": seq,
+            "atMs": at_ms,
+        }
+    }))
+}
+
+pub(super) fn heartbeat(
+    hub: &Arc<Hub>,
+    to: &Return,
+    stage: HeartbeatStage,
+    seq: u32,
+    hops: u8,
+    target_name: Option<&str>,
+) {
+    if !to.ack {
+        return;
+    }
+    if load_outbox(&hub.store, &to.request).is_some_and(|row| row.status != OutboxStatus::Dead) {
+        return;
+    }
+    let Ok(slot) = hub.network.slot(Some(&to.network)) else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let letter = heartbeat_letter(to, stage, seq, hops, target_name, now_ms());
+    let request = to.request.clone();
+    handle.spawn(async move {
+        if let Err(error) = slot.node.send(letter).await {
+            tracing::debug!(
+                request = %request,
+                stage = stage.as_str(),
+                error = format!("{error:#}"),
+                "best-effort stage heartbeat failed"
+            );
+        }
+    });
 }
 
 /// A letter that starts no turn: the bot's chat shows it.
@@ -1295,12 +1699,7 @@ fn replied(
                     crate::chat::visuals::apply_to_entry_data(&mut data);
                     crate::chat::file_refs::apply_for_bot(hub, &lane.chat, &mut data);
                     let reply_text = data["text"].as_str().unwrap_or(&text).to_owned();
-                    hub.add_entry(
-                        &lane,
-                        EntryKind::Agent,
-                        hub.store.max_turn(&lane.chat),
-                        &data,
-                    );
+                    hub.add_entry(&lane, EntryKind::Agent, hub.store.max_turn(&lane.chat), &data);
                     let _ = tx.send(Ok(Some(reply_text)));
                 }
             }
@@ -1353,6 +1752,7 @@ mod waiting_tests {
             to: "reviewer@desk".parse().unwrap(),
             request: "reply-ledger".into(),
             from: "mika@desk".into(),
+            ack: false,
         };
         assert!(record_reply(&store, &to, "done", RequestStatus::Completed, 1).unwrap());
         let row = load_outbox(&store, "reply-ledger").unwrap();
@@ -1470,6 +1870,9 @@ mod waiting_tests {
             session: None,
             hops: 0,
             until,
+            stage: None,
+            stage_seq: 0,
+            last_heartbeat_ms: None,
         };
         waiting.insert("bot".into(), waiter(None));
         waiting.insert("session".into(), waiter(Some(100)));
@@ -1502,6 +1905,9 @@ mod waiting_tests {
             session: Some(("codex:t".into(), "b".into(), AgentKind::Codex)),
             hops: 0,
             until: None,
+            stage: None,
+            stage_seq: 0,
+            last_heartbeat_ms: None,
         };
         waiting.insert("gone".into(), to_bot);
         assert!(matches!(waiting.answer("gone", "codex:t", "b", "b", |_| false), Answer::Ended(false)));
@@ -1516,6 +1922,7 @@ mod waiting_tests {
             to: "reviewer@desk".parse().unwrap(),
             request: "req-1".into(),
             from: "mika@desk".into(),
+            ack: false,
         };
         assert!(record_reply(&store, &to, "ok", RequestStatus::Completed, 2).unwrap());
         assert!(!record_reply(&store, &to, "later", RequestStatus::Failed, 2).unwrap(), "one reply per request");
@@ -1563,6 +1970,268 @@ mod waiting_tests {
         let saved: OutboxRow = serde_json::from_str(&store.kv_get(&request_key(&id)).unwrap()).unwrap();
         assert_eq!(saved.outcome, RequestStatus::Completed);
         assert_eq!(saved.status, OutboxStatus::Sent);
+    }
+
+    fn test_hub_with_bot() -> (Arc<Hub>, std::path::PathBuf, BotConfig) {
+        let dir = std::env::temp_dir().join(format!("codync-w6-2a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("codync.db")).unwrap();
+        let bot = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        store.save_bot(&bot).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "token".into(), 0);
+        (hub, dir, bot)
+    }
+
+    fn seed_remote_request(hub: &Hub, source: &BotConfig, id: &str) -> String {
+        let mut letter = Letter::new("mika", "reviewer@desk".parse().unwrap(), "please review")
+            .hops(1)
+            .meta(json!({"codync": {"ack": 1}}));
+        letter.id = id.to_owned();
+        record_request(&hub.store, "home", &letter).unwrap();
+        let (entry, _) =
+            open_request(hub, source, id, "reviewer@desk", "Reviewer on desk", "please review", None).unwrap();
+        entry
+    }
+
+    #[test]
+    fn stage_heartbeat_updates_open_waiter_and_old_node_unknown_meta_is_ignored() {
+        let (hub, dir, bot) = test_hub_with_bot();
+        let id = "req-hb-compat";
+        let entry = seed_remote_request(&hub, &bot, id);
+
+        // Unknown fields & future stages inside meta.codync are gracefully ignored without popping waiter.
+        assert!(!supports_ack(None));
+        assert!(!supports_ack(Some(&json!({"unknownField": 123}))));
+        assert!(supports_ack(Some(&json!({"codync": {"ack": 1, "futureFlag": "x"}}))));
+        assert!(matches!(
+            parse_codync_meta(Some(&json!({"unknownTop": 1, "codync": {"other": 2}}))),
+            CodyncMeta::LegacyReply
+        ));
+
+        let hb_queued = Message {
+            id: "hb-1".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "[stage:queued] Reviewer".into(),
+            wake: false,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": {"stage": "queued", "seq": 1, "atMs": 1000, "extraUnknown": "ignored"}})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &hb_queued).unwrap();
+        let e1 = hub.store.entry(&entry).unwrap();
+        assert_eq!(e1.data["status"], "queued");
+        assert_eq!(e1.data["botMessage"]["stage"], "queued");
+
+        let hb_running = Message {
+            id: "hb-2".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "[stage:running] Reviewer".into(),
+            wake: false,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": {"stage": "running", "seq": 2, "atMs": 2000}})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &hb_running).unwrap();
+        let e2 = hub.store.entry(&entry).unwrap();
+        assert_eq!(e2.data["status"], "sent");
+        assert_eq!(e2.data["botMessage"]["stage"], "running");
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Sent);
+
+        // Out-of-order delayed `queued` heartbeat does not regress `running`.
+        let hb_stale = Message {
+            id: "hb-stale".into(),
+            meta: Some(json!({"codync": {"stage": "queued", "seq": 1, "atMs": 900}})),
+            ..hb_queued
+        };
+        take(&hub, "home", &hb_stale).unwrap();
+        assert_eq!(hub.store.entry(&entry).unwrap().data["botMessage"]["stage"], "running");
+
+        // Old-node terminal receipt (string `meta.codync` + unknown extra top-level meta) still completes it.
+        let reply = Message {
+            id: "reply-old".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "LGTM".into(),
+            wake: true,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": "completed", "legacyExtra": {"a": 1}})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &reply).unwrap();
+        let done = hub.store.entry(&entry).unwrap();
+        assert_eq!(done.data["status"], "completed");
+        assert_eq!(done.data["botMessage"]["reply"], "LGTM");
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_terminal_receipt_is_idempotent_by_request_id() {
+        let (hub, dir, bot) = test_hub_with_bot();
+        let id = "req-idempotent";
+        let entry = seed_remote_request(&hub, &bot, id);
+        let notices_before = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
+
+        let completed = Message {
+            id: "term-1".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "Committed work".into(),
+            wake: true,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": RequestStatus::Completed})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &completed).unwrap();
+        assert_eq!(hub.store.entry(&entry).unwrap().data["status"], "completed");
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+
+        // Duplicate terminal receipt with a different letter id and conflicting outcome (`cancelled` / `failed`)
+        // must be a strict no-op and must not overwrite Completed or post an extra chat Note.
+        for (letter_id, status, body) in [
+            ("term-2-cancel", RequestStatus::Cancelled, STOPPED),
+            ("term-3-fail", RequestStatus::Failed, "boom"),
+            ("term-4-dup", RequestStatus::Completed, "overwrite attempt"),
+        ] {
+            let dup = Message {
+                id: letter_id.into(),
+                body: body.into(),
+                meta: Some(json!({"codync": status})),
+                ..completed.clone()
+            };
+            take(&hub, "home", &dup).unwrap();
+        }
+        let final_entry = hub.store.entry(&entry).unwrap();
+        assert_eq!(final_entry.data["status"], "completed");
+        assert_eq!(final_entry.data["botMessage"]["reply"], "Committed work");
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+        let notices_after = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
+        assert_eq!(notices_after, notices_before, "duplicate terminal receipts must not append chat notes");
+
+        // Even after a host restart (fresh Waiting without in-memory `remote_ended`), persisted ledger keeps it idempotent.
+        let restarted = Hub::new(
+            Store::open(&dir.join("codync.db")).unwrap(),
+            "test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+            "token".into(),
+            0,
+        );
+        let post_restart_dup = Message {
+            id: "term-5-after-restart".into(),
+            body: "late failure".into(),
+            meta: Some(json!({"codync": RequestStatus::Failed})),
+            ..completed
+        };
+        take(&restarted, "home", &post_restart_dup).unwrap();
+        assert_eq!(restarted.store.entry(&entry).unwrap().data["status"], "completed");
+        assert_eq!(load_request(&restarted.store, id).unwrap().outcome, RequestStatus::Completed);
+        assert_eq!(restarted.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len(), notices_before);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn late_heartbeat_after_terminal_receipt_does_not_regress_terminal_state() {
+        let (hub, dir, bot) = test_hub_with_bot();
+        let id = "req-late-hb";
+        let entry = seed_remote_request(&hub, &bot, id);
+        let notices_before = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
+
+        let terminal = Message {
+            id: "term-done".into(),
+            from: "reviewer@desk".parse().unwrap(),
+            to: "mika".into(),
+            body: "Finished".into(),
+            wake: true,
+            reply_to: Some(id.into()),
+            hops: 1,
+            meta: Some(json!({"codync": RequestStatus::Completed})),
+            access: codync_network::Access::Allow,
+        };
+        take(&hub, "home", &terminal).unwrap();
+        assert_eq!(hub.store.entry(&entry).unwrap().data["status"], "completed");
+
+        // Late heartbeats (queued & running) arrive after terminal settlement: must NOT regress notice/ledger or add chat note.
+        for (letter_id, stage, seq) in [("late-hb-1", "queued", 1), ("late-hb-2", "running", 2)] {
+            let late_hb = Message {
+                id: letter_id.into(),
+                from: "reviewer@desk".parse().unwrap(),
+                to: "mika".into(),
+                body: format!("[stage:{stage}] Reviewer"),
+                wake: false,
+                reply_to: Some(id.into()),
+                hops: 1,
+                meta: Some(json!({"codync": {"stage": stage, "seq": seq, "atMs": 5000}})),
+                access: codync_network::Access::Allow,
+            };
+            take(&hub, "home", &late_hb).unwrap();
+        }
+        let after = hub.store.entry(&entry).unwrap();
+        assert_eq!(after.data["status"], "completed");
+        assert_eq!(after.data["botMessage"]["reply"], "Finished");
+        assert!(after.data["botMessage"].get("stage").is_none());
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+        assert_eq!(hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len(), notices_before);
+
+        // Direct update_request & finish_entry guards also reject late regression.
+        update_request(&hub.store, id, RequestStatus::Sent, OutboxStatus::Pending);
+        assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+        finish_entry(&hub, &entry, RequestStatus::Cancelled, "late stop", None, None);
+        assert_eq!(hub.store.entry(&entry).unwrap().data["status"], "completed");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn message_lifetime_and_outbox_do_not_double_emit_or_regress_recipient_terminal_state() {
+        let (hub, dir, bot) = test_hub_with_bot();
+        let id = "req-recipient-idem";
+        let back = Return {
+            network: "home".into(),
+            to: "asker@laptop".parse().unwrap(),
+            request: id.into(),
+            from: bot.id.clone(),
+            ack: true,
+        };
+        let mut lifetime = MessageLifetime::new(&hub, id, "do work", Back::Remote(back.clone()), &bot.name, 1);
+        let notice = Exchange {
+            request: id,
+            source: "asker@laptop",
+            target: &bot.id,
+            text: "do work",
+            peer_name: Some("Asker on laptop"),
+            hops: None,
+        }
+        .notice(&hub, &bot.id, "Message from Asker on laptop: do work", true)
+        .unwrap();
+        lifetime.entries.push(notice.clone());
+        lifetime.start();
+        lifetime.end(
+            RequestStatus::Completed,
+            "Reply:
+all done",
+            Some("all done"),
+            Ok("all done".into()),
+        );
+        // A second end() or Drop (simulating idle stop after completion) must not overwrite Completed or record Cancelled.
+        lifetime.end(RequestStatus::Cancelled, STOPPED, None, Err(STOPPED.into()));
+        drop(lifetime);
+
+        assert_eq!(hub.store.entry(&notice).unwrap().data["status"], "completed");
+        let row = load_outbox(&hub.store, id).unwrap();
+        assert_eq!(row.outcome, RequestStatus::Completed);
+        assert!(!record_reply(&hub.store, &back, STOPPED, RequestStatus::Cancelled, 1).unwrap());
+        assert_eq!(load_outbox(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
