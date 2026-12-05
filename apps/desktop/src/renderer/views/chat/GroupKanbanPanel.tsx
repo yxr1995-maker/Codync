@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
-import { KANBAN_COLUMNS, KANBAN_PRIORITIES, emptyKanbanBoard, filterKanbanTasks, moveKanbanTask, parseKanbanBoard, quoteKanbanTask, removeKanbanTask, upsertKanbanTask, type KanbanBoard, type KanbanPriority, type KanbanStatus, type KanbanTask } from '@shared/group-kanban'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { KANBAN_PRIORITIES, emptyKanbanBoard, moveKanbanTask, parseKanbanBoard, quoteKanbanTask, removeKanbanTask, upsertKanbanTask, type KanbanBoard, type KanbanPriority, type KanbanStatus, type KanbanTask } from '@shared/group-kanban'
 import type { Bot } from '@shared/models'
-import { Button, IconButton } from '../../components/Controls'
+import { Button, CardForm, CardSection, ChoicePicker, IconButton, Spinner, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
+import { AnchoredMenu, DialogButton, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
 import { analytics } from '../../store/analytics'
 import { useTr } from '../../lib/use-language'
+import {
+  KANBAN_GROUP_ORDER,
+  createDefaultCollapsedGroups,
+  groupKanbanTasks,
+  kanbanGoalDisplay,
+  resolveKanbanOwnerName,
+  showKanbanToolbar,
+} from './group-kanban-view'
 import './group-kanban.css'
 
 interface Editor {
@@ -22,7 +31,7 @@ const editor = (status: KanbanStatus): Editor => ({
   id: null, title: '', description: '', status, owner: '', priority: 'normal',
 })
 
-/** The group's own board, bound to the conversation's id. No group picker, no iframe, no rail icon. */
+/** Group goal and shared tasks sections in the single-flow group details sidebar. */
 export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   group: Bot
   botId: string
@@ -33,9 +42,11 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   const [board, setBoard] = useState<KanbanBoard>(emptyKanbanBoard)
   const [loaded, setLoaded] = useState(false)
   const [goalDraft, setGoalDraft] = useState('')
+  const [editingGoal, setEditingGoal] = useState(false)
   const [editing, setEditing] = useState<Editor | null>(null)
   const [statusFilter, setStatusFilter] = useState<KanbanStatus | 'all'>('all')
   const [ownerFilter, setOwnerFilter] = useState('all')
+  const [collapsed, setCollapsed] = useState<Record<KanbanStatus, boolean>>(createDefaultCollapsedGroups)
   const [dragging, setDragging] = useState<string | null>(null)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pending = useRef<KanbanBoard | null>(null)
@@ -46,6 +57,7 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     let active = true
     analytics.track({ event: 'group_kanban', action: 'open' })
     setLoaded(false)
+    setEditingGoal(false)
     store.ready().then((client) => client.groupKanbanGet(botId)).then((result) => {
       if (!active) return
       const next = parseKanbanBoard(result.board)
@@ -81,6 +93,17 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     update({ ...board, goal: goalDraft })
   }
 
+  const startEditGoal = () => {
+    if (!loaded) return
+    setGoalDraft(board.goal)
+    setEditingGoal(true)
+  }
+
+  const commitGoal = () => {
+    saveGoal()
+    setEditingGoal(false)
+  }
+
   const saveCard = () => {
     if (!editing) return
     const title = editing.title.trim()
@@ -114,124 +137,311 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     onFocusComposer()
   }
 
-  const shown = filterKanbanTasks(board, statusFilter, ownerFilter)
+  const toggleGroup = (status: KanbanStatus) => {
+    setCollapsed((prev) => ({ ...prev, [status]: !prev[status] }))
+  }
+
+  const goalDisplay = kanbanGoalDisplay(board.goal)
+  const effectiveOwnerFilter = ownerFilter === 'all' || members.some((member) => member.id === ownerFilter) ? ownerFilter : 'all'
+  const toolbarVisible = showKanbanToolbar(board)
+  const groups = groupKanbanTasks(board, statusFilter, effectiveOwnerFilter, collapsed)
+
+  const statusFilterOptions: { id: KanbanStatus | 'all'; label: string }[] = [
+    { id: 'all', label: 'All statuses' },
+    ...KANBAN_GROUP_ORDER.map((status) => ({ id: status, label: `Kanban column ${status}` })),
+  ]
+
+  const ownerFilterOptions: { id: string; label: string }[] = [
+    { id: 'all', label: 'All assignees' },
+    ...members.map((member) => ({ id: member.id, label: member.name })),
+  ]
+
+  const statusEditorOptions: { id: KanbanStatus; label: string }[] = KANBAN_GROUP_ORDER.map((status) => ({
+    id: status,
+    label: `Kanban column ${status}`,
+  }))
+
+  const ownerEditorOptions: { id: string; label: string }[] = [
+    { id: '', label: 'Unassigned' },
+    ...members.map((member) => ({ id: member.id, label: member.name })),
+  ]
+
+  const priorityEditorOptions: { id: KanbanPriority; label: string }[] = KANBAN_PRIORITIES.map((priority) => ({
+    id: priority,
+    label: `Kanban priority ${priority}`,
+  }))
 
   return (
-    <div className="group-kanban">
-      <div className="kanban-goal">
-        <Icon name="flag" size={14} color="var(--tertiary)" />
-        <input
-          className="kanban-goal-input"
-          value={goalDraft}
-          placeholder={tr('Set a goal for this group…')}
-          aria-label={tr('Group goal')}
-          onChange={(event) => setGoalDraft(event.target.value)}
-          onBlur={saveGoal}
-          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }}
-        />
-      </div>
-      <div className="kanban-filters">
-        <label className="kanban-select">
-          <span>{tr('Status')}</span>
-          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as KanbanStatus | 'all')}>
-            <option value="all">{tr('All statuses')}</option>
-            {KANBAN_COLUMNS.map((status) => <option key={status} value={status}>{tr(`Kanban column ${status}`)}</option>)}
-          </select>
-        </label>
-        <label className="kanban-select">
-          <span>{tr('Owner')}</span>
-          <select value={ownerFilter} onChange={(event) => setOwnerFilter(event.target.value)}>
-            <option value="all">{tr('All members')}</option>
-            {members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}
-          </select>
-        </label>
-      </div>
-      <div className="kanban-columns" data-loading={!loaded}>
-        {KANBAN_COLUMNS.map((status) => {
-          const tasks = shown.filter((task) => task.status === status)
-          return (
-            <section
-              key={status}
-              className={`kanban-column kanban-${status}`}
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={(event) => drop(event, status)}
+    <>
+      <CardSection
+        title="Group goal"
+        accessory={!editingGoal ? (
+          <button type="button" className="kanban-goal-edit" disabled={!loaded} onClick={startEditGoal}>
+            <Text size="caption" tone="tertiary">{tr('Edit')}</Text>
+          </button>
+        ) : null}
+      >
+        {editingGoal ? (
+          <input
+            className="kanban-goal-input"
+            autoFocus
+            value={goalDraft}
+            placeholder={tr("Set this week's goal")}
+            aria-label={tr('Group goal')}
+            onChange={(event) => setGoalDraft(event.target.value)}
+            onBlur={commitGoal}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                event.preventDefault()
+                event.currentTarget.blur()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                setGoalDraft(board.goal)
+                setEditingGoal(false)
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="kanban-goal-row"
+            disabled={!loaded}
+            onClick={startEditGoal}
+          >
+            <Text
+              size="body"
+              tone={goalDisplay.isPlaceholder ? 'tertiary' : 'text'}
+              truncate
+              title={goalDisplay.isPlaceholder ? undefined : goalDisplay.text}
             >
-              <header className="kanban-column-head">
-                <Text size="caption" tone="secondary" truncate>{tr(`Kanban column ${status}`)}</Text>
-                <Text size="caption" tone="tertiary" mono>{tasks.length}</Text>
-              </header>
-              <div className="kanban-cards">
-                {tasks.map((task) => (
-                  <article
-                    key={task.id}
-                    className="kanban-card"
-                    draggable
-                    onDragStart={() => setDragging(task.id)}
-                    onDragEnd={() => setDragging(null)}
-                  >
-                    <Text size="callout" lines={2} title={task.title}>{task.title}</Text>
-                    {task.description ? <Text size="caption" tone="tertiary" lines={2}>{task.description}</Text> : null}
-                    <div className="kanban-card-foot">
-                      <span className="kanban-owner">
-                        {task.owner ? members.find((member) => member.id === task.owner)?.name || tr('Unknown member') : tr('Unassigned')}
-                      </span>
-                      <span className="kanban-actions">
-                        <IconButton title="Quote to chat" icon="arrow.turn.up.left" size={22} iconSize={13} onClick={() => quote(task)} />
-                        <IconButton title="Edit card" icon="pencil" size={22} iconSize={13} onClick={() => setEditing({ ...task })} />
-                        <IconButton title="Delete card" icon="trash" size={22} iconSize={13} onClick={() => update(removeKanbanTask(board, task.id))} />
-                      </span>
-                    </div>
-                    <div className="kanban-card-foot">
-                      <span className="kanban-priority" data-priority={task.priority}>{tr(`Kanban priority ${task.priority}`)}</span>
-                      <select
-                        className="kanban-move"
-                        value={task.status}
-                        aria-label={tr('Move card to column')}
-                        onChange={(event) => move(task.id, event.target.value as KanbanStatus)}
-                      >
-                        {KANBAN_COLUMNS.map((column) => <option key={column} value={column}>{tr(`Kanban column ${column}`)}</option>)}
-                      </select>
-                    </div>
-                  </article>
-                ))}
-                <button className="kanban-add" onClick={() => setEditing(editor(status))}>+ {tr('Add card')}</button>
-              </div>
-            </section>
-          )
-        })}
-      </div>
-      {editing ? (
-        <div className="kanban-editor" role="dialog" aria-label={editing.id ? tr('Edit card') : tr('Add card')}>
-          <div className="kanban-editor-head">
-            <Text size="title3">{editing.id ? tr('Edit card') : tr('Add card')}</Text>
-            <IconButton title="Close" icon="xmark" size={24} onClick={() => setEditing(null)} />
-          </div>
-          <input className="kanban-field" value={editing.title} placeholder={tr('Card title')} aria-label={tr('Card title')} onChange={(event) => setEditing({ ...editing, title: event.target.value })} />
-          <textarea className="kanban-field" value={editing.description} placeholder={tr('Card description')} aria-label={tr('Card description')} rows={3} onChange={(event) => setEditing({ ...editing, description: event.target.value })} />
-          <div className="kanban-editor-row">
-            <label className="kanban-select"><span>{tr('Column')}</span>
-              <select value={editing.status} onChange={(event) => setEditing({ ...editing, status: event.target.value as KanbanStatus })}>
-                {KANBAN_COLUMNS.map((status) => <option key={status} value={status}>{tr(`Kanban column ${status}`)}</option>)}
-              </select>
-            </label>
-            <label className="kanban-select"><span>{tr('Owner')}</span>
-              <select value={editing.owner} onChange={(event) => setEditing({ ...editing, owner: event.target.value })}>
-                <option value="">{tr('Unassigned')}</option>
-                {members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}
-              </select>
-            </label>
-            <label className="kanban-select"><span>{tr('Priority')}</span>
-              <select value={editing.priority} onChange={(event) => setEditing({ ...editing, priority: event.target.value as KanbanPriority })}>
-                {KANBAN_PRIORITIES.map((priority) => <option key={priority} value={priority}>{tr(`Kanban priority ${priority}`)}</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="kanban-editor-foot">
-            <Button kind="secondary" onClick={() => setEditing(null)}>{tr('Cancel')}</Button>
-            <Button onClick={saveCard} disabled={!editing.title.trim()}>{tr('Save')}</Button>
-          </div>
+              {goalDisplay.isPlaceholder ? tr("Set this week's goal") : goalDisplay.text}
+            </Text>
+          </button>
+        )}
+      </CardSection>
+
+      <section className="kanban-section">
+        <div className="card-section-title">
+          <Text as="h3" size="body" weight="semibold" tone="text">{tr('Shared tasks')}</Text>
         </div>
-      ) : null}
-    </div>
+
+        {!loaded ? (
+          <div className="card-section-rows kanban-loading">
+            <Spinner />
+          </div>
+        ) : !toolbarVisible ? (
+          <div className="card-section-rows kanban-empty">
+            <Text size="callout" tone="tertiary">{tr('No tasks yet')}</Text>
+            <Button kind="secondary" onClick={() => setEditing(editor('todo'))}>
+              <Icon name="plus" size={12} weight="medium" />
+              <span>{tr('New')}</span>
+            </Button>
+          </div>
+        ) : (
+          <>
+            <div className="kanban-toolbar">
+              <div className="kanban-filters">
+                <ChoicePicker selection={statusFilter} options={statusFilterOptions} onChange={setStatusFilter} />
+                <ChoicePicker selection={effectiveOwnerFilter} options={ownerFilterOptions} onChange={setOwnerFilter} />
+              </div>
+              <button type="button" className="kanban-new-btn" onClick={() => setEditing(editor('todo'))}>
+                <Icon name="plus" size={11} weight="semibold" />
+                <span>{tr('New')}</span>
+              </button>
+            </div>
+
+            {groups.length === 0 ? (
+              <div className="card-section-rows kanban-empty">
+                <Text size="callout" tone="tertiary">{tr('No matches')}</Text>
+              </div>
+            ) : (
+              <div className="kanban-groups">
+                {groups.map((taskGroup) => (
+                  <section
+                    key={taskGroup.status}
+                    className={taskGroup.folded ? 'card-section folded' : 'card-section'}
+                    onDragOver={(event) => event.preventDefault()}
+                    onDrop={(event) => drop(event, taskGroup.status)}
+                  >
+                    <div className="card-section-title">
+                      <button
+                        type="button"
+                        className="card-section-fold kanban-group-toggle"
+                        aria-expanded={!taskGroup.folded}
+                        onClick={() => toggleGroup(taskGroup.status)}
+                      >
+                        <Text as="h3" size="body" weight="semibold" tone="text">
+                          {tr(`Kanban column ${taskGroup.status}`)}
+                        </Text>
+                        <Text size="caption" tone="tertiary" tabular>
+                          {taskGroup.tasks.length}
+                        </Text>
+                        {taskGroup.showAttentionDot ? <span className="kanban-review-dot" aria-hidden="true" /> : null}
+                        <Icon name="chevron.down" size={9} weight="semibold" color="var(--tertiary)" className="card-section-chevron" />
+                      </button>
+                    </div>
+                    <div className="card-section-body" inert={taskGroup.folded} aria-hidden={taskGroup.folded}>
+                      <div className="card-section-inner">
+                        <div className="card-section-rows">
+                          {taskGroup.tasks.map((task, index) => {
+                            const ownerName = resolveKanbanOwnerName(task.owner, members, tr('Unassigned'), tr('Unknown member'))
+                            const description = task.description.trim()
+                            return (
+                              <Fragment key={task.id}>
+                                <div className="card-row">
+                                  <div
+                                    className="kanban-task-row"
+                                    draggable
+                                    onDragStart={() => setDragging(task.id)}
+                                    onDragEnd={() => setDragging(null)}
+                                  >
+                                    <button type="button" className="kanban-task-main" onClick={() => setEditing({ ...task })}>
+                                      <Text size="body" tone="text" truncate title={task.title}>
+                                        {task.title}
+                                      </Text>
+                                      {description ? (
+                                        <Text size="callout" tone="secondary" truncate title={description}>
+                                          {description}
+                                        </Text>
+                                      ) : null}
+                                      <Text size="caption" tone="tertiary" truncate>
+                                        {`${ownerName} · ${tr(`Kanban priority ${task.priority}`)}`}
+                                      </Text>
+                                    </button>
+                                    <TaskRowMenu
+                                      task={task}
+                                      onQuote={() => quote(task)}
+                                      onEdit={() => setEditing({ ...task })}
+                                      onMove={(status) => move(task.id, status)}
+                                      onDelete={() => update(removeKanbanTask(board, task.id))}
+                                    />
+                                  </div>
+                                </div>
+                                {index < taskGroup.tasks.length - 1 ? <div className="hairline inset" /> : null}
+                              </Fragment>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      <Sheet open={editing !== null} onClose={() => setEditing(null)} width={440}>
+        {editing ? (
+          <SheetPage>
+            <ModalHeader
+              icon="list.bullet.clipboard"
+              title={tr(editing.id ? 'Edit card' : 'Add card')}
+            />
+            <CardForm>
+              <CardSection>
+                <input
+                  className="kanban-sheet-input"
+                  data-autofocus
+                  value={editing.title}
+                  placeholder={tr('Card title')}
+                  aria-label={tr('Card title')}
+                  onChange={(event) => setEditing({ ...editing, title: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229 && editing.title.trim()) {
+                      event.preventDefault()
+                      saveCard()
+                    }
+                  }}
+                />
+                <textarea
+                  className="kanban-sheet-textarea"
+                  value={editing.description}
+                  placeholder={tr('Card description')}
+                  aria-label={tr('Card description')}
+                  rows={3}
+                  onChange={(event) => setEditing({ ...editing, description: event.target.value })}
+                />
+              </CardSection>
+              <CardSection>
+                <ValueRow label="Status">
+                  <ChoicePicker
+                    selection={editing.status}
+                    options={statusEditorOptions}
+                    onChange={(status) => setEditing({ ...editing, status })}
+                  />
+                </ValueRow>
+                <ValueRow label="Assignee">
+                  <ChoicePicker
+                    selection={editing.owner}
+                    options={ownerEditorOptions}
+                    onChange={(owner) => setEditing({ ...editing, owner })}
+                  />
+                </ValueRow>
+                <ValueRow label="Priority">
+                  <ChoicePicker
+                    selection={editing.priority}
+                    options={priorityEditorOptions}
+                    onChange={(priority) => setEditing({ ...editing, priority })}
+                  />
+                </ValueRow>
+              </CardSection>
+            </CardForm>
+            <div className="kanban-sheet-footer">
+              <DialogButton onClick={() => setEditing(null)}>{tr('Cancel')}</DialogButton>
+              <DialogButton kind="prominent" disabled={!editing.title.trim()} onClick={saveCard}>
+                {tr('Save')}
+              </DialogButton>
+            </div>
+          </SheetPage>
+        ) : null}
+      </Sheet>
+    </>
+  )
+}
+
+function TaskRowMenu({ task, onQuote, onEdit, onMove, onDelete }: {
+  task: KanbanTask
+  onQuote: () => void
+  onEdit: () => void
+  onMove: (status: KanbanStatus) => void
+  onDelete: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <IconButton
+        buttonRef={anchor}
+        title="More"
+        icon="ellipsis"
+        size={26}
+        iconSize={14}
+        menuOpen={open}
+        className="kanban-task-menu-btn"
+        onClick={() => setOpen((value) => !value)}
+      />
+      <AnchoredMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchor={anchor}
+        side="trailing"
+        items={() => [
+          { title: 'Edit card', icon: 'pencil', action: onEdit },
+          { title: 'Quote to chat', icon: 'arrowshape.turn.up.left', action: onQuote },
+          {
+            title: 'Move to',
+            icon: 'arrow.left.arrow.right',
+            submenu: KANBAN_GROUP_ORDER.map((status) => ({
+              title: `Kanban column ${status}`,
+              selected: task.status === status,
+              action: () => onMove(status),
+            })),
+          },
+          { title: 'Delete card', icon: 'trash', destructive: true, divider: true, action: onDelete },
+        ]}
+      />
+    </>
   )
 }
