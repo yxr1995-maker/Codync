@@ -15,11 +15,47 @@ struct WatchdogHost {
     inner: Host,
 }
 
+fn strip_ansi(input: &str) -> String {
+    let mut clean = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            clean.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for end in chars.by_ref() {
+                    if ('@'..='~').contains(&end) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => loop {
+                let Some(end) = chars.next() else { break };
+                if end == '\x07' {
+                    break;
+                }
+                if end == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            },
+            Some(_) | None => {}
+        }
+    }
+    clean
+}
+
 impl WatchdogHost {
     async fn start(turn_secs: u64, tool_secs: u64) -> Self {
         let turn = turn_secs.to_string();
         let tool = tool_secs.to_string();
-        let env = [("CODYNC_TURN_SILENT_SECS", OsStr::new(&turn)), ("CODYNC_TOOL_SILENT_SECS", OsStr::new(&tool))];
+        let env = [
+            ("CODYNC_TURN_SILENT_SECS", OsStr::new(&turn)),
+            ("CODYNC_TOOL_SILENT_SECS", OsStr::new(&tool)),
+            ("NO_COLOR", OsStr::new("1")),
+        ];
         Self { inner: Host::start_with(&env).await }
     }
 
@@ -109,7 +145,7 @@ impl WatchdogHost {
     }
 
     fn host_log_line(&self, thread: &str, mode: &str) -> Option<String> {
-        let log = std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default();
+        let log = strip_ansi(&std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default());
         log.lines()
             .find(|line| {
                 line.contains("thread agent turn began")
@@ -121,7 +157,7 @@ impl WatchdogHost {
     }
 
     fn host_prompt_ended(&self, thread: &str) -> bool {
-        let log = std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default();
+        let log = strip_ansi(&std::fs::read_to_string(self.inner.home.join("host.log")).unwrap_or_default());
         log.lines().any(|line| line.contains("thread prompt turn ended") && line.contains(&format!("bot_id={thread}")))
     }
 
