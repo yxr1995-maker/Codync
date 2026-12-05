@@ -151,7 +151,7 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await drag(page, handleCenter, { x: handleCenter.x + 30, y: handleCenter.y })
     after = await boxOf(panel)
     approx(after.x + after.width, before.x + before.width)
-    expect(after.width).toBeLessThanOrEqual(320)
+    expect(after.width).toBeLessThanOrEqual(before.width - 20)
 
     before = after
     handle = await boxOf(panel.locator('[data-resize="n"]'))
@@ -159,7 +159,7 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await drag(page, handleCenter, { x: handleCenter.x, y: handleCenter.y + 25 })
     after = await boxOf(panel)
     approx(after.y + after.height, before.y + before.height)
-    expect(after.height).toBeLessThanOrEqual(300)
+    expect(after.height).toBeLessThanOrEqual(before.height - 15)
 
     // Right and bottom: the left/top origin stays put.
     before = after

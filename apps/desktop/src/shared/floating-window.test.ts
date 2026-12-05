@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { clampGeometry, defaultGeometry, FLOAT_MIN_HEIGHT, FLOAT_MIN_WIDTH, moveGeometry, resizeGeometry } from './floating-window.ts'
 
 const viewport = { width: 900, height: 600 }
+const EDGE = 12
 
 test('a dragged floating window stays inside the visible viewport', () => {
   const box = defaultGeometry(viewport)
@@ -53,7 +54,7 @@ test('every resize direction keeps the opposite edge fixed and clamps to the vie
   const nw = resizeGeometry(box, { x: 0, y: 0 }, { x: -10_000, y: -10_000 }, large, 'nw')
   assert.equal(nw.x + nw.width, right)
   assert.equal(nw.y + nw.height, bottom)
-  assert.deepEqual([nw.width, nw.height], [large.width - right - 12, large.height - bottom - 12])
+  assert.deepEqual([nw.width, nw.height], [right - 12, bottom - 12])
   const ne = resizeGeometry(box, { x: 0, y: 0 }, { x: 10_000, y: -10_000 }, large, 'ne')
   assert.equal(ne.x, box.x)
   assert.equal(ne.y + ne.height, bottom)
@@ -67,4 +68,32 @@ test('every resize direction keeps the opposite edge fixed and clamps to the vie
   assert.equal(se.y, box.y)
   assert.equal(se.x + se.width, large.width - 12)
   assert.equal(se.y + se.height, large.height - 12)
+})
+
+test('minimum-size and viewport-edge resizes never drift the anchored opposite edge', () => {
+  const box = { x: 300, y: 200, width: 500, height: 400 }
+  const viewport = { width: 1000, height: 800 }
+  const right = box.x + box.width
+  const bottom = box.y + box.height
+  const cases = [
+    ['w', { x: -10_000, y: 0 }, { x: EDGE, y: box.y, width: right - EDGE, height: box.height }],
+    ['n', { x: 0, y: -10_000 }, { x: box.x, y: EDGE, width: box.width, height: bottom - EDGE }],
+    ['nw', { x: -10_000, y: -10_000 }, { x: EDGE, y: EDGE, width: right - EDGE, height: bottom - EDGE }],
+    ['ne', { x: 10_000, y: -10_000 }, { x: box.x, y: EDGE, width: viewport.width - EDGE - box.x, height: bottom - EDGE }],
+    ['sw', { x: -10_000, y: 10_000 }, { x: EDGE, y: box.y, width: right - EDGE, height: viewport.height - EDGE - box.y }],
+  ] as const
+  for (const [direction, pointer, expected] of cases) {
+    assert.deepEqual(resizeGeometry(box, { x: 0, y: 0 }, pointer, viewport, direction), expected, direction)
+  }
+  for (const direction of ['w', 'nw', 'sw'] as const) {
+    const shrunk = resizeGeometry(box, { x: 0, y: 0 }, { x: 10_000, y: 0 }, viewport, direction)
+    assert.equal(shrunk.x + shrunk.width, right, direction)
+  }
+  for (const direction of ['n', 'ne', 'nw'] as const) {
+    const shrunk = resizeGeometry(box, { x: 0, y: 0 }, { x: 0, y: 10_000 }, viewport, direction)
+    assert.equal(shrunk.y + shrunk.height, bottom, direction)
+  }
+  const tinyViewport = { width: 320, height: 300 }
+  const tiny = resizeGeometry(box, { x: 0, y: 0 }, { x: -10_000, y: -10_000 }, tinyViewport, 'nw')
+  assert.deepEqual(tiny, { x: EDGE, y: EDGE, width: FLOAT_MIN_WIDTH, height: FLOAT_MIN_HEIGHT })
 })

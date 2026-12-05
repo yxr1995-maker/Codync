@@ -46,6 +46,9 @@ export function resizeGeometry(
   viewport: { width: number; height: number },
   direction: FloatingResizeDirection = 'se',
 ): FloatingGeometry {
+  if (viewport.width <= EDGE * 2 + FLOAT_MIN_WIDTH || viewport.height <= EDGE * 2 + FLOAT_MIN_HEIGHT) {
+    return clampGeometry(box, viewport)
+  }
   const dx = pointer.x - start.x
   const dy = pointer.y - start.y
   const right = box.x + box.width
@@ -61,14 +64,28 @@ export function resizeGeometry(
   let height = box.height
 
   if (west || east) {
-    const maxWidth = Math.max(FLOAT_MIN_WIDTH, viewport.width - (west ? right : box.x) - EDGE)
-    width = Math.max(FLOAT_MIN_WIDTH, Math.min((west ? box.width - dx : box.width + dx), maxWidth))
-    if (west) x = right - width
+    const minX = EDGE
+    const maxRight = viewport.width - EDGE
+    if (west) {
+      const nextX = Math.round(Math.max(minX, Math.min(right - FLOAT_MIN_WIDTH, box.x + dx)))
+      x = nextX
+      width = right - nextX
+    } else {
+      const maxWidth = Math.max(FLOAT_MIN_WIDTH, maxRight - box.x)
+      width = Math.round(Math.max(FLOAT_MIN_WIDTH, Math.min(box.width + dx, maxWidth)))
+    }
   }
   if (north || south) {
-    const maxHeight = Math.max(FLOAT_MIN_HEIGHT, viewport.height - (north ? bottom : box.y) - EDGE)
-    height = Math.max(FLOAT_MIN_HEIGHT, Math.min((north ? box.height - dy : box.height + dy), maxHeight))
-    if (north) y = bottom - height
+    const minY = EDGE
+    const maxBottom = viewport.height - EDGE
+    if (north) {
+      const nextY = Math.round(Math.max(minY, Math.min(bottom - FLOAT_MIN_HEIGHT, box.y + dy)))
+      y = nextY
+      height = bottom - nextY
+    } else {
+      const maxHeight = Math.max(FLOAT_MIN_HEIGHT, maxBottom - box.y)
+      height = Math.round(Math.max(FLOAT_MIN_HEIGHT, Math.min(box.height + dy, maxHeight)))
+    }
   }
   return { x, y, width, height }
 }
