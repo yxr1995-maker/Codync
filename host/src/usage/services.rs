@@ -527,7 +527,6 @@ pub(super) mod tests {
         let reader = reader("antigravity").expect("a reader");
         assert!(reader.read_profile.is_some(), "multi-slot Antigravity has no reading yet");
         assert!(matches!(reader.read_profile, Some(ProfileRead::App(_))));
-        assert!(reader.read_profile.is_some(), "a default login still reads");
     }
 
     #[test]

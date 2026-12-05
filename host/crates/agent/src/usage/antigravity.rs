@@ -25,7 +25,8 @@ pub async fn collect(app: &dyn App) -> Option<Vec<Window>> {
 
 /// One login profile's quota: always its own ACP server, never the desktop app's language server.
 pub async fn collect_profile(app: &dyn App, profile: &str) -> Option<Vec<Window>> {
-    super::acp_read::command_reading_for(app, "antigravity", profile, "usage", parse_report).await
+    super::acp_read::command_reading_for(app, "antigravity", &format!("antigravity:{profile}"), "usage", parse_report)
+        .await
 }
 
 /// Windows has no command `BROWSER` could name to keep the signed-out adapter from opening a

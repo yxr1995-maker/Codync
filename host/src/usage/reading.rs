@@ -97,11 +97,22 @@ pub(super) async fn read_antigravity_profile(hub: &Hub, profile: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codync_agent::usage::Stage;
 
     #[test]
     fn a_profile_has_its_own_session_key() {
         assert_eq!(session_key("antigravity"), "usage.session.antigravity");
         assert_eq!(profile_session_key("antigravity", "one"), "usage.session.antigravity.one");
         assert_ne!(profile_session_key("antigravity", "one"), profile_session_key("antigravity", "two"));
+    }
+
+    #[test]
+    fn a_profile_failure_reports_the_backend_and_profile_once() {
+        FAILING.locked().clear();
+        let app = ProfileApp { hub: &crate::usage::services::tests::hub(), profile: "one" };
+        app.report("antigravity", Err(Stage::Parse));
+        assert!(FAILING.locked().contains("antigravity:one"), "the key keeps the backend and the profile");
+        assert!(!FAILING.locked().contains("one:one"), "the profile isn't joined twice");
+        FAILING.locked().clear();
     }
 }

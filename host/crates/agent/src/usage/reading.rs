@@ -80,9 +80,20 @@ pub(super) async fn guarded(
     agent: &str,
     reading: impl Future<Output = Result<Vec<Window>, Stage>>,
 ) -> Option<Vec<Window>> {
-    let _reading = Reading::start(agent)?;
+    guarded_for(app, agent, agent, reading).await
+}
+
+/// A reading under `guard_key`, reported as `report_agent`: profiles need their own guard without turning the
+/// profile id into the agent name the app reports.
+pub(super) async fn guarded_for(
+    app: &dyn App,
+    guard_key: &str,
+    report_agent: &str,
+    reading: impl Future<Output = Result<Vec<Window>, Stage>>,
+) -> Option<Vec<Window>> {
+    let _reading = Reading::start(guard_key)?;
     let outcome = reading.await;
-    report(app, agent, &outcome);
+    report(app, report_agent, &outcome);
     outcome.ok()
 }
 

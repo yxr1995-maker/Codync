@@ -417,7 +417,12 @@ async fn read(hub: &Hub, readers: Vec<&'static Reader>) {
         }));
         for profile in listed_profiles(hub, reader) {
             readings.push(Box::pin(async move {
-                let reading = read_profile(hub, reader, &profile).await.map_or(Reading::Unknown, Reading::All);
+                let guard_key = format!("{}:{profile}", reader.name());
+                let reading = if profile == reader.name() || usage::busy(&guard_key) {
+                    return;
+                } else {
+                    read_profile(hub, reader, &profile).await.map_or(Reading::Unknown, Reading::All)
+                };
                 hub.update_usage(|usage| usage.land(reader, reader.source, Some(&profile), reading));
             }));
         }
