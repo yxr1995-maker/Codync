@@ -154,65 +154,29 @@
   min-height: 32px;
 }
 
-.bundle-manifest-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 16px;
-  border-radius: var(--radius-l);
-  background: var(--surface);
-}
-
-.bundle-manifest-counts {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 16px;
-  min-height: 32px;
-  padding: 8px 12px;
-  border-radius: var(--radius-s);
-  background: var(--group);
-}
-
+/* Bundle preview lives in one CardSection; details stay plain text, never a box in a box. */
 .bundle-manifest-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-
-.bundle-manifest-row {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
   gap: 4px;
-  min-height: 52px;
-  padding: 12px 16px;
-  border-radius: var(--radius-s);
-  background: var(--group);
 }
 
-.bundle-manifest-options {
+.bundle-manifest-detail {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
+  gap: 4px;
 }
 
-.bundle-manifest-options .switch {
-  min-height: 32px;
-  padding: 8px 12px;
-  border-radius: var(--radius-s);
-  background: var(--group);
+.plugin-install-sheet .card-form {
+  flex: 1;
+  min-height: 0;
 }
 
 .bundle-install-footer {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 16px;
-  border-radius: var(--radius-l);
-  background: var(--surface);
+  padding: 12px 20px 20px;
 }

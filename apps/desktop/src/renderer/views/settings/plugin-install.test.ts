@@ -91,22 +91,33 @@ test('installing is impossible before a preview answers for the current source',
   const valid = validatePluginInstall({ source: 'local/one', subpath: '' })
   const preview = { preview: true as const, plugins: 1, skills: 0, mcpServers: [] }
 
-  assert.equal(canInstallBundle('idle', null, valid), false)
-  assert.equal(canInstallBundle('previewing', null, valid), false)
-  assert.equal(canInstallBundle('previewed', null, valid), false)
-  assert.equal(canInstallBundle('previewed', preview, { ok: false, reason: 'sourceRequired' }), false)
-  assert.equal(canInstallBundle('previewed', preview, valid), true)
-  assert.equal(canInstallBundle('installing', preview, valid), false)
+  const target = { source: 'local/one', subpath: '' }
+  assert.equal(canInstallBundle('idle', null, valid, target), false)
+  assert.equal(canInstallBundle('previewing', null, valid, target), false)
+  assert.equal(canInstallBundle('previewed', null, valid, target), false)
+  assert.equal(canInstallBundle('previewed', preview, { ok: false, reason: 'sourceRequired' }, target), false)
+  assert.equal(canInstallBundle('previewed', preview, valid, null), false)
+  assert.equal(canInstallBundle('previewed', preview, valid, target), true)
+  assert.equal(canInstallBundle('installing', preview, valid, target), false)
+  assert.equal(canInstallBundle('previewed', preview, valid, { source: 'local/two', subpath: '' }), false)
+  assert.equal(canInstallBundle('previewed', preview, valid, { source: 'local/one', subpath: 'plugins/two' }), false)
 })
 
-test('changing the source clears the old manifest', () => {
-  assert.match(source, /useEffect\(\(\) => \{[\s\S]*?setPhase\('idle'\)[\s\S]*?setPreview\(null\)[\s\S]*?\}, \[source, subpath\]\)/)
-  assert.match(source, /disabled=\{!canInstallBundle\(phase, preview, validation\)\}/)
+test('changing the source clears the old manifest and stale async answers', () => {
+  assert.match(source, /requestIdRef\.current \+= 1[\s\S]*?setPreviewTarget\(null\)/)
+  assert.match(source, /const requestId = \+\+requestIdRef\.current/)
+  assert.match(source, /if \(requestId !== requestIdRef\.current\) return/)
+  assert.match(source, /setPreviewTarget\(\{ source: validation\.source, subpath: validation\.subpath \}\)/)
+  assert.match(source, /disabled=\{!canInstallBundle\(phase, preview, validation, previewTarget\)\}/)
   assert.match(source, /phase !== 'previewed' \? \(/)
+  assert.match(source, /<SheetPage className="plugin-install-sheet">/)
+  assert.doesNotMatch(source, /<DialogButton/)
 })
 
 test('the manifest shows names and sign-in needs, never credentials', () => {
-  assert.match(manifest, /<Text tabular>[\s\S]*? · [\s\S]*?<\/Text>/)
+  assert.match(manifest, /<CardSection title="Bundle contents" footer=/)
+  assert.match(manifest, /<Text tabular>\{counts\}<\/Text>/)
+  assert.match(manifest, /const counts = `[\s\S]*? · [\s\S]*? · [\s\S]*?`/)
   assert.match(manifest, /server\.needsSignIn/)
   assert.doesNotMatch(manifest, /server\.kind|token|secret|apiKey|password|credential/i)
 })
@@ -122,6 +133,8 @@ test('disable and uninstall explain different outcomes; cancel sends nothing', (
   assert.match(uninstall, /Removes this bundle and its own data/)
   assert.match(settings, /onDisable=\{\(\) => ask\('disable', plugin\)\}/)
   assert.match(settings, /onUninstall=\{\(\) => ask\('uninstall', plugin\)\}/)
+  assert.match(settings, /setNotice\(parts\.join\(' · '\)\)/)
+  assert.doesNotMatch(settings, /parts\.push\(`[^`]*\.`\)/)
   assert.match(settings, /destructive: confirm\?\.kind === 'uninstall'/)
   assert.match(settings, /onClose=\{\(\) => setConfirm\(null\)\}/)
   assert.doesNotMatch(settings, /onCancel=\{/)

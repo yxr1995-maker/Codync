@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { BotStore } from '../../store/bot-store'
 import { Button, CardForm, CardSection, Spinner } from '../../components/Controls'
-import { DialogButton, ModalHeader, SheetPage, useDismiss } from '../../components/Overlay'
+import { ModalHeader, SheetPage } from '../../components/Overlay'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { Field } from '../marketplace/pieces'
@@ -13,72 +13,88 @@ import {
   validatePluginInstall,
   type PluginBundleInstallState,
   type PluginInstallPreviewResponse,
+  type PluginInstallTarget,
 } from './plugin-install'
 import { errorText } from './parts'
 
 /** Two-step install: the host writes nothing until a preview has been read and confirmed. */
 export function PluginInstallSheet({ store }: { store: BotStore }) {
   const tr = useTr()
-  const dismiss = useDismiss()
   const [source, setSource] = useState('')
   const [subpath, setSubpath] = useState('')
   const [overwrite, setOverwrite] = useState(false)
   const [enable, setEnable] = useState(true)
   const [phase, setPhase] = useState<PluginBundleInstallState>('idle')
   const [preview, setPreview] = useState<PluginInstallPreviewResponse | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<PluginInstallTarget | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
   const validation = useMemo(() => validatePluginInstall({ source, subpath }), [source, subpath])
   const busy = phase === 'previewing' || phase === 'installing'
 
   // A different source is a different bundle: never let an old manifest be installed.
   useEffect(() => {
+    requestIdRef.current += 1
     setPhase('idle')
     setPreview(null)
+    setPreviewTarget(null)
     setError(null)
   }, [source, subpath])
 
   const previewBundle = async () => {
     if (!validation.ok || busy) return
+    const requestId = ++requestIdRef.current
     setPhase('previewing')
     setError(null)
     setPreview(null)
+    setPreviewTarget(null)
     try {
       const client = await store.ready()
-      setPreview(await previewPluginInstall(client, validation.source, validation.subpath))
+      const answer = await previewPluginInstall(client, validation.source, validation.subpath)
+      if (requestId !== requestIdRef.current) return
+      setPreview(answer)
+      setPreviewTarget({ source: validation.source, subpath: validation.subpath })
       setPhase('previewed')
     } catch (e) {
+      if (requestId !== requestIdRef.current) return
       setError(`${tr("Couldn't read bundle")}: ${errorText(e)}`)
       setPhase('error')
     }
   }
 
   const installBundle = async () => {
-    if (!canInstallBundle(phase, preview, validation) || !validation.ok) return
+    const target = previewTarget
+    if (!canInstallBundle(phase, preview, validation, target) || !validation.ok || !target) return
+    const requestId = ++requestIdRef.current
     setPhase('installing')
     setError(null)
     try {
       const client = await store.ready()
-      await installPluginBundle(client, validation.source, validation.subpath, overwrite, enable)
+      await installPluginBundle(client, target.source, target.subpath, overwrite, enable)
       await store.syncPlugins(true)
+      if (requestId !== requestIdRef.current) return
       setPhase('installed')
     } catch (e) {
+      if (requestId !== requestIdRef.current) return
       setError(`${tr("Couldn't install bundle")}: ${errorText(e)}`)
       setPhase('error')
     }
   }
 
   const reset = () => {
+    requestIdRef.current += 1
     setSource('')
     setSubpath('')
     setOverwrite(false)
     setEnable(true)
     setPreview(null)
+    setPreviewTarget(null)
     setError(null)
     setPhase('idle')
   }
 
   return (
-    <SheetPage>
+    <SheetPage className="plugin-install-sheet">
       <ModalHeader icon="puzzlepiece" title={tr('Install plugin')} trailing={busy ? <Spinner /> : undefined} />
       <CardForm>
         <CardSection footer={tr('Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.')}>
@@ -106,8 +122,7 @@ export function PluginInstallSheet({ store }: { store: BotStore }) {
         ) : null}
       </CardForm>
       <div className="bundle-install-footer">
-        <DialogButton onClick={dismiss}>{tr('Close')}</DialogButton>
-        {phase === 'installed' ? <DialogButton onClick={reset}>{tr('Install another')}</DialogButton> : null}
+        {phase === 'installed' ? <Button kind="secondary" onClick={reset}>{tr('Install another')}</Button> : null}
         {phase === 'installed' ? null : phase !== 'previewed' ? (
           <Button kind="secondary" disabled={!validation.ok || busy} onClick={() => void previewBundle()}>
             {phase === 'previewing' ? tr('Previewing…') : tr('Preview bundle')}
@@ -115,7 +130,7 @@ export function PluginInstallSheet({ store }: { store: BotStore }) {
         ) : (
           <Button
             kind="primary"
-            disabled={!canInstallBundle(phase, preview, validation)}
+            disabled={!canInstallBundle(phase, preview, validation, previewTarget)}
             onClick={() => void installBundle()}
           >
             {tr('Install bundle')}

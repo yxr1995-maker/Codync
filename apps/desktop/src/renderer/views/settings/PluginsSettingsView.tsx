@@ -167,10 +167,10 @@ export function PluginsSettingsView() {
       const result = await uninstallPlugin(local, plugin.id)
       const summary = pluginUninstallSummary(result)
       const parts: string[] = []
-      if (summary.retainedSkills > 0) parts.push(`${tr('{count} skills kept').replaceAll('{count}', String(summary.retainedSkills))}.`)
-      if (summary.removedConnectors > 0) parts.push(`${tr('{count} connectors removed').replaceAll('{count}', String(summary.removedConnectors))}.`)
+      if (summary.retainedSkills > 0) parts.push(tr('{count} skills kept').replaceAll('{count}', String(summary.retainedSkills)))
+      if (summary.removedConnectors > 0) parts.push(tr('{count} connectors removed').replaceAll('{count}', String(summary.removedConnectors)))
       if (summary.promptMcpCredentialCleanup) parts.push(tr('MCP credentials may need manual cleanup.'))
-      setNotice(parts.join(' '))
+      setNotice(parts.join(' · '))
     })
   }
 

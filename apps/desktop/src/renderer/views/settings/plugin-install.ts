@@ -48,13 +48,24 @@ export type PluginInstallValidation =
 
 export type PluginBundleInstallState = 'idle' | 'previewing' | 'previewed' | 'installing' | 'installed' | 'error'
 
-/** Installing stays closed until the host has answered a preview for the current source. */
+export interface PluginInstallTarget {
+  source: string
+  subpath: string
+}
+
+/** Installing stays closed until a preview exists for the exact source now in the form. */
 export function canInstallBundle(
   phase: PluginBundleInstallState,
   preview: PluginInstallPreviewResponse | null,
   validation: PluginInstallValidation,
+  previewTarget: PluginInstallTarget | null,
 ): boolean {
-  return phase === 'previewed' && preview !== null && validation.ok
+  return phase === 'previewed'
+    && preview !== null
+    && validation.ok
+    && previewTarget !== null
+    && previewTarget.source === validation.source
+    && previewTarget.subpath === validation.subpath
 }
 
 /** The host decides whether `source` is a git URL or a local path; the form only trims it. */
