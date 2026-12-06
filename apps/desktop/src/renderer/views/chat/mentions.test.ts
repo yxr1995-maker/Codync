@@ -105,6 +105,21 @@ test('extractMentions distinguishes directed member mentions from @all and plain
   })
 })
 
+test('file paths and extensions are not member mentions, but sentence punctuation still is', () => {
+  const ada = normalizeBot({ id: 'ada-id', name: 'Ada' })
+  const api = normalizeBot({ id: 'api-id', name: 'api' })
+  const allen = normalizeBot({ id: 'allen-id', name: 'Allen' })
+  const members = [ada, api, allen]
+
+  for (const text of ['@api/workspace.rs', '@ada.md', 'see @all/index.ts', '@all.json']) {
+    assert.deepEqual(extractMentions(text, members), { mentions: [], directed: false }, text)
+  }
+  assert.deepEqual(extractMentions('@Ada.', members), { mentions: ['ada-id'], directed: true })
+  assert.deepEqual(extractMentions('@Ada，', members), { mentions: ['ada-id'], directed: true })
+  assert.deepEqual(extractMentions('@Ada:', members), { mentions: ['ada-id'], directed: true })
+  assert.deepEqual(extractMentions('@all!', members), { mentions: [], directed: false })
+})
+
 const file = (relativePath: string, kind: PreviewFile['kind'] = 'code'): PreviewFile => {
   const slash = relativePath.lastIndexOf('/')
   return {

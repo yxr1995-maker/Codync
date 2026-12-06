@@ -248,10 +248,13 @@ function mentionsHandle(text: string, handle: string, bareOnly = false): boolean
     const i = lower.indexOf(needle, from)
     if (i < 0) return false
     const prev = i > 0 ? lower[i - 1]! : ''
-    const next = lower[i + needle.length] ?? ''
+    const after = lower.slice(i + needle.length)
+    const next = after[0] ?? ''
     const boundaryBefore = i === 0 || !/[a-z0-9_.]/i.test(prev)
-    const boundaryAfter = next === '' || (hasAt ? !/[a-z0-9_.]/i.test(next) : !/[a-z0-9_@]/i.test(next))
-    if (boundaryBefore && boundaryAfter && (!bareOnly || !hasAt)) return true
+    const memberBoundary = next === '' || (hasAt ? !/[a-z0-9_.]/i.test(next) : !/[a-z0-9_@]/i.test(next))
+    // A path or extension after the handle is a file reference, not a member mention.
+    const fileBoundary = next !== '/' && next !== '\\' && !(next === '.' && /^[a-z0-9]/i.test(after[1] ?? ''))
+    if (boundaryBefore && memberBoundary && fileBoundary && (!bareOnly || !hasAt)) return true
     from = i + needle.length
   }
   return false

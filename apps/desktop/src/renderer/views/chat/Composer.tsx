@@ -177,7 +177,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
     lastAtRef.current = null
   }
   const atTarget = liveAt ?? (lastAtRef.current?.draft === draft ? lastAtRef.current.trigger : null)
-  const canLoadWorkspaceFiles = !!bot && bot.projects.length > 0
+  const canLoadWorkspaceFiles = !!bot && (isGroup(bot) ? bot.projects.length > 0 : !bot.plain && (bot.projects.length > 0 || Boolean(bot.cwd)))
   const fileTriggerActive = atTarget?.fileQuery !== null && canLoadWorkspaceFiles && store.connection.kind === 'online'
   const computerId = store.computer.id
   const scopeKey = workspaceFilesScopeKey(computerId, botId)
@@ -185,19 +185,22 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
     key: scopeKey,
     files: workspaceFilesCache.peek(computerId, botId) ?? [],
   }))
-  const attemptedFileFetchRef = useRef(false)
+  const attemptedFileFetchRef = useRef<string | null>(null)
   if (!fileTriggerActive) {
-    attemptedFileFetchRef.current = false
+    attemptedFileFetchRef.current = null
   }
   useEffect(() => {
+    if (attemptedFileFetchRef.current !== scopeKey) {
+      attemptedFileFetchRef.current = null
+    }
     if (!fileTriggerActive) return
     const cached = workspaceFilesCache.peek(computerId, botId)
     if (cached) {
       setWorkspaceFilesState({ key: scopeKey, files: cached })
       return
     }
-    if (attemptedFileFetchRef.current) return
-    attemptedFileFetchRef.current = true
+    if (attemptedFileFetchRef.current === scopeKey) return
+    attemptedFileFetchRef.current = scopeKey
     let active = true
     void workspaceFilesCache
       .load(computerId, botId, async () => {

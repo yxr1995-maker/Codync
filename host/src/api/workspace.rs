@@ -3,8 +3,9 @@
 use crate::api::devices::Caller;
 use crate::api::str_arg;
 use crate::hub::Hub;
+use crate::network::workspace_proxy::validate_group_workspace_dir;
 use crate::plugins::bridge::{
-    BridgeError, MAX_WORKSPACE_TEXT_BYTES, is_sensitive_name, parse_workspace_rel_parts, resolve_bot_workspace_root,
+    BridgeError, MAX_WORKSPACE_TEXT_BYTES, is_sensitive_name, parse_workspace_rel_parts,
     resolve_existing_workspace_path,
 };
 use anyhow::Result;
@@ -166,13 +167,57 @@ pub async fn pdf_response(
     }
 }
 
+fn resolve_preview_workspace_root(hub: &Hub, bot_id: &str) -> std::result::Result<PathBuf, BridgeError> {
+    let row = hub
+        .store
+        .bot(bot_id)?
+        .filter(|r| !r.deleted)
+        .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))?;
+    let project = if row.config.is_room() {
+        crate::chat::group::thread::group_of(&hub.store, &row.config).and_then(|g| g.projects.into_iter().next())
+    } else {
+        row.config.projects.first().cloned()
+    };
+    if let Some(raw_project) = project.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return validate_group_workspace_dir(Path::new(&raw_project))
+            .map_err(|err| BridgeError::Forbidden(format!("{err:#}")));
+    }
+    if !row.config.is_group() && !row.config.is_room() {
+        if let Some(dir) = crate::agent::workspace::own_folder(&row.config)
+            && let Ok(canonical) = std::fs::canonicalize(&dir)
+        {
+            let expected_parent = if row.config.plain && row.config.is_thread() {
+                crate::service::data_dir().join("threads")
+            } else {
+                crate::service::data_dir().join("bots").join(row.config.owner())
+            };
+            let expected_parent = std::fs::canonicalize(&expected_parent)
+                .map_err(|e| BridgeError::Forbidden(format!("bot workspace is unavailable: {e:#}")))?;
+            if canonical.file_name() != dir.file_name() || canonical.parent() != Some(expected_parent.as_path()) {
+                return Err(BridgeError::Forbidden("bot workspace resolved outside its own folder".into()));
+            }
+            return Ok(canonical);
+        }
+        // A thread's own cwd is an explicit workspace: it may be a project or worktree, but never the home root
+        // unless it is the thread box's dedicated folder (accepted by `own_folder` above).
+        if row.config.is_thread() {
+            let cwd = row.config.cwd.trim();
+            if !cwd.is_empty() {
+                return validate_group_workspace_dir(Path::new(cwd))
+                    .map_err(|err| BridgeError::Forbidden(format!("{err:#}")));
+            }
+        }
+    }
+    Err(BridgeError::BadRequest(format!("bot `{bot_id}` has no bound project workspace")))
+}
+
 fn local_target(hub: &Hub, body: &Value) -> std::result::Result<(PathBuf, Vec<String>, String), BridgeError> {
     let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
     let raw =
         str_arg(body, "relativePath").map_err(|_| BridgeError::BadRequest("`relativePath` is required".into()))?;
     let parts = parse_workspace_rel_parts(raw, false)?;
     let name = parts.last().cloned().unwrap_or_default();
-    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let root = resolve_preview_workspace_root(hub, bot_id)?;
     let path = resolve_existing_workspace_path(&root, &parts)?;
     Ok((path, parts, name))
 }
@@ -182,7 +227,7 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
     let prefix = body["prefix"].as_str().unwrap_or("");
     let include_all = body["includeAll"].as_bool().unwrap_or(false);
     let parts = parse_workspace_rel_parts(prefix, true)?;
-    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let root = resolve_preview_workspace_root(hub, bot_id)?;
     let start = resolve_existing_workspace_path(&root, &parts)?;
     if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
         return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
@@ -460,6 +505,79 @@ mod tests {
             writer.finish().unwrap();
         }
         output
+    }
+
+    #[test]
+    fn own_folder_bots_can_list_files_without_leaving_their_workspace() {
+        let fixture = Fixture::new("own_folder");
+        let data = crate::service::data_dir();
+        let own = data.join("bots").join("own-bot").join("workspace");
+        let memory = data.join("bots").join("own-bot").join("bot-memory");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(own.join("note.md"), "note").unwrap();
+        std::fs::write(memory.join("secret.md"), "secret").unwrap();
+        let own = own.to_string_lossy().into_owned();
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "own-bot", "name": "own", "backend": "codex", "cwd": own,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let files = list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true})).unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 1);
+        assert_eq!(files["files"][0]["relativePath"], "note.md");
+        let preview = read_preview(&fixture.hub, &json!({"botId": "own-bot", "relativePath": "note.md"})).unwrap();
+        assert_eq!(preview["content"], "note");
+
+        assert!(matches!(
+            list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true, "prefix": "../bot-memory"})),
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true, "prefix": "../.."})),
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            read_preview(&fixture.hub, &json!({"botId": "own-bot", "relativePath": "../bot-memory/secret.md"})),
+            Err(BridgeError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn unbound_group_and_plain_bots_have_no_preview_workspace() {
+        let fixture = Fixture::new("unbound");
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "g-unbound", "kind": "group", "name": "g", "members": ["b1"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "plain", "name": "plain", "backend": "codex", "plain": true, "cwd": "/tmp",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        for bot_id in ["g-unbound", "plain"] {
+            assert!(matches!(
+                list_files(&fixture.hub, &json!({"botId": bot_id, "includeAll": true})),
+                Err(BridgeError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]
