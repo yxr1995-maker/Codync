@@ -28,7 +28,7 @@
 .plugin-settings-copy {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
 }
@@ -43,7 +43,7 @@
 
 .plugin-settings-mount {
   flex: none;
-  padding: 1px 8px;
+  padding: 4px 8px;
   border-radius: var(--radius-pill);
   background: var(--chat-agent);
   color: var(--secondary);
@@ -61,29 +61,6 @@
 .plugin-settings-actions .switch {
   width: auto;
   flex: none;
-}
-
-.plugin-settings-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.plugin-settings-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--tertiary);
-}
-
-.plugin-settings-dot.running {
-  background: var(--success);
-}
-
-.plugin-settings-dot.warn {
-  background: var(--attention);
 }
 
 .plugin-settings-disclosure {
@@ -114,8 +91,8 @@
 .plugin-settings-details {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px 16px;
   border-radius: var(--radius-s);
   background: var(--group);
 }
@@ -130,7 +107,7 @@
 .plugin-settings-capabilities {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -146,7 +123,7 @@
 .plugin-settings-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid rgba(var(--text-rgb), 0.08);
@@ -161,9 +138,45 @@
 .plugin-settings-field input,
 .plugin-settings-field select {
   border-radius: var(--radius-s);
-  border: 1px solid rgba(var(--text-rgb), 0.12);
-  background: var(--background);
+  background: var(--surface);
   color: var(--text);
-  padding: 6px 8px;
+  min-height: 32px;
+  padding: 8px 12px;
   font: inherit;
+}
+
+.plugin-install-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 32px;
+}
+
+/* Bundle preview lives in one CardSection; details stay plain text, never a box in a box. */
+.bundle-manifest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bundle-manifest-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plugin-install-sheet .card-form {
+  flex: 1;
+  min-height: 0;
+}
+
+.bundle-install-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 20px;
 }
