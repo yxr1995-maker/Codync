@@ -31,16 +31,17 @@ fn strip_ansi(input: &str) -> String {
                     }
                 }
             }
-            Some(']') => loop {
-                let Some(end) = chars.next() else { break };
-                if end == '\x07' {
-                    break;
+            Some(']') => {
+                while let Some(end) = chars.next() {
+                    if end == '\x07' {
+                        break;
+                    }
+                    if end == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
                 }
-                if end == '\x1b' && chars.peek() == Some(&'\\') {
-                    chars.next();
-                    break;
-                }
-            },
+            }
             Some(_) | None => {}
         }
     }
@@ -258,6 +259,50 @@ async fn a_partial_reply_that_goes_silent_times_out_instead_of_staying_working()
 }
 
 #[tokio::test]
+async fn a_usage_update_keeps_a_working_turn_alive() {
+    if common::python_missing() {
+        return;
+    }
+    let host = WatchdogHost::start(2, 20).await;
+    let bot = host.bot("Usage", "usage-heartbeat", 5).await;
+    host.inner.call("send", json!({"botId": bot, "text": "go"})).await;
+
+    host.wait_for(&bot, "the reply after repeated usage updates", |entry| {
+        entry["kind"] == "agent" && entry["data"]["final"] == true
+    })
+    .await;
+    host.wait_terminal(&bot, false).await;
+    let history = host.history(&bot).await;
+    assert!(!history.iter().any(error_notice), "an active turn must not time out: {history:?}");
+    let log = std::fs::read_to_string(host.inner.home.join("host.log")).expect("the host logs to its home");
+    assert!(
+        !log.contains("turn exceeded silent progress deadline"),
+        "usage updates must keep the watchdog alive: {log}"
+    );
+}
+
+#[tokio::test]
+async fn background_task_updates_do_not_hold_the_turns_watchdog_open() {
+    if common::python_missing() {
+        return;
+    }
+    let host = WatchdogHost::start(2, 20).await;
+    let bot = host.bot("Background task", "background-heartbeat", 4).await;
+    host.inner.call("send", json!({"botId": bot, "text": "go"})).await;
+
+    host.wait_for(&bot, "the partial reply before background work", says("Part way")).await;
+    host.wait_for(&bot, "the watchdog timeout after background work", timeout_notice).await;
+    host.wait_terminal(&bot, true).await;
+    let history = host.history(&bot).await;
+    assert!(
+        history.iter().any(timeout_notice),
+        "background work must not keep an otherwise silent turn alive: {history:?}"
+    );
+    let log = std::fs::read_to_string(host.inner.home.join("host.log")).expect("the host logs to its home");
+    assert!(log.contains("turn exceeded silent progress deadline"), "the watchdog must stop the silent turn: {log}");
+}
+
+#[tokio::test]
 async fn an_explicit_user_stop_is_still_reported_as_stopped() {
     if common::python_missing() {
         return;
@@ -298,7 +343,7 @@ async fn an_active_tool_keeps_its_longer_deadline_and_a_stuck_tool_times_out() {
     loop {
         let history = stuck.call("history", json!({"botId": bot})).await;
         let entries = history["entries"].as_array().expect("history lists entries");
-        if entries.iter().any(|e| timeout_notice(e)) {
+        if entries.iter().any(timeout_notice) {
             break;
         }
         assert!(Instant::now() < deadline, "the stuck tool never timed out: {history}");
@@ -322,7 +367,7 @@ async fn an_unanswered_card_holds_the_deadline_until_the_user_answers() {
             .await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let history = host.history(&bot).await;
-        assert!(!history.iter().any(|e| error_notice(e)), "{name} must hold the watchdog while it waits: {history:?}");
+        assert!(!history.iter().any(error_notice), "{name} must hold the watchdog while it waits: {history:?}");
         let method = "respondPermission";
         let key = "optionId";
         let option = "allow";
@@ -360,10 +405,7 @@ async fn an_unanswered_decision_card_holds_the_deadline_until_the_user_chooses()
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let history = host.history(&bot).await;
-    assert!(
-        !history.iter().any(|e| error_notice(e)),
-        "a decision card must hold the watchdog while it waits: {history:?}"
-    );
+    assert!(!history.iter().any(error_notice), "a decision card must hold the watchdog while it waits: {history:?}");
     host.inner.call("respondDecision", json!({"entryId": card["id"], "option": "Two"})).await;
     host.wait_for(&bot, "the decision's reply", |e| {
         e["kind"] == "agent"
@@ -418,7 +460,7 @@ async fn an_agent_turn_the_thread_began_still_times_out_after_a_partial_reply() 
         host.wait_for(&thread, "the agent turn's timeout", timeout_notice).await;
         host.wait_terminal(&thread, true).await;
         let history = host.history(&thread).await;
-        assert!(history.iter().any(|e| timeout_notice(e)), "{mode} must time out instead of deadlocking: {history:?}");
+        assert!(history.iter().any(timeout_notice), "{mode} must time out instead of deadlocking: {history:?}");
         assert!(!history.iter().any(stopped_notice), "{mode} must not report a timeout as a user stop: {history:?}");
     }
 }
