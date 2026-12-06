@@ -384,10 +384,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         let since_late = turn.late.map(|seq| hub.store.messages_after(lane, seq - 1, HISTORY_LINES)).transpose()?;
         let round_speakers =
             speakers(&members, &since_user, since_late.as_deref(), round, asked, meta.reply_policy, &meta.admin_id);
-        if round == 0
-            && since_late.is_none()
-            && meta.reply_policy == ReplyPolicy::Mention
-            && round_speakers.is_empty()
+        if round == 0 && since_late.is_none() && meta.reply_policy == ReplyPolicy::Mention && round_speakers.is_empty()
         {
             // A mentions-only room must not leave the user staring at silence: say why nobody answered.
             let data = json!({
@@ -977,19 +974,29 @@ fn handles(name: &str) -> Vec<String> {
     out
 }
 
-/// `@handle` in `text`, not followed by more of a Latin word (`@al` isn't `@alice`) nor a `@computer` qualifier
-/// when matching a bare `@handle`. CJK names are often followed straight by the message, so only ASCII letters end
-/// a match early.
+/// Whether what follows an `@handle` ends it: not a Latin word, a bare `@handle@computer` qualifier, or a file
+/// path/extension (`@api/workspace.rs`, `@Ada.md`). CJK names are often followed straight by the message, so only
+/// ASCII letters end a match early.
+fn mention_boundary(text: &str, end: usize, reject_at: bool) -> bool {
+    let mut chars = text[end..].chars();
+    let next = chars.next();
+    let member_boundary = next.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || (reject_at && c == '@')));
+    let file_boundary = match next {
+        Some('/' | '\\') => false,
+        Some('.') => !chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        _ => true,
+    };
+    member_boundary && file_boundary
+}
+
+/// `@handle` in `text`, not followed by more of a Latin word (`@al` isn't `@alice`), a bare `@handle` qualified by
+/// `@computer`, or a file path/extension (`@api/workspace.rs`, `@Ada.md`). CJK names are often followed straight by
+/// the message, so only ASCII letters end a match early.
 fn mentions(text: &str, handle: &str) -> bool {
     let lower = text.to_lowercase();
     let needle = format!("@{handle}");
     let has_at = handle.contains('@');
-    lower.match_indices(&needle).any(|(i, _)| {
-        lower[i + needle.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || (!has_at && c == '@')))
-    })
+    lower.match_indices(&needle).any(|(i, _)| mention_boundary(&lower, i + needle.len(), !has_at))
 }
 
 fn git_branch(repo_root: &std::path::Path) -> Option<String> {
@@ -1036,13 +1043,11 @@ fn workspace_meta(hub: &Hub, group: &BotConfig) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Bare `@handle` match for remote members that refuses qualified `@handle@other_computer`.
+/// Bare `@handle` match for remote members that refuses qualified `@handle@other_computer` and file paths.
 fn mentions_bare(text: &str, handle: &str) -> bool {
     let lower = text.to_lowercase();
     let needle = format!("@{handle}");
-    lower.match_indices(&needle).any(|(i, _)| {
-        lower[i + needle.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
-    })
+    lower.match_indices(&needle).any(|(i, _)| mention_boundary(&lower, i + needle.len(), true))
 }
 
 #[allow(clippy::too_many_arguments, reason = "room prompt needs room, member, lane, freshness, and trigger bounds")]

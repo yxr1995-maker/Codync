@@ -36,9 +36,18 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
     assert_eq!(ids(&members, "@尼采課幫我整理"), ["c"], "CJK names can run into the message");
     assert_eq!(ids(&members, "@bobby?"), ["a", "b", "c"], "a longer word isn't a mention");
     assert_eq!(ids(&members, "@all go"), ["a", "b", "c"]);
+    assert_eq!(ids(&members, "@bob/workspace.rs"), ["a", "b", "c"], "a file path isn't a mention");
+    assert_eq!(ids(&members, "@bob.md"), ["a", "b", "c"], "a file extension isn't a mention");
+    assert_eq!(ids(&members, "@all/index.ts"), ["a", "b", "c"], "a file path isn't @all");
+    assert_eq!(ids(&members, "@all.json"), ["a", "b", "c"], "a file extension isn't @all");
+    assert_eq!(ids(&members, "@Bob."), ["b"], "sentence punctuation still mentions");
+    assert_eq!(ids(&members, "@Bob，"), ["b"], "CJK punctuation still mentions");
+    assert_eq!(ids(&members, "@Bob:"), ["b"], "a colon still mentions");
+    assert_eq!(ids(&members, "@all!"), ["a", "b", "c"], "punctuation after @all still broadcasts");
     let mut reply = said("why?");
     reply.data["replyTo"] = json!({"id": "x", "author": "b", "text": "done"});
-    let replied: Vec<String> = responders(&members, &[reply], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect();
+    let replied: Vec<String> =
+        responders(&members, &[reply], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect();
     assert_eq!(replied, ["b"], "a reply asks the bot it quotes");
 }
 
@@ -579,8 +588,9 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
         }
     };
     let members = [GroupMember::local(bot("owner", "Owner")), remote("coder@laptop", "Coder")];
-    let ids =
-        |text: &str| -> Vec<String> { responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|m| m.id.clone()).collect() };
+    let ids = |text: &str| -> Vec<String> {
+        responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|m| m.id.clone()).collect()
+    };
     assert_eq!(ids("@coder@laptop check workspace"), ["coder@laptop"]);
     assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
     // Qualified mention for a different computer must NOT match coder@laptop.
@@ -642,8 +652,9 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
         remote("chief@macbook-pro", "Chief"),
         remote("tester@server.work", "QA Bot"),
     ];
-    let ids =
-        |text: &str| -> Vec<String> { responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect() };
+    let ids = |text: &str| -> Vec<String> {
+        responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect()
+    };
     assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
     assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
     assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
@@ -1093,7 +1104,10 @@ async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
         remote("chief@oracle-sj-node", "Chief"),
         remote("chief@macbook-pro", "Chief"),
     ];
-    let picked: Vec<String> = responders(&group_members, &[directed_entry], ReplyPolicy::Auto, "").into_iter().map(|m| m.id.clone()).collect();
+    let picked: Vec<String> = responders(&group_members, &[directed_entry], ReplyPolicy::Auto, "")
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect();
     assert_eq!(picked, ["chief@macbook-pro"], "must not wake chief@oracle-sj-node");
     assert_eq!(cfg.members.len(), 3);
 

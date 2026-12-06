@@ -1564,7 +1564,7 @@ pub(crate) fn resolve_bot_workspace_root(hub: &Hub, bot_id: &str) -> Result<Path
         .map_err(|err| BridgeError::Forbidden(format!("{err:#}")))
 }
 
-fn is_sensitive_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")

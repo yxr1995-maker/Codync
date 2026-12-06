@@ -311,9 +311,9 @@ export class HostClient {
     return this.call('readFile', { entryId, fileId, offset })
   }
 
-  /** Workspace files that can be previewed in the right-hand workbench. */
-  previewFiles(botId: string): Promise<{ files: PreviewFile[] }> {
-    return this.call('previewFiles', { botId })
+  /** Workspace files that can be previewed in the right-hand workbench (or all workspace files when `includeAll` is set). */
+  previewFiles(botId: string, options?: { includeAll?: boolean }): Promise<{ files: PreviewFile[] }> {
+    return this.call('previewFiles', options?.includeAll ? { botId, includeAll: true } : { botId })
   }
 
   /** A controlled text, spreadsheet or PDF read from the conversation's bound workspace. */

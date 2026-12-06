@@ -3,8 +3,9 @@
 use crate::api::devices::Caller;
 use crate::api::str_arg;
 use crate::hub::Hub;
+use crate::network::workspace_proxy::validate_group_workspace_dir;
 use crate::plugins::bridge::{
-    BridgeError, MAX_WORKSPACE_TEXT_BYTES, parse_workspace_rel_parts, resolve_bot_workspace_root,
+    BridgeError, MAX_WORKSPACE_TEXT_BYTES, is_sensitive_name, parse_workspace_rel_parts,
     resolve_existing_workspace_path,
 };
 use anyhow::Result;
@@ -17,6 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use calamine::Reader as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +28,8 @@ pub(super) const MAX_PREVIEW_PDF_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_XLSX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_DOCX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_RAW_BYTES: usize = 90 * 1024 * 1024;
+const MAX_PREVIEW_FILES: usize = 200;
+const MAX_ALL_WORKSPACE_FILES: usize = 500;
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREVIEW_SHEETS: usize = 32;
 const MAX_PREVIEW_ROWS: usize = 500;
@@ -163,13 +167,57 @@ pub async fn pdf_response(
     }
 }
 
+fn resolve_preview_workspace_root(hub: &Hub, bot_id: &str) -> std::result::Result<PathBuf, BridgeError> {
+    let row = hub
+        .store
+        .bot(bot_id)?
+        .filter(|r| !r.deleted)
+        .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))?;
+    let project = if row.config.is_room() {
+        crate::chat::group::thread::group_of(&hub.store, &row.config).and_then(|g| g.projects.into_iter().next())
+    } else {
+        row.config.projects.first().cloned()
+    };
+    if let Some(raw_project) = project.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return validate_group_workspace_dir(Path::new(&raw_project))
+            .map_err(|err| BridgeError::Forbidden(format!("{err:#}")));
+    }
+    if !row.config.is_group() && !row.config.is_room() {
+        if let Some(dir) = crate::agent::workspace::own_folder(&row.config)
+            && let Ok(canonical) = std::fs::canonicalize(&dir)
+        {
+            let expected_parent = if row.config.plain && row.config.is_thread() {
+                crate::service::data_dir().join("threads")
+            } else {
+                crate::service::data_dir().join("bots").join(row.config.owner())
+            };
+            let expected_parent = std::fs::canonicalize(&expected_parent)
+                .map_err(|e| BridgeError::Forbidden(format!("bot workspace is unavailable: {e:#}")))?;
+            if canonical.file_name() != dir.file_name() || canonical.parent() != Some(expected_parent.as_path()) {
+                return Err(BridgeError::Forbidden("bot workspace resolved outside its own folder".into()));
+            }
+            return Ok(canonical);
+        }
+        // A thread's own cwd is an explicit workspace: it may be a project or worktree, but never the home root
+        // unless it is the thread box's dedicated folder (accepted by `own_folder` above).
+        if row.config.is_thread() {
+            let cwd = row.config.cwd.trim();
+            if !cwd.is_empty() {
+                return validate_group_workspace_dir(Path::new(cwd))
+                    .map_err(|err| BridgeError::Forbidden(format!("{err:#}")));
+            }
+        }
+    }
+    Err(BridgeError::BadRequest(format!("bot `{bot_id}` has no bound project workspace")))
+}
+
 fn local_target(hub: &Hub, body: &Value) -> std::result::Result<(PathBuf, Vec<String>, String), BridgeError> {
     let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
     let raw =
         str_arg(body, "relativePath").map_err(|_| BridgeError::BadRequest("`relativePath` is required".into()))?;
     let parts = parse_workspace_rel_parts(raw, false)?;
     let name = parts.last().cloned().unwrap_or_default();
-    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let root = resolve_preview_workspace_root(hub, bot_id)?;
     let path = resolve_existing_workspace_path(&root, &parts)?;
     Ok((path, parts, name))
 }
@@ -177,15 +225,19 @@ fn local_target(hub: &Hub, body: &Value) -> std::result::Result<(PathBuf, Vec<St
 fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
     let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
     let prefix = body["prefix"].as_str().unwrap_or("");
+    let include_all = body["includeAll"].as_bool().unwrap_or(false);
     let parts = parse_workspace_rel_parts(prefix, true)?;
-    let root = resolve_bot_workspace_root(hub, bot_id)?;
+    let root = resolve_preview_workspace_root(hub, bot_id)?;
     let start = resolve_existing_workspace_path(&root, &parts)?;
     if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
         return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
     }
     let mut files = Vec::new();
-    let mut dirs = vec![(start, parts, 0_usize)];
-    while let Some((dir, parent, depth)) = dirs.pop() {
+    let mut dirs = VecDeque::from([(start, parts, 0_usize)]);
+    while let Some((dir, parent, depth)) = dirs.pop_front() {
+        if include_all && files.len() >= MAX_ALL_WORKSPACE_FILES {
+            break;
+        }
         let mut entries: Vec<_> =
             std::fs::read_dir(&dir).map_err(|e| BridgeError::Internal(e.into()))?.flatten().collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
@@ -194,32 +246,53 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
             if name.starts_with('.') {
                 continue;
             }
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            if include_all && matches!(name.as_str(), "node_modules" | "target") {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let mut rel = parent.clone();
             rel.push(name.clone());
             if meta.is_dir() {
-                if files.len() < 500 && depth < 3 {
-                    dirs.push((entry.path(), rel, depth + 1));
+                if files.len() < MAX_ALL_WORKSPACE_FILES && depth < 3 {
+                    dirs.push_back((entry_path, rel, depth + 1));
                 }
-            } else if meta.is_file()
-                && let Some(kind) = preview_kind(&name)
-            {
-                if files.len() >= 200 {
-                    return Err(BridgeError::PayloadTooLarge("too many preview files".into()));
+            } else if meta.is_file() {
+                if include_all && is_sensitive_name(&name) {
+                    continue;
                 }
-                files.push(json!({
-                    "name": name,
-                    "relativePath": rel.join("/"),
-                    "kind": kind,
-                    "size": meta.len(),
-                }));
+                let kind = if include_all {
+                    Some(preview_kind(&name).unwrap_or_else(|| crate::chat::file_refs::classify_file_kind(&name)))
+                } else {
+                    preview_kind(&name)
+                };
+                if let Some(kind) = kind {
+                    if include_all {
+                        if files.len() >= MAX_ALL_WORKSPACE_FILES {
+                            break;
+                        }
+                    } else if files.len() >= MAX_PREVIEW_FILES {
+                        return Err(BridgeError::PayloadTooLarge("too many preview files".into()));
+                    }
+                    files.push(json!({
+                        "name": name,
+                        "relativePath": rel.join("/"),
+                        "kind": kind,
+                        "size": meta.len(),
+                    }));
+                }
             }
         }
     }
-    files.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    files.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .cmp(&right["name"].as_str())
+            .then_with(|| left["relativePath"].as_str().cmp(&right["relativePath"].as_str()))
+    });
     Ok(json!({ "files": files }))
 }
 
@@ -435,6 +508,79 @@ mod tests {
     }
 
     #[test]
+    fn own_folder_bots_can_list_files_without_leaving_their_workspace() {
+        let fixture = Fixture::new("own_folder");
+        let data = crate::service::data_dir();
+        let own = data.join("bots").join("own-bot").join("workspace");
+        let memory = data.join("bots").join("own-bot").join("bot-memory");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(own.join("note.md"), "note").unwrap();
+        std::fs::write(memory.join("secret.md"), "secret").unwrap();
+        let own = own.to_string_lossy().into_owned();
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "own-bot", "name": "own", "backend": "codex", "cwd": own,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let files = list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true})).unwrap();
+        assert_eq!(files["files"].as_array().unwrap().len(), 1);
+        assert_eq!(files["files"][0]["relativePath"], "note.md");
+        let preview = read_preview(&fixture.hub, &json!({"botId": "own-bot", "relativePath": "note.md"})).unwrap();
+        assert_eq!(preview["content"], "note");
+
+        assert!(matches!(
+            list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true, "prefix": "../bot-memory"})),
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            list_files(&fixture.hub, &json!({"botId": "own-bot", "includeAll": true, "prefix": "../.."})),
+            Err(BridgeError::Forbidden(_))
+        ));
+        assert!(matches!(
+            read_preview(&fixture.hub, &json!({"botId": "own-bot", "relativePath": "../bot-memory/secret.md"})),
+            Err(BridgeError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn unbound_group_and_plain_bots_have_no_preview_workspace() {
+        let fixture = Fixture::new("unbound");
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "g-unbound", "kind": "group", "name": "g", "members": ["b1"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "plain", "name": "plain", "backend": "codex", "plain": true, "cwd": "/tmp",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        for bot_id in ["g-unbound", "plain"] {
+            assert!(matches!(
+                list_files(&fixture.hub, &json!({"botId": bot_id, "includeAll": true})),
+                Err(BridgeError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
     fn guest_callers_cannot_preview_workspace_files() {
         let fixture = Fixture::new("guest");
         let caller = Caller::Device { key: "phone".into(), scopes: vec![] };
@@ -564,14 +710,94 @@ mod tests {
 
         let raw = read_raw_preview(&fixture.hub, &json!({"botId": "b1", "relativePath": "dashboard.html"})).unwrap();
         assert_eq!(raw["encoding"], "base64");
-        assert_eq!(
-            STANDARD.decode(raw["data"].as_str().unwrap()).unwrap(),
-            b"<html><body><h1>Hi</h1></body></html>"
-        );
+        assert_eq!(STANDARD.decode(raw["data"].as_str().unwrap()).unwrap(), b"<html><body><h1>Hi</h1></body></html>");
         assert!(raw["sha256"].as_str().is_some_and(|s| s.len() == 64));
         assert!(matches!(
             read_raw_preview(&fixture.hub, &json!({"botId": "b1", "relativePath": "../outside"})),
             Err(BridgeError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn include_all_lists_workspace_files_skips_ignored_and_enforces_bounds() {
+        let fixture = Fixture::new("include_all");
+        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("assets")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join(".git")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("target/debug")).unwrap();
+        std::fs::create_dir_all(fixture.dir.join("outside")).unwrap();
+
+        std::fs::write(fixture.workspace.join("README.md"), "# hello\n").unwrap();
+        std::fs::write(fixture.workspace.join("package.json"), "{}\n").unwrap();
+        std::fs::write(fixture.workspace.join("config.yaml"), "port: 8080\n").unwrap();
+        std::fs::write(fixture.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(fixture.workspace.join("assets/logo.png"), b"PNG").unwrap();
+        std::fs::write(fixture.workspace.join(".DS_Store"), b"ds").unwrap();
+        std::fs::write(fixture.workspace.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(fixture.workspace.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::write(fixture.workspace.join("node_modules/pkg/index.js"), "export {}").unwrap();
+        std::fs::write(fixture.workspace.join("target/debug/app"), b"bin").unwrap();
+        std::fs::write(fixture.workspace.join("private.key"), "KEY").unwrap();
+        std::fs::write(fixture.dir.join("outside/secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fixture.dir.join("outside/secret.txt"), fixture.workspace.join("escape.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(fixture.dir.join("outside"), fixture.workspace.join("escape_dir")).unwrap();
+        }
+
+        // Default previewFiles keeps preview-only filter intact.
+        let preview_only = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        let preview_paths: Vec<&str> =
+            preview_only["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert_eq!(preview_paths, ["README.md"]);
+
+        // includeAll: true returns regular workspace files including images/configs/code, skipping ignored & symlinks.
+        let all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        let all_files = all["files"].as_array().unwrap();
+        let all_paths: Vec<&str> = all_files.iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert_eq!(all_paths, ["README.md", "config.yaml", "assets/logo.png", "src/main.rs", "package.json"]);
+        assert_eq!(all_files.iter().find(|f| f["relativePath"] == "assets/logo.png").unwrap()["kind"], "image");
+        assert_eq!(all_files.iter().find(|f| f["relativePath"] == "package.json").unwrap()["kind"], "code");
+
+        // Group chat bound to a workspace uses the same security and includeAll filtering.
+        let group_ws = fixture.dir.join("group_ws");
+        std::fs::create_dir_all(&group_ws).unwrap();
+        std::fs::write(group_ws.join("settings.yml"), "k: v\n").unwrap();
+        fixture
+            .hub
+            .store
+            .save_bot(
+                &serde_json::from_value(json!({
+                    "id": "g1",
+                    "kind": "group",
+                    "name": "g",
+                    "members": ["b1"],
+                    "projects": [group_ws.to_string_lossy()],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let group_all = list_files(&fixture.hub, &json!({"botId": "g1", "includeAll": true})).unwrap();
+        let group_paths: Vec<&str> =
+            group_all["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert_eq!(group_paths, ["settings.yml"]);
+
+        assert!(matches!(
+            list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true, "prefix": "../outside"})),
+            Err(BridgeError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn include_all_caps_at_file_limit_and_preview_default_still_rejects_over_limit() {
+        let fixture = Fixture::new("include_all_cap");
+        for i in 0..505 {
+            std::fs::write(fixture.workspace.join(format!("item-{i:03}.txt")), "x").unwrap();
+        }
+        assert!(matches!(list_files(&fixture.hub, &json!({"botId": "b1"})), Err(BridgeError::PayloadTooLarge(_))));
+        let capped = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        assert_eq!(capped["files"].as_array().unwrap().len(), MAX_ALL_WORKSPACE_FILES);
     }
 }
