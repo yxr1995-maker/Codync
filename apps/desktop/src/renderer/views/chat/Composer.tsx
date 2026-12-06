@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { groupFastMode } from '@shared/fast-mode'
 import { artifactDraftKey, artifactQuote, type Artifact } from '@shared/artifacts'
-import { isGroup, isWorkingIn, type Bot, type ReplyQuote } from '@shared/models'
+import { isGroup, isWorkingIn, type ReplyQuote } from '@shared/models'
 import { Icon } from '../../components/Icon'
 import { IconButton } from '../../components/Controls'
 import { AnchoredMenu, type MenuItem } from '../../components/Menu'
@@ -16,18 +16,30 @@ import { useStore } from '../../store/context'
 import { pluginsFor } from '../marketplace/plugins'
 import { analytics } from '../../store/analytics'
 import { ComposerField } from './ComposerField'
-import { replaceOffsets } from './chip-editor'
+import { replaceOffsets, selectOffsets } from './chip-editor'
 import { BotRunOptions } from './RunOptions'
 import { CommandMenu, MentionMenu, useComposerMenu } from './ComposerMenu'
 import { ComposerAttachment } from './ComposerAttachment'
 import { useComposerFiles } from './use-composer-files'
 import { collectComposerGallery } from './composer-gallery'
 import type { Entry } from '@shared/models'
+import type { PreviewFile } from '@shared/preview'
 import type { GalleryItem } from './gallery-items'
 import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
 import { DictationEngineMenu } from './DictationEngineMenu'
-import { extractMentions, mentionSuggestions, returnMentions, withMention } from './mentions'
+import {
+  atSuggestionsForTrigger,
+  atTrigger,
+  extractMentions,
+  fileMentionInsert,
+  memberMentionInsert,
+  returnAtSuggestion,
+  withAtSuggestion,
+  type AtSuggestion,
+  type AtTrigger,
+} from './mentions'
+import { workspaceFilesCache, workspaceFilesScopeKey } from './workspace-files-cache'
 import { builtInCommand, chipSkills, matching, offeredAt, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, type SlashCommand } from './slash-commands'
 import { removedChip, skillInsert, slashTrigger, type Caret } from './skill-chips'
 import { clearPendingReviewNotes, removePendingReviewNote, usePendingReviewNotes, type PendingReviewNote } from './review-note-drafts'
@@ -157,12 +169,77 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
     if (thread) field.current?.focus({ preventScroll: true })
   }, [])
 
-  const suggestions = mentionSuggestions(draft, members)
-  const mention = (member: Bot) => {
-    setDraft(withMention(draft, member, members))
+  const liveAt = caret && caret.start !== caret.end ? null : atTrigger(draft, caret?.end ?? draft.length, members)
+  const lastAtRef = useRef<{ draft: string; trigger: AtTrigger } | null>(null)
+  if (liveAt) {
+    lastAtRef.current = { draft, trigger: liveAt }
+  } else if (lastAtRef.current && lastAtRef.current.draft !== draft) {
+    lastAtRef.current = null
+  }
+  const atTarget = liveAt ?? (lastAtRef.current?.draft === draft ? lastAtRef.current.trigger : null)
+  const canLoadWorkspaceFiles = !!bot && bot.projects.length > 0
+  const fileTriggerActive = atTarget?.fileQuery !== null && canLoadWorkspaceFiles && store.connection.kind === 'online'
+  const computerId = store.computer.id
+  const scopeKey = workspaceFilesScopeKey(computerId, botId)
+  const [workspaceFilesState, setWorkspaceFilesState] = useState<{ key: string; files: PreviewFile[] }>(() => ({
+    key: scopeKey,
+    files: workspaceFilesCache.peek(computerId, botId) ?? [],
+  }))
+  const attemptedFileFetchRef = useRef(false)
+  if (!fileTriggerActive) {
+    attemptedFileFetchRef.current = false
+  }
+  useEffect(() => {
+    if (!fileTriggerActive) return
+    const cached = workspaceFilesCache.peek(computerId, botId)
+    if (cached) {
+      setWorkspaceFilesState({ key: scopeKey, files: cached })
+      return
+    }
+    if (attemptedFileFetchRef.current) return
+    attemptedFileFetchRef.current = true
+    let active = true
+    void workspaceFilesCache
+      .load(computerId, botId, async () => {
+        const client = await store.ready()
+        return (await client.previewFiles(botId, { includeAll: true })).files
+      })
+      .then((loaded) => {
+        if (!active) return
+        setWorkspaceFilesState({ key: scopeKey, files: loaded })
+      })
+    return () => { active = false }
+  }, [fileTriggerActive, computerId, botId, scopeKey, store])
+
+  const workspaceFiles = canLoadWorkspaceFiles
+    ? (workspaceFilesCache.peek(computerId, botId) ?? (workspaceFilesState.key === scopeKey ? workspaceFilesState.files : []))
+    : []
+  const suggestions = atSuggestionsForTrigger(atTarget, members, workspaceFiles)
+  const pickAt = (picked: AtSuggestion) => {
+    if (!atTarget) return
+    if (field.current) {
+      const inserted = picked.kind === 'file'
+        ? fileMentionInsert(draft, atTarget, picked.file.relativePath)
+        : memberMentionInsert(draft, atTarget, picked.member, members)
+      const hadTrailingSpace = draft[atTarget.end] === ' '
+      replaceOffsets(field.current, atTarget.start, atTarget.end, inserted)
+      if (hadTrailingSpace) {
+        const nextCaret = atTarget.start + inserted.length + 1
+        selectOffsets(field.current, nextCaret)
+        setCaret({ start: nextCaret, end: nextCaret })
+      }
+    } else {
+      setDraft(withAtSuggestion(draft, atTarget, picked, members))
+    }
     field.current?.focus()
   }
-  const mentionMenu = useComposerMenu(draft, draft.length, suggestions, mention, (m) => returnMentions(m, draft))
+  const mentionMenu = useComposerMenu(
+    draft,
+    atTarget?.end ?? -1,
+    suggestions,
+    pickAt,
+    (picked) => (atTarget ? returnAtSuggestion(picked, draft.slice(0, atTarget.end)) : true),
+  )
 
   const trigger = caret && caret.start !== caret.end ? null : slashTrigger(draft, caret?.end ?? draft.length)
   const hostVersion = store.hostVersion?.version

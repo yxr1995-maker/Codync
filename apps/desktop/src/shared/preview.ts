@@ -2,7 +2,7 @@
 export interface PreviewFile {
   name: string
   relativePath: string
-  kind: 'document' | 'sheet' | 'pdf' | 'docx' | 'html'
+  kind: 'document' | 'sheet' | 'pdf' | 'docx' | 'html' | 'image' | 'code'
   size: number
 }
 
