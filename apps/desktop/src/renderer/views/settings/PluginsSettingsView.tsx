@@ -12,6 +12,10 @@ import { errorText, isMac, thisMac } from './parts'
 import { pluginMountIcon, pluginRowFacts, runningPluginCount } from './plugin-settings'
 import { isPluginApiV2 } from '../plugin-sandbox'
 import { PluginSettingsForm } from './PluginSettingsForm'
+import { FormSheet } from '../marketplace/pieces'
+import { Dialog } from '../../components/Overlay'
+import { PluginInstallSheet } from './PluginInstallSheet'
+import { pluginUninstallSummary, uninstallPlugin } from './plugin-install'
 import './plugins-settings.css'
 
 function PluginRow({
@@ -23,6 +27,7 @@ function PluginRow({
   onEnable,
   onDisable,
   onReload,
+  onUninstall,
 }: {
   plugin: PluginSummary
   busy: boolean
@@ -32,10 +37,10 @@ function PluginRow({
   onEnable: () => void
   onDisable: () => void
   onReload: () => void
+  onUninstall: () => void
 }) {
   const tr = useTr()
   const facts = pluginRowFacts(plugin)
-  const stateTone = facts.stateTone === 'running' ? 'secondary' : facts.stateTone === 'warn' ? 'attention' : 'tertiary'
 
   return (
     <div className="plugin-settings-row" data-plugin-state={plugin.state}>
@@ -52,16 +57,14 @@ function PluginRow({
           <Text size="callout" tone="secondary" truncate>{tr(facts.purpose)}</Text>
         </div>
         <div className="plugin-settings-actions">
-          <span className="plugin-settings-status">
-            <span className={`plugin-settings-dot ${facts.stateTone}`} aria-hidden />
-            <Text size="caption" tone={stateTone}>{tr(facts.stateLabel)}</Text>
-          </span>
+          <Text size="caption" tone="secondary">{tr(facts.stateLabel)}</Text>
           <Switch
             on={facts.enabled}
             disabled={busy}
-            label={facts.enabled ? 'Disable plugin' : 'Enable plugin'}
+            label={facts.enabled ? 'Disable bundle' : 'Enable bundle'}
             onChange={(on) => (on ? onEnable() : onDisable())}
           />
+          <Button kind="secondary" disabled={busy} onClick={onUninstall}>{tr('Uninstall bundle')}</Button>
           <button
             type="button"
             className={`plugin-settings-disclosure${expanded ? ' open' : ''}`}
@@ -113,7 +116,10 @@ export function PluginsSettingsView() {
   const local = useModel(app.local) as BotStore | null
   const [busyId, setBusyId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  const [installOpen, setInstallOpen] = useState(false)
+  const [confirm, setConfirm] = useState<{ kind: 'disable' | 'uninstall'; plugin: PluginSummary } | null>(null)
 
   if (!local || local.connection.kind !== 'online') {
     return (
@@ -132,6 +138,7 @@ export function PluginsSettingsView() {
   const runAction = async (id: string, op: () => Promise<void>) => {
     setBusyId(id)
     setActionError(null)
+    setNotice(null)
     try {
       await op()
     } catch (e) {
@@ -139,6 +146,32 @@ export function PluginsSettingsView() {
     } finally {
       setBusyId(null)
     }
+  }
+
+  const ask = (kind: 'disable' | 'uninstall', plugin: PluginSummary) => {
+    setActionError(null)
+    setNotice(null)
+    setConfirm({ kind, plugin })
+  }
+
+  const confirmAction = () => {
+    const asked = confirm
+    setConfirm(null)
+    if (!asked) return
+    const { kind, plugin } = asked
+    if (kind === 'disable') {
+      void runAction(plugin.id, () => local.disablePlugin(plugin.id))
+      return
+    }
+    void runAction(plugin.id, async () => {
+      const result = await uninstallPlugin(local, plugin.id)
+      const summary = pluginUninstallSummary(result)
+      const parts: string[] = []
+      if (summary.retainedSkills > 0) parts.push(`${tr('{count} skills kept').replaceAll('{count}', String(summary.retainedSkills))}.`)
+      if (summary.removedConnectors > 0) parts.push(`${tr('{count} connectors removed').replaceAll('{count}', String(summary.removedConnectors))}.`)
+      if (summary.promptMcpCredentialCleanup) parts.push(tr('MCP credentials may need manual cleanup.'))
+      setNotice(parts.join(' '))
+    })
   }
 
   const toggleDetails = (id: string) => {
@@ -151,55 +184,80 @@ export function PluginsSettingsView() {
   }
 
   const running = runningPluginCount(local.plugins)
+  const confirmTitle = confirm?.kind === 'disable'
+    ? tr('Disable bundle')
+    : tr('Uninstall bundle')
+  const confirmMessage = confirm
+    ? (confirm.kind === 'disable'
+      ? tr('Disable {name}? It stops running. Its files, data and connector settings are left as they are.').replaceAll('{name}', confirm.plugin.name)
+      : tr('Uninstall {name}? Removes this bundle and its own data. Imported skills are kept and stay off for existing bots; clean up MCP connectors and credentials manually if you no longer need them.').replaceAll('{name}', confirm.plugin.name))
+    : ''
 
   return (
-    <CardForm>
-      <CardSection
-        title="Installed plugins"
-        footer="Plugins run isolated on this computer. Turning one off doesn't affect the current conversation, and you can turn it back on later."
-        accessory={
-          <HStack gap={8} align="center">
-            <Text size="caption" tone="tertiary">
-              {local.pluginsLoaded
-                ? tr('{count} running').replaceAll('{count}', String(running))
-                : tr('Loading plugins…')}
-            </Text>
-            {!local.pluginsLoaded ? <Spinner size={14} /> : null}
-            <Button
-              kind="secondary"
-              disabled={busyId !== null}
-              onClick={() => void runAction('__refresh__', () => local.syncPlugins(true))}
-            >
-              Refresh
-            </Button>
-          </HStack>
-        }
-      >
-        {actionError ?? local.pluginError ? (
-          <Text size="caption" tone="attention">{actionError ?? local.pluginError}</Text>
-        ) : null}
-        {local.pluginsLoaded && local.plugins.length === 0 ? (
-          <HStack gap={10} align="center" className="plugin-settings-empty">
-            <Icon name="puzzlepiece" size={18} color="var(--tertiary)" />
-            <Text tone="secondary">
-              {tr('No plugins installed yet. Place plugin directories in ~/.codync/plugins/.')}
-            </Text>
-          </HStack>
-        ) : null}
-        {local.plugins.map((plugin) => (
-          <PluginRow
-            key={plugin.id}
-            plugin={plugin}
-            busy={busyId === plugin.id}
-            expanded={expanded.has(plugin.id)}
-            store={local}
-            onToggleDetails={() => toggleDetails(plugin.id)}
-            onEnable={() => void runAction(plugin.id, () => local.enablePlugin(plugin.id))}
-            onDisable={() => void runAction(plugin.id, () => local.disablePlugin(plugin.id))}
-            onReload={() => void runAction(plugin.id, () => local.reloadPlugin(plugin.id))}
-          />
-        ))}
-      </CardSection>
-    </CardForm>
+    <>
+      <CardForm>
+        <CardSection
+          title="Installed plugins"
+          footer="Plugins run isolated on this computer. Turning one off doesn't affect the current conversation, and you can turn it back on later."
+          accessory={
+            <div className="plugin-install-actions">
+              <Text size="caption" tone="tertiary">
+                {local.pluginsLoaded
+                  ? tr('{count} running').replaceAll('{count}', String(running))
+                  : tr('Loading plugins…')}
+              </Text>
+              {!local.pluginsLoaded ? <Spinner /> : null}
+              <Button kind="secondary" disabled={busyId !== null} onClick={() => void runAction('__refresh__', () => local.syncPlugins(true))}>
+                {tr('Refresh')}
+              </Button>
+              <Button kind="secondary" disabled={busyId !== null} onClick={() => setInstallOpen(true)}>
+                {tr('Install plugin')}
+              </Button>
+            </div>
+          }
+        >
+          {notice ? <Text size="caption" tone="secondary">{notice}</Text> : null}
+          {actionError ?? local.pluginError ? (
+            <Text size="caption" tone="danger">{actionError ?? local.pluginError}</Text>
+          ) : null}
+          {local.pluginsLoaded && local.plugins.length === 0 ? (
+            <HStack gap={8} align="center" className="plugin-settings-empty">
+              <Icon name="puzzlepiece" size={18} color="var(--tertiary)" />
+              <Text tone="secondary">
+                {tr('No plugins installed yet. Place plugin directories in ~/.codync/plugins/.')}
+              </Text>
+            </HStack>
+          ) : null}
+          {local.plugins.map((plugin) => (
+            <PluginRow
+              key={plugin.id}
+              plugin={plugin}
+              busy={busyId === plugin.id}
+              expanded={expanded.has(plugin.id)}
+              store={local}
+              onToggleDetails={() => toggleDetails(plugin.id)}
+              onEnable={() => void runAction(plugin.id, () => local.enablePlugin(plugin.id))}
+              onDisable={() => ask('disable', plugin)}
+              onReload={() => void runAction(plugin.id, () => local.reloadPlugin(plugin.id))}
+              onUninstall={() => ask('uninstall', plugin)}
+            />
+          ))}
+        </CardSection>
+      </CardForm>
+      <FormSheet open={installOpen} onClose={() => setInstallOpen(false)}>
+        {installOpen ? <PluginInstallSheet store={local} /> : null}
+      </FormSheet>
+      <Dialog
+        open={confirm !== null}
+        title={confirmTitle}
+        message={confirmMessage}
+        actions={[{
+          title: confirm?.kind === 'disable' ? 'Disable bundle' : 'Uninstall bundle',
+          destructive: confirm?.kind === 'uninstall',
+          action: confirmAction,
+        }]}
+        onClose={() => setConfirm(null)}
+      />
+    </>
   )
 }

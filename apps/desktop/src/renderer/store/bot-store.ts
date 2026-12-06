@@ -1023,6 +1023,15 @@ export class BotStore extends BotSync {
     await this.syncPlugins(true)
   }
 
+  async uninstallPlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    const result = await api.action(this.computer.id, id, 'uninstall')
+    await this.syncPlugins(true)
+    return result
+  }
+
   /** Reads a plugin's `_settings` object directly via Host `pluginGetSettings`. */
   async getPluginSettings(pluginId: string): Promise<Record<string, unknown>> {
     if (!this.client) throw new Error('Host is offline')
