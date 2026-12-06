@@ -126,7 +126,7 @@
   background: var(--frosted);
   backdrop-filter: blur(16px);
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-callout);
   font-weight: 600;
   pointer-events: none;
 }

@@ -143,7 +143,7 @@
 
 .preview-zoom-menu-sep {
   height: 1px;
-  margin: 4px 6px;
+  margin: 4px 8px;
   background: var(--border);
 }
 
@@ -220,7 +220,7 @@
 
 .preview-selection-popover button {
   height: 24px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: 8px;
   font-size: 11px;
   font-weight: 500;
@@ -257,7 +257,7 @@
 .preview-context-menu button {
   width: 100%;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: var(--radius-xs);
   display: flex;
   align-items: center;
@@ -274,7 +274,7 @@
 }
 
 .preview-context-shortcut {
-  font-size: 10px;
+  font-size: 12px;
   opacity: 0.72;
 }
 
@@ -305,7 +305,7 @@
   background: var(--panel);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .preview-thumb {
@@ -395,10 +395,10 @@
   width: 68%;
 }
 
-@container preview-panel (max-width: 639px) {
+@container preview-panel (max-width: 640px) {
   .preview-thumb-rail {
-    width: 140px;
-    padding: 10px 8px;
+    width: 144px;
+    padding: 8px 8px;
   }
 }
 
@@ -413,7 +413,7 @@
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 18px 16px;
+  padding: 16px;
   background: color-mix(in srgb, var(--surface) 72%, var(--panel));
 }
 
@@ -438,7 +438,7 @@
   display: flex !important;
   flex-direction: column !important;
   align-items: center !important;
-  gap: 18px !important;
+  gap: 16px !important;
   width: 100% !important;
 }
 
@@ -511,7 +511,7 @@
   line-height: 20px;
   display: grid;
   place-items: center;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.22);
   transition: transform var(--hover);
 }
 
@@ -586,7 +586,7 @@
 .docx-comments-drawer-head {
   flex: none;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
@@ -600,14 +600,14 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 10px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .docx-comment-card {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--radius-xs);
   background: var(--panel);
   font-size: 12px;

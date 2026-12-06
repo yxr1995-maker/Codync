@@ -22,6 +22,7 @@ import { CommandMenu, MentionMenu, useComposerMenu } from './ComposerMenu'
 import { ComposerAttachment } from './ComposerAttachment'
 import { useComposerFiles } from './use-composer-files'
 import { collectComposerGallery } from './composer-gallery'
+import type { Entry } from '@shared/models'
 import type { GalleryItem } from './gallery-items'
 import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
@@ -34,6 +35,8 @@ import { MAX_DRAFT_ATTACHMENTS, validateAndDecodeDraftAttachments } from './draf
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
+
+const EMPTY_ENTRIES: readonly Entry[] = []
 
 /** Where the box writes in place of the bot's chat: one of the bot's threads, or the one its first message starts. */
 export interface ThreadBox {
@@ -115,7 +118,9 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const reviewNotes = thread || about ? [] : pendingNotes
   const galleryRef = useRef<HTMLButtonElement>(null)
   const [galleryOpen, setGalleryOpen] = useState(false)
-  const galleryItems = useMemo(() => collectComposerGallery(thread || about ? [] : store.allEntries(botId), botId), [botId, store, thread, about])
+  const entries = thread || about || !onOpenGalleryItem ? EMPTY_ENTRIES : store.allEntries(botId)
+  const gallerySignature = entries.map((entry) => `${entry.id}:${entry.updatedAt ?? entry.createdAt}`).join('|')
+  const galleryItems = useMemo(() => collectComposerGallery(entries, botId), [entries, botId, gallerySignature])
   // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
   const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
@@ -349,19 +354,21 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
               <AddFilesButton
                 ref={galleryRef}
                 pick={attach.pick}
-                menuOpen={galleryOpen}
-                onToggleMenu={() => setGalleryOpen((open) => !open)}
+                menuOpen={onOpenGalleryItem ? galleryOpen : false}
+                onToggleMenu={onOpenGalleryItem ? () => setGalleryOpen((open) => !open) : undefined}
               />
             ) : null}
-            <AnchoredMenu
-              open={galleryOpen}
-              onClose={() => setGalleryOpen(false)}
-              anchor={galleryRef}
-              items={(): MenuItem[] => [
-                { title: tr('Media & files'), icon: 'paperclip', action: () => { setGalleryOpen(false); attach.pick() } },
-                { title: tr('Gallery'), icon: 'photo', disabled: !galleryItems.length, action: () => { setGalleryOpen(false); onOpenGalleryItem?.(galleryItems[0]!) } },
-              ]}
-            />
+            {onOpenGalleryItem ? (
+              <AnchoredMenu
+                open={galleryOpen}
+                onClose={() => setGalleryOpen(false)}
+                anchor={galleryRef}
+                items={(): MenuItem[] => [
+                  { title: tr('Media & files'), icon: 'paperclip', action: () => { setGalleryOpen(false); attach.pick() } },
+                  { title: galleryItems.length ? tr('Gallery') : tr('No media or files in this chat'), icon: 'photo', disabled: !galleryItems.length, action: () => { setGalleryOpen(false); onOpenGalleryItem(galleryItems[0]!) } },
+                ]}
+              />
+            ) : null}
             <span className="composer-toolbar-space" />
             {thread ? thread.controls : bot && !isGroup(bot) ? <BotRunOptions bot={bot} /> : null}
             {dictation.listening || dictation.transcribing ? (

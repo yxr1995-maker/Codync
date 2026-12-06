@@ -370,8 +370,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     if (item.source !== 'visual' || !item.entryId) return
     const entry = chatEntries.find((candidate) => candidate.id === item.entryId)
     if (!entry) return
-    const card = resolveEntryVisuals(entry).cards.find((candidate) => candidate.title === item.name)
-    if (card) openVisual(card, item.entryId, 0)
+    const cards = resolveEntryVisuals(entry).cards
+    const index = cards.findIndex((candidate) => candidate.title === item.name)
+    if (index >= 0) openVisual(cards[index]!, item.entryId, index)
   }, [chatEntries, botId, openAttachment, openPreviewPath, openVisual])
   const openRightPanelPlugin = useCallback((
     slot: ReturnType<typeof extractChatRightPanelSlots>[number],

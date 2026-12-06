@@ -26,8 +26,9 @@ test('composer plus menu opens media picker and gallery without a top bar button
 
   assert.match(composer, /<AnchoredMenu/)
   assert.match(composer, /title: tr\('Media & files'\)/)
-  assert.match(composer, /title: tr\('Gallery'\)/)
-  assert.match(composer, /onOpenGalleryItem\?\.\(galleryItems\[0\]!\)/)
+  assert.match(composer, /title: galleryItems\.length \? tr\('Gallery'\) : tr\('No media or files in this chat'\)/)
+  assert.match(composer, /onOpenGalleryItem\(galleryItems\[0\]!\)/)
+  assert.match(composer, /\{onOpenGalleryItem \? \(/)
   assert.doesNotMatch(composer, /topbar.*Gallery/i)
   assert.match(css, /\.composer-drop-overlay\s*\{/)
   assert.match(css, /background:\s*var\(--frosted\)/)
