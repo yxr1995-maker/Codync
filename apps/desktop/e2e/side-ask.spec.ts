@@ -106,17 +106,17 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await expect(panel.locator('[data-resize="ne"]')).toHaveCSS('cursor', 'nesw-resize')
     await expect(panel.locator('[data-resize="nw"]')).toHaveCSS('cursor', 'nwse-resize')
     const corner = await boxOf(panel.locator('[data-resize="se"]'))
-    expect(corner.width).toBe(14)
-    expect(corner.height).toBe(14)
+    expect(corner.width).toBe(16)
+    expect(corner.height).toBe(16)
     expect(await panel.locator('[data-resize="se"]').evaluate((el) => getComputedStyle(el, '::after').content)).toBe('none')
 
-    // Hover hairline: quiet at rest, tinted on a handle, accent while resizing.
+    // Border hairline stays quiet at rest and on resize-handle hover (no accent flash).
     await page.mouse.move(6, 6)
     await frames(page, 3)
     const idleBorder = await panel.evaluate((el) => getComputedStyle(el).borderColor)
     await panel.locator('[data-resize="e"]').hover()
     await frames(page, 3)
-    expect(await panel.evaluate((el) => getComputedStyle(el).borderColor)).not.toBe(idleBorder)
+    expect(await panel.evaluate((el) => getComputedStyle(el).borderColor)).toBe(idleBorder)
     const se = await boxOf(panel.locator('[data-resize="se"]'))
     await page.mouse.move(center(se).x, center(se).y)
     await page.mouse.down()
