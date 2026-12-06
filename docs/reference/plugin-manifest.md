@@ -30,6 +30,6 @@ Plugins that expose a `group_id` argument must treat it as a scope assertion, no
   is rejected before any state is read or written; it must never address another group's data.
 - An empty value is invalid, and a call with no usable context cannot name a target.
 
-The L4 plugins (`project-blackboard`, `data-charts`, `pdf-annotator`) implement this in their
-Python entrypoints and repeat it for their UI bridge calls. Their `plugin.json` descriptions use
-the same wording so the model sees the rule before it calls a tool.
+A plugin that accepts a `group_id` argument must implement this rule in its own entrypoint and
+repeat it for its UI bridge calls. Its `plugin.json` description should use the same wording so the
+model sees the rule before it calls a tool.

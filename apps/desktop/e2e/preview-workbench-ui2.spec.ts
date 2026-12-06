@@ -198,7 +198,6 @@ test('UI-2: unified spreadsheet stage, single-row toolbar, responsive collapse, 
     await xlsxCard.click()
     const panel = sidePanel(page)
     await expect(panel.locator('.preview-panel')).toBeVisible({ timeout: 15_000 })
-    await expect(panel.locator('[data-plugin-workbench="data-charts"]')).toHaveCount(0)
     await expect(panel.locator('.preview-sheet-stage')).toBeVisible()
 
     // Toolbar checks: single row (<= 46px), no Zoom in/out stepper, no toolbar annotation pill.

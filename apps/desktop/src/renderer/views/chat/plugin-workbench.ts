@@ -41,7 +41,7 @@ export function readAttachmentViewerPreference(ext: string): string | null {
   try {
     const value = localStorage.getItem(attachmentViewerPreferenceKey(ext))
     const trimmed = value?.trim()
-    if (!trimmed || trimmed === 'data-charts') return null
+    if (!trimmed) return null
     return trimmed
   } catch {
     return null

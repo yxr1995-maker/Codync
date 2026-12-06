@@ -33,8 +33,8 @@ import {
 
 function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
   return {
-    id: 'data-charts',
-    name: 'Data Charts',
+    id: 'fixture-charts',
+    name: 'Fixture Charts',
     version: '0.1.0',
     apiVersion: API_VERSION_V2,
     state: 'running',
@@ -67,7 +67,7 @@ test('API constants and v2 mountability gates', () => {
   assert.equal(isPluginSlotMountable(disabled), false)
   assert.deepEqual(
     listV2MountablePlugins([v1, v2, enabledIdle, disabled]).map((p) => p.id),
-    ['data-charts', 'lazy-charts'],
+    ['fixture-charts', 'lazy-charts'],
   )
 })
 
@@ -108,7 +108,7 @@ test('slot extractors ignore v1 plugins and match slot name or ui.slots', () => 
       pluginId: 'panel-plugin',
       bundleHash: 'panel-hash',
       entry: 'panel.html',
-      title: 'Data Charts',
+      title: 'Fixture Charts',
       icon: 'puzzlepiece',
     },
   ])
@@ -248,9 +248,9 @@ test('attachment viewer arbitrator prefers user pref, then priority, ignores v1,
 })
 
 test('a plugin with typed attachment editors does not also claim every other file through its slot', () => {
-  // The shape data-charts ships: a slot declaration for the frame plus typed editors for csv/tsv/xlsx.
+  // The shape fixture-charts ships: a slot declaration for the frame plus typed editors for csv/tsv/xlsx.
   const charts = plugin({
-    id: 'data-charts',
+    id: 'fixture-charts',
     slots: [{ slot: 'attachment-viewer', title: 'Chart viewer', entry: 'viewer.html' }],
     contributes: {
       attachmentEditors: [
@@ -283,15 +283,15 @@ test('slash command merge skips reserved names, filters query, and honors when',
       {
         command: 'help',
         title: 'Plugin Help',
-        pluginId: 'data-charts',
-        pluginName: 'Data Charts',
+        pluginId: 'fixture-charts',
+        pluginName: 'Fixture Charts',
       },
       {
         command: 'chart',
         title: 'Open chart',
         detail: 'CSV charts',
-        pluginId: 'data-charts',
-        pluginName: 'Data Charts',
+        pluginId: 'fixture-charts',
+        pluginName: 'Fixture Charts',
         when: "chatKind == 'group'",
       },
       {
@@ -338,21 +338,21 @@ test('detectMcpAppsUiResource walks nested _meta.ui.resourceUri', () => {
     detectMcpAppsUiResource({
       content: [{ type: 'text', text: 'summary' }],
       structuredContent: { rows: 3 },
-      _meta: { ui: { resourceUri: 'ui://data-charts/chart' } },
+      _meta: { ui: { resourceUri: 'ui://fixture-charts/chart' } },
     }),
-    'ui://data-charts/chart',
+    'ui://fixture-charts/chart',
   )
   assert.equal(
     detectMcpAppsUiResource({
       result: {
         nested: {
           tool: {
-            _meta: { ui: { resourceUri: 'ui://pdf-annotator/page' } },
+            _meta: { ui: { resourceUri: 'ui://fixture-pdf/page' } },
           },
         },
       },
     }),
-    'ui://pdf-annotator/page',
+    'ui://fixture-pdf/page',
   )
   assert.equal(detectMcpAppsUiResource({ ok: true }), null)
 })
