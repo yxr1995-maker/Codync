@@ -90,7 +90,8 @@ test('Phase 2 CSS keeps the 4px ruler, 52px rows and no status dots or strikethr
   const details = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
 
   assert.doesNotMatch(kanbanCss, /margin[^;]*:-/)
-  assert.match(kanbanCss, /\.kanban-criterion-row\s*\{[^}]*?min-height:\s*52px;[^}]*?padding:\s*0;/)
+  assert.match(kanbanCss, /\.kanban-criterion-row\s*\{[^}]*?min-height:\s*52px;[^}]*?padding:\s*12px 16px;/)
+  assert.doesNotMatch(kanbanCss, /\.kanban-criterion-add-row\s*\{[^}]*?padding:\s*0;/)
   assert.match(kanbanCss, /\.kanban-criterion-check\s*\{[^}]*?width:\s*16px;/)
   assert.doesNotMatch(kanbanCss, /14px/)
   assert.match(detailsCss, /\.group-details-flow\s+\.value-row\s*\{[^}]*?min-height:\s*52px;[^}]*?padding:\s*12px 16px;/)
@@ -102,9 +103,11 @@ test('Phase 2 CSS keeps the 4px ruler, 52px rows and no status dots or strikethr
   assert.match(panel, /if \(announcement === board\.announcement\) return/)
   assert.doesNotMatch(panel, /disabled=\{!announcementDraft\.trim\(\)\}/)
   assert.doesNotMatch(kanbanCss, /\.kanban-checklist\s*\{/)
-  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-row:hover\)/)
-  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-row:focus-within\)/)
+  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-row\)/)
+  assert.match(groupSectionCss, /\.card-row:has\(\.kanban-criterion-main:hover\)/)
   assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-add:hover\)/)
+  assert.doesNotMatch(kanbanCss, /\.kanban-criterion-row:hover\s*\{[^}]*?background\s*:\s*var\(--field\)/)
+  assert.doesNotMatch(kanbanCss, /\.kanban-criterion-add:hover\s*\{[^}]*?background\s*:\s*var\(--field\)/)
 
   assert.doesNotMatch(kanbanCss, /\.kanban-criterion[\w-]*\s*\{[^}]*?text-decoration/)
   assert.doesNotMatch(kanbanCss, /\.kanban-criterion[\w-]*\s*\{[^}]*?border-/)
