@@ -13,6 +13,8 @@
   --side-ask-hover: color-mix(in srgb, var(--text) 6%, transparent);
   --side-ask-enter: 220ms cubic-bezier(0.22, 1, 0.36, 1);
   --side-ask-exit: 160ms cubic-bezier(0.4, 0, 1, 1);
+  --side-ask-glass-edge: rgba(255, 255, 255, 0.34);
+  --side-ask-glass-glint: rgba(var(--text-rgb), 0.1);
   position: fixed;
   z-index: 80;
   container-type: inline-size;
@@ -22,10 +24,14 @@
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--outline) 72%, transparent);
   border-radius: var(--radius-l);
-  background: var(--frosted);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
-  backdrop-filter: blur(20px) saturate(160%);
-  box-shadow: var(--shadow-xl);
+  background: color-mix(in srgb, var(--frosted) 72%, transparent);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(28px) saturate(190%);
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.16),
+    0 4px 12px rgba(0, 0, 0, 0.1),
+    inset 0 1px 0 var(--side-ask-glass-edge),
+    inset 0 -1px 0 var(--side-ask-glass-glint);
   color: var(--text);
 }
 
@@ -44,7 +50,26 @@
   height: 100%;
   display: flex;
   flex-direction: column;
+  isolation: isolate;
+  backface-visibility: hidden;
   animation: side-ask-window-in var(--side-ask-enter) both;
+}
+
+.floating-side-ask-motion::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.2) 0%, rgba(255, 255, 255, 0.06) 28%, transparent 52%),
+    radial-gradient(120% 80% at 50% -20%, rgba(255, 255, 255, 0.16), transparent 68%);
+}
+
+.floating-side-ask-motion > .floating-side-ask-titlebar,
+.floating-side-ask-motion > .floating-side-ask-body {
+  position: relative;
+  z-index: 1;
 }
 
 .floating-side-ask[data-state='closing'] .floating-side-ask-motion {
@@ -78,7 +103,7 @@
   align-items: center;
   gap: 8px;
   padding: 0 8px 0 12px;
-  background: color-mix(in srgb, var(--window-chrome) 64%, transparent);
+  background: color-mix(in srgb, var(--window-chrome) 48%, transparent);
   cursor: grab;
   touch-action: none;
   user-select: none;
