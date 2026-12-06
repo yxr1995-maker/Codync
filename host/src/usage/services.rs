@@ -78,7 +78,10 @@ pub(super) const READERS: &[Reader] = &[
         id: "antigravity",
         source: "antigravity",
         found_without_cli: None,
-        read: |hub| Box::pin(antigravity::collect(hub).map(Outcome::from)),
+        read: |hub| {
+            let gemini_home = antigravity_gemini_home(hub);
+            Box::pin(async move { antigravity::collect(hub, gemini_home.as_deref()).await.into() })
+        },
         read_profile: Some(ProfileRead::App(|hub, profile| {
             Box::pin(super::reading::read_antigravity_profile(hub, profile))
         })),
@@ -181,6 +184,14 @@ impl Reader {
     pub(super) fn name(&self) -> &'static str {
         backends::harness(self.id).expect("every usage reader is a known harness").name
     }
+}
+
+fn antigravity_gemini_home(hub: &Hub) -> Option<std::path::PathBuf> {
+    crate::agent::auth::saved_value(&hub.store, "antigravity", "GEMINI_HOME")
+        .unwrap_or(None)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Whether Copilot's last reading is still held: its reader skips between server starts.
@@ -534,5 +545,25 @@ pub(super) mod tests {
         let hub = hub();
         assert!(set_shown(&hub, "not-an-agent", true).is_err());
         assert_eq!(hub.store.kv_get(&choice_key("not-an-agent")), None);
+    }
+
+    #[test]
+    fn antigravity_reads_custom_gemini_home_from_agent_env_vault() {
+        let hub = hub();
+        assert_eq!(antigravity_gemini_home(&hub), None);
+        crate::agent::auth::save_env(
+            &hub.store,
+            "agent-env:antigravity",
+            &[("GEMINI_HOME".to_owned(), Some("  /tmp/custom-gemini  ".to_owned()))],
+        )
+        .unwrap();
+        assert_eq!(antigravity_gemini_home(&hub), Some(std::path::PathBuf::from("/tmp/custom-gemini")));
+        crate::agent::auth::save_env(
+            &hub.store,
+            "agent-env:antigravity",
+            &[("GEMINI_HOME".to_owned(), Some("   ".to_owned()))],
+        )
+        .unwrap();
+        assert_eq!(antigravity_gemini_home(&hub), None);
     }
 }

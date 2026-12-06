@@ -97,6 +97,28 @@ pub(super) async fn guarded_for(
     outcome.ok()
 }
 
+/// A reading under `guard_key`, reported as `report_agent`: `Ok(None)` means nothing to read (signed out), so
+/// it reports nothing.
+pub(super) async fn guarded_optional_for(
+    app: &dyn App,
+    guard_key: &str,
+    report_agent: &str,
+    reading: impl Future<Output = Result<Option<Vec<Window>>, Stage>>,
+) -> Option<Vec<Window>> {
+    let _reading = Reading::start(guard_key)?;
+    match reading.await {
+        Ok(Some(windows)) => {
+            report::<()>(app, report_agent, &Ok(()));
+            Some(windows)
+        }
+        Ok(None) => None,
+        Err(stage) => {
+            report::<()>(app, report_agent, &Err(stage));
+            None
+        }
+    }
+}
+
 /// Tells the app how a check ended.
 pub(super) fn report<T>(app: &dyn App, agent: &str, reading: &Result<T, Stage>) {
     app.report(agent, reading.as_ref().map(|_| ()).map_err(|stage| *stage));

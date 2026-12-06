@@ -13,6 +13,7 @@ use crate::{acp, node, registry};
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub mod antigravity;
 mod catalog;
 mod install_info;
 mod search_path;
@@ -27,7 +28,20 @@ pub use sign_in::{
     SignInCheck, agent_checks_off, apply_prompt_refusal, clear_prompt_refused, cli_signed_in, note_prompt_refused,
     refresh_sign_in, run_cli, set_signed_in, signed_in,
 };
-pub use workbuddy::{apply_process_env, move_saved_session_aside, session_proves_sign_in};
+pub use workbuddy::{move_saved_session_aside, session_proves_sign_in};
+
+/// Variables every Antigravity ACP process gets, whatever login it runs on.
+pub fn apply_process_env(id: &str, env: &mut Vec<(String, String)>) {
+    workbuddy::apply_process_env(id, env);
+    if id == "antigravity" {
+        if !env.iter().any(|(name, _)| name == "AGY_CLI_DISABLE_AUTO_UPDATE") {
+            env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+        }
+        if cfg!(windows) && !env.iter().any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") {
+            env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()));
+        }
+    }
+}
 
 pub struct Harness {
     pub id: &'static str,
@@ -216,6 +230,9 @@ pub fn is_known(id: &str) -> bool {
 /// Ways to start this backend, best first: the installed CLI's own ACP mode, then the
 /// registry build, for a CLI that isn't installed, has no ACP mode of its own, or is too old for it.
 pub fn launch_candidates(id: &str) -> anyhow::Result<Vec<registry::Candidate>> {
+    if id == "antigravity" {
+        return antigravity_candidates();
+    }
     let h = harness(id);
     let build = h.map_or(Some(id), |h| h.registry).and_then(registry::agent);
     let out: Vec<_> = local_candidate(id)
@@ -229,6 +246,27 @@ pub fn launch_candidates(id: &str) -> anyhow::Result<Vec<registry::Candidate>> {
         return Err(acp::Failure::error(
             acp::FailureKind::NotSetUp,
             format!("{name} isn't set up on this computer. {hint}"),
+        ));
+    }
+    Ok(out)
+}
+
+/// Native `agy acp` first, then the registry build only on a platform that has
+/// one. An old or missing CLI is not a reason to offer a build-less platform.
+fn antigravity_candidates() -> anyhow::Result<Vec<registry::Candidate>> {
+    let h = harness("antigravity").expect("the catalog has Antigravity");
+    let mut out = Vec::new();
+    if let Some(cli) = antigravity::cli() {
+        out.push(registry::Candidate::Ready(antigravity::command(&cli, &[])));
+    }
+    let build = h.registry.and_then(registry::agent);
+    if let Some(build) = build.filter(|_| antigravity::registry_build_available()) {
+        out.push(registry::Candidate::Build(build));
+    }
+    if out.is_empty() {
+        return Err(acp::Failure::error(
+            acp::FailureKind::NotSetUp,
+            format!("{} isn't set up on this computer. {}", h.name, h.setup),
         ));
     }
     Ok(out)
@@ -266,8 +304,12 @@ pub async fn login_command(id: &str) -> anyhow::Result<String> {
     Ok(login.replace("{bin}", &bin))
 }
 
-/// Where this harness's CLI is installed: on `PATH`, or inside the `WorkBuddy` app.
+/// Where this harness's CLI is installed: on `PATH`, inside the `WorkBuddy` app,
+/// or for `antigravity` via the version-checked `agy` (`>= 1.5.5`) lookup.
 fn installed_cli(h: &Harness) -> Option<std::path::PathBuf> {
+    if h.id == "antigravity" {
+        return antigravity::cli().map(|cli| cli.path);
+    }
     h.bins.iter().find_map(|b| which(b)).or_else(|| (h.id == "workbuddy").then(workbuddy::find).flatten())
 }
 

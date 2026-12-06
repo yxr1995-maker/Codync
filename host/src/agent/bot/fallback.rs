@@ -198,9 +198,14 @@ impl Actor {
             let key = fallback::login_in(&self.hub.store, &self.base, step);
             if rest::get(&self.hub.store, &key, now).is_none() {
                 let resets = spent.resets_at;
-                if let Some(rest) =
-                    rest::record_with_cooldown(&self.hub.store, &key, Reason::UsageLimit, now, resets, cooldown_override)
-                {
+                if let Some(rest) = rest::record_with_cooldown(
+                    &self.hub.store,
+                    &key,
+                    Reason::UsageLimit,
+                    now,
+                    resets,
+                    cooldown_override,
+                ) {
                     fallback::tell_bots(&self.hub, &key);
                     tracing::info!(
                         bot = %self.cfg.id,
@@ -902,6 +907,7 @@ mod tests {
             turn_timed_out: false,
             last_progress: None,
             turn_silent_timed_out: false,
+            turn_text_seen: codync_agent::acp::refusal::PromptText::default(),
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,
@@ -973,13 +979,7 @@ mod tests {
         } else {
             crate::store::Store::open(std::path::Path::new(":memory:")).expect("open mem store")
         };
-        Hub::new(
-            store,
-            "test-host".into(),
-            Identity::load_or_create(dir).expect("identity"),
-            "token".into(),
-            0,
-        )
+        Hub::new(store, "test-host".into(), Identity::load_or_create(dir).expect("identity"), "token".into(), 0)
     }
 
     fn setup_signed_in_profiles(store: &crate::store::Store, backend: &str, ids: &[&str]) {
@@ -1008,7 +1008,10 @@ mod tests {
         .unwrap();
         hub.store.save_bot(&base).unwrap();
         hub.store
-            .kv_set("rotate.b1", &json!({"enabled": true, "profiles": ["p1", "p2", "p3"], "cooldownMs": 60000}).to_string())
+            .kv_set(
+                "rotate.b1",
+                &json!({"enabled": true, "profiles": ["p1", "p2", "p3"], "cooldownMs": 60000}).to_string(),
+            )
             .unwrap();
         base = hub.store.bot("b1").unwrap().unwrap().config;
 
@@ -1139,7 +1142,10 @@ mod tests {
             hub.store.save_bot(&cfg).unwrap();
             // Short 1s cooldown to verify relay.tried blocks looping even if cooldown expires mid-turn.
             hub.store
-                .kv_set("rotate.b2", &json!({"enabled": true, "profiles": ["p1", "p2"], "cooldownMs": 1000}).to_string())
+                .kv_set(
+                    "rotate.b2",
+                    &json!({"enabled": true, "profiles": ["p1", "p2"], "cooldownMs": 1000}).to_string(),
+                )
                 .unwrap();
             base = hub.store.bot("b2").unwrap().unwrap().config;
 

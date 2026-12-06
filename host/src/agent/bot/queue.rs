@@ -950,6 +950,7 @@ for line in sys.stdin:
             turn_timed_out: false,
             last_progress: None,
             turn_silent_timed_out: false,
+            turn_text_seen: codync_agent::acp::refusal::PromptText::default(),
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,

@@ -116,3 +116,78 @@ fn an_outdated_cli_is_told_to_update() {
     assert_eq!(exit_reason("kiro", "profile acp does not exist").as_deref(), Some("profile acp does not exist"));
     assert_eq!(exit_reason("dsh", "Error: no API key").as_deref(), Some("Error: no API key"));
 }
+
+#[cfg(unix)]
+fn write_versioned_cli(dir: &Path, name: &str, version: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{version}\"; fi\n"))
+        .expect("write mock cli");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_listing_and_candidates_agree_on_minimum_cli_version() {
+    let dir = TempDir::new("codync-agy-ver");
+    let agy = write_versioned_cli(&dir, "agy", "1.4.9");
+    let _path = TestSearchPath::set(dir.to_path_buf());
+    registry::set_cache(Some(json!({"agents": [{"id": "antigravity-acp"}]})));
+
+    let old_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
+    assert_eq!(old_entry["installed"], false, "agy < 1.5.5 must not count as installed");
+    assert_eq!(old_entry["available"], false);
+    assert_eq!(old_entry["path"], Value::Null);
+    assert!(!installed("antigravity"));
+    assert!(
+        launch_candidates("antigravity")
+            .unwrap_or_default()
+            .into_iter()
+            .all(|candidate| !matches!(candidate, registry::Candidate::Ready(_))),
+        "agy < 1.5.5 must not become a Ready candidate"
+    );
+
+    let _ = write_versioned_cli(&dir, "agy", "1.5.25");
+    let new_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
+    assert_eq!(new_entry["installed"], true);
+    assert_eq!(new_entry["available"], true);
+    assert_eq!(new_entry["path"], agy.to_string_lossy().as_ref());
+    assert!(installed("antigravity"));
+    let candidates = launch_candidates("antigravity").unwrap();
+    assert!(matches!(
+        &candidates.first(),
+        Some(registry::Candidate::Ready(cmd)) if cmd.args == "acp --app-data-dir antigravity-acp"
+    ));
+
+    registry::set_cache(None);
+}
+
+#[test]
+fn antigravity_process_env_sets_update_disable_and_windows_file_storage() {
+    let mut env = Vec::new();
+    apply_process_env("antigravity", &mut env);
+    assert!(env.contains(&("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into())));
+    if cfg!(windows) {
+        assert!(env.contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())));
+    } else {
+        assert!(!env.iter().any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+    }
+
+    let mut explicit = vec![
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
+        ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
+    ];
+    apply_process_env("antigravity", &mut explicit);
+    assert_eq!(
+        explicit,
+        vec![
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
+        ]
+    );
+
+    let mut other = Vec::new();
+    apply_process_env("claude", &mut other);
+    assert!(other.is_empty());
+}

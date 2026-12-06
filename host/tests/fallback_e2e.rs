@@ -836,9 +836,16 @@ mod other_logins {
                 let bin = std::env::temp_dir().join(format!("codync-gemini-rot-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&bin).expect("create test bin");
                 let gemini = bin.join("gemini");
-                std::fs::write(&gemini, format!("#!/bin/sh
+                std::fs::write(
+                    &gemini,
+                    format!(
+                        "#!/bin/sh
 exec {}
-", agent("primary"))).expect("write wrapper");
+",
+                        agent("primary")
+                    ),
+                )
+                .expect("write wrapper");
                 std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
                 bin
             }
@@ -846,14 +853,16 @@ exec {}
         )])
         .await;
 
-        let p1 = host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let p2 = host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let p1 =
+            host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let p2 =
+            host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
         host.call("setLoginProfileKeys", json!({"loginProfile": p1, "vars": {"GEMINI_API_KEY": p1}})).await;
         host.call("setLoginProfileKeys", json!({"loginProfile": p2, "vars": {"GEMINI_API_KEY": p2}})).await;
 
@@ -881,14 +890,15 @@ exec {}
         // Turn 1: p1 hits usage_limit_exceeded -> rotates same-engine to p2 -> p2 answers!
         host.reply(&bot, "First request").await;
         let reply1 = wait_for(&host, &bot, "p2 reply", |e| {
-            e["kind"] == "agent" && e["data"]["final"] == true && e["data"]["text"] == format!("primary ({p2}) answered")
+            e["kind"] == "agent"
+                && e["data"]["final"] == true
+                && e["data"]["text"] == format!("primary ({p2}) answered")
         })
         .await;
         assert_eq!(reply1["data"]["text"], format!("primary ({p2}) answered"));
-        let sw1 = wait_for(&host, &bot, "same-engine switch", |e| {
-            e["data"]["agentSwitch"]["sameEngineRotation"] == true
-        })
-        .await;
+        let sw1 =
+            wait_for(&host, &bot, "same-engine switch", |e| e["data"]["agentSwitch"]["sameEngineRotation"] == true)
+                .await;
         assert_eq!(sw1["data"]["agentSwitch"]["fromProfile"], p1);
         assert_eq!(sw1["data"]["agentSwitch"]["toProfile"], p2);
         let snap1 = bot_value(&host, &bot).await;
