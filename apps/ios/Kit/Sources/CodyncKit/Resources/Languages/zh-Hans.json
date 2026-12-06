@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "读写权限允许该群组中的远程智能体修改和删除所选文件夹中的文件。",
   "Based on the current context · Not written to the main chat": "基于当前上下文 · 不写入主聊",
   "Referenced {count} messages · {name}": "已引用 {count} 条消息 · {name}",
-  "Bring conclusion to chat": "将结论带回主聊",
   "Keep asking, won't write to the main chat…": "继续追问，不会写入主聊…",
   "Clear": "清空",
   "Close side question": "关闭旁问",

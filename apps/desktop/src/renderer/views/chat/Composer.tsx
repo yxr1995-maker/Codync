@@ -121,8 +121,8 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const entries = thread || about || !onOpenGalleryItem ? EMPTY_ENTRIES : store.allEntries(botId)
   const gallerySignature = entries.map((entry) => `${entry.id}:${entry.updatedAt ?? entry.createdAt}`).join('|')
   const galleryItems = useMemo(() => collectComposerGallery(entries, botId), [entries, botId, gallerySignature])
-  // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
-  const empty = !draft.trim() && !files.length && !reviewNotes.length
+  // Chips and a brought-back quote alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
+  const empty = !draft.trim() && !files.length && !reviewNotes.length && !reply
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
   const [starting, setStarting] = useState(false)
   const canSend = !empty && !starting && (store.connection.kind === 'online' || (!thread && store.canQueue && !files.length && !reviewNotes.some((note) => note.attachments.length > 0)))
@@ -289,7 +289,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   const submitLater = useSubmitAfterRender(submit)
   useVoiceShortcut(dictation, draft, submitLater, () => field.current?.focus())
 
-  const trailing: Trailing = onInterrupt && !draft && !files.length && !reviewNotes.length ? 'interrupt' : working && !draft && !files.length && !reviewNotes.length ? 'stop' : onCall && !draft && !files.length && !reviewNotes.length ? 'call' : 'send'
+  const trailing: Trailing = onInterrupt && empty ? 'interrupt' : working && empty ? 'stop' : onCall && empty ? 'call' : 'send'
   const [symbol, label] = ({
     interrupt: ['stop.fill', 'Interrupt'],
     stop: ['stop.fill', tr('Stop')],

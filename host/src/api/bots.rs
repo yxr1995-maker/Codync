@@ -603,13 +603,22 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let bot = str_arg(&b, "botId")?;
             let text = b["text"].as_str().unwrap_or_default().trim();
             let uploads = attachment_ids(&b);
-            if text.is_empty() && uploads.is_empty() {
+            // `replyTo`: a message of this chat, or a side question's conclusion sent with `sideConclusion`.
+            let reply = match b["replyTo"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => Some(if let Some(conclusion) = b["sideConclusion"].as_str() {
+                    crate::chat::replies::side_ask_quote(id, conclusion)?
+                } else {
+                    crate::chat::replies::quote(&hub.store, bot, id, b["replyPart"].as_str())?
+                }),
+                None => None,
+            };
+            if text.is_empty() && uploads.is_empty() && reply.is_none() {
                 bail!("empty message");
             }
             let nonce = b["clientNonce"].as_str().unwrap_or_default();
             // `taskId`: to the thread of one of the bot's own tasks, where a running turn makes it wait as here.
             if let Some(task) = b["taskId"].as_str() {
-                if !b["replyTo"].is_null() || !b["call"].is_null() {
+                if reply.is_some() || !b["call"].is_null() {
                     return Err(work::ThreadRefused::error("unsupported", "a thread takes no quotes or calls".into()));
                 }
                 let hub = hub.clone();
@@ -627,11 +636,6 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // A thread is written to through its bot and task (`taskId`), never by its own id.
             let row = hub.store.bot(bot)?.filter(|r| !r.deleted && !r.config.is_thread());
             let row = row.ok_or_else(|| anyhow!("unknown bot"))?;
-            // `replyTo`: the message of this chat it answers, and `replyPart` the text selected in it (`chat::replies`).
-            let reply = match b["replyTo"].as_str().filter(|id| !id.is_empty()) {
-                Some(id) => Some(crate::chat::replies::quote(&hub.store, bot, id, b["replyPart"].as_str())?),
-                None => None,
-            };
             let attachments = crate::chat::uploads::resolve_all(&crate::chat::uploads::root(&row.config), &uploads)?;
             let mut data = json!({"text": text, "clientNonce": nonce, "attachments": attachments});
             // What the user pasted rather than typed: memory never takes it as the user's own words.
@@ -1052,6 +1056,36 @@ mod tests {
         ];
         all.extend(extra.iter().cloned());
         zip_bytes(&all)
+    }
+
+    #[tokio::test]
+    async fn send_accepts_an_empty_message_with_a_side_question_conclusion() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let bot = crate::chat::calls::context::tests::bot("b1", "b", "/tmp");
+        hub.store.save_bot(&bot).unwrap();
+        hub.spawn_bot(bot);
+        let id = "side-ask:api-conclusion";
+        let sent = match call(
+            &hub,
+            &Caller::Local,
+            "send",
+            json!({"botId": "b1", "text": "", "clientNonce": "side-conclusion", "replyTo": id, "sideConclusion": "Use plan B"}),
+        )
+        .await
+        .unwrap()
+        {
+            ControlFlow::Break(value) => value,
+            ControlFlow::Continue(_) => panic!("send handled"),
+        };
+        assert_eq!(sent["entry"]["data"]["text"], "");
+        assert_eq!(
+            sent["entry"]["data"]["replyTo"],
+            json!({"id": id, "author": "side-ask", "text": "Use plan B", "sideAsk": true})
+        );
+        let stored = hub.store.entry(sent["entry"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(stored.data["replyTo"], sent["entry"]["data"]["replyTo"]);
+        let empty = call(&hub, &Caller::Local, "send", json!({"botId": "b1", "text": ""})).await;
+        assert!(empty.is_err(), "nothing to send is still refused");
     }
 
     #[tokio::test]

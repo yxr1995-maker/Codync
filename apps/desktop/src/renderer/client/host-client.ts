@@ -1,6 +1,7 @@
 import type { CallError, PluginHostTarget, RelayAbsence, RelayPresence } from '@shared/ipc'
 import { parseAgentSetups, type AgentSetup } from '@shared/agent-setups'
 import {
+  isSideAskQuote,
   normalizeBot,
   normalizeScreen,
   type AccessRequest,
@@ -453,7 +454,12 @@ export class HostClient {
     call: string | null = null,
     targeting: { mentions?: string[]; directed?: boolean } = {},
   ) {
-    const reply = replyTo ? { replyTo: replyTo.id, ...(replyTo.part ? { replyPart: replyTo.text } : {}) } : {}
+    const sideAsk = replyTo ? isSideAskQuote(replyTo) : false
+    const reply = replyTo
+      ? sideAsk
+        ? { replyTo: replyTo.id, sideAsk: true, sideConclusion: replyTo.text }
+        : { replyTo: replyTo.id, ...(replyTo.part ? { replyPart: replyTo.text } : {}) }
+      : {}
     const target = targeting.mentions?.length
       ? { mentions: targeting.mentions, ...(targeting.directed ? { directed: true } : {}) }
       : {}

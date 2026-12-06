@@ -121,15 +121,6 @@ export function latestConclusion(turns: readonly SideAskTurn[]): string | null {
   return null
 }
 
-/**
- * What "Bring conclusion to chat" writes into the main composer: the conclusion after whatever was already typed.
- * It only edits the draft; sending stays the user's own action.
- */
-export function draftWithConclusion(existing: string, conclusion: string): string {
-  const before = existing.trimEnd()
-  return before ? `${before}\n\n${conclusion.trim()}` : conclusion.trim()
-}
-
 /** The request one look at the current conversation and this side conversation's answered turns. */
 export function sideAskBody(botId: string, question: string, context: readonly SideContextLine[], turns: readonly SideAskTurn[]) {
   return { botId, question, context: [...context], history: sideHistory(turns) }

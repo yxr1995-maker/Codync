@@ -29,7 +29,7 @@ import { QueuedMessages } from './QueuedMessages'
 import { WorkCapsule } from './WorkCapsule'
 import { fill } from '@shared/fill'
 import { outsideQueue } from './queued-messages'
-import { draftWithConclusion, sideContext } from '@shared/side-ask'
+import { sideContext } from '@shared/side-ask'
 import { useSidePanelWidth } from './ChatSidePanel'
 import { CONVERSATION_MIN } from './side-panel-width'
 import { WindowBarSlots } from '../WindowBar'
@@ -40,7 +40,7 @@ import { PanelBarButtons } from './PanelBarButtons'
 import { PanelPane, type PaneView } from './PanelPane'
 import { RightWorkbenchPane } from './RightWorkbenchPane'
 import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAskWindow'
-import { useSideAsk } from './use-side-ask'
+import { useSideAsk, type SideAskSession } from './use-side-ask'
 import { PreviewPanel } from './PreviewPanel'
 import { PreviewDocumentMenu } from './PreviewDocumentMenu'
 import { attachmentDocumentId, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
@@ -108,6 +108,26 @@ import { RewindDialog, type RewindTarget } from './RewindDialog'
 import './chat.css'
 import './composer.css'
 import './chat-controls.css'
+
+function conclusionQuote(conclusion: string): ReplyQuote {
+  return {
+    id: `side-ask:${crypto.randomUUID()}`,
+    author: 'side-ask',
+    text: conclusion,
+    sideAsk: true,
+  }
+}
+
+/** Brings the latest side conclusion back into the main composer as a native reply quote, or just closes with none. */
+function useSideAskBack(onClose: () => void, session: SideAskSession, setReplyTo: (quote: ReplyQuote | null) => void, setComposerFocus: ((update: (value: number) => number) => void) | null) {
+  return useCallback(() => {
+    if (session.conclusion) {
+      setReplyTo(conclusionQuote(session.conclusion))
+      setComposerFocus?.((value) => value + 1)
+    }
+    onClose()
+  }, [onClose, session.conclusion, setReplyTo, setComposerFocus])
+}
 
 /**
  * One endless conversation with a bot or a group chat. Only deliberate messages show here; tool
@@ -202,6 +222,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     if (floatingSideAsk) closeSideAsk()
     else setFloatingSideAsk(true)
   }, [floatingSideAsk, closeSideAsk])
+  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, setComposerFocus)
   // Read only while the conversation shows.
   useReading(store, botId, !covered)
   const bar = useContext(WindowBarSlots)
@@ -919,7 +940,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         item={fullscreenSlot}
         onClose={() => setFullscreenSlot(null)}
       />
-      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk}>
+      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk} onBack={bringSideAskBack}>
         <FloatingSideAskContent
           name={bot?.name ?? ''}
           contextCount={sideContextLines.length}
@@ -928,11 +949,6 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           quote={sideQuote}
           onClearQuote={() => setSideQuote(null)}
           focusRequest={sideFocus}
-          onBringBack={() => {
-            if (!sideAsk.conclusion) return
-            store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
-            setComposerFocus((n) => n + 1)
-          }}
           onClear={sideAsk.clear}
         />
       </FloatingSideAskWindow>
@@ -1030,6 +1046,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
     setFloatingSideAsk(false)
     setSideQuote(null)
   }, [])
+  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, null)
   const [trace, setTrace] = useState(false)
   const [peer, setPeer] = useState<string | null>(null)
   const [line, setLine] = useState<string | null>(null)
@@ -1043,7 +1060,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
           {store.mismatch ? null : <Composer botId={botId} reply={replyTo} cancelReply={() => setReplyTo(null)} onSideAsk={openSideAsk} />}
         </div>
       </div>
-      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk}>
+      <FloatingSideAskWindow open={floatingSideAsk && !store.mismatch} name={bot?.name} onClose={closeSideAsk} onBack={bringSideAskBack}>
         <FloatingSideAskContent
           name={bot?.name ?? ''}
           contextCount={sideContextLines.length}
@@ -1052,10 +1069,6 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
           quote={sideQuote}
           onClearQuote={() => setSideQuote(null)}
           focusRequest={sideFocus}
-          onBringBack={() => {
-            if (!sideAsk.conclusion) return
-            store.composerDrafts.set(botId, draftWithConclusion(store.composerDrafts.get(botId), sideAsk.conclusion))
-          }}
           onClear={sideAsk.clear}
         />
       </FloatingSideAskWindow>

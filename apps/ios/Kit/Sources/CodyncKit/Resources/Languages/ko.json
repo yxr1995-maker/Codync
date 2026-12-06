@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "읽기 및 쓰기를 선택하면 그룹의 원격 에이전트가 선택한 폴더 내 파일을 수정하고 삭제할 수 있습니다.",
   "Based on the current context · Not written to the main chat": "현재 맥락 기반 · 메인 채팅에는 쓰지 않음",
   "Referenced {count} messages · {name}": "메시지 {count}개 참조 · {name}",
-  "Bring conclusion to chat": "결론을 메인 채팅으로 가져오기",
   "Keep asking, won't write to the main chat…": "계속 질문하기, 메인 채팅에는 쓰지 않습니다…",
   "Clear": "지우기",
   "Close side question": "곁질문 닫기",

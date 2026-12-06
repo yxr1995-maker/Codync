@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Mit Lesen & Schreiben können Remote-Agenten dieser Gruppe Dateien im ausgewählten Ordner ändern und löschen.",
   "Based on the current context · Not written to the main chat": "Basierend auf dem aktuellen Kontext · Wird nicht in den Hauptchat geschrieben",
   "Referenced {count} messages · {name}": "Bezieht sich auf {count} Nachrichten · {name}",
-  "Bring conclusion to chat": "Fazit in den Chat übernehmen",
   "Keep asking, won't write to the main chat…": "Weiterfragen, ohne in den Hauptchat zu schreiben…",
   "Clear": "Leeren",
   "Close side question": "Seitenfrage schließen",

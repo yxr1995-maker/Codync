@@ -1169,12 +1169,14 @@ fn line(hub: &Hub, group: &BotConfig, members: &[GroupMember], e: &Entry, me: &G
     if e.kind == EntryKind::User.as_str() {
         // As in the member's own chat (its skills), with the files the group keeps.
         let root = crate::chat::uploads::root(group);
-        let reply = crate::chat::replies::note(hub, &me.id, &e.data["replyTo"]).map(|n| format!("{n} "));
-        return format!(
-            "User: {}{}{reacted}",
-            reply.unwrap_or_default(),
-            crate::chat::prompt::of_message(&hub.store, &me.skills, &root, &e.data)
-        );
+        let note = crate::chat::replies::note(hub, &me.id, &e.data["replyTo"]);
+        let asked = crate::chat::prompt::of_message(&hub.store, &me.skills, &root, &e.data);
+        let body = match note {
+            Some(note) if !asked.is_empty() => format!("{note} {asked}"),
+            Some(note) => note,
+            None => asked,
+        };
+        return format!("User: {body}{reacted}");
     }
     let author = e.data["author"].as_str().unwrap_or_default();
     let text = codync_agent::acp::truncate(text, LINE_CHARS);

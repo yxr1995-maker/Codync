@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { fill } from '@shared/fill'
 import type { ReplyQuote } from '@shared/models'
 import { sideActionsShown, type SideAskFailure } from '@shared/side-ask'
-import { Button, IconButton, Spinner } from '../../components/Controls'
+import { IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { ComposerReveal } from './Composer'
@@ -11,15 +11,15 @@ import './side-ask.css'
 
 /**
  * The side conversation: a title, what it is reading, its own turns and message box, and the action that puts its
- * newest conclusion back into the main composer for the user to send. In the floating window the window's own bar
- * carries the title, the panel keeps only the conversation, and its actions appear once there is an answer.
+ * newest conclusion back into the main composer through the window's back button. In the floating window the window's
+ * own bar carries the title and the back action, the panel keeps only the conversation, and its actions appear once
+ * there is an answer.
  */
-export function SideAskPanel({ name, contextCount, session, onClose, onBringBack, onClear, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
+export function SideAskPanel({ name, contextCount, session, onClose, onClear, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
   name: string
   contextCount: number
   session: SideAskSession
   onClose: () => void
-  onBringBack: () => void
   onClear: () => void
   /** The message this question quotes, shown above the box until it is asked or cleared. */
   quote?: ReplyQuote | null
@@ -86,9 +86,6 @@ export function SideAskPanel({ name, contextCount, session, onClose, onBringBack
       <footer className="side-ask-footer">
         <ComposerReveal open={sideActionsShown(session.turns.length)}>
           <div className="side-ask-actions">
-            <Button kind="secondary" onClick={onBringBack} disabled={!session.conclusion} className="side-ask-secondary">
-              {tr('Bring conclusion to chat')}
-            </Button>
             <button className="side-ask-clear press" onClick={onClear} disabled={!session.turns.length && !session.draft}>{tr('Clear')}</button>
           </div>
         </ComposerReveal>
