@@ -109,23 +109,24 @@ import './chat.css'
 import './composer.css'
 import './chat-controls.css'
 
-function conclusionQuote(conclusion: string, tr: (text: string) => string): ReplyQuote {
+function conclusionQuote(conclusion: string): ReplyQuote {
   return {
     id: `side-ask:${crypto.randomUUID()}`,
-    author: tr('Side question'),
-    text: fill(tr('Side question conclusion: {text}'), { text: conclusion }),
+    author: 'side-ask',
+    text: conclusion,
+    sideAsk: true,
   }
 }
 
 /** Brings the latest side conclusion back into the main composer as a native reply quote, or just closes with none. */
-function useSideAskBack(onClose: () => void, session: SideAskSession, setReplyTo: (quote: ReplyQuote | null) => void, setComposerFocus: ((update: (value: number) => number) => void) | null, tr: (text: string) => string) {
+function useSideAskBack(onClose: () => void, session: SideAskSession, setReplyTo: (quote: ReplyQuote | null) => void, setComposerFocus: ((update: (value: number) => number) => void) | null) {
   return useCallback(() => {
     if (session.conclusion) {
-      setReplyTo(conclusionQuote(session.conclusion, tr))
+      setReplyTo(conclusionQuote(session.conclusion))
       setComposerFocus?.((value) => value + 1)
     }
     onClose()
-  }, [onClose, session.conclusion, setReplyTo, setComposerFocus, tr])
+  }, [onClose, session.conclusion, setReplyTo, setComposerFocus])
 }
 
 /**
@@ -221,7 +222,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     if (floatingSideAsk) closeSideAsk()
     else setFloatingSideAsk(true)
   }, [floatingSideAsk, closeSideAsk])
-  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, setComposerFocus, tr)
+  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, setComposerFocus)
   // Read only while the conversation shows.
   useReading(store, botId, !covered)
   const bar = useContext(WindowBarSlots)
@@ -1019,7 +1020,6 @@ function ConnectionSubtitle() {
  */
 export function SideChat({ botId, openArtifact }: { botId: string; openArtifact: (artifactId: string) => void }) {
   const store = useStore()
-  const tr = useTr()
   const bot = store.bots.get(botId) ?? null
   const root = useRef<HTMLDivElement>(null)
   const dock = useRef<HTMLDivElement>(null)
@@ -1046,7 +1046,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
     setFloatingSideAsk(false)
     setSideQuote(null)
   }, [])
-  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, null, tr)
+  const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, null)
   const [trace, setTrace] = useState(false)
   const [peer, setPeer] = useState<string | null>(null)
   const [line, setLine] = useState<string | null>(null)

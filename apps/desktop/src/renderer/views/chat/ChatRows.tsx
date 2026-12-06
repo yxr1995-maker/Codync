@@ -1,7 +1,7 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
 import { memo, useContext, useMemo, useRef, useState } from 'react'
-import { groupBotReactions, isGroup, isReplyable, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
+import { groupBotReactions, isGroup, isReplyable, isSideAskQuote, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
 import {
   detectMcpAppsUiResource,
   evaluateWhen,
@@ -254,7 +254,7 @@ export function QuoteRow({ quote, className, jumps = false }: { quote: ReplyQuot
   return (
     <HStack gap={6} className={className ?? 'bubble-quote'} {...press}>
       <Icon name="text.bubble" size={12} color="var(--secondary)" />
-      <Text size="footnote" tone="secondary" truncate grow>{`“${messagePreview(quote.text)}”`}</Text>
+      <Text size="footnote" tone="secondary" truncate grow>{isSideAskQuote(quote) ? `${tr('Side question')}: ` : ''}{`“${messagePreview(quote.text)}”`}</Text>
     </HStack>
   )
 }
@@ -320,7 +320,7 @@ export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentP
               ...(rewind ? [rewindItem(rewind)] : []),
             ]}
           >
-            {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps /> : null}
+            {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps={!isSideAskQuote(entry.data.replyTo)} /> : null}
             {entry.data.text?.includes('/') ? <SkillText botId={entry.botId} text={entry.data.text} written={entry.data.from === 'host' || !!entry.data.mcp} /> : <span data-find-text>{entry.data.text}</span>}
           </Bubble>
         ) : null}

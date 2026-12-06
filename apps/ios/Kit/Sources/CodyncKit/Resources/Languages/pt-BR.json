@@ -2930,6 +2930,5 @@
   "Another tool confirmation is already open": "Outra confirmação de ferramenta já está aberta",
   "MCP app could not load": "Não foi possível carregar o app MCP",
   "MCP app is too large to display": "O app MCP é grande demais para ser exibido",
-  "MCP app was stopped for safety": "O app MCP foi interrompido por segurança",
-  "Side question conclusion: {text}": "Conclusão da pergunta à parte: {text}"
+  "MCP app was stopped for safety": "O app MCP foi interrompido por segurança"
 }

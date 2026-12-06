@@ -2930,6 +2930,5 @@
   "Another tool confirmation is already open": "別のツール確認がすでに開いています",
   "MCP app could not load": "MCP アプリを読み込めませんでした",
   "MCP app is too large to display": "MCP アプリは表示するには大きすぎます",
-  "MCP app was stopped for safety": "MCP アプリは安全のため停止されました",
-  "Side question conclusion: {text}": "サイド質問の結論: {text}"
+  "MCP app was stopped for safety": "MCP アプリは安全のため停止されました"
 }

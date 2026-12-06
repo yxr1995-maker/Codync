@@ -380,14 +380,21 @@ export function groupBotReactions(reactions: BotReaction[]): { emoji: string; bo
 /** The message a user message replies to, as the host quoted it. */
 export interface ReplyQuote {
   id: string
-  /** `user`, or the bot that wrote it. */
+  /** `user`, `side-ask`, or the bot that wrote it. */
   author: string
-  /** Its text (or file names), at most 500 characters; the part the user selected in it when `part` is set. */
+  /** Its text (or file names), at most 500 characters, or 4000 bytes for a selected part or side conclusion. */
   text: string
   /** The reply answers the part of the message the user selected, not all of it. */
   part?: boolean
   /** The artifact, when it quotes an artifact card: the message is about that artifact. */
   artifact?: string
+  /** A conclusion brought back from a side question, sent as its own text and not an entry in this chat. */
+  sideAsk?: true
+}
+
+/** Whether a quote is a side question's conclusion rather than a message in this chat. */
+export function isSideAskQuote(quote: ReplyQuote): boolean {
+  return quote.sideAsk === true || quote.author === 'side-ask' || quote.id.startsWith('side-ask:')
 }
 
 export interface Attachment {

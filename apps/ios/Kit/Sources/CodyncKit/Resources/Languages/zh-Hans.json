@@ -2930,6 +2930,5 @@
   "Another tool confirmation is already open": "另一个工具确认已打开",
   "MCP app could not load": "无法加载 MCP 应用",
   "MCP app is too large to display": "MCP 应用过大，无法显示",
-  "MCP app was stopped for safety": "MCP 应用已因安全原因停止",
-  "Side question conclusion: {text}": "旁问结论：{text}"
+  "MCP app was stopped for safety": "MCP 应用已因安全原因停止"
 }
