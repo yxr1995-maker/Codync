@@ -63,7 +63,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, onRewind, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, onRewind, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -85,6 +85,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   onComposerDraft?: (text: string) => void
   onSendText?: PickSendFn
   onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void
+  onAnnotateVisual?: (card: BubbleVisualCard) => void
   sentPickCards?: ReadonlySet<string>
   onMarkPickSent?: (key: string) => void
 }) {
@@ -160,7 +161,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       return (
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
-          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} openPreview={openPreview} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
+          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} openPreview={openPreview} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
@@ -356,7 +357,7 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
+export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)
@@ -476,6 +477,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
                         key={cardKey}
                         card={card}
                         onExpand={onExpandVisual ? () => onExpandVisual(card, entry.id, index) : undefined}
+                        onAnnotate={onAnnotateVisual ? () => onAnnotateVisual(card) : undefined}
                         onOpenPreview={openPreview}
                         onDraft={onComposerDraft}
                         onSend={onSendText}

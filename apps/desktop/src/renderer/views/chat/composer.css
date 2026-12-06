@@ -9,17 +9,18 @@
   flex: none;
 }
 .composer {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 8px 14px 14px;
+  padding: 8px 16px 16px;
   max-width: var(--column);
   margin: 0 auto;
   width: 100%;
 }
 /* The message being replied to, above the field. */
 .composer-reply {
-  padding: 8px 8px 0 14px;
+  padding: 8px 8px 0 16px;
 }
 .composer-reply-quote {
   flex: 1;
@@ -112,6 +113,22 @@
   display: grid;
   place-items: center;
   flex: none;
+}
+.composer-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: var(--radius-l);
+  background: var(--frosted);
+  backdrop-filter: blur(16px);
+  color: var(--text);
+  font-size: var(--text-callout);
+  font-weight: 600;
+  pointer-events: none;
 }
 .composer-surface {
   position: relative;

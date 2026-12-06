@@ -2917,5 +2917,10 @@
   "{count} skills kept": "{count} 件のスキルを保持",
   "{count} connectors removed": "{count} 件のコネクターを削除",
   "MCP credentials may need manual cleanup.": "MCP の認証情報は手動で削除が必要な場合があります。",
-  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "GitHub リポジトリの URL またはローカルフォルダーのパスを貼り付けてください。インストール前にバンドルをプレビューします。"
+  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "GitHub リポジトリの URL またはローカルフォルダーのパスを貼り付けてください。インストール前にバンドルをプレビューします。",
+  "Gallery": "ギャラリー",
+  "Media & files": "メディアとファイル",
+  "No media or files in this chat": "このチャットにはメディアやファイルがありません",
+  "Drop files to attach": "ファイルをドロップして添付",
+  "Annotate": "注釈"
 }

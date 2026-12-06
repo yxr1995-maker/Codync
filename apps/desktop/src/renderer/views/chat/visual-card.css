@@ -35,6 +35,13 @@
   min-width: 0;
 }
 
+.visual-card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
 .visual-card-title-row {
   display: flex;
   align-items: center;
@@ -461,7 +468,7 @@
 .visual-zoom-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: none;
 }
 

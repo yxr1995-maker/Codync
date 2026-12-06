@@ -2917,5 +2917,10 @@
   "{count} skills kept": "保留 {count} 个技能",
   "{count} connectors removed": "移除 {count} 个连接器",
   "MCP credentials may need manual cleanup.": "MCP 凭据可能需要手动清理。",
-  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "粘贴 GitHub 仓库 URL 或本地文件夹路径。安装前请先预览 bundle。"
+  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "粘贴 GitHub 仓库 URL 或本地文件夹路径。安装前请先预览 bundle。",
+  "Gallery": "图库",
+  "Media & files": "媒体与文件",
+  "No media or files in this chat": "此聊天中没有媒体或文件",
+  "Drop files to attach": "拖入文件以添加附件",
+  "Annotate": "批注"
 }

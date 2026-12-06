@@ -2917,5 +2917,10 @@
   "{count} skills kept": "{count} skill conservate",
   "{count} connectors removed": "{count} connettori rimossi",
   "MCP credentials may need manual cleanup.": "Le credenziali MCP potrebbero richiedere una pulizia manuale.",
-  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "Incolla un URL di repository GitHub o un percorso di cartella locale. Mostra l’anteprima del bundle prima di installare."
+  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "Incolla un URL di repository GitHub o un percorso di cartella locale. Mostra l’anteprima del bundle prima di installare.",
+  "Gallery": "Galleria",
+  "Media & files": "File e media",
+  "No media or files in this chat": "Nessun file o media in questa chat",
+  "Drop files to attach": "Rilascia i file da allegare",
+  "Annotate": "Annota"
 }

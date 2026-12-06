@@ -1,4 +1,4 @@
-import { useEffect, useState, type ClipboardEvent, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import type { PickedFile } from '@shared/ipc'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
@@ -18,6 +18,8 @@ export function useComposerFiles(enabled: boolean, keep?: string, draftBotId?: s
   const store = useStore()
   const tr = useTr()
   const [files, setOwn] = useState<OutgoingFile[]>(() => (keep && kept.get(keep)) || [])
+  const [dropActive, setDropActive] = useState(false)
+  const dragDepth = useRef(0)
   // Kept ones are changed outside React's updater, so a send that ends after the box is gone still clears them.
   const setFiles = (next: (list: OutgoingFile[]) => OutgoingFile[]) => {
     if (!keep) return setOwn(next)
@@ -50,14 +52,28 @@ export function useComposerFiles(enabled: boolean, keep?: string, draftBotId?: s
   }, [draftBotId, enabled])
   return {
     files,
+    dropActive,
     clear: () => setFiles(() => []),
     remove: (id: string) => setFiles((list) => list.filter((x) => x.id !== id)),
     pick: () => void window.codync.app.pickFiles().then(append),
     drop: {
+      onDragEnter: (e: DragEvent) => {
+        if (!enabled || !e.dataTransfer.types.includes('Files')) return
+        e.preventDefault()
+        dragDepth.current += 1
+        setDropActive(true)
+      },
       onDragOver: (e: DragEvent) => {
         if (enabled && e.dataTransfer.types.includes('Files')) e.preventDefault()
       },
+      onDragLeave: () => {
+        if (!enabled) return
+        dragDepth.current = Math.max(0, dragDepth.current - 1)
+        if (dragDepth.current === 0) setDropActive(false)
+      },
       onDrop: (e: DragEvent) => {
+        dragDepth.current = 0
+        setDropActive(false)
         if (!enabled) return
         e.preventDefault()
         void readPicked([...e.dataTransfer.files]).then(append)

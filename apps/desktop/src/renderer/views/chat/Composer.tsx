@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { forwardRef, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { groupFastMode } from '@shared/fast-mode'
 import { artifactDraftKey, artifactQuote, type Artifact } from '@shared/artifacts'
 import { isGroup, isWorkingIn, type Bot, type ReplyQuote } from '@shared/models'
 import { Icon } from '../../components/Icon'
 import { IconButton } from '../../components/Controls'
+import { AnchoredMenu, type MenuItem } from '../../components/Menu'
 import { RecordingPill } from '../../components/RecordingPill'
 import { Sheet, usePresence } from '../../components/Overlay'
 import { VoiceChatSettingsView } from '../settings/VoiceChatSettingsView'
@@ -20,6 +21,9 @@ import { BotRunOptions } from './RunOptions'
 import { CommandMenu, MentionMenu, useComposerMenu } from './ComposerMenu'
 import { ComposerAttachment } from './ComposerAttachment'
 import { useComposerFiles } from './use-composer-files'
+import { collectComposerGallery } from './composer-gallery'
+import type { Entry } from '@shared/models'
+import type { GalleryItem } from './gallery-items'
 import { QuoteRow } from './ChatRows'
 import { useDictation } from './dictation-platform'
 import { DictationEngineMenu } from './DictationEngineMenu'
@@ -31,6 +35,8 @@ import { MAX_DRAFT_ATTACHMENTS, validateAndDecodeDraftAttachments } from './draf
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
 type Trailing = 'interrupt' | 'stop' | 'call' | 'send'
+
+const EMPTY_ENTRIES: readonly Entry[] = []
 
 /** Where the box writes in place of the bot's chat: one of the bot's threads, or the one its first message starts. */
 export interface ThreadBox {
@@ -58,7 +64,7 @@ export interface ThreadBox {
  * the same box, writing there: text, dictation and files where the thread takes them, without what only the chat takes
  * (replies, calls, Fast).
  */
-export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0, onPluginSlash }: {
+export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0, onPluginSlash, onOpenGalleryItem }: {
   botId: string
   reply?: ReplyQuote | null
   about?: Artifact | null
@@ -74,15 +80,17 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   focusRequest?: number
   /** Opens a plugin slot when a slash command names `slotTarget`. */
   onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void
+  /** Opens a gallery item in the chat's existing preview stage. */
+  onOpenGalleryItem?: (item: GalleryItem) => void
 }) {
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
   return <DestinationComposer key={JSON.stringify([store.contextId, store.computer.id, botId, about?.id, thread?.draftKey])}
-    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} onPluginSlash={onPluginSlash} />
+    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} onPluginSlash={onPluginSlash} onOpenGalleryItem={onOpenGalleryItem} />
 }
 
-function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void
+function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash, onOpenGalleryItem }: {
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void; onOpenGalleryItem?: (item: GalleryItem) => void
 }) {
   const store = useStore()
   const tr = useTr()
@@ -108,6 +116,11 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   // Notes are staged for the main chat only: a thread or an artifact reply has its own destination and must not
   // show, send or clear what is waiting in the main composer.
   const reviewNotes = thread || about ? [] : pendingNotes
+  const galleryRef = useRef<HTMLButtonElement>(null)
+  const [galleryOpen, setGalleryOpen] = useState(false)
+  const entries = thread || about || !onOpenGalleryItem ? EMPTY_ENTRIES : store.allEntries(botId)
+  const gallerySignature = entries.map((entry) => `${entry.id}:${entry.updatedAt ?? entry.createdAt}`).join('|')
+  const galleryItems = useMemo(() => collectComposerGallery(entries, botId), [entries, botId, gallerySignature])
   // Chips alone are enough to send; the typed draft stays the user's own words until a message actually goes out.
   const empty = !draft.trim() && !files.length && !reviewNotes.length
   // A thread's first message waits for the computer's answer (`ThreadBox.send`).
@@ -288,6 +301,9 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
   return (
     <VStack>
       <div className="composer" {...attach.drop}>
+        {attach.dropActive ? (
+          <div className="composer-drop-overlay" aria-live="polite">{tr('Drop files to attach')}</div>
+        ) : null}
         <div className="composer-surface">
           <CommandMenu menu={commandMenu} agent={{ registry: (id) => store.agentRegistry(id), name: (id) => store.backendName(id) }} />
           <MentionMenu menu={mentionMenu} />
@@ -334,7 +350,25 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
               }}
             />
             <div className="composer-toolbar">
-            {canAttach ? <AddFilesButton pick={attach.pick} /> : null}
+            {canAttach ? (
+              <AddFilesButton
+                ref={galleryRef}
+                pick={attach.pick}
+                menuOpen={onOpenGalleryItem ? galleryOpen : false}
+                onToggleMenu={onOpenGalleryItem ? () => setGalleryOpen((open) => !open) : undefined}
+              />
+            ) : null}
+            {onOpenGalleryItem ? (
+              <AnchoredMenu
+                open={galleryOpen}
+                onClose={() => setGalleryOpen(false)}
+                anchor={galleryRef}
+                items={(): MenuItem[] => [
+                  { title: tr('Media & files'), icon: 'paperclip', action: () => { setGalleryOpen(false); attach.pick() } },
+                  { title: galleryItems.length ? tr('Gallery') : tr('No media or files in this chat'), icon: 'photo', disabled: !galleryItems.length, action: () => { setGalleryOpen(false); onOpenGalleryItem(galleryItems[0]!) } },
+                ]}
+              />
+            ) : null}
             <span className="composer-toolbar-space" />
             {thread ? thread.controls : bot && !isGroup(bot) ? <BotRunOptions bot={bot} /> : null}
             {dictation.listening || dictation.transcribing ? (
@@ -414,14 +448,22 @@ export function ComposerFiles({ files, remove }: { files: OutgoingFile[]; remove
 }
 
 /** The box's + : pick files to send. */
-export function AddFilesButton({ pick }: { pick: () => void }) {
+export const AddFilesButton = forwardRef<HTMLButtonElement, { pick: () => void; menuOpen?: boolean; onToggleMenu?: () => void }>(function AddFilesButton({ pick, menuOpen = false, onToggleMenu }, ref) {
   const tr = useTr()
   return (
-    <button className="press composer-add" aria-label={tr('Add files')} title={tr('Add files')} onClick={pick}>
+    <button
+      ref={ref}
+      className="press composer-add"
+      aria-label={tr('Add files')}
+      title={tr('Add files')}
+      aria-expanded={menuOpen}
+      onClick={onToggleMenu ?? pick}
+      onAuxClick={(e) => { if (e.button === 2) onToggleMenu?.() }}
+    >
       <Icon name="plus" size={13} weight="medium" color="var(--text)" />
     </button>
   )
-}
+})
 
 /** Keep the outgoing row until its height/fade transition finishes. */
 export function ComposerReveal({ open, children }: { open: boolean; children: ReactNode }) {

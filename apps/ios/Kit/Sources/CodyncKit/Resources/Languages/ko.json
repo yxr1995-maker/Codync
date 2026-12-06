@@ -2917,5 +2917,10 @@
   "{count} skills kept": "{count}개 스킬 유지",
   "{count} connectors removed": "{count}개 커넥터 제거",
   "MCP credentials may need manual cleanup.": "MCP 자격 증명은 직접 정리해야 할 수 있습니다.",
-  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "GitHub 저장소 URL 또는 로컬 폴더 경로를 붙여넣으세요. 설치하기 전에 번들을 미리 보세요."
+  "Paste a GitHub repository URL or a local folder path. Preview the bundle before installing.": "GitHub 저장소 URL 또는 로컬 폴더 경로를 붙여넣으세요. 설치하기 전에 번들을 미리 보세요.",
+  "Gallery": "갤러리",
+  "Media & files": "미디어 및 파일",
+  "No media or files in this chat": "이 채팅에는 미디어나 파일이 없습니다",
+  "Drop files to attach": "파일을 끌어다 놓아 첨부",
+  "Annotate": "주석"
 }
