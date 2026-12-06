@@ -2922,5 +2922,8 @@
   "Media & files": "メディアとファイル",
   "No media or files in this chat": "このチャットにはメディアやファイルがありません",
   "Drop files to attach": "ファイルをドロップして添付",
-  "Annotate": "注釈"
+  "Annotate": "注釈",
+  "Group concurrency limit": "グループの並列実行数の上限",
+  "Auto (up to {cap})": "自動（最大 {cap}）",
+  "Limited by this computer": "このコンピューターの上限に制限されています"
 }

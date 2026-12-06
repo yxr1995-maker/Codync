@@ -2922,5 +2922,8 @@
   "Media & files": "媒体与文件",
   "No media or files in this chat": "此聊天中没有媒体或文件",
   "Drop files to attach": "拖入文件以添加附件",
-  "Annotate": "批注"
+  "Annotate": "批注",
+  "Group concurrency limit": "群并发上限",
+  "Auto (up to {cap})": "自动（最多 {cap}）",
+  "Limited by this computer": "受当前计算机限制"
 }

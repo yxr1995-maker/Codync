@@ -17,6 +17,7 @@ import { Icon } from '../../components/Icon'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
+import { concurrencyChoiceForMeta, groupConcurrencyOptions, groupConcurrencyOverCap, hostConcurrencyCap, withGroupConcurrencyChoice, type ConcurrencyChoice } from './group-concurrency'
 import { BotSettingsPanel } from '../bots/BotEditorView'
 import { MemoryCard } from '../bots/MemoryView'
 import { RoutinesView } from '../routines/RoutinesView'
@@ -32,7 +33,7 @@ import '../bots/bots.css'
 import './details-panel.css'
 import { prefs, usePref } from '../../lib/prefs'
 import { useTr } from '../../lib/use-language'
-import { parseGroupMeta, type GroupMeta } from '@shared/group-meta'
+import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-meta'
 import { GroupKanbanPanel } from './GroupKanbanPanel'
 import { hasGroupExtensionViews } from './group-kanban-view'
 
@@ -286,7 +287,7 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
     pending.current = null
     if (!next) return
     analytics.track({ event: 'group_meta', action: 'save' })
-    store.ready().then((client) => client.groupMetaSave(botId, next)).then((result) => {
+    store.ready().then((client) => client.groupMetaSave(botId, groupMetaForSave(next))).then((result) => {
       if (result.conflict && result.current) {
         analytics.track({ event: 'group_meta', action: 'conflict' })
         setMeta(parseGroupMeta(result.current))
@@ -315,6 +316,8 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
     { id: 'admin', label: 'Admin moderates' },
     { id: 'mention', label: 'Mentions only' },
   ]
+  const concurrencyOptions = groupConcurrencyOptions(hostConcurrencyCap(meta), tr)
+  const overCap = groupConcurrencyOverCap(meta)
   const adminOptions: { id: string; label: string }[] = [
     { id: '', label: 'Unassigned' },
     ...members.map((member) => ({ id: member.id, label: member.name })),
@@ -333,6 +336,16 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
             selection={policy}
             options={policyOptions}
             onChange={(replyPolicy) => update({ ...meta, replyPolicy: replyPolicy as GroupMeta['replyPolicy'] })}
+          />
+        ) : null}
+      </ValueRow>
+      <ValueRow label="Group concurrency limit" detail={overCap ? 'Limited by this computer' : null}>
+        {meta ? (
+          <ChoicePicker
+            fits
+            selection={concurrencyChoiceForMeta(meta)}
+            options={concurrencyOptions}
+            onChange={(choice: ConcurrencyChoice) => update(withGroupConcurrencyChoice(meta, choice))}
           />
         ) : null}
       </ValueRow>

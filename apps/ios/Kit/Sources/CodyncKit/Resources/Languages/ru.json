@@ -2922,5 +2922,8 @@
   "Media & files": "Медиа и файлы",
   "No media or files in this chat": "В этом чате нет медиа или файлов",
   "Drop files to attach": "Перетащите файлы для вложения",
-  "Annotate": "Аннотация"
+  "Annotate": "Аннотация",
+  "Group concurrency limit": "Ограничение параллельности группы",
+  "Auto (up to {cap})": "Авто (до {cap})",
+  "Limited by this computer": "Ограничено этим компьютером"
 }
