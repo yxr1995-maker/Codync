@@ -251,7 +251,10 @@ impl WorkspaceRequestContext {
 
 /// Host handler invoked for authenticated `Request::WorkspaceOp` calls.
 pub trait WorkspaceHandler: Send + Sync + 'static {
-    fn handle<'a>(&'a self, ctx: WorkspaceRequestContext) -> Pin<Box<dyn Future<Output = WorkspaceResponse> + Send + 'a>>;
+    fn handle<'a>(
+        &'a self,
+        ctx: WorkspaceRequestContext,
+    ) -> Pin<Box<dyn Future<Output = WorkspaceResponse> + Send + 'a>>;
 }
 
 /// Generates a synthetic peer id for downstream host unit tests without adding a direct `iroh` dependency.

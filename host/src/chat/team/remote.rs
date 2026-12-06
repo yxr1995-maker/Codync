@@ -198,6 +198,10 @@ fn save_remote_waiter(store: &Store, id: &str, waiter: &RemoteWaiter) -> Result<
     store.kv_set(&waiting_remote_key(id), &serde_json::to_string(waiter)?)
 }
 
+fn load_remote_waiter(store: &Store, id: &str) -> Option<RemoteWaiter> {
+    store.kv_get(&waiting_remote_key(id)).and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
 pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
     let now = now_ms();
     for key in hub.store.kv_prefix(WAITING_REMOTE) {
@@ -360,8 +364,54 @@ fn claim_outbox(store: &Store, reply_to: &str) -> Option<OutboxRow> {
     Some(row)
 }
 
-/// Sends every reply the last host process left pending. Only replies: replaying a request could run
-/// work on the other computer twice.
+fn save_request(store: &Store, id: &str, row: &OutboxRow) -> Result<()> {
+    store.kv_set(&request_key(id), &serde_json::to_string(row)?)
+}
+
+fn request_letter_for(row: &OutboxRow) -> Letter {
+    let to = row.to.parse::<Address>().expect("ledger addresses are written from Address");
+    let mut letter = Letter::new(row.from.clone(), to, row.body.clone()).hops(row.hops);
+    letter.id.clone_from(&row.letter_id);
+    letter.reply_to = None;
+    letter.meta = None;
+    letter
+}
+
+fn claim_request(store: &Store, id: &str) -> Option<OutboxRow> {
+    let mut row = load_request(store, id)?;
+    if row.outcome != RequestStatus::Queued
+        || !matches!(row.status, OutboxStatus::Pending | OutboxStatus::Inflight)
+        || row.next_at_ms > now_ms()
+    {
+        return None;
+    }
+    row.status = OutboxStatus::Inflight;
+    row.next_at_ms = now_ms() + pump_delay_ms();
+    save_request(store, id, &row).ok()?;
+    Some(row)
+}
+
+fn request_send_failed(store: &Store, id: &str) {
+    if let Some(mut row) = load_request(store, id)
+        && row.outcome == RequestStatus::Queued
+        && row.status != OutboxStatus::Dead
+    {
+        row.status = OutboxStatus::Pending;
+        row.attempts = row.attempts.saturating_add(1);
+        row.next_at_ms = now_ms() + pump_delay_ms();
+        let _ = save_request(store, id, &row);
+    }
+}
+
+fn mark_request_dead(store: &Store, id: &str) {
+    if let Some(mut row) = load_request(store, id) {
+        row.status = OutboxStatus::Dead;
+        let _ = save_request(store, id, &row);
+    }
+}
+
+/// Sends every pending reply and queued request (reusing its original `letter_id` so the receiver
+/// deduplicates via `seen.<id>`) that the previous host process or offline peer left un-delivered.
 pub(crate) async fn pump_loop(hub: Arc<Hub>) {
     let mut timer = tokio::time::interval(PUMP_EVERY);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -398,6 +448,36 @@ pub(super) async fn pump(hub: &Arc<Hub>) {
         match slot.node.send(letter).await {
             Ok(_) => mark_sent(&hub.store, reply_to),
             Err(_) => send_failed(&hub.store, reply_to),
+        }
+    }
+    for key in hub.store.kv_prefix(REQUEST_OUTBOX) {
+        let Some(id) = key.strip_prefix(REQUEST_OUTBOX) else { continue };
+        let Some(row) = claim_request(&hub.store, id) else { continue };
+        if now - row.created_at > SESSION_WAIT_MS || row.to.parse::<Address>().is_err() {
+            mark_request_dead(&hub.store, id);
+            continue;
+        }
+        let Ok(slot) = hub.network.slot(Some(&row.network)) else {
+            request_send_failed(&hub.store, id);
+            continue;
+        };
+        let letter = request_letter_for(&row);
+        let computer = letter.to.computer.clone();
+        match slot.node.send(letter).await {
+            Ok(Sent::Delivered) => {
+                update_request(&hub.store, id, RequestStatus::Sent, OutboxStatus::Sent);
+                if let Some(saved) = load_remote_waiter(&hub.store, id) {
+                    let heading = format!("Messaged {}: {}", saved.peer, row.body);
+                    waiting(hub, &saved.entry_id, &format!("{heading}\nRunning on {computer}…"), RequestStatus::Sent);
+                }
+            }
+            Ok(Sent::Queued) => request_send_failed(&hub.store, id),
+            Err(error) => {
+                update_request(&hub.store, id, RequestStatus::Failed, OutboxStatus::Dead);
+                if let Some(saved) = load_remote_waiter(&hub.store, id) {
+                    let _ = fail_request(hub, id, &saved.entry_id, error);
+                }
+            }
         }
     }
 }
@@ -1112,7 +1192,7 @@ async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, lett
             format!("Queued on {computer}.")
         }
         Ok(Sent::Queued) => {
-            update_request(&hub.store, &id, RequestStatus::Queued, OutboxStatus::Sent);
+            update_request(&hub.store, &id, RequestStatus::Queued, OutboxStatus::Pending);
             let away = format!("{computer} is away; it gets this when it's back (within a day).");
             waiting(hub, &entry, &format!("{heading}\n{away}"), RequestStatus::Queued);
             away
@@ -3183,6 +3263,127 @@ all done",
         laptop_slot.node.shutdown().await;
         desk_slot.node.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn queued_request_persists_pending_and_pump_delivers_with_same_letter_id() {
+        let (hub, dir, bot) = test_hub_with_bot();
+        let net_dir = dir.join("net");
+        let (desk, _) = Node::start(&net_dir.join("desk"), &codync_network::Connector::Private).await.unwrap();
+        desk.create("desk").unwrap();
+        let (laptop, laptop_inbox) =
+            Node::start(&net_dir.join("laptop"), &codync_network::Connector::Private).await.unwrap();
+        let reviewer = codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        };
+        laptop.set_agents([(reviewer, codync_network::Reach::App)]);
+        laptop.join(&desk.invite().unwrap(), "laptop").await.unwrap();
+        let _ = desk.peers().await.unwrap();
+
+        let _slot = crate::network::attach_test_node(&hub, "home", "home", desk);
+        hub.team.start_turn(&bot.id, crate::chat::team::Turn::Chat(0));
+
+        // 1. Offline send returns Sent::Queued -> must stay OutboxStatus::Pending (never Sent).
+        laptop.shutdown().await;
+        let to = Target { network: "home".into(), address: "reviewer@laptop".parse().unwrap() };
+        let res = message(&hub, &bot, &bot.id, &to, "offline prompt").await.unwrap();
+        let queued_id = res["requestId"].as_str().unwrap().to_owned();
+        let row = load_request(&hub.store, &queued_id).unwrap();
+        assert_eq!(row.outcome, RequestStatus::Queued);
+        assert_eq!(row.status, OutboxStatus::Pending);
+
+        let letter = request_letter_for(&row);
+        assert_eq!(letter.id, queued_id);
+        assert_eq!(letter.reply_to, None);
+        assert_eq!(letter.meta, None);
+
+        // Failed / Dead / already-Sent rows must never be claimed by pump().
+        let mut dead_letter = Letter::new("mika", "reviewer@laptop".parse().unwrap(), "dead").hops(1);
+        dead_letter.id = "req-dead".into();
+        record_request(&hub.store, "home", &dead_letter).unwrap();
+        update_request(&hub.store, "req-dead", RequestStatus::Failed, OutboxStatus::Dead);
+        assert!(claim_request(&hub.store, "req-dead").is_none());
+
+        let mut sent_letter = Letter::new("mika", "reviewer@laptop".parse().unwrap(), "sent").hops(1);
+        sent_letter.id = "req-already-sent".into();
+        record_request(&hub.store, "home", &sent_letter).unwrap();
+        update_request(&hub.store, "req-already-sent", RequestStatus::Sent, OutboxStatus::Sent);
+        assert!(claim_request(&hub.store, "req-already-sent").is_none());
+
+        // 2. Restart peer (new live laptop2 on its own slot) and verify pump() delivers a Pending/Queued row.
+        let (hub2, dir2, bot2) = test_hub_with_bot();
+        let net2 = dir2.join("net");
+        let (desk2, _) = Node::start(&net2.join("desk"), &codync_network::Connector::Private).await.unwrap();
+        desk2.create("desk").unwrap();
+        let (laptop2, mut inbox2) =
+            Node::start(&net2.join("laptop"), &codync_network::Connector::Private).await.unwrap();
+        let reviewer2 = codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        };
+        laptop2.set_agents([(reviewer2, codync_network::Reach::App)]);
+        laptop2.join(&desk2.invite().unwrap(), "laptop").await.unwrap();
+        let _ = desk2.peers().await.unwrap();
+        let slot2 = crate::network::attach_test_node(&hub2, "home", "home", desk2);
+
+        let replay_id = "req-replay-1";
+        let mut replay_letter = Letter::new("mika", "reviewer@laptop".parse().unwrap(), "please review").hops(2);
+        replay_letter.id = replay_id.into();
+        record_request_for(&hub2.store, "home", &replay_letter, Some(&bot2.id)).unwrap();
+        let route = Some(("home".into(), "mika".into(), "reviewer@laptop".parse().unwrap()));
+        let (entry_id, _) = open_request(
+            &hub2,
+            &bot2,
+            replay_id,
+            "reviewer@laptop",
+            "Reviewer on laptop",
+            "please review",
+            None,
+            route,
+        )
+        .unwrap();
+        save_remote_waiter(
+            &hub2.store,
+            replay_id,
+            &RemoteWaiter {
+                sender_bot_id: bot2.id.clone(),
+                entry_id: entry_id.clone(),
+                peer: "Reviewer on laptop".into(),
+                quote: "please review".into(),
+                hops: 2,
+                created_at: now_ms(),
+                until: None,
+            },
+        )
+        .unwrap();
+
+        pump(&hub2).await;
+
+        let delivered = tokio::time::timeout(Duration::from_secs(5), inbox2.recv()).await.unwrap().unwrap();
+        assert_eq!(delivered.id, replay_id);
+        assert_eq!(delivered.reply_to, None);
+        assert_eq!(delivered.meta, None);
+        assert_eq!(delivered.hops, 2);
+
+        let after = load_request(&hub2.store, replay_id).unwrap();
+        assert_eq!(after.outcome, RequestStatus::Sent);
+        assert_eq!(after.status, OutboxStatus::Sent);
+        assert_eq!(hub2.store.entry(&entry_id).unwrap().data["status"], "sent");
+
+        // Cleanup
+        drop(laptop_inbox);
+        for slot in hub.network.slots() {
+            slot.node.shutdown().await;
+        }
+        slot2.node.shutdown().await;
+        laptop2.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 }
 
