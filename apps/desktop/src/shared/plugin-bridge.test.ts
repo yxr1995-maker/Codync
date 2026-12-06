@@ -127,7 +127,7 @@ test('PLUGIN_BRIDGE_METHODS allows new L4 workspace, rpc, context, and ui method
     assert.equal(isAllowedBridgeMethod(method), true, `expected allowlisted method: ${method}`)
   }
 
-  const sdk = generateBridgeSdkJs('project-blackboard', 'deadbeef')
+  const sdk = generateBridgeSdkJs('fixture-plugin-a', 'deadbeef')
   assert.match(sdk, /getActiveContext/)
   assert.match(sdk, /workspaces:/)
   assert.match(sdk, /workspace:/)
@@ -167,7 +167,7 @@ test('v2 capability methods are allowlisted for bridge postMessage', () => {
   ]) {
     assert.equal(isAllowedBridgeMethod(method), true, method)
   }
-  const sdk = generateBridgeSdkJs('data-charts', 'deadbeef')
+  const sdk = generateBridgeSdkJs('fixture-plugin-b', 'deadbeef')
   assert.match(sdk, /chat:/)
   assert.match(sdk, /attachment:/)
   assert.match(sdk, /getHandle/)

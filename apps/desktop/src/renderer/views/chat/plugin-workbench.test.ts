@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { detectMcpAppsUiResource } from '../../../shared/plugin-slots.ts'
 import {
@@ -31,8 +30,8 @@ test('isTabularPreviewExt matches csv/tsv/xlsx/xls and ignores viewer prefs for 
 
   const prev = (globalThis as { localStorage?: Storage }).localStorage
   const store = new Map<string, string>([
-    ['attachmentViewer:xlsx', 'data-charts'],
-    ['attachmentViewer:json', 'data-charts'],
+    ['attachmentViewer:xlsx', 'removed-plugin'],
+    ['attachmentViewer:json', 'custom-charts'],
     ['attachmentViewer:pdf', 'custom-pdf'],
   ])
   ;(globalThis as { localStorage?: unknown }).localStorage = {
@@ -42,28 +41,13 @@ test('isTabularPreviewExt matches csv/tsv/xlsx/xls and ignores viewer prefs for 
   try {
     assert.equal(readAttachmentViewerPreference('xlsx'), null)
     assert.equal(readAttachmentViewerPreference('csv'), null)
-    assert.equal(readAttachmentViewerPreference('json'), null)
+    assert.equal(readAttachmentViewerPreference('json'), 'custom-charts')
     assert.equal(readAttachmentViewerPreference('pdf'), 'custom-pdf')
-    writeAttachmentViewerPreference('xls', 'data-charts')
+    writeAttachmentViewerPreference('xls', 'removed-plugin')
     assert.equal(store.get('attachmentViewer:xls'), undefined)
   } finally {
     ;(globalThis as { localStorage?: Storage }).localStorage = prev
   }
-})
-
-test('data-charts plugin manifest no longer declares attachmentEditors or attachment-viewer slot', () => {
-  const raw = readFileSync(new URL('../../../../../../plugins/data-charts/plugin.json', import.meta.url), 'utf8')
-  const manifest = JSON.parse(raw) as {
-    slots?: { slot: string }[]
-    ui?: { entry?: string; slots?: string[] }
-    activationEvents?: string[]
-    contributes?: Record<string, unknown>
-  }
-  assert.equal(manifest.slots?.some((s) => s.slot === 'attachment-viewer'), false)
-  assert.equal(manifest.ui?.slots?.includes('attachment-viewer'), false)
-  assert.equal(manifest.ui?.entry, 'card.html')
-  assert.equal((manifest.activationEvents ?? []).some((e) => e.startsWith('onAttachment:') || e === 'onSlot:attachment-viewer'), false)
-  assert.equal(manifest.contributes?.attachmentEditors, undefined)
 })
 
 test('message-card detection uses detectMcpAppsUiResource', () => {

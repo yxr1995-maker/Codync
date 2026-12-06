@@ -1,6 +1,5 @@
 //! Per-group project board, persisted in the existing `kv` table. The desktop's group-details
-//! workbench edits this board directly; the L4 `project-blackboard` plugin keeps its own workspace
-//! SSOT and is deliberately untouched. No schema change: one JSON value per group key, stamped with
+//! workbench edits this board directly. No schema change: one JSON value per group key, stamped with
 //! a `revision` the caller may guard its save with (compare-and-set, conflict answered with the
 //! current record). A record written before the revision (or the announcement and criteria) existed
 //! still reads: the missing fields take their defaults.

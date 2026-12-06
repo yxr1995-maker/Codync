@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
-import { api, attach, echoBot, openPage, setPref, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
+import { api, attach, echoBot, openPage, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
 
 const SHOTS = '/tmp/ui1-screenshots'
 
@@ -32,8 +32,6 @@ test('UI-1: multiple temp Artifact Tabs in PanelPane, tabular native preview, ro
   })
   let botId: string | undefined
   try {
-    await setPref(page, 'attachmentViewer:csv', 'data-charts')
-    await setPref(page, 'attachmentViewer:xlsx', 'data-charts')
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 860, deviceScaleFactor: 1, mobile: false })
 
     botId = (await echoBot(page, name)).id
@@ -87,11 +85,10 @@ test('UI-1: multiple temp Artifact Tabs in PanelPane, tabular native preview, ro
     await panel.locator('.panel-tabs-row [role="tab"]').first().click()
     await expect(panel.locator('.preview-panel')).toBeVisible()
 
-    // 3. Click metrics.csv -> adds a second tab and shows its native spreadsheet preview (not data-charts).
+    // 3. Click metrics.csv -> adds a second tab and shows its native spreadsheet preview.
     await page.locator('.attachment-file-preview', { hasText: 'metrics.csv' }).click()
     await expect(panel.locator('.panel-tabs-row [role="tab"]')).toHaveCount(2)
     await expect(panel.locator('.panel-tabs-row [role="tab"]').last()).toContainText('metrics.csv')
-    await expect(panel.locator('[data-plugin-workbench="data-charts"]')).toHaveCount(0)
     await expect(panel.locator('.preview-table')).toContainText('168000')
     await page.screenshot({ path: `${SHOTS}/02-preview-csv-new-tab.png` })
 

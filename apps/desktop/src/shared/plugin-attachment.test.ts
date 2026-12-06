@@ -55,7 +55,7 @@ test('parseCodyncVirtualPath accepts attachment tokens and base.css only', () =>
 test('assertAttachmentHandleAccess rejects cross-plugin, expired, and oversize handles', () => {
   const base: AttachmentHandleRecord = {
     token: 't1',
-    pluginId: 'data-charts',
+    pluginId: 'fixture-plugin',
     computerId: 'c1',
     botId: 'b1',
     source: 'uploads',
@@ -66,14 +66,14 @@ test('assertAttachmentHandleAccess rejects cross-plugin, expired, and oversize h
     mimeType: 'text/csv',
     expiresAt: Date.now() + 60_000,
   }
-  assert.equal(assertAttachmentHandleAccess(undefined, 'data-charts').ok, false)
+  assert.equal(assertAttachmentHandleAccess(undefined, 'fixture-plugin').ok, false)
   assert.equal(assertAttachmentHandleAccess(base, 'other-plugin').ok, false)
-  assert.equal(assertAttachmentHandleAccess({ ...base, expiresAt: Date.now() - 1 }, 'data-charts').ok, false)
+  assert.equal(assertAttachmentHandleAccess({ ...base, expiresAt: Date.now() - 1 }, 'fixture-plugin').ok, false)
   assert.equal(
-    assertAttachmentHandleAccess({ ...base, size: MAX_ATTACHMENT_BYTES + 1 }, 'data-charts').ok,
+    assertAttachmentHandleAccess({ ...base, size: MAX_ATTACHMENT_BYTES + 1 }, 'fixture-plugin').ok,
     false,
   )
-  assert.equal(assertAttachmentHandleAccess(base, 'data-charts').ok, true)
+  assert.equal(assertAttachmentHandleAccess(base, 'fixture-plugin').ok, true)
 })
 
 test('assembleAttachmentChunks rebuilds sequential 384 KiB base64 parts under 32 MiB', () => {
@@ -106,8 +106,8 @@ test('attachment chunks read the host fields totalSize/dataBase64 and keep the o
 test('handle URL builders stay on codync-plugin origin', () => {
   const token = mintAttachmentToken()
   assert.match(token, /^[A-Za-z0-9_-]+$/)
-  assert.equal(buildAttachmentHandleUrl('data-charts', token), `codync-plugin://data-charts/_codync/attachment/${token}`)
-  assert.equal(buildBaseCssUrl('data-charts'), 'codync-plugin://data-charts/_codync/base.css')
+  assert.equal(buildAttachmentHandleUrl('fixture-plugin', token), `codync-plugin://fixture-plugin/_codync/attachment/${token}`)
+  assert.equal(buildBaseCssUrl('fixture-plugin'), 'codync-plugin://fixture-plugin/_codync/base.css')
 })
 
 test('attachment proxy headers force octet-stream even for HTML/SVG mime types', () => {
@@ -124,34 +124,34 @@ test('attachment proxy headers force octet-stream even for HTML/SVG mime types',
 })
 
 test('plugin frame navigation rejects /_codync/attachment and other /_codync/ routes', () => {
-  const page = 'codync-plugin://data-charts/deadbeef/index.html'
-  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/deadbeef/app.js'), true)
+  const page = 'codync-plugin://fixture-plugin/deadbeef/index.html'
+  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://fixture-plugin/deadbeef/app.js'), true)
   assert.equal(
-    shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/_codync/attachment/tok'),
+    shouldAllowPluginFrameNavigation(page, 'codync-plugin://fixture-plugin/_codync/attachment/tok'),
     false,
   )
-  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://data-charts/_codync/base.css'), false)
+  assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://fixture-plugin/_codync/base.css'), false)
   assert.equal(shouldAllowPluginFrameNavigation(page, 'codync-plugin://other/deadbeef/index.html'), false)
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_codync/attachment/x'), true)
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/deadbeef/index.html'), false)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/_codync/attachment/x'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/deadbeef/index.html'), false)
 })
 
 test('isCodyncVirtualNavigation blocks uppercase and percent-encoded _codync paths (N-1)', () => {
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_CODYNC/attachment/tok'), true)
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/_Codync/base.css'), true)
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/%5Fcodync/attachment/tok'), true)
-  assert.equal(isCodyncVirtualNavigation('codync-plugin://data-charts/%5FCODYNC/attachment/tok'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/_CODYNC/attachment/tok'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/_Codync/base.css'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/%5Fcodync/attachment/tok'), true)
+  assert.equal(isCodyncVirtualNavigation('codync-plugin://fixture-plugin/%5FCODYNC/attachment/tok'), true)
   assert.equal(
     shouldAllowPluginFrameNavigation(
-      'codync-plugin://data-charts/deadbeef/index.html',
-      'codync-plugin://data-charts/_CODYNC/attachment/tok',
+      'codync-plugin://fixture-plugin/deadbeef/index.html',
+      'codync-plugin://fixture-plugin/_CODYNC/attachment/tok',
     ),
     false,
   )
   assert.equal(
     shouldAllowPluginFrameNavigation(
-      'codync-plugin://data-charts/deadbeef/index.html',
-      'codync-plugin://data-charts/%5Fcodync/base.css',
+      'codync-plugin://fixture-plugin/deadbeef/index.html',
+      'codync-plugin://fixture-plugin/%5Fcodync/base.css',
     ),
     false,
   )
@@ -196,15 +196,15 @@ test('advanceAttachmentStream ignores negative host length and stops on zero-byt
 
 
 test('isCodyncVirtualNavigation blocks double-encoded, slash-folded, and dot-segment _codync paths', () => {
-  const page = 'codync-plugin://data-charts/deadbeef/index.html'
+  const page = 'codync-plugin://fixture-plugin/deadbeef/index.html'
   const evasionUrls = [
-    'codync-plugin://data-charts/%255Fcodync/attachment/tok',
-    'codync-plugin://data-charts/%25255Fcodync/base.css',
-    'codync-plugin://data-charts//%2f_codync/attachment/tok',
-    'codync-plugin://data-charts/deadbeef%2f..%2f_codync/attachment/tok',
-    'codync-plugin://data-charts/deadbeef/%2e%2e/_codync/base.css',
-    'codync-plugin://data-charts/deadbeef/%252e%252e%252f_codync/attachment/tok',
-    'codync-plugin://data-charts/%5Fcodync/attachment/%ZZ',
+    'codync-plugin://fixture-plugin/%255Fcodync/attachment/tok',
+    'codync-plugin://fixture-plugin/%25255Fcodync/base.css',
+    'codync-plugin://fixture-plugin//%2f_codync/attachment/tok',
+    'codync-plugin://fixture-plugin/deadbeef%2f..%2f_codync/attachment/tok',
+    'codync-plugin://fixture-plugin/deadbeef/%2e%2e/_codync/base.css',
+    'codync-plugin://fixture-plugin/deadbeef/%252e%252e%252f_codync/attachment/tok',
+    'codync-plugin://fixture-plugin/%5Fcodync/attachment/%ZZ',
   ]
   for (const url of evasionUrls) {
     assert.equal(isCodyncVirtualNavigation(url), true, `expected virtual navigation block for ${url}`)
