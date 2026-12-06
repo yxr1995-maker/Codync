@@ -2922,5 +2922,8 @@
   "Media & files": "File e media",
   "No media or files in this chat": "Nessun file o media in questa chat",
   "Drop files to attach": "Rilascia i file da allegare",
-  "Annotate": "Annota"
+  "Annotate": "Annota",
+  "Group concurrency limit": "Limite di concorrenza del gruppo",
+  "Auto (up to {cap})": "Automatico (fino a {cap})",
+  "Limited by this computer": "Limitato da questo computer"
 }

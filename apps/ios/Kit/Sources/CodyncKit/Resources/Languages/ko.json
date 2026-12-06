@@ -2922,5 +2922,8 @@
   "Media & files": "미디어 및 파일",
   "No media or files in this chat": "이 채팅에는 미디어나 파일이 없습니다",
   "Drop files to attach": "파일을 끌어다 놓아 첨부",
-  "Annotate": "주석"
+  "Annotate": "주석",
+  "Group concurrency limit": "그룹 동시 실행 수 제한",
+  "Auto (up to {cap})": "자동 (최대 {cap})",
+  "Limited by this computer": "이 컴퓨터의 제한을 받습니다"
 }
