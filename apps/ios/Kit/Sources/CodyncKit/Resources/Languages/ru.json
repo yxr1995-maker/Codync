@@ -2855,5 +2855,11 @@
   "No tasks yet": "Задач пока нет",
   "Move to": "Переместить в",
   "Extension views": "Представления расширений",
-  "Group settings": "Настройки группы"
+  "Group settings": "Настройки группы",
+  "Allow {name} to call {tool} once?": "Разрешить {name} вызвать {tool} один раз?",
+  "This tool may change data. It is allowed for this call only.": "Этот инструмент может изменить данные. Разрешение действует только для этого вызова.",
+  "Another tool confirmation is already open": "Другое подтверждение инструмента уже открыто",
+  "MCP app could not load": "Не удалось загрузить приложение MCP",
+  "MCP app is too large to display": "Приложение MCP слишком велико для отображения",
+  "MCP app was stopped for safety": "Приложение MCP остановлено в целях безопасности"
 }

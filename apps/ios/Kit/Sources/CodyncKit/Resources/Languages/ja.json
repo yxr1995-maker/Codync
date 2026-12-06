@@ -2855,5 +2855,11 @@
   "No tasks yet": "タスクはまだありません",
   "Move to": "移動",
   "Extension views": "拡張ビュー",
-  "Group settings": "グループ設定"
+  "Group settings": "グループ設定",
+  "Allow {name} to call {tool} once?": "{name} に {tool} を 1 回だけ呼び出させることを許可しますか？",
+  "This tool may change data. It is allowed for this call only.": "このツールはデータを変更する可能性があります。この呼び出しに限り許可されます。",
+  "Another tool confirmation is already open": "別のツール確認がすでに開いています",
+  "MCP app could not load": "MCP アプリを読み込めませんでした",
+  "MCP app is too large to display": "MCP アプリは表示するには大きすぎます",
+  "MCP app was stopped for safety": "MCP アプリは安全のため停止されました"
 }

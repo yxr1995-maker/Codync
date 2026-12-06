@@ -2855,5 +2855,11 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Allow {name} to call {tool} once?": "允許 {name} 呼叫 {tool} 一次？",
+  "This tool may change data. It is allowed for this call only.": "此工具可能會變更資料。僅限此次呼叫。",
+  "Another tool confirmation is already open": "另一個工具確認已開啟",
+  "MCP app could not load": "無法載入 MCP 應用程式",
+  "MCP app is too large to display": "MCP 應用程式過大，無法顯示",
+  "MCP app was stopped for safety": "MCP 應用程式已因安全因素停止"
 }

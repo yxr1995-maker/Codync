@@ -79,6 +79,33 @@ export const MCP_APPS_UI_METHODS = [
 ] as const
 
 export type McpAppsUiMethod = (typeof MCP_APPS_UI_METHODS)[number]
+export const MCP_APP_FRAME_METHODS = [
+  'ui/initialize',
+  'ui/size-change',
+  'tools/call',
+  'ui/notifications/initialized',
+  'ui/notifications/tool-input',
+  'ui/notifications/tool-result',
+] as const
+
+export type McpAppFrameMethod = (typeof MCP_APP_FRAME_METHODS)[number]
+
+const MCP_APP_FRAME_METHOD_SET = new Set<string>(MCP_APP_FRAME_METHODS)
+
+export function isMcpAppFrameMethod(method: string): method is McpAppFrameMethod {
+  return MCP_APP_FRAME_METHOD_SET.has(method)
+}
+
+/** Third-party MCP App frames use a narrower method set than Codync plugin frames. */
+export function validateMcpAppFramePayload(data: unknown): { jsonrpc: '2.0'; id: string | number | null; method: McpAppFrameMethod; params: Record<string, unknown> } | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const msg = data as Record<string, unknown>
+  if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !isMcpAppFrameMethod(msg.method)) return null
+  if (msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number') return null
+  const params = msg.params
+  if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) return null
+  return { jsonrpc: '2.0', id: (msg.id as string | number | null | undefined) ?? null, method: msg.method, params: (params as Record<string, unknown> | undefined) ?? {} }
+}
 
 export type PluginBridgeMethod = (typeof PLUGIN_BRIDGE_METHODS)[number]
 

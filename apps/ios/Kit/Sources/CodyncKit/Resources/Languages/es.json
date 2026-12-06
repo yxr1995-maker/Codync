@@ -2855,5 +2855,11 @@
   "No tasks yet": "Aún no hay tareas",
   "Move to": "Mover a",
   "Extension views": "Vistas de extensión",
-  "Group settings": "Configuración del grupo"
+  "Group settings": "Configuración del grupo",
+  "Allow {name} to call {tool} once?": "¿Permitir que {name} llame a {tool} una vez?",
+  "This tool may change data. It is allowed for this call only.": "Esta herramienta puede cambiar datos. Solo se permite para esta llamada.",
+  "Another tool confirmation is already open": "Ya hay otra confirmación de herramienta abierta",
+  "MCP app could not load": "No se pudo cargar la aplicación MCP",
+  "MCP app is too large to display": "La aplicación MCP es demasiado grande para mostrarla",
+  "MCP app was stopped for safety": "La aplicación MCP se detuvo por seguridad"
 }

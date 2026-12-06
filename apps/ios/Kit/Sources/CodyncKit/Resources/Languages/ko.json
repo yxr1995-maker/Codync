@@ -2855,5 +2855,11 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Allow {name} to call {tool} once?": "{name}이(가) {tool}을(를) 한 번 호출하도록 허용할까요?",
+  "This tool may change data. It is allowed for this call only.": "이 도구는 데이터를 변경할 수 있습니다. 이 호출에만 허용됩니다.",
+  "Another tool confirmation is already open": "다른 도구 확인이 이미 열려 있습니다",
+  "MCP app could not load": "MCP 앱을 불러올 수 없습니다",
+  "MCP app is too large to display": "MCP 앱이 너무 커서 표시할 수 없습니다",
+  "MCP app was stopped for safety": "MCP 앱이 안전을 위해 중지되었습니다"
 }

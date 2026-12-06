@@ -10,7 +10,6 @@ import {
   extractFullscreenSlots,
   extractPipSlots,
   extractMessageActions,
-  extractMessageCardSlots,
   type PluginUiSlotEntry,
 } from '@shared/plugin-slots'
 import { canOpenAttachmentPreview } from '@shared/plugin-slots'
@@ -54,7 +53,7 @@ import { PermissionCard, ThreadLine } from './PermissionCard'
 import { ConnectionRequestCard } from '../marketplace/ConnectionRequestCard'
 import { AgentSwitchNotice, HandoffNotice, UserSwitchNotice } from './HandoffNotice'
 import { PluginChatHostContext } from '../plugin-chat-context'
-import { PluginSlotFrame } from '../PluginSlotFrame'
+import { McpAppFrame } from './McpAppFrame'
 import './plugin-message-card.css'
 import { ModelFallbackNotice, ResendNotice } from './FallbackNotices'
 
@@ -497,17 +496,39 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
   )
 }
 
+function detectMcpAppServerId(value: unknown, seen = new Set<object>()): string | null {
+  if (!value || typeof value !== 'object' || seen.has(value as object)) return null
+  seen.add(value as object)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = detectMcpAppServerId(item, seen)
+      if (found) return found
+    }
+    return null
+  }
+  const obj = value as Record<string, unknown>
+  const meta = obj._meta
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    const ui = (meta as Record<string, unknown>).ui
+    if (ui && typeof ui === 'object' && !Array.isArray(ui)) {
+      const serverId = (ui as Record<string, unknown>).serverId
+      if (typeof serverId === 'string' && serverId.length > 0) return serverId
+    }
+  }
+  for (const nested of Object.values(obj)) {
+    const found = detectMcpAppServerId(nested, seen)
+    if (found) return found
+  }
+  return null
+}
+
 function PluginMessageCard({ entry }: { entry: Entry }) {
   const tr = useTr()
   const store = useLiveStore()
   const resourceUri = detectMcpAppsUiResource(entry.data) ?? detectMcpAppsUiResource((entry.data as { toolResult?: unknown }).toolResult)
-  const slots = useMemo(
-    () => extractMessageCardSlots(store.computer.id, store.plugins),
-    [store.computer.id, store.plugins],
-  )
-  const slot = slots[0]
+  const serverId = detectMcpAppServerId(entry.data) ?? detectMcpAppServerId((entry.data as { toolResult?: unknown }).toolResult)
   const [expanded, setExpanded] = useState(false)
-  if (!resourceUri || !slot) return null
+  if (!resourceUri) return null
   return (
     <div className="plugin-message-card" data-resource-uri={resourceUri}>
       <button
@@ -516,17 +537,16 @@ function PluginMessageCard({ entry }: { entry: Entry }) {
         aria-expanded={expanded}
         onClick={() => setExpanded((value) => !value)}
       >
-        <Icon name={slot.icon || 'puzzlepiece'} size={12} />
+        <Icon name="puzzlepiece" size={12} />
         <Text size="caption" tone="secondary">{tr(expanded ? 'Hide plugin card' : 'Show plugin card')}</Text>
       </button>
       {expanded ? (
-        <PluginSlotFrame
+        <McpAppFrame
           computerId={store.computer.id}
-          pluginId={slot.pluginId}
-          entry={slot.entry}
-          boundBotId={entry.botId}
-          store={store}
-          toolContext={{ resourceUri, entryId: entry.id, botId: entry.botId }}
+          botId={entry.botId}
+          entryId={entry.id}
+          serverId={serverId}
+          resourceUri={resourceUri}
           className="plugin-message-card-frame"
         />
       ) : null}

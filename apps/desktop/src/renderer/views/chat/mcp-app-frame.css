@@ -1,0 +1,35 @@
+.mcp-app-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.mcp-app-iframe {
+  display: block;
+  width: 100%;
+  height: var(--mcp-app-height, 180px);
+  min-height: 180px;
+  max-height: 360px;
+  background: var(--panel);
+  border: 0;
+  border-radius: var(--radius-s);
+}
+
+.mcp-app-error,
+.mcp-app-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+}
+
+.mcp-app-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
