@@ -2880,5 +2880,17 @@
   "Open in preview": "Ouvrir dans l’aperçu",
   "Interactive preview": "Aperçu interactif",
   "Preview paused": "Aperçu en pause",
-  "Resume interaction": "Reprendre l’interaction"
+  "Resume interaction": "Reprendre l’interaction",
+  "Import skill pack": "Importer un pack de compétences",
+  "Add a GitHub repository or a local folder to your library": "Ajoutez un dépôt GitHub ou un dossier local à votre bibliothèque",
+  "GitHub repository URL or local folder path": "URL du dépôt GitHub ou chemin du dossier local",
+  "Optional subpath": "Sous-chemin facultatif",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "Les compétences sont ajoutées à votre bibliothèque et restent désactivées pour les bots existants jusqu’à ce que vous les activiez.",
+  "Importing…": "Importation…",
+  "Import another": "Importer un autre",
+  "Import result": "Résultat de l’importation",
+  "Added {count}": "Ajoutés : {count}",
+  "Skipped {count}": "Ignorés : {count}",
+  "Failed {count}": "Échoués : {count}",
+  "Subpath": "Sous-chemin"
 }

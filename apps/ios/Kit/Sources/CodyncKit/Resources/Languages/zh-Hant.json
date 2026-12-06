@@ -2880,5 +2880,17 @@
   "Open in preview": "在預覽中開啟",
   "Interactive preview": "互動式預覽",
   "Preview paused": "預覽已暫停",
-  "Resume interaction": "恢復互動"
+  "Resume interaction": "恢復互動",
+  "Import skill pack": "匯入技能包",
+  "Add a GitHub repository or a local folder to your library": "將 GitHub 存放庫或本機資料夾新增到技能庫",
+  "GitHub repository URL or local folder path": "GitHub 存放庫 URL 或本機資料夾路徑",
+  "Optional subpath": "可選子路徑",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "技能會新增到技能庫，在你開啟之前不會為既有 Bot 啟用。",
+  "Importing…": "匯入中…",
+  "Import another": "繼續匯入",
+  "Import result": "匯入結果",
+  "Added {count}": "已新增 {count}",
+  "Skipped {count}": "已略過 {count}",
+  "Failed {count}": "失敗 {count}",
+  "Subpath": "子路徑"
 }
