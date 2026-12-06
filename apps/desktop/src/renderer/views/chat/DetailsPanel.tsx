@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { hasLibrary } from '@shared/artifacts'
 import { fill } from '@shared/fill'
 import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
@@ -9,7 +9,7 @@ import type { WorkTask } from '@shared/work'
 import type { ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
-import { CardSection, IconButton, RowLabel } from '../../components/Controls'
+import { CardSection, ChoicePicker, IconButton, RowLabel, ValueRow } from '../../components/Controls'
 import { Dialog, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { analytics, useScreenViewed } from '../../store/analytics'
 import { LeadAgentBadge } from '../../components/LeadAgentBadge'
@@ -32,6 +32,7 @@ import '../bots/bots.css'
 import './details-panel.css'
 import { prefs, usePref } from '../../lib/prefs'
 import { useTr } from '../../lib/use-language'
+import { parseGroupMeta, type GroupMeta } from '@shared/group-meta'
 import { GroupKanbanPanel } from './GroupKanbanPanel'
 import { hasGroupExtensionViews } from './group-kanban-view'
 
@@ -136,7 +137,12 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
               <Identity bot={bot} />
               <div className="group-details-flow">
                 <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
-                <GroupMembersList group={bot} editGroup={editGroup} />
+                <GroupMembersList
+                  key={`members-${botId}`}
+                  group={bot}
+                  botId={botId}
+                  editGroup={editGroup}
+                />
                 {hasGroupExtensionViews(groupPluginTabs) ? (
                   <GroupExtensionViews tabs={groupPluginTabs} onOpen={setOpenedPluginTab} />
                 ) : null}
@@ -248,13 +254,99 @@ function Identity({ bot }: { bot: Bot }) {
   )
 }
 
-/** A group's bots (Grok Bot's member list); clicking a local member opens its own chat. */
-function GroupMembersList({ group, editGroup }: { group: Bot; editGroup: () => void }) {
+/** A group's bots (Grok Bot's member list), preceded by who answers the room; clicking a local member opens its own chat. */
+function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: string; editGroup: () => void }) {
   const tr = useTr()
   const store = useStore()
+  const [meta, setMeta] = useState<GroupMeta | null>(null)
+  const [conflictNotice, setConflictNotice] = useState(false)
+  const pending = useRef<GroupMeta | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const members = useMemo(() => store.members(group), [store, group])
+
+  useEffect(() => {
+    let active = true
+    analytics.track({ event: 'group_meta', action: 'open' })
+    store.ready().then((client) => client.groupMetaGet(botId)).then((result) => {
+      if (!active) return
+      setMeta(parseGroupMeta(result.meta))
+      setConflictNotice(false)
+    }).catch(() => { if (active) setMeta(null) })
+    return () => { active = false }
+  }, [store, botId])
+
+  useEffect(() => {
+    if (!conflictNotice) return
+    const notice = setTimeout(() => setConflictNotice(false), 4000)
+    return () => clearTimeout(notice)
+  }, [conflictNotice])
+
+  const flush = useCallback(() => {
+    const next = pending.current
+    pending.current = null
+    if (!next) return
+    analytics.track({ event: 'group_meta', action: 'save' })
+    store.ready().then((client) => client.groupMetaSave(botId, next)).then((result) => {
+      if (result.conflict && result.current) {
+        analytics.track({ event: 'group_meta', action: 'conflict' })
+        setMeta(parseGroupMeta(result.current))
+        setConflictNotice(true)
+        return
+      }
+      if (result.meta) setMeta(parseGroupMeta(result.meta))
+    }).catch(() => undefined)
+  }, [store, botId])
+
+  const update = (next: GroupMeta) => {
+    setMeta(next)
+    pending.current = next
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(flush, 350)
+  }
+
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current)
+    flush()
+  }, [flush])
+
+  const policy = meta?.replyPolicy ?? 'auto'
+  const policyOptions = [
+    { id: 'auto', label: 'Auto route' },
+    { id: 'admin', label: 'Admin moderates' },
+    { id: 'mention', label: 'Mentions only' },
+  ]
+  const adminOptions: { id: string; label: string }[] = [
+    { id: '', label: 'Unassigned' },
+    ...members.map((member) => ({ id: member.id, label: member.name })),
+  ]
   return (
     <CardSection title="Members">
-      {store.members(group).map((bot) => {
+      {conflictNotice ? (
+        <div className="group-meta-conflict" role="status">
+          <Text size="caption" tone="tertiary">{tr('Conflict reloaded')}</Text>
+        </div>
+      ) : null}
+      <ValueRow label="Who answers">
+        {meta ? (
+          <ChoicePicker
+            fits
+            selection={policy}
+            options={policyOptions}
+            onChange={(replyPolicy) => update({ ...meta, replyPolicy: replyPolicy as GroupMeta['replyPolicy'] })}
+          />
+        ) : null}
+      </ValueRow>
+      {policy === 'admin' && meta ? (
+        <ValueRow label="Admin">
+          <ChoicePicker
+            fits
+            selection={meta.adminId}
+            options={adminOptions}
+            onChange={(adminId) => update({ ...meta, adminId })}
+          />
+        </ValueRow>
+      ) : null}
+      {members.map((bot) => {
         const remote = store.remoteMember(bot.id)
         const content = (
           <>

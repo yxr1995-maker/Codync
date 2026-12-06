@@ -2854,5 +2854,18 @@
   "No tasks yet": "Noch keine Aufgaben",
   "Move to": "Verschieben nach",
   "Extension views": "Erweiterungsansichten",
-  "Group settings": "Gruppeneinstellungen"
+  "Group settings": "Gruppeneinstellungen",
+  "Acceptance criteria": "Abnahmekriterien",
+  "Add criterion": "Kriterium hinzufügen",
+  "Criterion title": "Titel des Kriteriums",
+  "Mark done": "Als erledigt markieren",
+  "Remove criterion": "Kriterium entfernen",
+  "Group announcement": "Gruppenankündigung",
+  "Add announcement": "Ankündigung hinzufügen",
+  "Edit announcement": "Ankündigung bearbeiten",
+  "Who answers": "Wer antwortet",
+  "Auto route": "Automatische Zustellung",
+  "Admin moderates": "Admin moderiert",
+  "Mentions only": "Nur Erwähnungen",
+  "Conflict reloaded": "Konflikt – neu geladen"
 }

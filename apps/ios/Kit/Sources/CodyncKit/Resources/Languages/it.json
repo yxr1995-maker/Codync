@@ -2854,5 +2854,18 @@
   "No tasks yet": "Nessuna attività ancora",
   "Move to": "Sposta in",
   "Extension views": "Viste estensione",
-  "Group settings": "Impostazioni del gruppo"
+  "Group settings": "Impostazioni del gruppo",
+  "Acceptance criteria": "Criteri di accettazione",
+  "Add criterion": "Aggiungi criterio",
+  "Criterion title": "Titolo del criterio",
+  "Mark done": "Segna come completato",
+  "Remove criterion": "Rimuovi criterio",
+  "Group announcement": "Annuncio del gruppo",
+  "Add announcement": "Aggiungi annuncio",
+  "Edit announcement": "Modifica annuncio",
+  "Who answers": "Chi risponde",
+  "Auto route": "Rotta automatica",
+  "Admin moderates": "Modera l’admin",
+  "Mentions only": "Solo menzioni",
+  "Conflict reloaded": "Conflitto: ricaricato"
 }

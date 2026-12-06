@@ -14,6 +14,7 @@ import {
 } from './group-kanban-view.ts'
 
 const sampleBoard: KanbanBoard = {
+  ...emptyKanbanBoard(),
   goal: '完成 v3 单流改版',
   tasks: [
     { id: 't1', title: '待办任务', description: '', status: 'todo', owner: 'b1', priority: 'normal' },
@@ -46,7 +47,7 @@ test('groupKanbanTasks omits empty groups and expands a status when explicitly f
 
 test('showKanbanToolbar hides toolbar when board has zero tasks', () => {
   assert.equal(showKanbanToolbar(emptyKanbanBoard()), false)
-  assert.equal(showKanbanToolbar({ goal: '只设目标', tasks: [] }), false)
+  assert.equal(showKanbanToolbar({ ...emptyKanbanBoard(), goal: '只设目标' }), false)
   assert.equal(showKanbanToolbar(sampleBoard), true)
 })
 

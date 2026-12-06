@@ -1,4 +1,24 @@
 /* Group-details goal & shared tasks: single-flow vertical groups in native Codync tokens. */
+.kanban-conflict-note {
+  padding: 8px 14px;
+}
+.kanban-goal-accessory {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.kanban-goal-count {
+  min-width: 28px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  transition: background-color var(--hover);
+}
+.kanban-goal-count:hover:not(:disabled) {
+  background: var(--field);
+}
+.kanban-goal-count:disabled {
+  opacity: 0.4;
+}
 .kanban-goal-edit {
   padding: 0 4px;
   border-radius: var(--radius-xs);
@@ -38,6 +58,94 @@
 .kanban-sheet-input::placeholder,
 .kanban-sheet-textarea::placeholder {
   color: var(--tertiary);
+}
+
+.kanban-checklist {
+  display: flex;
+  flex-direction: column;
+}
+.kanban-criterion-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 52px;
+  margin: 0;
+  padding: 12px 14px;
+}
+.kanban-criterion-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.kanban-criterion-check {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--text);
+}
+.kanban-criterion-menu {
+  flex: none;
+  color: var(--tertiary);
+  transition: color var(--hover), background-color var(--hover);
+}
+.kanban-criterion-row:hover .kanban-criterion-menu,
+.kanban-criterion-menu[aria-expanded='true'] {
+  color: var(--text);
+}
+.kanban-criterion-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  text-align: left;
+  transition: background-color var(--hover);
+}
+.kanban-criterion-add:hover {
+  background: var(--field);
+}
+.kanban-criterion-add-row {
+  padding: 12px 14px;
+}
+.kanban-criterion-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-body);
+  line-height: 1.4;
+  padding: 0;
+}
+.kanban-criterion-input::placeholder {
+  color: var(--tertiary);
+}
+.kanban-announcement-full {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+.kanban-announcement-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.kanban-announcement-collapse {
+  align-self: flex-start;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  transition: background-color var(--hover);
+}
+.kanban-announcement-collapse:hover {
+  background: var(--field);
 }
 
 .kanban-section {

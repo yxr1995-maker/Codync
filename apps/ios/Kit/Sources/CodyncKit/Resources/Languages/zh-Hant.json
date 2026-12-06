@@ -2854,5 +2854,18 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Acceptance criteria": "驗收標準",
+  "Add criterion": "新增驗收項",
+  "Criterion title": "驗收項標題",
+  "Mark done": "標記為完成",
+  "Remove criterion": "刪除驗收項",
+  "Group announcement": "群公告",
+  "Add announcement": "新增公告",
+  "Edit announcement": "編輯公告",
+  "Who answers": "誰來回話",
+  "Auto route": "自動路由",
+  "Admin moderates": "管理員主持",
+  "Mentions only": "僅限提及",
+  "Conflict reloaded": "衝突，已重新載入"
 }

@@ -2854,5 +2854,18 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Acceptance criteria": "수락 기준",
+  "Add criterion": "기준 추가",
+  "Criterion title": "기준 제목",
+  "Mark done": "완료로 표시",
+  "Remove criterion": "기준 삭제",
+  "Group announcement": "그룹 공지",
+  "Add announcement": "공지 추가",
+  "Edit announcement": "공지 편집",
+  "Who answers": "누가 답변할지",
+  "Auto route": "자동 라우팅",
+  "Admin moderates": "관리자 중재",
+  "Mentions only": "멘션만",
+  "Conflict reloaded": "충돌이 있어 다시 불러옴"
 }

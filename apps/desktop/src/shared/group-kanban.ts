@@ -13,12 +13,22 @@ export interface KanbanTask {
   priority: KanbanPriority
 }
 
+export interface KanbanCriterion {
+  id: string
+  title: string
+  done: boolean
+}
+
 export interface KanbanBoard {
+  /** Incremented by the host on every save; the client sends it back for a compare-and-set write. */
+  revision: number
   goal: string
+  announcement: string
+  checklist: KanbanCriterion[]
   tasks: KanbanTask[]
 }
 
-export const emptyKanbanBoard = (): KanbanBoard => ({ goal: '', tasks: [] })
+export const emptyKanbanBoard = (): KanbanBoard => ({ revision: 1, goal: '', announcement: '', checklist: [], tasks: [] })
 
 export type KanbanTab = 'members' | 'board'
 
@@ -49,13 +59,25 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-/** A host answer is data, not trusted UI state: drop malformed cards rather than rendering them. */
+/** A host answer is data, not trusted UI state: drop malformed cards rather than rendering them. Records written
+ * before revisions, the announcement and the acceptance criteria existed read with their defaults. */
 export function parseKanbanBoard(value: unknown): KanbanBoard {
   if (!value || typeof value !== 'object') return emptyKanbanBoard()
   const raw = value as Record<string, unknown>
   const tasks = Array.isArray(raw.tasks) ? raw.tasks : []
+  const checklist = Array.isArray(raw.checklist) ? raw.checklist : []
   return {
+    revision: typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) && raw.revision >= 1 ? raw.revision : 1,
     goal: asString(raw.goal),
+    announcement: asString(raw.announcement),
+    checklist: checklist.flatMap((entry: unknown): KanbanCriterion[] => {
+      if (!entry || typeof entry !== 'object') return []
+      const criterion = entry as Record<string, unknown>
+      const id = asString(criterion.id)
+      const title = asString(criterion.title)
+      if (!id || !title) return []
+      return [{ id, title, done: criterion.done === true }]
+    }),
     tasks: tasks.flatMap((entry: unknown): KanbanTask[] => {
       if (!entry || typeof entry !== 'object') return []
       const task = entry as Record<string, unknown>
@@ -74,6 +96,25 @@ export function parseKanbanBoard(value: unknown): KanbanBoard {
       }]
     }),
   }
+}
+
+/** How many acceptance criteria are ticked off, for the goal card's compact accessory. */
+export function checklistProgress(board: KanbanBoard): { done: number; total: number } {
+  return { done: board.checklist.filter((item) => item.done).length, total: board.checklist.length }
+}
+
+export function upsertKanbanCriterion(board: KanbanBoard, item: KanbanCriterion): KanbanBoard {
+  const exists = board.checklist.some((entry) => entry.id === item.id)
+  return {
+    ...board,
+    checklist: exists
+      ? board.checklist.map((entry) => entry.id === item.id ? item : entry)
+      : [...board.checklist, item],
+  }
+}
+
+export function removeKanbanCriterion(board: KanbanBoard, id: string): KanbanBoard {
+  return { ...board, checklist: board.checklist.filter((item) => item.id !== id) }
 }
 
 /** The quote only fills the composer; sending stays the user's own action. */

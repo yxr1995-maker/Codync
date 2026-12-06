@@ -367,7 +367,8 @@
 .group-details-flow .card-row:has(> .kanban-goal-input),
 .group-details-flow .card-row:has(> .kanban-task-row),
 .group-details-flow .card-row:has(> .group-member-row),
-.group-details-flow .card-row:has(> .group-card-action-row) {
+.group-details-flow .card-row:has(> .group-card-action-row),
+.group-details-flow .card-row:has(> .value-row) {
   min-height: 0;
   padding: 0;
 }
@@ -401,6 +402,17 @@
   margin: 0;
   padding: 12px 14px;
   text-align: left;
+}
+/* Block C's first row keeps the same inset and height as the member rows under it. */
+.group-meta-conflict {
+  padding: 12px 14px;
+}
+.group-details-flow .value-row {
+  min-height: 52px;
+  padding: 12px 14px;
+}
+.group-details-flow .value-row .choice-picker.fits {
+  max-width: 148px;
 }
 .group-plugin-sheet-body {
   display: flex;

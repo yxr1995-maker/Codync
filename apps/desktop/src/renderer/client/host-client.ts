@@ -20,6 +20,7 @@ import type { Artifact, ArtifactChunk, LibraryItem } from '@shared/artifacts'
 import type { SideContextLine, SideHistoryTurn } from '@shared/side-ask'
 import type { PreviewContent, PreviewFile } from '@shared/preview'
 import type { KanbanBoard } from '@shared/group-kanban'
+import type { GroupMeta } from '@shared/group-meta'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
 import { fromOldAnswer, fromOldEvent, toHost } from '@shared/old-host'
@@ -359,8 +360,17 @@ export class HostClient {
     return this.call('groupKanbanGet', { groupId })
   }
 
-  groupKanbanSave(groupId: string, board: KanbanBoard): Promise<{ board: KanbanBoard }> {
+  /** A save may be a compare-and-set: the host answers `{ conflict: true, current }` when the board changed. */
+  groupKanbanSave(groupId: string, board: KanbanBoard): Promise<{ board?: KanbanBoard; conflict?: boolean; current?: KanbanBoard }> {
     return this.call('groupKanbanSave', { groupId, ...board })
+  }
+
+  groupMetaGet(groupId: string): Promise<{ meta: GroupMeta }> {
+    return this.call('groupMetaGet', { groupId })
+  }
+
+  groupMetaSave(groupId: string, meta: GroupMeta): Promise<{ meta?: GroupMeta; conflict?: boolean; current?: GroupMeta }> {
+    return this.call('groupMetaSave', { groupId, ...meta })
   }
 
   library(botId: string): Promise<{ items: LibraryItem[] }> {

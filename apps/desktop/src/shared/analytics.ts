@@ -124,7 +124,8 @@ export type AnalyticsEvent =
   | { event: 'side_question_asked' }
   | { event: 'side_question_answered'; outcome: 'answered' | 'unsupported' | 'failed' }
   | { event: 'preview_opened'; from: 'address' | 'dev_server' }
-  | { event: 'group_kanban'; action: 'open' | 'save' | 'quote' }
+  | { event: 'group_kanban'; action: 'open' | 'save' | 'quote' | 'criterion' | 'announcement' | 'conflict' }
+  | { event: 'group_meta'; action: 'open' | 'save' | 'conflict' }
   | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
   /** A folded Threads heading showed a coral mark, once per app session: whose thread gave it, and whether bot
    * threads' status shows on its computer (`bot` with it off is the folded-heading bug, always 0 since its fix). */

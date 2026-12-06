@@ -227,9 +227,14 @@ pub enum Reported {
     PreviewOpened {
         from: PreviewFrom,
     },
-    /// The group details' embedded board: opened, saved, or quoted into the chat draft.
+    /// The group details' embedded board: opened, saved, quoted into the chat draft, or its acceptance
+    /// criteria or announcement changed; a save that lost a revision race.
     GroupKanban {
         action: KanbanAction,
+    },
+    /// The group details' reply routing: read, changed, or a save that lost a revision race.
+    GroupMeta {
+        action: GroupMetaAction,
     },
     /// Group by computer or Group by status switched on a desktop list.
     ListLayoutChanged {
@@ -513,6 +518,22 @@ pub enum KanbanAction {
     Open,
     Save,
     Quote,
+    Criterion,
+    Announcement,
+    /// A save that named a revision the host no longer held; the panel reloaded the current board.
+    Conflict,
+    #[serde(other)]
+    Other,
+}
+
+/// What the group's reply routing row was used for; never who it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMetaAction {
+    Open,
+    Save,
+    /// A save that named a revision the host no longer held; the rows reloaded the current policy.
+    Conflict,
     #[serde(other)]
     Other,
 }
@@ -948,6 +969,7 @@ mod tests {
             (json!({"event": "panel_maximized", "app": "desktop", "on": false}), Event::PanelMaximized),
             (json!({"event": "preview_opened", "app": "desktop", "from": "dev_server"}), Event::PreviewOpened),
             (json!({"event": "group_kanban", "app": "desktop", "action": "quote"}), Event::GroupKanban),
+            (json!({"event": "group_meta", "app": "desktop", "action": "conflict"}), Event::GroupMeta),
             (
                 json!({"event": "list_layout_changed", "app": "desktop", "list": "threads", "option": "computer", "on": true}),
                 Event::ListLayoutChanged,

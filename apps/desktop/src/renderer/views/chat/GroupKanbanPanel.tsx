@@ -1,5 +1,19 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
-import { KANBAN_PRIORITIES, emptyKanbanBoard, moveKanbanTask, parseKanbanBoard, quoteKanbanTask, removeKanbanTask, upsertKanbanTask, type KanbanBoard, type KanbanPriority, type KanbanStatus, type KanbanTask } from '@shared/group-kanban'
+import {
+  KANBAN_PRIORITIES,
+  emptyKanbanBoard,
+  moveKanbanTask,
+  parseKanbanBoard,
+  quoteKanbanTask,
+  removeKanbanCriterion,
+  removeKanbanTask,
+  upsertKanbanCriterion,
+  upsertKanbanTask,
+  type KanbanBoard,
+  type KanbanPriority,
+  type KanbanStatus,
+  type KanbanTask,
+} from '@shared/group-kanban'
 import type { Bot } from '@shared/models'
 import { Button, CardForm, CardSection, ChoicePicker, IconButton, Spinner, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -10,9 +24,12 @@ import { analytics } from '../../store/analytics'
 import { useTr } from '../../lib/use-language'
 import {
   KANBAN_GROUP_ORDER,
+  announcementPreview,
+  checklistAccessory,
   createDefaultCollapsedGroups,
   groupKanbanTasks,
   kanbanGoalDisplay,
+  nextCriterionId,
   resolveKanbanOwnerName,
   showKanbanToolbar,
 } from './group-kanban-view'
@@ -31,7 +48,7 @@ const editor = (status: KanbanStatus): Editor => ({
   id: null, title: '', description: '', status, owner: '', priority: 'normal',
 })
 
-/** Group goal and shared tasks sections in the single-flow group details sidebar. */
+/** Group goal, acceptance criteria, announcement and shared tasks in the single-flow group details sidebar. */
 export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   group: Bot
   botId: string
@@ -43,6 +60,13 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   const [loaded, setLoaded] = useState(false)
   const [goalDraft, setGoalDraft] = useState('')
   const [editingGoal, setEditingGoal] = useState(false)
+  const [checklistOpen, setChecklistOpen] = useState(false)
+  const [addingCriterion, setAddingCriterion] = useState(false)
+  const [criterionDraft, setCriterionDraft] = useState('')
+  const [announcementOpen, setAnnouncementOpen] = useState(false)
+  const [editingAnnouncement, setEditingAnnouncement] = useState(false)
+  const [announcementDraft, setAnnouncementDraft] = useState('')
+  const [conflictNotice, setConflictNotice] = useState(false)
   const [editing, setEditing] = useState<Editor | null>(null)
   const [statusFilter, setStatusFilter] = useState<KanbanStatus | 'all'>('all')
   const [ownerFilter, setOwnerFilter] = useState('all')
@@ -58,6 +82,11 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     analytics.track({ event: 'group_kanban', action: 'open' })
     setLoaded(false)
     setEditingGoal(false)
+    setChecklistOpen(false)
+    setAddingCriterion(false)
+    setAnnouncementOpen(false)
+    setEditingAnnouncement(false)
+    setConflictNotice(false)
     store.ready().then((client) => client.groupKanbanGet(botId)).then((result) => {
       if (!active) return
       const next = parseKanbanBoard(result.board)
@@ -68,12 +97,31 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     return () => { active = false }
   }, [store, botId])
 
+  useEffect(() => {
+    if (!conflictNotice) return
+    const timer = setTimeout(() => setConflictNotice(false), 4000)
+    return () => clearTimeout(timer)
+  }, [conflictNotice])
+
   const flush = useCallback(() => {
     const next = pending.current
     pending.current = null
     if (!next) return
     analytics.track({ event: 'group_kanban', action: 'save' })
-    store.ready().then((client) => client.groupKanbanSave(botId, next)).catch(() => undefined)
+    store.ready().then((client) => client.groupKanbanSave(botId, next)).then((result) => {
+      if (result.conflict && result.current) {
+        analytics.track({ event: 'group_kanban', action: 'conflict' })
+        const current = parseKanbanBoard(result.current)
+        setBoard(current)
+        setGoalDraft(current.goal)
+        setConflictNotice(true)
+        return
+      }
+      if (!result.board) return
+      const saved = parseKanbanBoard(result.board)
+      // Keep the revision the host stamped for the next save, but never overwrite a later local edit.
+      setBoard((prev) => prev === next ? saved : prev)
+    }).catch(() => undefined)
   }, [store, botId])
 
   const update = useCallback((next: KanbanBoard) => {
@@ -102,6 +150,41 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   const commitGoal = () => {
     saveGoal()
     setEditingGoal(false)
+  }
+
+  const toggleCriterion = (id: string) => {
+    analytics.track({ event: 'group_kanban', action: 'criterion' })
+    update({
+      ...board,
+      checklist: board.checklist.map((item) => item.id === id ? { ...item, done: !item.done } : item),
+    })
+  }
+
+  const commitCriterion = () => {
+    const title = criterionDraft.trim()
+    setAddingCriterion(false)
+    setCriterionDraft('')
+    if (!title) return
+    analytics.track({ event: 'group_kanban', action: 'criterion' })
+    update(upsertKanbanCriterion(board, { id: nextCriterionId(board.checklist), title, done: false }))
+  }
+
+  const removeCriterion = (id: string) => {
+    analytics.track({ event: 'group_kanban', action: 'criterion' })
+    update(removeKanbanCriterion(board, id))
+  }
+
+  const startEditAnnouncement = () => {
+    setAnnouncementDraft(board.announcement)
+    setEditingAnnouncement(true)
+  }
+
+  const saveAnnouncement = () => {
+    const announcement = announcementDraft.trim()
+    setEditingAnnouncement(false)
+    if (!announcement || announcement === board.announcement) return
+    analytics.track({ event: 'group_kanban', action: 'announcement' })
+    update({ ...board, announcement })
   }
 
   const saveCard = () => {
@@ -142,6 +225,8 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   }
 
   const goalDisplay = kanbanGoalDisplay(board.goal)
+  const count = checklistAccessory(board)
+  const announcement = board.announcement.trim()
   const effectiveOwnerFilter = ownerFilter === 'all' || members.some((member) => member.id === ownerFilter) ? ownerFilter : 'all'
   const toolbarVisible = showKanbanToolbar(board)
   const groups = groupKanbanTasks(board, statusFilter, effectiveOwnerFilter, collapsed)
@@ -173,12 +258,33 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
 
   return (
     <>
+      {conflictNotice ? (
+        <div className="kanban-conflict-note" role="status">
+          <Text size="caption" tone="tertiary">{tr('Conflict reloaded')}</Text>
+        </div>
+      ) : null}
       <CardSection
         title="Group goal"
         accessory={!editingGoal ? (
-          <button type="button" className="kanban-goal-edit" disabled={!loaded} onClick={startEditGoal}>
-            <Text size="caption" tone="tertiary">{tr('Edit')}</Text>
-          </button>
+          <div className="kanban-goal-accessory">
+            {count ? (
+              <button
+                type="button"
+                className="kanban-goal-count"
+                aria-expanded={checklistOpen}
+                title={tr('Acceptance criteria')}
+                aria-label={tr('Acceptance criteria')}
+                disabled={!loaded}
+                onClick={() => setChecklistOpen((open) => !open)}
+              >
+                <Text size="caption" tone="tertiary" tabular>{count}</Text>
+              </button>
+            ) : null}
+            <button type="button" className="kanban-goal-edit" disabled={!loaded} onClick={startEditGoal}>
+              <Text size="caption" tone="tertiary">{tr('Edit')}</Text>
+            </button>
+            {announcement ? null : <AnnouncementAddMenu onAdd={startEditAnnouncement} />}
+          </div>
         ) : null}
       >
         {editingGoal ? (
@@ -218,7 +324,85 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
             </Text>
           </button>
         )}
+        {!checklistOpen ? null : (
+          <div className="kanban-checklist">
+            {board.checklist.map((item) => (
+              <Fragment key={item.id}>
+                <div className="kanban-criterion-row">
+                  <button
+                    type="button"
+                    className="kanban-criterion-main"
+                    title={tr(item.done ? 'Mark done' : 'Acceptance criteria')}
+                    onClick={() => toggleCriterion(item.id)}
+                  >
+                    <span className="kanban-criterion-check" aria-hidden="true">
+                      {item.done ? <Icon name="checkmark" size={11} weight="semibold" /> : null}
+                    </span>
+                    <Text size="body" tone={item.done ? 'secondary' : 'text'} truncate title={item.title}>
+                      {item.title}
+                    </Text>
+                  </button>
+                  <CriterionRowMenu title={item.title} onRemove={() => removeCriterion(item.id)} />
+                </div>
+              </Fragment>
+            ))}
+            {addingCriterion ? (
+              <div className="kanban-criterion-row kanban-criterion-add-row">
+                <input
+                  className="kanban-criterion-input"
+                  autoFocus
+                  value={criterionDraft}
+                  placeholder={tr('Criterion title')}
+                  aria-label={tr('Criterion title')}
+                  onChange={(event) => setCriterionDraft(event.target.value)}
+                  onBlur={commitCriterion}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                      event.preventDefault()
+                      commitCriterion()
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault()
+                      setAddingCriterion(false)
+                      setCriterionDraft('')
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <button type="button" className="kanban-criterion-row kanban-criterion-add" onClick={() => setAddingCriterion(true)}>
+                <Icon name="plus" size={11} weight="semibold" color="var(--tertiary)" />
+                <Text size="body" tone="tertiary">{tr('Add criterion')}</Text>
+              </button>
+            )}
+          </div>
+        )}
       </CardSection>
+
+      {announcement ? (
+        <CardSection
+          title="Group announcement"
+          accessory={announcementOpen ? (
+            <button type="button" className="kanban-goal-edit" onClick={startEditAnnouncement}>
+              <Text size="caption" tone="tertiary">{tr('Edit announcement')}</Text>
+            </button>
+          ) : null}
+        >
+          {announcementOpen ? (
+            <div className="kanban-announcement-full">
+              <Text size="body" tone="text" className="kanban-announcement-text">{announcement}</Text>
+              <button type="button" className="kanban-announcement-collapse" onClick={() => setAnnouncementOpen(false)}>
+                <Text size="caption" tone="tertiary">{tr('Cancel')}</Text>
+              </button>
+            </div>
+          ) : (
+            <button type="button" className="kanban-goal-row" onClick={() => setAnnouncementOpen(true)}>
+              <Text size="body" tone="text" truncate title={announcementPreview(announcement)}>
+                {announcementPreview(announcement)}
+              </Text>
+            </button>
+          )}
+        </CardSection>
+      ) : null}
 
       <section className="kanban-section">
         <div className="card-section-title">
@@ -397,6 +581,87 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
           </SheetPage>
         ) : null}
       </Sheet>
+
+      <Sheet open={editingAnnouncement} onClose={() => setEditingAnnouncement(false)} width={440}>
+        {editingAnnouncement ? (
+          <SheetPage>
+            <ModalHeader icon="text.bubble" title={tr('Group announcement')} />
+            <CardForm>
+              <CardSection>
+                <textarea
+                  className="kanban-sheet-textarea"
+                  data-autofocus
+                  value={announcementDraft}
+                  placeholder={tr('Group announcement')}
+                  aria-label={tr('Group announcement')}
+                  rows={6}
+                  onChange={(event) => setAnnouncementDraft(event.target.value)}
+                />
+              </CardSection>
+            </CardForm>
+            <div className="kanban-sheet-footer">
+              <DialogButton onClick={() => setEditingAnnouncement(false)}>{tr('Cancel')}</DialogButton>
+              <DialogButton kind="prominent" disabled={!announcementDraft.trim()} onClick={saveAnnouncement}>
+                {tr('Save')}
+              </DialogButton>
+            </div>
+          </SheetPage>
+        ) : null}
+      </Sheet>
+    </>
+  )
+}
+
+function AnnouncementAddMenu({ onAdd }: { onAdd: () => void }) {
+  const tr = useTr()
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <IconButton
+        buttonRef={anchor}
+        title={tr('Add announcement')}
+        icon="ellipsis"
+        size={26}
+        iconSize={14}
+        menuOpen={open}
+        className="kanban-goal-menu"
+        onClick={() => setOpen((value) => !value)}
+      />
+      <AnchoredMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchor={anchor}
+        side="trailing"
+        items={() => [{ title: tr('Add announcement'), icon: 'text.bubble', action: onAdd }]}
+      />
+    </>
+  )
+}
+
+function CriterionRowMenu({ title, onRemove }: { title: string; onRemove: () => void }) {
+  const tr = useTr()
+  const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <IconButton
+        buttonRef={anchor}
+        title={tr('Remove criterion')}
+        icon="ellipsis"
+        size={26}
+        iconSize={14}
+        menuOpen={open}
+        className="kanban-criterion-menu"
+        onClick={() => setOpen((value) => !value)}
+      />
+      <AnchoredMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchor={anchor}
+        side="trailing"
+        items={() => [{ title: tr('Remove criterion'), detail: title, icon: 'trash', destructive: true, action: onRemove }]}
+      />
     </>
   )
 }

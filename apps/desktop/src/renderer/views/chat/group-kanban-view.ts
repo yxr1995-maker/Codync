@@ -1,4 +1,4 @@
-import { filterKanbanTasks, type KanbanBoard, type KanbanStatus, type KanbanTask } from '../../../shared/group-kanban.ts'
+import { checklistProgress, filterKanbanTasks, type KanbanBoard, type KanbanCriterion, type KanbanStatus, type KanbanTask } from '../../../shared/group-kanban.ts'
 import type { PluginGroupDetailsTabEntry } from '../../../shared/plugin-slots.ts'
 
 /** Fixed vertical display order for group shared tasks: review first, delivered last. */
@@ -29,6 +29,32 @@ export function showKanbanToolbar(board: KanbanBoard): boolean {
 export function kanbanGoalDisplay(goal: string): { text: string; isPlaceholder: boolean } {
   const trimmed = goal.trim()
   return { text: trimmed, isPlaceholder: trimmed.length === 0 }
+}
+
+/** The goal card shows `{done}/{total}` only when there are criteria to count. */
+export function checklistAccessory(board: KanbanBoard): string | null {
+  const { done, total } = checklistProgress(board)
+  return total === 0 ? null : `${done}/${total}`
+}
+
+export function kanbanAnnouncementSummary(announcement: string): string {
+  return announcement.trim().replace(/\s+/g, ' ')
+}
+
+/** A one-line summary of the announcement, cut at a word boundary where there is one. */
+export function announcementPreview(announcement: string, limit = 80): string {
+  const summary = kanbanAnnouncementSummary(announcement)
+  if (summary.length <= limit) return summary
+  const cut = summary.slice(0, limit)
+  const space = cut.lastIndexOf(' ')
+  return `${space > limit / 2 ? cut.slice(0, space) : cut}…`
+}
+
+export function nextCriterionId(checklist: readonly KanbanCriterion[]): string {
+  let id = `criterion-${Date.now().toString(36)}`
+  let suffix = 2
+  while (checklist.some((item) => item.id === id)) id = `criterion-${Date.now().toString(36)}-${suffix++}`
+  return id
 }
 
 export function resolveKanbanOwnerName(
