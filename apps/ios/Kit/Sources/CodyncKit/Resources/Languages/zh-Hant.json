@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "無法儲存 Bot",
   "Delete {name} on {computer}?": "要刪除 {computer} 上的 {name} 嗎？",
   "Couldn't delete bot": "無法刪除 Bot",
-  "Remote bots": "遠端 Bot"
+  "Remote bots": "遠端 Bot",
+  "Expand in right panel": "在右側面板中展開",
+  "Open in preview": "在預覽中開啟",
+  "Interactive preview": "互動式預覽",
+  "Preview paused": "預覽已暫停",
+  "Resume interaction": "恢復互動"
 }

@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "ボットを保存できませんでした",
   "Delete {name} on {computer}?": "{computer} の {name} を削除しますか？",
   "Couldn't delete bot": "ボットを削除できませんでした",
-  "Remote bots": "リモートボット"
+  "Remote bots": "リモートボット",
+  "Expand in right panel": "右パネルで展開",
+  "Open in preview": "プレビューで開く",
+  "Interactive preview": "インタラクティブプレビュー",
+  "Preview paused": "プレビューは一時停止中です",
+  "Resume interaction": "操作を再開"
 }

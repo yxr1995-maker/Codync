@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "Не удалось сохранить бота",
   "Delete {name} on {computer}?": "Удалить {name} на {computer}?",
   "Couldn't delete bot": "Не удалось удалить бота",
-  "Remote bots": "Удалённые боты"
+  "Remote bots": "Удалённые боты",
+  "Expand in right panel": "Развернуть в правой панели",
+  "Open in preview": "Открыть в предпросмотре",
+  "Interactive preview": "Интерактивный предпросмотр",
+  "Preview paused": "Предпросмотр приостановлен",
+  "Resume interaction": "Возобновить взаимодействие"
 }

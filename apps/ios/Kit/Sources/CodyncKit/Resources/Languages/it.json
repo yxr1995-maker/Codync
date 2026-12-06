@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "Impossibile salvare il bot",
   "Delete {name} on {computer}?": "Eliminare {name} su {computer}?",
   "Couldn't delete bot": "Impossibile eliminare il bot",
-  "Remote bots": "Bot remoti"
+  "Remote bots": "Bot remoti",
+  "Expand in right panel": "Espandi nel pannello destro",
+  "Open in preview": "Apri in anteprima",
+  "Interactive preview": "Anteprima interattiva",
+  "Preview paused": "Anteprima in pausa",
+  "Resume interaction": "Riprendi interazione"
 }

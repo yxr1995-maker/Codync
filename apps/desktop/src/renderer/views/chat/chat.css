@@ -271,6 +271,13 @@
   display: grid;
   gap: 6px;
 }
+.message.agent .message-body:has(.artifact-card) {
+  width: 100%;
+}
+.file-message:has(> .artifact-card) {
+  width: 100%;
+  max-width: min(100%, var(--column));
+}
 .user-status-error {
   margin-right: 4px;
 }

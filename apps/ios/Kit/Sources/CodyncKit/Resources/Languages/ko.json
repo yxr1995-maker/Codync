@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "봇을 저장할 수 없습니다",
   "Delete {name} on {computer}?": "{computer}의 {name}을(를) 삭제할까요?",
   "Couldn't delete bot": "봇을 삭제할 수 없습니다",
-  "Remote bots": "원격 봇"
+  "Remote bots": "원격 봇",
+  "Expand in right panel": "오른쪽 패널에서 펼치기",
+  "Open in preview": "미리 보기에서 열기",
+  "Interactive preview": "대화형 미리 보기",
+  "Preview paused": "미리 보기가 일시 중지됨",
+  "Resume interaction": "상호작용 재개"
 }

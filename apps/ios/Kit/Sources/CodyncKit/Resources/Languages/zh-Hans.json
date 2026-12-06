@@ -2875,5 +2875,10 @@
   "Couldn't save bot": "无法保存 Bot",
   "Delete {name} on {computer}?": "要删除 {computer} 上的 {name} 吗？",
   "Couldn't delete bot": "无法删除 Bot",
-  "Remote bots": "远端 Bot"
+  "Remote bots": "远端 Bot",
+  "Expand in right panel": "在右侧面板中展开",
+  "Open in preview": "在预览中打开",
+  "Interactive preview": "可交互预览",
+  "Preview paused": "预览已暂停",
+  "Resume interaction": "恢复交互"
 }
