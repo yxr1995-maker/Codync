@@ -44,6 +44,63 @@ textarea.field-box {
 .workspace-pill-label {
   max-width: 160px;
 }
+.bot-plugin-toggle {
+  width: 100%;
+  min-width: 0;
+}
+
+.bot-plugin-state {
+  flex: none;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  color: var(--tertiary);
+  font-size: var(--text-caption);
+}
+
+.bot-plugin-state:hover {
+  background: var(--field);
+}
+
+.bot-skill-group {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
+.bot-connector-row {
+  width: 100%;
+  min-width: 0;
+}
+
+.bot-connector-row .detail-note {
+  color: var(--tertiary);
+}
+
+.bot-skill-fold {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--secondary);
+  font-size: var(--text-callout);
+}
+
+.bot-skill-fold.open svg {
+  transform: rotate(90deg);
+}
+
+.bot-skill-fold > .truncate {
+  flex: 1;
+  min-width: 0;
+}
+
+.bot-skill-fold svg {
+  transition: transform var(--hover);
+}
 /* A plugin's switch beside its info button. */
 .plugin-toggle {
   flex: 1;

@@ -12,7 +12,13 @@ The header names the computer everything installs on. **Credentials** sits on th
 
 ## Add a connector from the registry
 
-Extensions opens on one section at a time: **Agents**, **Login profiles**, **Connectors**, or **Skills**. On the desktop they are a row of chips under the search field; on a wide phone they are a side list, and on a narrow phone tabs along the top. Each section is one list you scroll. The **Connectors** list starts with the first connectors from the official MCP Registry, and more load as you scroll down to the end; if that fails, **Try again** at the end of the list asks again. Search by service name. In the terminal, Tab switches sections, and moving down the Connectors list loads more as you near its end.
+Extensions opens on one section at a time: **Agents**, **Login profiles**, **Connectors**, or **Skills**; the desktop app also has **Plugins** between Login profiles and Connectors. On the desktop they are a row of chips under the search field; on a wide phone they are a side list, and on a narrow phone tabs along the top. Each section is one list you scroll. The **Connectors** list starts with the first connectors from the official MCP Registry, and more load as you scroll down to the end; if that fails, **Try again** at the end of the list asks again. Search by service name. In the terminal, Tab switches sections, and moving down the Connectors list loads more as you near its end.
+
+## Plugins (desktop)
+
+A plugin is a bundle of skills, connectors and workbench panels installed together. In **Extensions → Plugins**, install one from a local folder, a Git URL or a `marketplace.json`, after previewing what it contains. Each row shows its version, where it appears, what it brings, and where it came from (Codex, Claude or Codync). Turn it on or off there, or uninstall it; uninstalling keeps its skills installed but stops enabling them for bots. Plugins are managed only in the desktop app, where the plugin host runs.
+
+In a bot's settings, **Plugins** sits above **Connectors** and **Skills**. Its switch turns every skill and connector the plugin owns on or off at once and reads **All on**, **Some on** or **Off**; turning off one skill below leaves the plugin at **Some on**. Skills that belong to a plugin are folded under its name, and a connector added by a plugin says **From {plugin}**.
 
 1. Pick a connector, or press **Add** on its row. Its page opens: the logo, the name, what it lets a bot do, and a **Connection** card that says **Not connected**, **Connected**, **Not signed in** or **Needs** a runtime.
 2. Press **Connect**. If it can run more than one way, or needs keys, those appear first: choose under **Runs** (hosted by the service, or on your computer as a package) and fill in any **Setup** fields, such as an API key. Keys are saved on that computer only. Then press **Connect** again.

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { fastModeRefusal, fastModeShown } from '@shared/fast-mode'
 import { restLine, restOf, withBackend, withThreadSettings } from '@shared/fallbacks'
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
 import { DEFAULT_THREADS, MAX_THREADS, threadsOfStep, threadsStep, UNLIMITED_STEP } from '@shared/work'
 import { CharacterAvatar } from '../../components/Avatar'
-import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, ValueRow } from '../../components/Controls'
+import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, Switch, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
@@ -22,6 +22,19 @@ import { ThreadsAgentRow } from './ThreadsAgentRow'
 import { errorText, isValid, lastPathComponent, normalized, useFollowSaved, usePlugins, type Plugins } from './drafts'
 import { FormSheet } from '../marketplace/pieces'
 import { SkillSheet, type SkillRef } from '../marketplace/SkillSheet'
+import { OpenExtensions } from '../NavRail'
+import {
+  assignable,
+  connectorSource,
+  disablePluginAssignment,
+  enablePluginAssignment,
+  pluginAssignment,
+  pluginSelection,
+  pluginTally,
+  skillGroups,
+  type PluginAssignment,
+  type PluginTally,
+} from './bot-plugin-assignment'
 import { AnchoredPanel, AutoTextArea, AvatarPicker, Field, SwitchRow } from './parts'
 import { FolderPicker } from './FolderPicker'
 import { GitStateLine } from './GitStateLine'
@@ -223,6 +236,38 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
   const backend = backends.find((b) => b.id === draft.backend)
   const connectors = plugins?.connectors ?? []
   const skills = plugins?.skills ?? []
+  const installed = store.plugins ?? []
+  const assignments = installed.map(pluginAssignment)
+  const pluginAssignments = assignments.filter(assignable)
+  const groups = skillGroups(skills, assignments)
+  const standaloneSkills = groups.find((group) => group.id === '')?.skills ?? []
+  const pluginGroups = groups.filter((group) => group.id !== '')
+  const selected = [...(draft.skills ?? []), ...(draft.connectors ?? [])]
+  const [expandedPlugins, setExpandedPlugins] = useState<ReadonlySet<string>>(() => new Set())
+  const openExtensions = useContext(OpenExtensions)
+
+  const setIds = (key: 'skills' | 'connectors', ids: string[]) => onChange((d) => ({ ...d, [key]: ids }))
+  const skillRow = (id: string) => {
+    const skill = skills.find((candidate) => candidate.id === id)
+    if (!skill) return null
+    return (
+      <SkillToggle
+        key={id}
+        skill={skill}
+        on={(draft.skills ?? []).includes(id)}
+        onChange={(on) => setIds('skills', [...(draft.skills ?? []).filter((value) => value !== id), ...(on ? [id] : [])])}
+        onInfo={() => setViewingSkill({ id: skill.id, name: skill.name, description: skill.description })}
+      />
+    )
+  }
+  const connectorDetail = (id: string, connector: (typeof connectors)[number]) => {
+    const source = connectorSource(id, assignments)
+    const notes = [
+      source ? tr('From {name}').replaceAll('{name}', () => source) : null,
+      connector.auth === 'signedOut' ? tr('Needs sign-in') : null,
+    ].filter((note): note is string => note !== null)
+    return notes.join(' · ') || connector.command || connector.url || ''
+  }
 
   const instructions = (
     <Field label="Standing instructions" detail="Rules that always apply. Put task-specific requests in the chat instead.">
@@ -335,7 +380,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
             saved?.projectGitRepos.some(Boolean) ? <WorktreeModeRow key="worktrees" draft={draft} bot={saved} onChange={onChange} /> : null,
           ] : null}
           {!remote && !store.hasProjects ? (
-            <VStack gap={6}>
+            <VStack gap={8}>
               <ValueRow
                 label="Workspace"
                 detail={
@@ -442,24 +487,77 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
           ) : null}
         </CardSection>
 
-        <PluginToggles
-          title="Connectors"
-          empty="No connectors yet. Add GitHub, Linear, Notion and more from Extensions."
-          items={connectors.map((c) => ({ id: c.id, name: c.name, detail: c.command ?? c.url ?? '' }))}
-          selection={draft.connectors ?? []}
-          onChange={(ids) => set('connectors', ids)}
-        />
-        <PluginToggles
-          title="Skills"
-          empty="No skills yet. Get some from Extensions, or write your own."
-          items={skills.map((s) => ({ id: s.id, name: s.name, detail: '' }))}
-          selection={draft.skills ?? []}
-          onChange={(ids) => set('skills', ids)}
-          onInfo={(item) => {
-            const s = skills.find((x) => x.id === item.id)
-            if (s) setViewingSkill({ id: s.id, name: s.name, description: s.description })
-          }}
-        />
+        <CardSection title="Plugins" fold="bot.plugins">
+          {installed.length === 0 ? (
+            <Text tone="secondary">{tr('No plugins on this computer yet. Install from Extensions.')}</Text>
+          ) : pluginAssignments.length === 0 ? (
+            <Text tone="secondary">{tr('No plugin adds skills or connectors yet.')}</Text>
+          ) : pluginAssignments.map((assignment) => {
+            const state = pluginSelection(assignment, selected)
+            const others = pluginAssignments.filter((other) => other.id !== assignment.id && pluginSelection(other, selected) !== 'off')
+            const needsSignIn = assignment.connectors.some((id) => connectors.find((connector) => connector.id === id)?.auth === 'signedOut')
+            return (
+              <PluginToggle
+                key={assignment.id}
+                assignment={assignment}
+                state={state}
+                tally={pluginTally(assignment, selected)}
+                needsSignIn={needsSignIn}
+                onToggle={(on) => onChange((d) => ({
+                  ...d,
+                  skills: on ? enablePluginAssignment(d.skills ?? [], assignment.skills) : disablePluginAssignment(d.skills ?? [], assignment.skills, others.flatMap((other) => other.skills)),
+                  connectors: on ? enablePluginAssignment(d.connectors ?? [], assignment.connectors) : disablePluginAssignment(d.connectors ?? [], assignment.connectors, others.flatMap((other) => other.connectors)),
+                }))}
+              />
+            )
+          })}
+        </CardSection>
+        <CardSection title="Connectors" fold="bot.connectors">
+          {connectors.length === 0 ? (
+            <Text tone="secondary">{tr('No connectors yet. Add GitHub, Linear, Notion and more from Extensions.')}</Text>
+          ) : connectors.map((connector) => (
+            <HStack gap={4} align="center" className="bot-connector-row" key={connector.id}>
+              <div className="plugin-toggle">
+                <SwitchRow
+                  title={connector.name}
+                  detail={connectorDetail(connector.id, connector)}
+                  on={(draft.connectors ?? []).includes(connector.id)}
+                  onChange={(on) => setIds('connectors', [...(draft.connectors ?? []).filter((value) => value !== connector.id), ...(on ? [connector.id] : [])])}
+                />
+              </div>
+              {connector.auth === 'signedOut' && openExtensions ? (
+                <Button kind="secondary" onClick={() => openExtensions(store.computer.id, { section: 'connectors' })}>{tr('Sign in')}</Button>
+              ) : null}
+            </HStack>
+          ))}
+        </CardSection>
+        <CardSection title="Skills" fold="bot.skills">
+          {skills.length === 0 ? (
+            <Text tone="secondary">{tr('No skills yet. Get some from Extensions, or write your own.')}</Text>
+          ) : [
+            ...standaloneSkills.map(skillRow),
+            ...pluginGroups.map((group) => (
+              <div className="bot-skill-group" key={group.id}>
+                <button
+                  type="button"
+                  className={`bot-skill-fold${expandedPlugins.has(group.id) ? ' open' : ''}`}
+                  aria-expanded={expandedPlugins.has(group.id)}
+                  onClick={() => setExpandedPlugins((current) => {
+                    const next = new Set(current)
+                    if (next.has(group.id)) next.delete(group.id)
+                    else next.add(group.id)
+                    return next
+                  })}
+                >
+                  <Icon name="chevron.right" size={9} weight="semibold" color="var(--tertiary)" />
+                  <Text truncate>{group.label}</Text>
+                  <Text size="caption" tone="tertiary">{`${group.skills.filter((id) => (draft.skills ?? []).includes(id)).length}/${group.skills.length}`}</Text>
+                </button>
+                {expandedPlugins.has(group.id) ? group.skills.map(skillRow) : null}
+              </div>
+            )),
+          ]}
+        </CardSection>
         </> : null}
         {error ? <Text size="footnote" tone="danger" className="fade-in">{error}</Text> : null}
       </div>
@@ -480,37 +578,58 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
   )
 }
 
-/** A card of on/off switches for the connectors or skills installed on the computer. */
-function PluginToggles({ title, empty, items, selection, onChange, onInfo }: {
-  title: string
-  empty: string
-  items: { id: string; name: string; detail: string }[]
-  selection: string[]
-  onChange: (ids: string[]) => void
-  /** Shows an item's details from an info button beside its switch. */
-  onInfo?: (item: { id: string; name: string; detail: string }) => void
+/** A plugin's three-state switch. Partial opens the group; the menu turns every owned item on or off. */
+function PluginToggle({ assignment, state, tally, needsSignIn, onToggle }: {
+  assignment: PluginAssignment
+  state: 'on' | 'partial' | 'off'
+  tally: PluginTally
+  needsSignIn: boolean
+  onToggle: (on: boolean) => void
+}) {
+  const tr = useTr()
+  const label = state === 'on' ? tr('All on') : state === 'partial' ? tr('Some on') : tr('Off')
+  const parts = [
+    tally.skills > 0 ? tr('{count} skills').replaceAll('{count}', `${tally.skillsOn}/${tally.skills}`) : null,
+    tally.connectors > 0 ? tr('{count} connectors').replaceAll('{count}', `${tally.connectorsOn}/${tally.connectors}`) : null,
+  ].filter((part): part is string => part !== null)
+  return (
+    <HStack gap={8} align="center" className="bot-plugin-toggle">
+      <VStack gap={4} shrink>
+        <HStack gap={8} align="center">
+          <Text weight="medium" tone="text" truncate>{assignment.name}</Text>
+          {needsSignIn ? <Text size="caption" tone="secondary">{tr('Needs sign-in')}</Text> : null}
+        </HStack>
+        <Text size="caption" tone="secondary">{parts.join(' · ')}</Text>
+      </VStack>
+      <DropdownMenu
+        className="bot-plugin-state"
+        title={state === 'on' ? tr('All skills and connectors on') : state === 'partial' ? tr('Some skills and connectors on') : tr('Off for this bot')}
+        items={() => [
+          { title: 'Enable all', action: () => onToggle(true) },
+          { title: 'Disable all', action: () => onToggle(false) },
+        ]}
+      >
+        <Text size="caption" tone="secondary">{label}</Text>
+      </DropdownMenu>
+      <Switch on={state !== 'off'} label={assignment.name} onChange={onToggle} />
+    </HStack>
+  )
+}
+
+/** One skill's switch with the info button that opens its sheet. */
+function SkillToggle({ skill, on, onChange, onInfo }: {
+  skill: { id: string; name: string; description: string }
+  on: boolean
+  onChange: (on: boolean) => void
+  onInfo: () => void
 }) {
   const tr = useTr()
   return (
-    <CardSection title={title}>
-      {items.length ? null : <Text tone="secondary">{tr(empty)}</Text>}
-      {items.map((item) => {
-        const row = (
-          <SwitchRow
-            key={item.id}
-            title={item.name}
-            detail={item.detail || null}
-            on={selection.includes(item.id)}
-            onChange={(on) => onChange([...selection.filter((id) => id !== item.id), ...(on ? [item.id] : [])])}
-          />
-        )
-        return onInfo ? (
-          <HStack key={item.id} gap={4}>
-            <div className="plugin-toggle">{row}</div>
-            <IconButton title={tr('About {name}').replaceAll('{name}', () => item.name)} icon="info.circle" onClick={() => onInfo(item)} />
-          </HStack>
-        ) : row
-      })}
-    </CardSection>
+    <HStack gap={4}>
+      <div className="plugin-toggle">
+        <SwitchRow title={skill.name} detail={skill.description || null} on={on} onChange={onChange} />
+      </div>
+      <IconButton title={tr('About {name}').replaceAll('{name}', () => skill.name)} icon="info.circle" onClick={onInfo} />
+    </HStack>
   )
 }

@@ -26,7 +26,7 @@ function fakeClient(answer: unknown) {
 
 const source = readFileSync(new URL('./PluginInstallSheet.tsx', import.meta.url), 'utf8')
 const manifest = readFileSync(new URL('./BundleManifestCard.tsx', import.meta.url), 'utf8')
-const settings = readFileSync(new URL('./PluginsSettingsView.tsx', import.meta.url), 'utf8')
+const panel = readFileSync(new URL('../marketplace/PluginsPanel.tsx', import.meta.url), 'utf8')
 const css = readFileSync(new URL('./plugins-settings.css', import.meta.url), 'utf8')
 
 test('a bundle source is required and both fields are trimmed', () => {
@@ -122,26 +122,22 @@ test('the manifest shows names and sign-in needs, never credentials', () => {
   assert.doesNotMatch(manifest, /server\.kind|token|secret|apiKey|password|credential/i)
 })
 
-test('disable and uninstall explain different outcomes; cancel sends nothing', () => {
-  const disable = settings.match(/tr\('Disable \{name\}\?[^']*'\)/)?.[0]
-  const uninstall = settings.match(/tr\('Uninstall \{name\}\?[^']*'\)/)?.[0]
-
-  assert.ok(disable)
+test('uninstall explains its outcome and disabling stays a plain switch', () => {
+  const uninstall = panel.match(/tr\('Uninstall \{name\}\?[^']*'\)/)?.[0]
   assert.ok(uninstall)
-  assert.notEqual(disable, uninstall)
-  assert.match(disable, /stops running/)
-  assert.match(uninstall, /Removes this bundle and its own data/)
-  assert.match(settings, /onDisable=\{\(\) => ask\('disable', plugin\)\}/)
-  assert.match(settings, /onUninstall=\{\(\) => ask\('uninstall', plugin\)\}/)
-  assert.match(settings, /setNotice\(parts\.join\(' · '\)\)/)
-  assert.doesNotMatch(settings, /parts\.push\(`[^`]*\.`\)/)
-  assert.match(settings, /destructive: confirm\?\.kind === 'uninstall'/)
-  assert.match(settings, /onClose=\{\(\) => setConfirm\(null\)\}/)
-  assert.doesNotMatch(settings, /onCancel=\{/)
+  assert.match(uninstall, /Skills stay installed/)
+  assert.match(uninstall, /Check connector credentials yourself/)
+  assert.match(panel, /store\.enablePlugin\(plugin\.id\)/)
+  assert.match(panel, /store\.disablePlugin\(plugin\.id\)/)
+  assert.match(panel, /setNotice\(parts\.join\(' · '\)\)/)
+  assert.doesNotMatch(panel, /parts\.push\(`[^`]*\.`\)/)
+  assert.match(panel, /destructive: true/)
+  assert.match(panel, /onClose=\{\(\) => setConfirm\(null\)\}/)
+  assert.doesNotMatch(panel, /onCancel=\{/)
 })
 
 test('the bundle CSS keeps the 4px ruler and avoids border plus fill', () => {
-  const bundle = css.slice(css.indexOf('.plugin-install-actions'))
+  const bundle = css.slice(css.indexOf('.bundle-manifest-list'))
   const pixels = [...bundle.matchAll(/(-?\d+)px/g)].map((match) => Number(match[1]))
   assert.ok(pixels.length > 0)
   for (const value of pixels) assert.equal(value % 4, 0, `${value}px is not a 4px multiple`)
