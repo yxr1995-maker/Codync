@@ -165,7 +165,7 @@ pub async fn one_shot_with(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: 
     let workspace = cwd.as_str();
     let mut conn = crate::agent::bot::start_first(candidates, &env, |candidate, mut env, _| async move {
         let (mut cmd, official_agy) =
-            crate::agent::bot::resolve_candidate(&cfg.backend, custom_command, candidate, &env, |_| {}).await?;
+            crate::agent::bot::resolve_candidate(&cfg.backend, custom_command, candidate, &env, false, |_| {}).await?;
         if codebuddy_no_tools {
             append_no_tools_flags(&mut cmd);
         }

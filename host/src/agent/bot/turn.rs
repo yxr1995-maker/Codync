@@ -130,6 +130,9 @@ impl Actor {
         done_tx: &mpsc::UnboundedSender<Done>,
     ) -> Result<()> {
         self.begin_task_source();
+        // Every entry point reaches here after setting this turn's ceiling: a Turbo process left over from a freer
+        // turn must not answer it. This covers threads, routines, follow-ups and user messages as well as requests.
+        self.enforce_turn_turbo_boundary().await;
         // A routine run keeps the turn its notice took when it began (`Routines::begin`).
         let run_turn = self
             .active_routine

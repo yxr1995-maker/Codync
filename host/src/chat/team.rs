@@ -200,6 +200,22 @@ impl BotRequest {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_request(hub: &Arc<Hub>, prompt: &str, access: Access) -> Self {
+        Self {
+            entry_id: String::new(),
+            prompt: prompt.to_owned(),
+            access,
+            lifetime: MessageLifetime::new(
+                hub,
+                "test-request",
+                prompt,
+                Back::Assistant { request: "test".into() },
+                "test",
+                0,
+            ),
+        }
+    }
 }
 
 /// What a recipient's turn came to, on its way back to the bot that sent the request.
@@ -233,6 +249,18 @@ impl BotReply {
             Err(detail) => {
                 format!("[Codync: {name} couldn't finish your message_bot request {id} (\"{quote}\"): {detail}]")
             }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_reply(access: Access) -> Self {
+        Self {
+            request_id: "test-request".into(),
+            quote: "test".into(),
+            from_name: "Sender".into(),
+            outcome: Ok("answer".into()),
+            hops: 0,
+            access,
+            entry: None,
         }
     }
 }

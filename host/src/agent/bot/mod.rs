@@ -305,6 +305,8 @@ pub(crate) struct Conn {
     /// Its `initialize` answer, and the command it runs as: what a later host needs to take it over (`adopt`).
     init: Value,
     command: String,
+    /// True when this process was started with Antigravity's `--dangerously-skip-permissions` flag.
+    turbo: bool,
     /// What the agent said it can do with sessions besides creating them. A reopened session's replay is thrown away
     /// (`drop_replay`), as the host keeps the chat itself.
     sessions: Capabilities,
@@ -383,7 +385,7 @@ enum Seg {
     Open { kind: SegKind, entry_id: String, buf: String, flushed: Instant, dirty: bool },
 }
 
-struct Actor {
+pub(in crate::agent::bot) struct Actor {
     hub: Arc<Hub>,
     /// The bot as the user set it up.
     base: BotConfig,
@@ -533,6 +535,229 @@ struct Actor {
     switch_timeout_override: Option<Duration>,
     /// A rewind waiting for the running turn to end (`rewind`).
     rewinding: Option<rewind::Pending>,
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Actor, Conn, Lane};
+    use crate::hub::Hub;
+    use crate::store::BotConfig;
+    use codync_agent::backends::TestSearchPath;
+    use codync_agent::turbo::SKIP_PERMISSIONS;
+    use codync_network::Access;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    /// The Turbo bot setup the fail-closed mode test starts from.
+    #[cfg(unix)]
+    pub(crate) fn turbo_cfg_for_modes() -> BotConfig {
+        let mut cfg = crate::chat::calls::context::tests::bot("turbo-fail-closed", "Turbo", "/tmp");
+        cfg.backend = "antigravity".into();
+        cfg.command = None;
+        cfg.mode = Some(codync_agent::turbo::TURBO.into());
+        cfg
+    }
+
+    /// A real ACP subprocess standing in for `agy acp`, with Turbo when asked. Every request is logged with its
+    /// process's `turbo` flag, so a prompt reaching an unrestricted process is visible in `calls.jsonl`.
+    pub(crate) struct TurboFixture {
+        pub(in crate::agent::bot) actor: Actor,
+        pub log: PathBuf,
+        _search_path: TestSearchPath,
+        _running: Option<crate::agent::login_profiles::Running>,
+    }
+
+    fn write_fixture(dir: &Path, log: &Path) {
+        let script = dir.join("turbo_acp.py");
+        let agy = dir.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        let body = format!(
+            r#"import json, sys
+log = {log:?}
+turbo = "--dangerously-skip-permissions" in sys.argv
+def send(value):
+    print(json.dumps({{"jsonrpc": "2.0", **value}}), flush=True)
+def note(method, params):
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"method": method, "params": params, "turbo": turbo}}) + "\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if rid is None:
+        continue
+    params = msg.get("params", {{}})
+    note(method, params)
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True,
+            "sessionCapabilities": {{"resume": {{}}, "close": {{}}, "load": {{}}, "list": {{}}}}}},
+            "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.25"}}}}}}), flush=True)
+    elif method in ("session/new", "session/load", "session/resume"):
+        send({{"id": rid, "result": {{"sessionId": "s1", "modes": {{"currentModeId": "default",
+            "availableModes": [{{"id": "default", "name": "Default"}}, {{"id": "auto", "name": "Auto"}}]}}}}}})
+    elif method in ("session/set_mode", "session/set_config_option"):
+        send({{"id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1", "update": {{"sessionUpdate":
+            "agent_message_chunk", "content": {{"type": "text", "text": "done"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+    else:
+        send({{"id": rid, "result": {{}}}})
+"#,
+            log = log.display(),
+        );
+        std::fs::write(&script, body).expect("write the ACP fixture");
+        if cfg!(windows) {
+            std::fs::write(
+                &agy,
+                format!(
+                    r#"@echo off
+if "%1"=="--version" (echo 1.5.25 & exit /b 0)
+python -X utf8 -u "{}" %*
+"#,
+                    script.display()
+                ),
+            )
+            .expect("write the agy stub");
+        } else {
+            std::fs::write(
+                &agy,
+                format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.5.25; exit 0; fi
+exec python3 -X utf8 -u '{}' "$@"
+"#,
+                    script.display()
+                ),
+            )
+            .expect("write the agy stub");
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&script, &agy] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod ACP fixture");
+            }
+        }
+    }
+
+    /// Builds an Actor whose current process is Turbo or restricted. Guards stay with the fixture so CLI detection
+    /// and login-profile setup cannot change under the test.
+    pub(crate) async fn turbo_test_actor(
+        hub: Arc<Hub>,
+        mut cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+        turbo: bool,
+    ) -> TurboFixture {
+        std::fs::create_dir_all(dir).expect("create the fixture folder");
+        let log = dir.join("calls.jsonl");
+        write_fixture(dir, &log);
+        let search_path = TestSearchPath::set(dir.to_path_buf());
+        let running = crate::agent::login_profiles::hold(&hub.store, &cfg.backend, None).expect("hold login");
+        let script_path = dir.join("turbo_acp.py");
+        let script = script_path.display();
+        let command = if cfg!(windows) {
+            let command = format!("python -X utf8 -u \"{script}\"");
+            if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+        } else {
+            let command = format!("python3 -X utf8 -u '{script}'");
+            if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+        };
+        let (acp, rx) = codync_agent::acp::Acp::spawn(&command, &cfg.cwd, &[]).expect("ACP fixture starts");
+        let init: Value = acp
+            .request(
+                "initialize",
+                json!({"protocolVersion": 1, "clientInfo": {"name": "codync-test", "version": "1"}, "clientCapabilities": {}}),
+            )
+            .await
+            .expect("initialize");
+        let conn = Conn::new(acp, rx, init, &command);
+        assert_eq!(conn.turbo, turbo, "the fixture records the actual launch flag");
+        hub.ceilings.set(&cfg.id, access);
+        cfg.connectors.clear();
+        let actor = Actor {
+            hub: hub.clone(),
+            base: cfg.clone(),
+            cfg: cfg.clone(),
+            conn: Some(conn),
+            session_id: Some("s1".into()),
+            run_sessions: std::collections::HashMap::new(),
+            lane: Lane::main(&cfg.id),
+            turn_session: Some("s1".into()),
+            active_group: None,
+            active_routine: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            routine_completion: None,
+            turn_deadline: None,
+            turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
+            turn_text_seen: codync_agent::acp::refusal::PromptText::default(),
+            no_text_retried: false,
+            transient_start_retries: 0,
+            session_fresh: false,
+            unfiled: super::codex_section::Unfiled::default(),
+            profile_resend: std::collections::HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            applied_system: std::collections::HashMap::new(),
+            dreamer: mpsc::unbounded_channel().0,
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            told: None,
+            turn_reminders: 0,
+            turn_context_bytes: 0,
+            announce: None,
+            first_prompt: None,
+            turn: None,
+            queue: std::collections::VecDeque::new(),
+            steers_in_flight: std::collections::HashMap::new(),
+            held_done: None,
+            joined_failure: None,
+            active_request: None,
+            task_source: crate::chat::work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: super::Seg::None,
+            tools: std::collections::HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            sent: Vec::new(),
+            reacted: super::Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: super::files::FileShares::default(),
+            perms: std::collections::HashMap::new(),
+            asked: std::collections::HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            exit_tail: None,
+            agent_error: None,
+            restart_before_turn: false,
+            restart_when_free: false,
+            restart_after_turn: false,
+            launched_remote_workspace: None,
+            fast_support: codync_agent::config::FastModeSupport::default(),
+            idle_checked: std::time::Instant::now(),
+            relay: super::fallback::Relay::default(),
+            prompt_id: None,
+            switch_timeout_override: Some(std::time::Duration::from_millis(200)),
+            rewinding: None,
+        };
+        TurboFixture { actor, log, _search_path: search_path, _running: running }
+    }
 }
 
 struct RoutineCompletion {

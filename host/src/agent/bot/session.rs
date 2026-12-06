@@ -200,8 +200,9 @@ impl Actor {
         progress: impl Fn(&str),
     ) -> Result<Conn> {
         let custom_command = self.cfg.command.as_deref().is_some_and(|c| !c.trim().is_empty());
+        let is_turbo = super::modes::turbo_process_allowed(&self.cfg, &self.hub);
         let (cmd, official_agy) =
-            resolve_candidate(&self.cfg.backend, custom_command, candidate, &env, progress).await?;
+            resolve_candidate(&self.cfg.backend, custom_command, candidate, &env, is_turbo, progress).await?;
         let mut command = [cmd.acp()];
         // A user-scope `codync` network server the agent loads knows it serves a bot.
         env.push((crate::mcp::BOT_ENV.into(), self.cfg.id.clone()));

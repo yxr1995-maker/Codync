@@ -187,6 +187,9 @@ pub struct Work {
     sweeps: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Task → the request of another bot it answers (`sources`), which owns the exchange's notices and the reply.
     /// Gone with the host process: a request is never replayed.
+    #[cfg(test)]
+    pub(crate) requests: Mutex<HashMap<String, crate::chat::team::BotRequest>>,
+    #[cfg(not(test))]
     requests: Mutex<HashMap<String, crate::chat::team::BotRequest>>,
     /// What the watchdog remembers of the threads it looks at (`watch`).
     watch: Mutex<watch::Memory>,

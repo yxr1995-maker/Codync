@@ -74,6 +74,17 @@ class ModeChoiceTest {
         assertEquals("eye", selected("read-only", codex).icon)
     }
 
+    @Test fun turboIsCodyncsOwnAndUsesTheBoltIcon() {
+        val turbo = AgentModels(emptyList(), modes = listOf(AgentMode("turbo", "Turbo", "Run all commands without restrictions.")))
+        val (all, selected) = ModeChoice.choices("turbo", turbo)
+        assertEquals(listOf("Turbo"), all.map { it.label })
+        assertTrue(selected.codync)
+        assertEquals("bolt", selected.icon)
+        val unlisted = selected("turbo", plain)
+        assertEquals(Triple("Turbo", true, false), Triple(unlisted.label, unlisted.codync, unlisted.listed))
+        assertEquals("bolt", unlisted.icon)
+    }
+
     @Test fun anotherAgentKeepsThePickedMode() {
         // One that lacks it runs its stand-in, never Auto for it.
         assertEquals("plan", BotDraft(name = "Bot", mode = "plan").withAgent(Login("codex")).mode)
