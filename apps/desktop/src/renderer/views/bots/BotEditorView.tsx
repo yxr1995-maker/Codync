@@ -326,16 +326,15 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
               <Text truncate>{store.hostName}</Text>
             </ValueRow>
           )}
-          {!remote ? <>
-          {/* A host whose bots have projects keeps each in its own folder, which a new bot gets once it's created. */}
-          {store.hasProjects ? [
+          {!remote && store.hasProjects ? [
             saved ? <HomeFolderRow key="home" bot={saved} /> : null,
             <ProjectsRow key="projects" draft={draft} bot={saved} sharesFolders={store.fillsWorktrees} onChange={onChange} onAdd={() => setPickingFolder(true)} />,
             // The saved default project's agent settings, from a host that has them.
             saved?.projectSettings ? <ProjectSettingsRows key="project-settings" bot={saved} settings={saved.projectSettings} /> : null,
             // Under the list, only where it matters: a project in a git repository.
             saved?.projectGitRepos.some(Boolean) ? <WorktreeModeRow key="worktrees" draft={draft} bot={saved} onChange={onChange} /> : null,
-          ] : (
+          ] : null}
+          {!remote && !store.hasProjects ? (
             <VStack gap={6}>
               <ValueRow
                 label="Workspace"
@@ -361,9 +360,9 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
               {/* Of the saved folder, from a host that says (one with worktrees). */}
               {saved && saved.threadWorktrees !== null ? <GitStateLine bot={saved} /> : null}
             </VStack>
-          )}
+          ) : null}
           {/* Only from a host that has the box (its bots say). */}
-          {saved && saved.maxThreads !== null ? (
+          {!remote && saved && saved.maxThreads !== null ? (
             <ValueRow label="Threads at once">
               <Stepper
                 label="Threads at once"
@@ -376,7 +375,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
             </ValueRow>
           ) : null}
           {/* Only from a host that has the usage guard (its bots say). */}
-          {saved && saved.slowNearLimit !== null ? (
+          {!remote && saved && saved.slowNearLimit !== null ? (
             <SwitchRow
               title="Slow down near usage limit"
               detail="Over 75% of the agent's usage limit, run one thread at a time. Off: up to Threads at once."
@@ -386,7 +385,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
           ) : null}
           {/* Only where it matters (a project folder in a git repository: a bot's own folder keeps all its work in
               one place), from a host that has it and no projects. */}
-          {!store.hasProjects && saved?.gitRepo && !saved.managedWorkspace && saved.threadWorktrees !== null ? (
+          {!remote && !store.hasProjects && saved?.gitRepo && !saved.managedWorkspace && saved.threadWorktrees !== null ? (
             <SwitchRow
               title="Worktree per thread"
               detail="Threads that work at once in this repository each get their own branch."
@@ -394,7 +393,6 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
               onChange={(on) => set('threadWorktrees', on)}
             />
           ) : null}
-          </> : null}
         </CardSection>
 
         {!remote ? <>
