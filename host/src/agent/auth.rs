@@ -176,6 +176,10 @@ pub fn launch_env(
     let (mut env, mut grants) = env_without(store, &env_slot(backend), login_keys)?;
     grants.absorb(own_grants);
     backends::apply_process_env(backend, &mut env);
+    if backend == "antigravity" {
+        let gemini_home = env.iter().find(|(name, _)| name == "GEMINI_HOME").map(|(_, value)| value.as_str());
+        backends::antigravity::clear_stale_auth_state(gemini_home);
+    }
     // And its variables over the ones the user saved for the agent.
     env.retain(|(name, _)| !own.iter().any(|(set, _)| set == name));
     env.extend(own);

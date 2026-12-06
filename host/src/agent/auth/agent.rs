@@ -40,6 +40,13 @@ pub(crate) async fn start_with(
         candidates.truncate(1);
     }
     let (mut env, mut grants) = launch_env(store, backend, login_profile)?;
+    if backend == "antigravity"
+        && let Some(cli) = backends::antigravity::cli()
+    {
+        let command = backends::antigravity::command(&cli, &env);
+        candidates.clear();
+        candidates.push(Candidate::Ready(command));
+    }
     env.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
     let dir = probe_dir();
     tokio::fs::create_dir_all(&dir).await?;
@@ -81,6 +88,11 @@ pub(crate) async fn start_with(
         );
         match tokio::time::timeout(budget, init).await {
             Ok(Ok(init)) => {
+                if backend == "antigravity" && !backends::antigravity::ready(&init) {
+                    last = Some(anyhow!("Antigravity ACP server is not ready"));
+                    acp.kill().await;
+                    continue;
+                }
                 std::mem::take(&mut grants).held_by(&acp);
                 return Ok(Started { acp, inbox: rx, init, cmd });
             }

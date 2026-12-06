@@ -11,6 +11,7 @@ use crate::chat::{context, memory};
 use crate::store::run_session_key;
 use anyhow::{Context, Result, anyhow, bail};
 use codync_agent::acp::{self, Incoming};
+use codync_agent::backends;
 use codync_agent::events::{Event, Update};
 use codync_agent::mcp_names::{self, Renamed};
 use codync_agent::registry::Candidate;
@@ -199,6 +200,11 @@ impl Actor {
         progress: impl Fn(&str),
     ) -> Result<Conn> {
         let mut command = [candidate.resolve(progress).await?.acp()];
+        if self.cfg.backend == "antigravity"
+            && let Some(cli) = backends::antigravity::cli()
+        {
+            command = [backends::antigravity::command(&cli, &env).acp()];
+        }
         // A user-scope `codync` network server the agent loads knows it serves a bot.
         env.push((crate::mcp::BOT_ENV.into(), self.cfg.id.clone()));
         self.hub.set_runtime(&self.id(), |r| r.activity = "Starting agent…".into());
@@ -316,7 +322,11 @@ impl Actor {
                 self.retire(Retired::ServersLost).await;
                 return Box::pin(self.ensure_session(slot)).await;
             }
-            let Some(reopen) = conn.sessions.reopen() else {
+            let Some(reopen) = (if self.cfg.backend == "antigravity" {
+                conn.sessions.reopen_resume_first()
+            } else {
+                conn.sessions.reopen()
+            }) else {
                 tracing::info!(bot = %self.cfg.id, "the agent can't resume sessions; starting a fresh one");
                 self.set_session(slot, None);
                 return Box::pin(self.ensure_session(slot)).await;
@@ -533,6 +543,7 @@ mod tests {
             turn_timed_out: false,
             last_progress: None,
             turn_silent_timed_out: false,
+            turn_text_seen: acp::refusal::PromptText::default(),
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,

@@ -247,6 +247,10 @@ pub(crate) async fn start_agent(
             return Err(acp::Failure::error(acp::FailureKind::Timeout, message));
         }
     };
+    if backend == "antigravity" && !backends::antigravity::ready(&init) {
+        acp.kill().await;
+        return Err(anyhow::anyhow!("Antigravity ACP server is not ready"));
+    }
     Ok(Conn::new(acp, rx, init, command))
 }
 
