@@ -19,7 +19,7 @@ const PORT_FILE: &str = "port";
 /// How long addresses get to settle after a change before this computer signs where it is.
 const ADDR_SETTLE: Duration = Duration::from_secs(2);
 const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10);
-const QUIC_MAX_IDLE: Duration = Duration::from_secs(60);
+const QUIC_MAX_IDLE: Duration = Duration::from_mins(1);
 /// Matches iroh 1.4.1's verified per-path heartbeat / idle caps so no clamp warning is emitted.
 const QUIC_PATH_KEEP_ALIVE: Duration = Duration::from_secs(5);
 const QUIC_PATH_MAX_IDLE: Duration = Duration::from_secs(15);

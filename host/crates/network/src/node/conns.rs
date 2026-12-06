@@ -478,7 +478,7 @@ mod tests {
         // sending close frame, `ask_with_timeout` waits until `probe_timeout`!
         let old_stable = conn.stable_id();
         locked(&desk.inner.conn_activity)
-            .insert(coder_id, (old_stable, Instant::now().checked_sub(Duration::from_secs(60)).unwrap()));
+            .insert(coder_id, (old_stable, Instant::now().checked_sub(Duration::from_mins(1)).unwrap()));
         assert!(desk.inner.is_conn_stale(coder_id, old_stable, Duration::from_secs(20)));
 
         // Verify a healthy stale connection passes probe and updates activity timestamp.
@@ -504,7 +504,7 @@ mod tests {
         // call_with_policy bounds probe + redial fast (well under 20s CALL_TIMEOUT).
         laptop.shutdown().await;
         locked(&desk.inner.conn_activity)
-            .insert(coder_id, (old_stable, Instant::now().checked_sub(Duration::from_secs(60)).unwrap()));
+            .insert(coder_id, (old_stable, Instant::now().checked_sub(Duration::from_mins(1)).unwrap()));
         let started = Instant::now();
         let res = desk
             .inner

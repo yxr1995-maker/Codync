@@ -19,7 +19,7 @@ const BACKOFF_STEPS: [Duration; 5] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
     Duration::from_secs(30),
-    Duration::from_secs(60),
+    Duration::from_mins(1),
 ];
 const JITTER_FRACTION: f64 = 0.20;
 
