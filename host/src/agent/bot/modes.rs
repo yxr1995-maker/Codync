@@ -16,6 +16,11 @@ use codync_agent::modes::{Ceiling, Mode, Modes, Switch, switch};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Whether a mode change crosses Turbo's launch boundary, which needs a new process but keeps the session.
+pub(super) fn crosses_turbo(before: Option<&str>, after: Option<&str>) -> bool {
+    codync_agent::turbo::is_mode(before) != codync_agent::turbo::is_mode(after)
+}
+
 /// How long a running turn's switch to a mode the user just picked may hold the actor (`Actor::mode_changed`).
 const MID_TURN_SWITCH: Duration = Duration::from_secs(10);
 
@@ -37,6 +42,9 @@ impl Actor {
                 modes.opening.clone_from(&known.opening);
                 modes.lowered_from.clone_from(&known.lowered_from);
             }
+            if codync_agent::turbo::is_mode(self.cfg.mode.as_deref()) && conn.turbo {
+                modes.current = Some(codync_agent::turbo::TURBO.into());
+            }
             conn.modes.insert(sid.to_owned(), modes);
         }
     }
@@ -52,6 +60,17 @@ impl Actor {
     /// stand-in, with a notice: the bot never works more freely than the mode the user picked. Without a stand-in, or
     /// refused, the turn fails; on a fallback step as a `ModeMissing` failure, so the turn moves on to the next agent.
     pub(super) async fn sync_mode(&mut self, sid: &str) -> Result<()> {
+        // Turbo is a launch flag: there is no ACP mode of that name to switch to. Its session already starts with
+        // permissions skipped, and the local record makes the UI show Turbo as the bot's choice. When a lower ceiling
+        // or a fallback kept the flag off, the mode isn't active and the turn doesn't start rather than run unrestricted.
+        if codync_agent::turbo::is_mode(self.cfg.mode.as_deref()) {
+            if self.conn.as_ref().is_some_and(|c| c.turbo) {
+                self.note_current_mode(sid, Some(codync_agent::turbo::TURBO));
+                self.mode_synced(sid);
+                return Ok(());
+            }
+            bail!("Turbo needs the official Antigravity CLI and permission from this computer's network rules");
+        }
         if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
             return self.sync_mode_under(sid, ceiling).await;
         }
@@ -61,10 +80,16 @@ impl Actor {
         }
         let wanted = self.cfg.mode.clone();
         let on_fallback = self.step().is_some_and(|s| s > 0);
-        let modes = conn.modes.get(sid);
-        let config = modes.and_then(|m| m.config_id.clone());
+        let (config, modes_current, switch_target) = {
+            let modes = conn.modes.get(sid);
+            (
+                modes.and_then(|m| m.config_id.clone()),
+                modes.and_then(|m| m.current.as_deref()),
+                switch(modes, wanted.as_deref()),
+            )
+        };
         // The mode to switch to, and the notice a stand-in posts once the agent is in it.
-        let (mode, stand_in) = match switch(modes, wanted.as_deref()) {
+        let (mode, stand_in) = match switch_target {
             Switch::Stay => {
                 self.mode_synced(sid);
                 return Ok(());
@@ -92,8 +117,7 @@ impl Actor {
                 bail!(message);
             }
         };
-        let current = modes.and_then(|m| m.current.as_deref());
-        if current != Some(mode.id.as_str())
+        if modes_current != Some(mode.id.as_str())
             && let Err(e) = self.set_session_mode(sid, config, &mode).await
         {
             let message = format!("Couldn't switch the agent to {}, the mode this bot works in", mode.name);
@@ -112,6 +136,10 @@ impl Actor {
 
     /// Asks the agent to put session `sid` in `mode` (through the `config` option where it has one) and records it.
     async fn set_session_mode(&mut self, sid: &str, config: Option<String>, mode: &Mode) -> Result<()> {
+        // Turbo is a launch flag; sending it as an ACP mode is invalid and would not change permissions.
+        if codync_agent::turbo::is_mode(Some(&mode.id)) {
+            bail!("turbo is a launch flag, not an ACP session mode");
+        }
         let (method, params) = match config {
             Some(config) => {
                 ("session/set_config_option", json!({"sessionId": sid, "configId": config, "value": mode.id}))
@@ -209,5 +237,14 @@ mod tests {
         assert_eq!(ceiling(Access::Auto), Some(Ceiling::Auto));
         assert_eq!(ceiling(Access::Allow), None);
         assert_eq!(ceiling(Access::Deny), None);
+    }
+
+    #[test]
+    fn turbo_switch_is_a_process_boundary_but_native_modes_are_not() {
+        assert!(crosses_turbo(None, Some(codync_agent::turbo::TURBO)));
+        assert!(crosses_turbo(Some("acceptEdits"), Some(codync_agent::turbo::TURBO)));
+        assert!(crosses_turbo(Some(codync_agent::turbo::TURBO), Some("default")));
+        assert!(!crosses_turbo(Some("default"), Some("accept-edits")));
+        assert!(!crosses_turbo(Some(codync_agent::turbo::TURBO), Some(codync_agent::turbo::TURBO)));
     }
 }

@@ -64,6 +64,17 @@ private let modeless = #"{"models":[],"modes":[{"id":"ask","name":"Ask me","desc
     #expect(plan.selected.icon == "list.bullet.clipboard")
 }
 
+@Test func turboIsCodyncsOwnAndUsesTheBoltIcon() throws {
+    let turbo = #"{"models":[],"modes":[{"id":"turbo","name":"Turbo","description":"Run all commands without restrictions."}]}"#
+    let (all, selected) = ModeChoice.choices(mode: "turbo", catalog: try catalog(turbo))
+    #expect(all.map(\.label) == ["Turbo"])
+    #expect(selected.codync)
+    #expect(selected.icon == "bolt")
+    let unlisted = ModeChoice.choices(mode: "turbo", catalog: try catalog(modeless)).selected
+    #expect((unlisted.label, unlisted.codync, unlisted.listed) == ("Turbo", true, false))
+    #expect(unlisted.icon == "bolt")
+}
+
 @Test func anotherAgentKeepsThePickedMode() {
     // One that lacks it runs its stand-in, never Auto for it.
     var draft = BotDraft(name: "Bot")

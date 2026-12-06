@@ -27,6 +27,7 @@ pub mod registry;
 mod setup;
 pub mod shell;
 pub mod shim;
+pub mod turbo;
 #[cfg(feature = "usage")]
 pub mod usage;
 

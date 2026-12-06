@@ -214,7 +214,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
   const avatarRef = useRef<HTMLButtonElement>(null)
   const set = <K extends keyof BotDraft>(key: K, value: BotDraft[K]) => onChange((d) => ({ ...d, [key]: value }))
   const setModel = useCallback((model: string | null, modelOptions: Record<string, string>) => onChange((d) => ({ ...d, model, modelOptions })), [onChange])
-  const models = useAgentModels(draft.backend, draft.loginProfile)
+  const models = useAgentModels(draft.backend, draft.loginProfile, draft.id ?? remote?.botId ?? null)
   const modes = useModeMenu(draft.mode ?? null, models, (mode) => set('mode', mode))
   const saved = !remote && draft.id ? (store.bots.get(draft.id) ?? null) : null
   const remoteSourceMeta = remote ? resolveBotSourceMeta({ id: draft.id ?? remote.botId }, store, { computer: remote.targetHost, network: remote.network }) : null

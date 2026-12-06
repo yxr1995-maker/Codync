@@ -305,6 +305,8 @@ pub(crate) struct Conn {
     /// Its `initialize` answer, and the command it runs as: what a later host needs to take it over (`adopt`).
     init: Value,
     command: String,
+    /// True when this process was started with Antigravity's `--dangerously-skip-permissions` flag.
+    turbo: bool,
     /// What the agent said it can do with sessions besides creating them. A reopened session's replay is thrown away
     /// (`drop_replay`), as the host keeps the chat itself.
     sessions: Capabilities,

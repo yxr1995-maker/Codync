@@ -69,12 +69,17 @@ pub(crate) async fn resolve_candidate(
     custom_command: bool,
     candidate: Candidate,
     env: &[(String, String)],
+    is_turbo: bool,
     progress: impl Fn(&str),
 ) -> Result<(Cmd, bool)> {
     let official_agy = backend == "antigravity" && !custom_command && matches!(candidate, Candidate::Ready(_));
     let mut cmd = candidate.resolve(progress).await?;
     if official_agy {
         cmd = backends::antigravity::command_for_env(cmd, env);
+    }
+    if official_agy && is_turbo {
+        cmd.args.push(' ');
+        cmd.args.push_str(codync_agent::turbo::SKIP_PERMISSIONS);
     }
     Ok((cmd, official_agy))
 }
@@ -286,7 +291,8 @@ pub(crate) async fn start_checked_agent(
 }
 
 impl Conn {
-    /// The agent `acp` runs as `command`, which answered `initialize` with `init`.
+    /// An agent past `initialize`. `turbo` says this command carries
+    /// [`codync_agent::turbo::SKIP_PERMISSIONS`], so a later config or ceiling change knows it must be retired.
     pub(crate) fn new(acp: Arc<Acp>, rx: mpsc::UnboundedReceiver<Incoming>, init: Value, command: &str) -> Self {
         let sessions = Capabilities::from_initialize(&init);
         Self {
@@ -294,6 +300,7 @@ impl Conn {
             rx,
             init,
             command: command.to_owned(),
+            turbo: command.split_whitespace().any(|part| part == codync_agent::turbo::SKIP_PERMISSIONS),
             servers: if sessions.drops_servers() { ServerWatch::Unseen } else { ServerWatch::Off },
             sessions,
             loaded: HashMap::new(),
@@ -382,6 +389,7 @@ mod tests {
             false,
             Candidate::Ready(Cmd { program: "/bin/agy".into(), args: "acp".into() }),
             &env,
+            false,
             |_| {},
         )
         .await
@@ -390,11 +398,31 @@ mod tests {
         assert_eq!(cli_cmd.program, "/bin/agy");
         assert_eq!(cli_cmd.args, "acp --gemini-dir /tmp/agy-slot --app-data-dir antigravity-acp");
 
+        let (turbo_cmd, turbo_official) = resolve_candidate(
+            "antigravity",
+            false,
+            Candidate::Ready(Cmd { program: "/bin/agy".into(), args: "acp".into() }),
+            &env,
+            true,
+            |_| {},
+        )
+        .await
+        .expect("resolve turbo");
+        assert!(turbo_official);
+        assert_eq!(
+            turbo_cmd.args,
+            format!(
+                "acp --gemini-dir /tmp/agy-slot --app-data-dir antigravity-acp {}",
+                codync_agent::turbo::SKIP_PERMISSIONS
+            )
+        );
+
         let (custom_cmd, custom_official) = resolve_candidate(
             "antigravity",
             true,
             Candidate::Ready(Cmd { program: "/custom/my-agy acp".into(), args: String::new() }),
             &env,
+            false,
             |_| {},
         )
         .await
@@ -434,11 +462,15 @@ mod tests {
             "distribution": {"binary": binary_map},
         });
         let (build_cmd, build_official) =
-            resolve_candidate("antigravity", false, Candidate::Build(build_agent.clone()), &env, |_| {})
+            resolve_candidate("antigravity", false, Candidate::Build(build_agent.clone()), &env, true, |_| {})
                 .await
                 .expect("resolve build");
         assert!(!build_official);
         assert!(!build_cmd.args.contains("--gemini-dir"), "build fallback must not receive agy-only flags");
+        assert!(
+            !build_cmd.args.contains(codync_agent::turbo::SKIP_PERMISSIONS),
+            "build fallback must not bypass permissions"
+        );
 
         // Now verify start_first falls back from an unready Ready candidate to the Build candidate.
         let unready_cli = r#"read l; id=$(echo "$l" | sed 's/.*"id":\([0-9]*\).*/\1/'); printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"},"agentCapabilities":{}}}\n' "$id""#;
@@ -449,7 +481,7 @@ mod tests {
                 let c = candidate.resolve(|_| {}).await?;
                 (c, true)
             } else {
-                resolve_candidate("antigravity", false, candidate, &env, |_| {}).await?
+                resolve_candidate("antigravity", false, candidate, &env, false, |_| {}).await?
             };
             start_checked_agent(
                 "antigravity",

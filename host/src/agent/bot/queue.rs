@@ -197,6 +197,15 @@ impl Actor {
                 // Live sessions switch before their next turn (see `fast_mode`); the running turn's mode right away.
                 let fast_changed = cfg.fast_mode != self.cfg.fast_mode;
                 let mode_changed = cfg.mode != self.cfg.mode;
+                // Turbo is a launch flag, not an ACP mode: entering or leaving it needs a new agent process, but
+                // Antigravity resumes the same session (`reopen_resume_first`). Other modes switch in place.
+                let turbo_changed = super::modes::crosses_turbo(self.cfg.mode.as_deref(), cfg.mode.as_deref());
+                // No process may keep the skip-permissions flag after the user leaves Turbo or a ceiling comes down:
+                // kill it now, keeping the session for Antigravity's `reopen_resume_first` on the next turn.
+                let turbo_ended = self.conn.as_ref().is_some_and(|c| c.turbo)
+                    && (!codync_agent::turbo::is_mode(cfg.mode.as_deref())
+                        || !self.hub.ceilings.allows_automatic_approval(&cfg.id));
+                self.restart_before_turn |= turbo_changed || turbo_ended;
                 let threshold_changed = cfg.compaction != self.cfg.compaction;
                 // Name, description and skill changes reach the agent as a profile update
                 // on the next message (see `context`).
@@ -219,7 +228,11 @@ impl Actor {
                 if fast_changed {
                     self.fast_mode_changed();
                 }
+                if turbo_ended {
+                    let _ = tokio::time::timeout(self.reconfigure_timeout(), self.kill_agent()).await;
+                }
                 let timeout = self.reconfigure_timeout();
+                let mode_changed = mode_changed && !turbo_changed;
                 if mode_changed && tokio::time::timeout(timeout, self.mode_changed()).await.is_err() {
                     tracing::warn!(
                         bot = %self.cfg.id,
