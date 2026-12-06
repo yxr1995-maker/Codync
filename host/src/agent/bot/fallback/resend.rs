@@ -18,8 +18,8 @@ impl Actor {
         // Only what time alone fixes: a usage limit, a rate limit, an overload. A sign-in, credits or an agent that
         // won't start need the user.
         let now = now_ms();
-        let rests: Vec<rest::Rest> = (0..fallback::steps(&self.base))
-            .filter_map(|s| rest::get(&self.hub.store, &fallback::login(&self.base, s), now))
+        let rests: Vec<rest::Rest> = (0..fallback::steps_in(&self.hub.store, &self.base))
+            .filter_map(|s| rest::get(&self.hub.store, &fallback::login_in(&self.hub.store, &self.base, s), now))
             .collect();
         let waits = |r: &rest::Rest| matches!(r.reason, Reason::UsageLimit | Reason::RateLimited | Reason::Overloaded);
         rests.iter().all(waits).then(|| rests.iter().map(|r| r.until).min()).flatten()

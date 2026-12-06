@@ -75,7 +75,7 @@ impl Hub {
             if let Some(step) = &rt.agent_step {
                 // The step's model settings, for the message box's model panel; and whether the agent heading the
                 // chain stopped resting (`headBack`): its next turn goes back to it.
-                let on = crate::agent::fallback::effective(cfg, step.step);
+                let on = crate::agent::fallback::effective_in(&self.store, cfg, step.step);
                 v["agentStep"]["modelOptions"] = json!(on.model_options);
                 v["agentStep"]["headBack"] = crate::agent::fallback::head_back(&self.store, cfg).into();
             }

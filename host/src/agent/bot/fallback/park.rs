@@ -37,7 +37,7 @@ pub(super) fn logged(bot: &str, what: &str, result: anyhow::Result<()>) {
 /// The step of its chain the bot's main session is on, or was on when it last ran (0: its own agent), as kept for a
 /// host restart.
 pub(crate) fn kept_step(store: &Store, base: &BotConfig) -> usize {
-    store.kv_get(&on_key(&base.id)).and_then(|b| fallback::step_of(base, &b)).unwrap_or(0)
+    store.kv_get(&on_key(&base.id)).and_then(|b| fallback::step_of_in(store, base, &b)).unwrap_or(0)
 }
 
 /// Bot `base`, which no actor runs, goes back to its own agent: its next start resumes there, not on the fallback it
@@ -51,7 +51,7 @@ pub(crate) fn leave_fallback(hub: &Hub, base: &BotConfig) -> anyhow::Result<()> 
 /// The bot as the agent its main session was on when the host stopped runs it.
 pub(in crate::agent::bot) fn resume_step(hub: &Hub, base: &BotConfig) -> BotConfig {
     let step = kept_step(&hub.store, base);
-    let cfg = fallback::effective(base, step);
+    let cfg = fallback::effective_in(&hub.store, base, step);
     if step > 0 {
         hub.set_runtime(&base.id, |r| r.agent_step = Some(AgentStep::new(&cfg, step, None)));
     }
@@ -88,7 +88,7 @@ impl Actor {
             self.set_session(Some(&slot), None);
         }
         self.owe_recap();
-        self.cfg = fallback::effective(&self.base, target);
+        self.cfg = fallback::effective_in(&self.hub.store, &self.base, target);
         let key = parked_key(&bot, &fallback::login::of(&self.cfg));
         let parked = self.hub.store.kv_get(&key).filter(|s| !s.is_empty());
         logged(&bot, "take the agent's parked session", self.hub.store.kv_delete(&key));
@@ -111,7 +111,7 @@ impl Actor {
         });
         let reason = self.relay.stopped.map(|(r, _)| r);
         // On another model of its own login too, while its own model's limit is used up (`settle_model`).
-        let other_model = self.cfg.model != fallback::effective(&self.base, step).model;
+        let other_model = self.cfg.model != fallback::effective_in(&self.hub.store, &self.base, step).model;
         let on = (step > 0 || other_model).then(|| same.unwrap_or_else(|| AgentStep::new(&self.cfg, step, reason)));
         self.hub.set_runtime(&bot, |r| r.agent_step = on);
     }
@@ -119,10 +119,13 @@ impl Actor {
     /// After a settings change (`old` before it): forgets the parked sessions of agents whose step changed or left the
     /// chain.
     pub(super) fn forget_changed(&self, old: &BotConfig) {
-        for step in 0..fallback::steps(old) {
-            let login = fallback::login(old, step);
-            let same = fallback::step_of(&self.base, &login).is_some_and(|s| {
-                let (a, b) = (fallback::effective(old, step), fallback::effective(&self.base, s));
+        for step in 0..fallback::steps_in(&self.hub.store, old) {
+            let login = fallback::login_in(&self.hub.store, old, step);
+            let same = fallback::step_of_in(&self.hub.store, &self.base, &login).is_some_and(|s| {
+                let (a, b) = (
+                    fallback::effective_in(&self.hub.store, old, step),
+                    fallback::effective_in(&self.hub.store, &self.base, s),
+                );
                 (a.command, a.model, a.model_options) == (b.command, b.model, b.model_options)
             });
             if !same && login != fallback::login::of(&self.cfg) {
@@ -148,8 +151,9 @@ impl Actor {
     /// a new start, so a rewind's recap still reads what came before.
     pub(in crate::agent::bot) fn drop_parked(&mut self) {
         let bot = self.base.id.clone();
-        for step in 0..fallback::steps(&self.base) {
-            let forgot = self.hub.store.kv_delete(&parked_key(&bot, &fallback::login(&self.base, step)));
+        for step in 0..fallback::steps_in(&self.hub.store, &self.base) {
+            let forgot =
+                self.hub.store.kv_delete(&parked_key(&bot, &fallback::login_in(&self.hub.store, &self.base, step)));
             logged(&bot, "forget a parked session", forgot);
         }
         self.relay.recap = None;

@@ -826,6 +826,105 @@ mod other_logins {
         assert!(done["data"]["agentSwitch"]["resumed"].is_null(), "{done}");
         assert!(!done["data"]["text"].as_str().unwrap().starts_with("Same session"), "{done}");
     }
+
+    #[tokio::test]
+    async fn same_engine_profiles_rotate_before_cross_engine_fallback_and_report_chain_status() {
+        let host = Host::start_with(&[(
+            common::PATH_FIRST,
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let bin = std::env::temp_dir().join(format!("codync-gemini-rot-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&bin).expect("create test bin");
+                let gemini = bin.join("gemini");
+                std::fs::write(&gemini, format!("#!/bin/sh
+exec {}
+", agent("primary"))).expect("write wrapper");
+                std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+                bin
+            }
+            .as_os_str(),
+        )])
+        .await;
+
+        let p1 = host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let p2 = host.call("addLoginProfile", json!({"backend": "gemini", "kind": "apiKey"})).await["loginProfile"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        host.call("setLoginProfileKeys", json!({"loginProfile": p1, "vars": {"GEMINI_API_KEY": p1}})).await;
+        host.call("setLoginProfileKeys", json!({"loginProfile": p2, "vars": {"GEMINI_API_KEY": p2}})).await;
+
+        let bot = host
+            .call(
+                "createBot",
+                json!({
+                    "name": "Rotate",
+                    "backend": "gemini",
+                    "loginProfile": p1,
+                    "connectors": [],
+                    "notify": false,
+                    "fallbacks": [{"backend": "codex", "command": agent("standin")}]
+                }),
+            )
+            .await["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let folder = host.workspace(&bot);
+        std::fs::write(folder.join("primary.profile_tag"), "").unwrap();
+        std::fs::write(folder.join(format!("primary.profile.{p1}.limit")), "").unwrap();
+
+        // Turn 1: p1 hits usage_limit_exceeded -> rotates same-engine to p2 -> p2 answers!
+        host.reply(&bot, "First request").await;
+        let reply1 = wait_for(&host, &bot, "p2 reply", |e| {
+            e["kind"] == "agent" && e["data"]["final"] == true && e["data"]["text"] == format!("primary ({p2}) answered")
+        })
+        .await;
+        assert_eq!(reply1["data"]["text"], format!("primary ({p2}) answered"));
+        let sw1 = wait_for(&host, &bot, "same-engine switch", |e| {
+            e["data"]["agentSwitch"]["sameEngineRotation"] == true
+        })
+        .await;
+        assert_eq!(sw1["data"]["agentSwitch"]["fromProfile"], p1);
+        assert_eq!(sw1["data"]["agentSwitch"]["toProfile"], p2);
+        let snap1 = bot_value(&host, &bot).await;
+        assert_eq!(snap1["agentStep"]["agent"], "gemini");
+        assert_eq!(snap1["agentStep"]["loginProfile"], p2);
+        assert_eq!(snap1["resting"][0]["loginProfile"], p1);
+
+        // Turn 2: p1 is still cooling -> goes directly to p2 without retrying p1.
+        let prompts_before = host.log(&bot, "primary.jsonl").iter().filter(|r| r["method"] == "session/prompt").count();
+        host.reply(&bot, "Second request").await;
+        let prompts_after = host.log(&bot, "primary.jsonl").iter().filter(|r| r["method"] == "session/prompt").count();
+        assert_eq!(prompts_after - prompts_before, 1, "cooling p1 skipped on next turn");
+
+        // Turn 3: p2 hits 429 -> all same-engine profiles exhausted -> degrades cleanly to codex (standin).
+        std::fs::write(folder.join(format!("primary.profile.{p2}.429")), "").unwrap();
+        host.reply(&bot, "Third request").await;
+        let reply3 = wait_for(&host, &bot, "codex fallback reply", |e| {
+            e["kind"] == "agent" && e["data"]["final"] == true && e["data"]["text"] == "standin answered"
+        })
+        .await;
+        assert_eq!(reply3["data"]["text"], "standin answered");
+        let sw2 = wait_for(&host, &bot, "cross-engine switch", |e| {
+            e["data"]["agentSwitch"]["from"] == "gemini" && e["data"]["agentSwitch"]["to"] == "codex"
+        })
+        .await;
+        assert_eq!(sw2["data"]["agentSwitch"]["sameEngineRotation"], false);
+
+        // Turn 4: codex also hits limit -> clean exhaustion error with chainStatus (no infinite loop).
+        std::fs::write(folder.join("standin.limit"), "").unwrap();
+        host.call("send", json!({"botId": bot, "text": "Fourth request", "clientNonce": "n-rot-exhaust"})).await;
+        let failed = wait_for(&host, &bot, "exhausted notice", |e| e["data"]["style"] == "error").await;
+        let text = failed["data"]["text"].as_str().unwrap();
+        assert!(text.contains("No agent in this bot's list could answer:"), "{text}");
+        let statuses = failed["data"]["chainStatus"].as_array().expect("chainStatus present");
+        assert_eq!(statuses.len(), 3, "p1, p2, codex: {statuses:?}");
+    }
 }
 
 /// The host moves `bot`, which works in a project, to its own folder (`hub::projects::migrate`, at a host start):

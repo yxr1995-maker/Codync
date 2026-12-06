@@ -20,6 +20,7 @@ import time
 
 STARTED = time.time()
 NAME = sys.argv[1]
+PROFILE = os.environ.get("CODYNC_LOGIN_PROFILE") or os.environ.get("GEMINI_API_KEY")
 if os.path.exists(f"{NAME}.nostart"):
     sys.exit("Error: Authentication required")
 LIMIT = {
@@ -92,6 +93,10 @@ for line in sys.stdin:
                     "unifiedWindows": windows}
             update(sid, {"sessionUpdate": "usage_update", "used": 1000, "size": 100000, "_meta": {"_claude/rateLimit": rate}})
             send({"id": message["id"], "error": LIMIT})
+        elif PROFILE and os.path.exists(f"{NAME}.profile.{PROFILE}.429"):
+            send({"id": message["id"], "error": {"code": -32603, "message": "HTTP 429 Too Many Requests, retry after 60s"}})
+        elif PROFILE and os.path.exists(f"{NAME}.profile.{PROFILE}.limit"):
+            send({"id": message["id"], "error": {"code": -32603, "message": "usage_limit_exceeded: quota exceeded"}})
         elif os.path.exists(f"{NAME}.limit"):
             diff = {"type": "diff", "path": "a.txt", "oldText": "", "newText": "the edit's own text\n"}
             tool = {"toolCallId": "t1", "title": "Edit a.txt", "kind": "edit", "status": "completed", "content": [diff]}
@@ -107,7 +112,8 @@ for line in sys.stdin:
                 update(sid, {"sessionUpdate": "tool_call", **tool, "content": [diff]})
             if os.path.exists(f"{NAME}.window"):
                 update(sid, {"sessionUpdate": "usage_update", "used": 1000, "size": 100000})
-            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{NAME} answered"}})
+            reply_text = f"{NAME} ({PROFILE}) answered" if (PROFILE and os.path.exists(f"{NAME}.profile_tag")) else f"{NAME} answered"
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_text}})
             send({"id": message["id"], "result": {"stopReason": "end_turn"}})
     else:
         send({"id": message["id"], "error": {"code": -32601, "message": "not supported"}})

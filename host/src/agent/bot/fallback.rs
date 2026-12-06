@@ -82,6 +82,7 @@ pub(super) struct Relay {
 }
 
 /// The bot as it runs on `current`'s agent with `base`'s settings, also when that agent is no longer in its chain.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn running(base: &BotConfig, current: &BotConfig) -> BotConfig {
     match fallback::step_of(base, &fallback::login::of(current)) {
         Some(step) => fallback::effective(base, step),
@@ -89,8 +90,17 @@ pub(super) fn running(base: &BotConfig, current: &BotConfig) -> BotConfig {
     }
 }
 
+/// Store-aware [`running`] including same-engine multi-profile rotation steps.
+pub(super) fn running_in(store: &crate::store::Store, base: &BotConfig, current: &BotConfig) -> BotConfig {
+    match fallback::step_of_in(store, base, &fallback::login::of(current)) {
+        Some(step) => fallback::effective_in(store, base, step),
+        None => fallback::on(base, &fallback::chain::own_step(current)),
+    }
+}
+
 /// A settings change from `old` to `base` while the bot runs as `current`, to run as `next`: a model `settle_model`
 /// put its step on (its own model resting) stays, unless the step's own model is what changed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn keep_settled_model(old: &BotConfig, base: &BotConfig, current: &BotConfig, next: &mut BotConfig) {
     let login = fallback::login::of(current);
     if fallback::login::of(next) != login {
@@ -104,25 +114,59 @@ pub(super) fn keep_settled_model(old: &BotConfig, base: &BotConfig, current: &Bo
     }
 }
 
+/// Store-aware [`keep_settled_model`] including same-engine multi-profile rotation steps.
+pub(super) fn keep_settled_model_in(
+    store: &crate::store::Store,
+    old: &BotConfig,
+    base: &BotConfig,
+    current: &BotConfig,
+    next: &mut BotConfig,
+) {
+    let login = fallback::login::of(current);
+    if fallback::login::of(next) != login {
+        return;
+    }
+    let (Some(was), Some(is)) = (fallback::step_of_in(store, old, &login), fallback::step_of_in(store, base, &login))
+    else {
+        return;
+    };
+    let (was, is) = (fallback::effective_in(store, old, was), fallback::effective_in(store, base, is));
+    if was.model == is.model && was.model_options == is.model_options {
+        next.model.clone_from(&current.model);
+        next.model_options.clone_from(&current.model_options);
+    }
+}
+
 impl Actor {
     /// The step of the agent the bot is on (its own: 0).
     pub(super) fn step(&self) -> Option<usize> {
-        fallback::step_of(&self.base, &fallback::login::of(&self.cfg))
+        fallback::step_of_in(&self.hub.store, &self.base, &fallback::login::of(&self.cfg))
+    }
+
+    /// Step `step`'s config with its currently resolved fallback model (`model_for`), so `usage::spent`
+    /// evaluates the model this step will actually run rather than one already resting in `rest_model`.
+    fn effective_for_usage(&self, step: usize, now: i64) -> BotConfig {
+        let mut cfg = fallback::effective_in(&self.hub.store, &self.base, step);
+        cfg.model = self.model_for(&cfg, now);
+        cfg
     }
 
     /// The first step, in order, whose agent this turn hasn't failed on and that isn't resting. A signed-out agent
     /// rests too: the sign-in state an app last checked can be stale.
     fn next_step(&self, now: i64) -> Option<usize> {
         let passed = |login: &str| self.relay.tried.iter().chain(&self.relay.skipped).any(|l| l == login);
+        let steps = fallback::steps_in(&self.hub.store, &self.base);
         let mut skipped = Vec::new();
-        for step in 0..fallback::steps(&self.base) {
-            let cfg = fallback::effective(&self.base, step);
-            if passed(&fallback::login(&self.base, step)) || crate::usage::spent(&self.hub, &cfg).is_some() {
+        for step in 0..steps {
+            let cfg = self.effective_for_usage(step, now);
+            let login = fallback::login_in(&self.hub.store, &self.base, step);
+            if passed(&login) || crate::usage::spent(&self.hub, &cfg).is_some() {
                 skipped.push(step);
             }
         }
-        (0..fallback::steps(&self.base)).find(|&step| {
-            !skipped.contains(&step) && rest::get(&self.hub.store, &fallback::login(&self.base, step), now).is_none()
+        (0..steps).find(|&step| {
+            !skipped.contains(&step)
+                && rest::get(&self.hub.store, &fallback::login_in(&self.hub.store, &self.base, step), now).is_none()
         })
     }
 
@@ -145,17 +189,27 @@ impl Actor {
         self.relay.attempt = Some(Attempt { lane: lane.clone(), entries: entries.to_vec(), text: text.to_owned() });
         let now = now_ms();
         // A spent login can't answer: rest it on the plan's reset time so every bot skips it and the chat says why.
-        for step in 0..fallback::steps(&self.base) {
-            let cfg = fallback::effective(&self.base, step);
+        let cooldown_override = fallback::pool::cooldown_ms(&self.hub.store, &self.base);
+        for step in 0..fallback::steps_in(&self.hub.store, &self.base) {
+            let cfg = self.effective_for_usage(step, now);
             let Some(spent) = crate::usage::spent(&self.hub, &cfg) else {
                 continue;
             };
-            let key = fallback::login(&self.base, step);
+            let key = fallback::login_in(&self.hub.store, &self.base, step);
             if rest::get(&self.hub.store, &key, now).is_none() {
                 let resets = spent.resets_at;
-                if let Some(rest) = rest::record(&self.hub.store, &key, Reason::UsageLimit, now, resets) {
+                if let Some(rest) =
+                    rest::record_with_cooldown(&self.hub.store, &key, Reason::UsageLimit, now, resets, cooldown_override)
+                {
                     fallback::tell_bots(&self.hub, &key);
-                    tracing::info!(step, until = rest.until, "skipping a spent login");
+                    tracing::info!(
+                        bot = %self.cfg.id,
+                        step,
+                        agent = %cfg.backend,
+                        profile_id = cfg.login_profile.as_deref().unwrap_or("default"),
+                        until = rest.until,
+                        "skipping a spent login"
+                    );
                 }
             }
         }
@@ -163,7 +217,7 @@ impl Actor {
         self.left_signed_out_before(target, now);
         let from = self.cfg.clone();
         let was = self.step();
-        if fallback::login(&self.base, target) != fallback::login::of(&from) {
+        if fallback::login_in(&self.hub.store, &self.base, target) != fallback::login::of(&from) {
             self.switch_to(target).await;
             self.relay.line = self.tell_switch(&from, target);
             // Back up the chain, its rest over: the agent heading it, or one nearer it.
@@ -179,11 +233,11 @@ impl Actor {
     /// until its reset instead. When every step rests, the one that recovers first (`earliest_step`).
     fn pick_step(&mut self, now: i64) -> usize {
         while let Some(step) = self.next_step(now) {
-            let login = fallback::login(&self.base, step);
+            let login = fallback::login_in(&self.hub.store, &self.base, step);
             if !rest::returning(&self.hub.store, &login, now) {
                 return step;
             }
-            let on = fallback::effective(&self.base, step);
+            let on = fallback::effective_in(&self.hub.store, &self.base, step);
             let profile = Login::of(&self.hub.store, &on).profile;
             // The model it would run: another model's own limit doesn't hold the login back.
             let family = Family::of(&on.backend, self.model_for(&on, now).as_deref());
@@ -201,10 +255,11 @@ impl Actor {
     /// Of the steps this turn hasn't failed on, the one whose rest ends first (the bot's own agent when none is left).
     fn earliest_step(&self, now: i64) -> usize {
         let passed = |login: &str| self.relay.tried.iter().chain(&self.relay.skipped).any(|l| l == login);
-        (0..fallback::steps(&self.base))
-            .filter(|&s| !passed(&fallback::login(&self.base, s)))
+        (0..fallback::steps_in(&self.hub.store, &self.base))
+            .filter(|&s| !passed(&fallback::login_in(&self.hub.store, &self.base, s)))
             .min_by_key(|&s| {
-                rest::get(&self.hub.store, &fallback::login(&self.base, s), now).map_or(i64::MAX, |r| r.until)
+                rest::get(&self.hub.store, &fallback::login_in(&self.hub.store, &self.base, s), now)
+                    .map_or(i64::MAX, |r| r.until)
             })
             .unwrap_or(0)
     }
@@ -221,10 +276,10 @@ impl Actor {
     /// signed out ask to be signed in here too.
     fn left_signed_out_before(&mut self, target: usize, now: i64) {
         let signed_out = |s: &usize| {
-            rest::get(&self.hub.store, &fallback::login(&self.base, *s), now)
+            rest::get(&self.hub.store, &fallback::login_in(&self.hub.store, &self.base, *s), now)
                 .is_some_and(|r| r.reason == Reason::SignedOut)
         };
-        let login = |s| Login::of(&self.hub.store, &fallback::effective(&self.base, s));
+        let login = |s| Login::of(&self.hub.store, &fallback::effective_in(&self.hub.store, &self.base, s));
         let skipped: Vec<Login> = (0..target).filter(signed_out).map(login).collect();
         for login in skipped {
             self.left_signed_out(&login);
@@ -291,9 +346,11 @@ impl Actor {
         let to = self.cfg.backend.clone();
         let from_login = fallback::login::of(from);
         let (from_name, to_name) = (self.called(from), self.called(&self.cfg));
+        let from_profile = from.login_profile.clone();
+        let to_profile = self.cfg.login_profile.clone();
         let from = from.backend.as_str();
         // Toward the bot's own agent, or away from one it no longer uses.
-        let back = fallback::step_of(&self.base, &from_login).is_none_or(|s| target < s);
+        let back = fallback::step_of_in(&self.hub.store, &self.base, &from_login).is_none_or(|s| target < s);
         let (reason, until) = self
             .relay
             .stopped
@@ -314,7 +371,15 @@ impl Actor {
             "text": text,
             "style": "info",
             "agentSwitch": {
-                "from": from, "to": to, "back": back, "reason": reason, "resetsAt": until, "carried": null,
+                "from": from,
+                "to": to,
+                "fromProfile": from_profile,
+                "toProfile": to_profile,
+                "sameEngineRotation": from == to,
+                "back": back,
+                "reason": reason,
+                "resetsAt": until,
+                "carried": null,
             },
         });
         self.line(data)
@@ -520,10 +585,11 @@ impl Actor {
             if reason == Reason::SignedOut {
                 self.note_signed_out(&login);
             }
+            let failed = start_error.as_ref().unwrap_or(error);
             // A model's own limit (Fable's weekly one, the login's others left): the same login goes on with its next
             // model (`settle_model`), the login itself doesn't rest.
             let on_model = reason == Reason::UsageLimit && self.rest_model(now);
-            let rest = if on_model { None } else { self.rest_failed(reason, &login, now) };
+            let rest = if on_model { None } else { self.rest_failed(reason, &login, failed, now) };
             if matches!(reason, Reason::ModelMissing | Reason::ModeMissing) {
                 self.relay.skipped.push(key.clone());
             }
@@ -531,9 +597,16 @@ impl Actor {
                 self.relay.tried.push(key);
                 self.keep_tried(&attempt.entries);
             }
-            let failed = start_error.as_ref().unwrap_or(error);
             let Some(next) = self.next_step(now) else {
                 self.relay.exhausted = true;
+                tracing::warn!(
+                    bot = %self.cfg.id,
+                    agent = %agent,
+                    profile_id = login.profile.as_deref().unwrap_or("default"),
+                    reason = ?reason,
+                    tried_count = self.relay.tried.len(),
+                    "all profiles and fallbacks exhausted for turn"
+                );
                 // No agent answers the turn's messages: they go out again once the first one left signed out is
                 // signed in (the last agent's own card holds them only when there is none, `held_for_sign_in`).
                 if let Some(first) = self.relay.signed_out.first().filter(|_| !self.turn_entries.is_empty()).cloned() {
@@ -552,8 +625,19 @@ impl Actor {
                 self.left_signed_out(&login);
             }
             self.report_turn(false, Some(failed), "error");
-            let to = Login::of(&self.hub.store, &fallback::effective(&self.base, next));
+            let next_cfg = fallback::effective_in(&self.hub.store, &self.base, next);
+            let to = Login::of(&self.hub.store, &next_cfg);
             let on_profile = login.profile.is_some() || to.profile.is_some();
+            tracing::info!(
+                bot = %self.cfg.id,
+                from_agent = %agent,
+                from_profile = login.profile.as_deref().unwrap_or("default"),
+                to_agent = %to.backend,
+                to_profile = to.profile.as_deref().unwrap_or("default"),
+                same_engine = (agent == to.backend),
+                reason = ?reason,
+                "rotating to next available login"
+            );
             crate::analytics::agent_fell_back(&self.hub, &agent, on_profile, reason);
             let done = self.so_far();
             self.relay.failed.push(carry::Failed { agent: self.called(&self.cfg), reason, done });
@@ -576,13 +660,25 @@ impl Actor {
 
     /// The agent the turn just failed on (`login`) rests for `reason` (until its usage resets, read for the model it
     /// ran); every bot on it shows that. Its rest, unless the reason doesn't rest it.
-    fn rest_failed(&self, reason: Reason, login: &Login, now: i64) -> Option<rest::Rest> {
+    fn rest_failed(&self, reason: Reason, login: &Login, error: &anyhow::Error, now: i64) -> Option<rest::Rest> {
         let key = fallback::login::of(&self.cfg);
         let family = Family::of(&self.cfg.backend, self.cfg.model.as_deref());
         let usage = self.hub.usage.locked();
-        let resets = rest::reset_time(&usage, &self.cfg.backend, login.profile.as_deref(), family, now);
+        let resets = rest::reset_time(&usage, &self.cfg.backend, login.profile.as_deref(), family, now)
+            .or_else(|| fallback::reason::parse_resets_at(&error.to_string(), now));
         drop(usage);
-        let rest = rest::record(&self.hub.store, &key, reason, now, resets)?;
+        let cooldown_override = fallback::pool::cooldown_ms(&self.hub.store, &self.base);
+        let rest = rest::record_with_cooldown(&self.hub.store, &key, reason, now, resets, cooldown_override)?;
+        tracing::info!(
+            bot = %self.cfg.id,
+            agent = %self.cfg.backend,
+            profile_id = login.profile.as_deref().unwrap_or("default"),
+            profile_label = %self.called(&self.cfg),
+            reason = ?reason,
+            until = rest.until,
+            failures = rest.failures,
+            "profile entered cooldown"
+        );
         fallback::tell_bots(&self.hub, &key);
         if rest.flapped {
             crate::analytics::fallback_flapped(&self.hub, &self.cfg.backend, reason);
@@ -626,16 +722,18 @@ impl Actor {
         if let Some(at) = resend {
             data["resend"] = json!(fallback::resend::Notice { at, state: fallback::resend::State::Pending });
         }
-        match fallback::reason::of(error) {
+        let total_steps = fallback::steps_in(&self.hub.store, &self.base);
+        let matched_reason = fallback::reason::of(error);
+        if matches!(
+            matched_reason,
             Some(Reason::UsageLimit | Reason::OutOfCredits | Reason::RateLimited | Reason::Overloaded)
-                if self.base.fallbacks.is_empty() =>
-            {
-                data["addFallback"] = true.into();
-            }
-            Some(_) if self.relay.exhausted && !self.base.fallbacks.is_empty() => {
-                data["text"] = format!("{text}\n\n{}", self.chain_note()).into();
-            }
-            _ => {}
+        ) && self.base.fallbacks.is_empty()
+        {
+            data["addFallback"] = true.into();
+        }
+        if matched_reason.is_some() && self.relay.exhausted && total_steps > 1 {
+            data["text"] = format!("{text}\n\n{}", self.chain_note()).into();
+            data["chainStatus"] = json!(fallback::pool::status_summary(&self.hub.store, &self.base, now_ms()));
         }
         // A thread's offer to add a fallback is the user's to take, in its bot's chat; its own transcript keeps the
         // failure.
@@ -658,10 +756,10 @@ impl Actor {
     /// limit (resets in 2 h); Codex is rate limited (back in 4 min)."
     fn chain_note(&self) -> String {
         let now = now_ms();
-        let parts: Vec<String> = (0..fallback::steps(&self.base))
+        let parts: Vec<String> = (0..fallback::steps_in(&self.hub.store, &self.base))
             .map(|s| {
-                let agent = self.called(&fallback::effective(&self.base, s));
-                match rest::get(&self.hub.store, &fallback::login(&self.base, s), now) {
+                let agent = self.called(&fallback::effective_in(&self.hub.store, &self.base, s));
+                match rest::get(&self.hub.store, &fallback::login_in(&self.hub.store, &self.base, s), now) {
                     Some(r) => {
                         let when = if r.reason == Reason::UsageLimit { "resets" } else { "back" };
                         let wait = carry::in_words(r.until - now);
@@ -747,6 +845,8 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::Hub;
+    use crate::identity::Identity;
 
     #[test]
     fn a_bot_keeps_running_an_agent_that_left_its_chain_until_it_moves_off() {
@@ -778,5 +878,317 @@ mod tests {
         let mut next = fallback::effective(&sonnet, 0);
         keep_settled_model(&old, &sonnet, &on_opus, &mut next);
         assert_eq!(next.model.as_deref(), Some("sonnet"), "the user picked another model");
+    }
+
+    fn actor_with(cfg: BotConfig, hub: std::sync::Arc<Hub>) -> Actor {
+        let dreamer = mpsc::unbounded_channel().0;
+        let lane = Lane::main(&cfg.id);
+        Actor {
+            hub,
+            base: cfg.clone(),
+            cfg,
+            conn: None,
+            session_id: None,
+            run_sessions: std::collections::HashMap::new(),
+            lane,
+            turn_session: None,
+            active_group: None,
+            active_routine: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            routine_completion: None,
+            turn_deadline: None,
+            turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
+            no_text_retried: false,
+            transient_start_retries: 0,
+            session_fresh: false,
+            unfiled: super::super::codex_section::Unfiled::default(),
+            profile_resend: std::collections::HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            applied_system: std::collections::HashMap::new(),
+            dreamer,
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            told: None,
+            turn_reminders: 0,
+            turn_context_bytes: 0,
+            announce: None,
+            first_prompt: None,
+            turn: None,
+            queue: std::collections::VecDeque::new(),
+            steers_in_flight: std::collections::HashMap::new(),
+            held_done: None,
+            joined_failure: None,
+            active_request: None,
+            task_source: crate::chat::work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: super::super::Seg::None,
+            tools: std::collections::HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            sent: Vec::new(),
+            reacted: super::super::Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: super::super::files::FileShares::default(),
+            perms: std::collections::HashMap::new(),
+            asked: std::collections::HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            exit_tail: None,
+            agent_error: None,
+            restart_before_turn: false,
+            restart_when_free: false,
+            restart_after_turn: false,
+            launched_remote_workspace: None,
+            fast_support: super::super::FastModeSupport::default(),
+            idle_checked: std::time::Instant::now(),
+            relay: Relay::default(),
+            prompt_id: None,
+            switch_timeout_override: None,
+            rewinding: None,
+        }
+    }
+
+    fn test_hub(dir: &std::path::Path, file_db: bool) -> std::sync::Arc<Hub> {
+        let store = if file_db {
+            crate::store::Store::open(&dir.join("codync.db")).expect("open file store")
+        } else {
+            crate::store::Store::open(std::path::Path::new(":memory:")).expect("open mem store")
+        };
+        Hub::new(
+            store,
+            "test-host".into(),
+            Identity::load_or_create(dir).expect("identity"),
+            "token".into(),
+            0,
+        )
+    }
+
+    fn setup_signed_in_profiles(store: &crate::store::Store, backend: &str, ids: &[&str]) {
+        let pairs: Vec<(&str, &str)> = ids.iter().map(|id| (*id, backend)).collect();
+        crate::agent::login_profiles::tests::insert(store, &pairs);
+        for id in ids {
+            crate::agent::login_profiles::note_signed_in(store, id, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_engine_rotation_sequences_profiles_degrades_to_fallback_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("codync-bot-rotate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = test_hub(&dir, false);
+        setup_signed_in_profiles(&hub.store, "claude", &["p1", "p2", "p3"]);
+
+        let mut base: BotConfig = serde_json::from_value(json!({
+            "id": "b1",
+            "name": "B1",
+            "backend": "claude",
+            "loginProfile": "p1",
+            "cwd": dir.to_string_lossy(),
+            "fallbacks": [{"backend": "codex"}]
+        }))
+        .unwrap();
+        hub.store.save_bot(&base).unwrap();
+        hub.store
+            .kv_set("rotate.b1", &json!({"enabled": true, "profiles": ["p1", "p2", "p3"], "cooldownMs": 60000}).to_string())
+            .unwrap();
+        base = hub.store.bot("b1").unwrap().unwrap().config;
+
+        // Effective chain: p1 -> p2 -> p3 -> codex (4 steps).
+        assert_eq!(fallback::steps_in(&hub.store, &base), 4);
+        let mut actor = actor_with(base.clone(), hub.clone());
+        let now = now_ms();
+        let entries = vec!["e1".to_owned()];
+
+        // Start turn on p1.
+        actor.relay_turn(&Lane::main("b1"), &entries, "hello").await;
+        assert_eq!(actor.cfg.backend, "claude");
+        assert_eq!(actor.cfg.login_profile.as_deref(), Some("p1"));
+
+        // p1 hits usage_limit_exceeded -> enters cooldown, rotates to p2 (same engine).
+        let err_p1 = anyhow::anyhow!(codync_agent::acp::RpcError {
+            code: -32603,
+            message: "usage_limit_exceeded: quota exceeded, retry in 45s".into(),
+            kind: None,
+        });
+        let r_p1 = fallback::reason::of(&err_p1).expect("usage limit recognized");
+        assert_eq!(r_p1, Reason::UsageLimit);
+        let login_p1 = Login::of(&hub.store, &actor.cfg);
+        let rest_p1 = actor.rest_failed(r_p1, &login_p1, &err_p1, now).expect("p1 rests");
+        assert_eq!(rest_p1.until, now + 45_000, "parsed resets_at respected");
+        actor.relay.tried.push(fallback::login::of(&actor.cfg));
+        actor.keep_tried(&entries);
+
+        let step_next = actor.next_step(now).expect("p2 available");
+        assert_eq!(step_next, 1);
+        let prev = actor.cfg.clone();
+        actor.switch_to(step_next).await;
+        let line_id = actor.tell_switch(&prev, step_next).expect("switch notice");
+        let line = hub.store.entry(&line_id).unwrap();
+        assert_eq!(line.data["agentSwitch"]["fromProfile"], "p1");
+        assert_eq!(line.data["agentSwitch"]["toProfile"], "p2");
+        assert_eq!(line.data["agentSwitch"]["sameEngineRotation"], true);
+        assert_eq!(actor.cfg.backend, "claude");
+        assert_eq!(actor.cfg.login_profile.as_deref(), Some("p2"));
+
+        // p2 hits HTTP 429 -> skips cooling p1, rotates to p3 (same engine).
+        let err_p2 = anyhow::anyhow!(codync_agent::acp::RpcError {
+            code: -32603,
+            message: "HTTP 429 Too Many Requests, retry after 90s".into(),
+            kind: None,
+        });
+        let r_p2 = fallback::reason::of(&err_p2).expect("429 recognized");
+        assert_eq!(r_p2, Reason::RateLimited);
+        let login_p2 = Login::of(&hub.store, &actor.cfg);
+        let rest_p2 = actor.rest_failed(r_p2, &login_p2, &err_p2, now).expect("p2 rests");
+        assert_eq!(rest_p2.until, now + 90_000);
+        actor.relay.tried.push(fallback::login::of(&actor.cfg));
+
+        let step_p3 = actor.next_step(now).expect("p3 available");
+        assert_eq!(step_p3, 2);
+        actor.switch_to(step_p3).await;
+        assert_eq!(actor.cfg.login_profile.as_deref(), Some("p3"));
+
+        // p3 hits quota exhaustion -> all same-engine profiles exhausted -> degrades to cross-engine codex.
+        let err_p3 = anyhow::anyhow!(codync_agent::acp::RpcError {
+            code: -32603,
+            message: "RESOURCE_EXHAUSTED: quota exceeded".into(),
+            kind: None,
+        });
+        let r_p3 = fallback::reason::of(&err_p3).expect("quota recognized");
+        assert_eq!(r_p3, Reason::UsageLimit);
+        let login_p3 = Login::of(&hub.store, &actor.cfg);
+        let rest_p3 = actor.rest_failed(r_p3, &login_p3, &err_p3, now).expect("p3 rests");
+        assert_eq!(rest_p3.until, now + 60_000, "falls back to rotate.<bot>.cooldownMs");
+        actor.relay.tried.push(fallback::login::of(&actor.cfg));
+
+        let step_codex = actor.next_step(now).expect("codex fallback available");
+        assert_eq!(step_codex, 3);
+        let prev_p3 = actor.cfg.clone();
+        actor.switch_to(step_codex).await;
+        let degrade_line = hub.store.entry(&actor.tell_switch(&prev_p3, step_codex).unwrap()).unwrap();
+        assert_eq!(degrade_line.data["agentSwitch"]["from"], "claude");
+        assert_eq!(degrade_line.data["agentSwitch"]["to"], "codex");
+        assert_eq!(degrade_line.data["agentSwitch"]["sameEngineRotation"], false);
+
+        // Codex also fails -> chain completely exhausted -> failure notice carries chain_note + chainStatus.
+        let login_codex = Login::of(&hub.store, &actor.cfg);
+        actor.rest_failed(Reason::UsageLimit, &login_codex, &err_p3, now);
+        actor.relay.tried.push(fallback::login::of(&actor.cfg));
+        assert!(actor.next_step(now).is_none());
+        actor.relay.exhausted = true;
+        actor.failure_notice(&err_p3, "The agent failed", "error");
+        let history = hub.store.history("b1", i64::MAX, 20).unwrap();
+        let err_notice = history.iter().rfind(|e| e.data["style"] == "error").expect("error notice");
+        let text = err_notice.data["text"].as_str().unwrap();
+        assert!(text.contains("No agent in this bot's list could answer:"), "{text}");
+        assert!(text.contains("Codex"), "{text}");
+        let statuses = err_notice.data["chainStatus"].as_array().unwrap();
+        assert_eq!(statuses.len(), 4);
+        assert!(statuses.iter().all(|s| s["resting"] == true));
+        assert_eq!(statuses[0]["sameEngine"], true);
+        assert_eq!(statuses[3]["sameEngine"], false);
+
+        // After p1's 45s cooldown expires (while p2=90s and p3=60s still cool), a new turn recovers to p1.
+        let after_p1 = now + 50_000;
+        let starting = fallback::starting(&hub.store, &base, after_p1);
+        assert_eq!(starting.backend, "claude");
+        assert_eq!(starting.login_profile.as_deref(), Some("p1"));
+        assert!(rest::get(&hub.store, &fallback::login_in(&hub.store, &base, 1), after_p1).is_some());
+        assert!(rest::get(&hub.store, &fallback::login_in(&hub.store, &base, 2), after_p1).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_is_prevented_and_cooldowns_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("codync-bot-persist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = vec!["e-persist".to_owned()];
+        let base: BotConfig;
+        {
+            let hub = test_hub(&dir, true);
+            setup_signed_in_profiles(&hub.store, "antigravity", &["p1", "p2"]);
+            let cfg: BotConfig = serde_json::from_value(json!({
+                "id": "b2",
+                "name": "B2",
+                "backend": "antigravity",
+                "loginProfile": "p1",
+                "cwd": dir.to_string_lossy(),
+                "fallbacks": []
+            }))
+            .unwrap();
+            hub.store.save_bot(&cfg).unwrap();
+            // Short 1s cooldown to verify relay.tried blocks looping even if cooldown expires mid-turn.
+            hub.store
+                .kv_set("rotate.b2", &json!({"enabled": true, "profiles": ["p1", "p2"], "cooldownMs": 1000}).to_string())
+                .unwrap();
+            base = hub.store.bot("b2").unwrap().unwrap().config;
+
+            let mut actor = actor_with(base.clone(), hub.clone());
+            let now = now_ms();
+            actor.relay_turn(&Lane::main("b2"), &entries, "go").await;
+
+            // Fail p1 and record in relay.tried + rest.
+            let err = anyhow::anyhow!(codync_agent::acp::RpcError {
+                code: -32603,
+                message: "quota exceeded".into(),
+                kind: None,
+            });
+            let login_p1 = Login::of(&hub.store, &actor.cfg);
+            actor.rest_failed(Reason::UsageLimit, &login_p1, &err, now);
+            actor.relay.tried.push(fallback::login::of(&actor.cfg));
+            actor.keep_tried(&entries);
+
+            // Even 5 seconds later (after 1s cooldown expired!), next_step in the SAME turn must NOT revisit p1.
+            let later = now + 5_000;
+            assert!(rest::get(&hub.store, &fallback::login_in(&hub.store, &base, 0), later).is_none());
+            assert_eq!(actor.next_step(later), Some(1), "moves to p2 instead of looping back to p1");
+
+            actor.switch_to(1).await;
+            let login_p2 = Login::of(&hub.store, &actor.cfg);
+            actor.rest_failed(Reason::UsageLimit, &login_p2, &err, later);
+            actor.relay.tried.push(fallback::login::of(&actor.cfg));
+            actor.keep_tried(&entries);
+
+            // p2 also failed -> exhausted (no cross-engine fallback) -> no next_step, addFallback + chainStatus set.
+            assert_eq!(actor.next_step(later), None, "each profile tried at most once per turn");
+            actor.relay.exhausted = true;
+            actor.failure_notice(&err, "The agent failed", "error");
+            let history = hub.store.history("b2", i64::MAX, 20).unwrap();
+            let err_notice = history.iter().rfind(|e| e.data["style"] == "error").unwrap();
+            assert_eq!(err_notice.data["addFallback"], true);
+            assert_eq!(err_notice.data["chainStatus"].as_array().unwrap().len(), 2);
+        }
+
+        // Reopen file-backed Store & Hub (simulating host restart, zero SQLite DDL).
+        let hub2 = test_hub(&dir, true);
+        let resumed = resume_step(&hub2, &base);
+        assert_eq!(resumed.login_profile.as_deref(), Some("p2"), "kept step persists across restart");
+        let kept_tried = tried::kept(&hub2.store, "b2", &entries);
+        assert_eq!(kept_tried.len(), 2, "tried logins survive restart for same turn entries");
+        assert!(
+            rest::get(&hub2.store, &fallback::login_in(&hub2.store, &base, 1), now_ms()).is_some(),
+            "profile cooldown persists across restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
