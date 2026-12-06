@@ -8,6 +8,7 @@ mod events;
 mod files;
 mod folders;
 mod group_kanban;
+pub(crate) mod group_meta;
 mod host;
 mod http;
 mod marketplace;
@@ -65,6 +66,30 @@ fn str_arg<'a>(b: &'a Value, k: &str) -> Result<&'a str> {
     b[k].as_str().ok_or_else(|| anyhow!("`{k}` is required"))
 }
 
+const MAX_GROUP_ID_CHARS: usize = 64;
+
+/// A group id from a request, checked against the store: path-free, short and an existing live group.
+/// The group records (`group_kanban:`, `group_meta:`) share this check before they touch their keys.
+pub(crate) fn validated_group_id(hub: &Hub, body: &Value) -> Result<String> {
+    let id = str_arg(body, "groupId")?;
+    if id.is_empty() || id.len() > MAX_GROUP_ID_CHARS || id.contains(['/', '\\', '\0']) || id.contains("..") {
+        return Err(anyhow!("invalid `groupId`"));
+    }
+    let row = hub.store.bot(id)?.ok_or_else(|| anyhow!("group not found"))?;
+    if !row.config.is_group() || row.deleted {
+        return Err(anyhow!("group not found"));
+    }
+    Ok(id.to_owned())
+}
+
+/// An optional CAS guard from a request: `Some` when the caller named the revision it read, `None` for a plain save.
+pub(crate) fn revision_arg(body: &Value) -> Result<Option<u64>> {
+    match body.get("revision") {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| anyhow!("`revision` must be a positive number")),
+    }
+}
+
 /// Runs one API method for `caller` (permissions per spec §6.6).
 pub async fn dispatch(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Result<Value> {
     devices::permit(caller, method)?;
@@ -107,7 +132,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
     if let Some(result) = workspace::call(hub, caller, method, &b)? {
         return Ok(result);
     }
-    if let Some(result) = group_kanban::call(hub, matches!(caller, Caller::Local), method, &b)? {
+    if let Some(result) = group_kanban::call(hub, method, &b)? {
+        return Ok(result);
+    }
+    if let Some(result) = group_meta::call(hub, method, &b)? {
         return Ok(result);
     }
     // Each method group answers its own methods and hands the body back otherwise.

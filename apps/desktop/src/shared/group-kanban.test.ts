@@ -6,9 +6,9 @@ const task: KanbanTask = { id: 'c1', title: '联调', description: '等联调环
 
 test('a board from another group never leaks into this one', () => {
   const boards = new Map<string, ReturnType<typeof emptyKanbanBoard>>()
-  boards.set('g1', { goal: 'Ship', tasks: [task] })
+  boards.set('g1', { ...emptyKanbanBoard(), goal: 'Ship', tasks: [task] })
   assert.equal(boards.get('g2'), undefined)
-  assert.deepEqual(parseKanbanBoard(boards.get('g1')), { goal: 'Ship', tasks: [task] })
+  assert.deepEqual(parseKanbanBoard(boards.get('g1')), { ...emptyKanbanBoard(), goal: 'Ship', tasks: [task] })
 })
 
 test('a malformed host answer cannot render unknown columns or priorities', () => {

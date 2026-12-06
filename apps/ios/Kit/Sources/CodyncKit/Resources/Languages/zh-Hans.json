@@ -2857,5 +2857,17 @@
   "Extension views": "扩展视图",
   "Group settings": "群设置",
   "Main conversation": "主对话",
-  "Back to main conversation": "返回主对话"
-}
+  "Back to main conversation": "返回主对话",
+  "Acceptance criteria": "验收标准",
+  "Add criterion": "新增验收项",
+  "Criterion title": "验收项标题",
+  "Mark done": "标记为完成",
+  "Remove criterion": "删除验收项",
+  "Group announcement": "群公告",
+  "Add announcement": "添加公告",
+  "Edit announcement": "编辑公告",
+  "Who answers": "谁来回话",
+  "Auto route": "自动路由",
+  "Admin moderates": "管理员主持",
+  "Mentions only": "仅限提及",
+  "Conflict reloaded": "冲突，已重新载入"}

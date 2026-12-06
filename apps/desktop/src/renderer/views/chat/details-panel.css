@@ -356,18 +356,20 @@
   overflow: hidden;
 }
 .group-details-flow .hairline.inset {
-  margin: 0 14px;
+  margin: 0 16px;
 }
 .group-details-flow .card-row {
   min-height: 52px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   transition: background-color var(--hover);
 }
 .group-details-flow .card-row:has(> .kanban-goal-row),
 .group-details-flow .card-row:has(> .kanban-goal-input),
 .group-details-flow .card-row:has(> .kanban-task-row),
+.group-details-flow .card-row:has(> .kanban-criterion-row),
 .group-details-flow .card-row:has(> .group-member-row),
-.group-details-flow .card-row:has(> .group-card-action-row) {
+.group-details-flow .card-row:has(> .group-card-action-row),
+.group-details-flow .card-row:has(> .value-row) {
   min-height: 0;
   padding: 0;
 }
@@ -375,14 +377,16 @@
 .group-details-flow .card-row:has(.group-member-add:hover),
 .group-details-flow .card-row:has(.group-card-action-row:hover),
 .group-details-flow .card-row:has(.kanban-goal-row:hover),
-.group-details-flow .card-row:has(.kanban-task-main:hover) {
+.group-details-flow .card-row:has(.kanban-task-main:hover),
+.group-details-flow .card-row:has(.kanban-criterion-main:hover),
+.group-details-flow .card-row:has(> .kanban-criterion-add:hover) {
   background: var(--field);
 }
 .group-details-flow .member-row {
   width: 100%;
   min-height: 52px;
   margin: 0;
-  padding: 12px 14px;
+  padding: 12px 16px;
   border-radius: 0;
 }
 .group-details-flow .member-open {
@@ -399,8 +403,19 @@
   width: 100%;
   min-height: 52px;
   margin: 0;
-  padding: 12px 14px;
+  padding: 12px 16px;
   text-align: left;
+}
+/* Block C's first row keeps the same inset and height as the member rows under it. */
+.group-meta-conflict {
+  padding: 0;
+}
+.group-details-flow .value-row {
+  min-height: 52px;
+  padding: 12px 16px;
+}
+.group-details-flow .value-row .choice-picker.fits {
+  max-width: 148px;
 }
 .group-plugin-sheet-body {
   display: flex;

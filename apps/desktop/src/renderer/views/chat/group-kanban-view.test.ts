@@ -14,6 +14,7 @@ import {
 } from './group-kanban-view.ts'
 
 const sampleBoard: KanbanBoard = {
+  ...emptyKanbanBoard(),
   goal: '完成 v3 单流改版',
   tasks: [
     { id: 't1', title: '待办任务', description: '', status: 'todo', owner: 'b1', priority: 'normal' },
@@ -46,7 +47,7 @@ test('groupKanbanTasks omits empty groups and expands a status when explicitly f
 
 test('showKanbanToolbar hides toolbar when board has zero tasks', () => {
   assert.equal(showKanbanToolbar(emptyKanbanBoard()), false)
-  assert.equal(showKanbanToolbar({ goal: '只设目标', tasks: [] }), false)
+  assert.equal(showKanbanToolbar({ ...emptyKanbanBoard(), goal: '只设目标' }), false)
   assert.equal(showKanbanToolbar(sampleBoard), true)
 })
 
@@ -113,14 +114,14 @@ test('v3 group sidebar CSS enforces unified 4px spacing scale without negative m
   assert.match(groupSectionCss, /\.group-details-flow\s*\{[^}]*?gap:\s*20px;[^}]*?padding:\s*0 16px;/)
   assert.match(groupSectionCss, /\.group-details-flow\s+\.card-section-title\s*\+\s*\.card-section-rows,[\s\S]*?margin-top:\s*8px;/)
   assert.match(groupSectionCss, /\.group-details-flow\s+\.card-section\.folded\s+\.card-section-title\s*\+\s*\.card-section-body\s*\{[^}]*?margin-top:\s*0;/)
-  assert.match(groupSectionCss, /\.group-details-flow\s+\.hairline\.inset\s*\{[^}]*?margin:\s*0 14px;/)
-  assert.match(groupSectionCss, /\.group-details-flow\s+\.card-row\s*\{[^}]*?padding:\s*12px 14px;/)
-  assert.match(groupSectionCss, /\.group-details-flow\s+\.member-row\s*\{[^}]*?padding:\s*12px 14px;/)
-  assert.match(groupSectionCss, /\.group-card-action-row\s*\{[^}]*?padding:\s*12px 14px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.hairline\.inset\s*\{[^}]*?margin:\s*0 16px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.card-row\s*\{[^}]*?padding:\s*12px 16px;/)
+  assert.match(groupSectionCss, /\.group-details-flow\s+\.member-row\s*\{[^}]*?padding:\s*12px 16px;/)
+  assert.match(groupSectionCss, /\.group-card-action-row\s*\{[^}]*?padding:\s*12px 16px;/)
 
   assert.match(kanbanCss, /\.kanban-section\s*>\s*\.card-section-title\s*\+\s*\*\s*\{[^}]*?margin-top:\s*8px;/)
   assert.match(kanbanCss, /\.kanban-groups\s*\{[^}]*?gap:\s*16px;/)
   assert.match(kanbanCss, /\.kanban-toolbar\s*\+\s*\.kanban-groups,[\s\S]*?margin-top:\s*12px;/)
-  assert.match(kanbanCss, /\.kanban-goal-row\s*\{[^}]*?padding:\s*12px 14px;/)
-  assert.match(kanbanCss, /\.kanban-task-row\s*\{[^}]*?padding:\s*12px 14px;/)
+  assert.match(kanbanCss, /\.kanban-goal-row\s*\{[^}]*?padding:\s*12px 16px;/)
+  assert.match(kanbanCss, /\.kanban-task-row\s*\{[^}]*?padding:\s*12px 16px;/)
 })

@@ -325,6 +325,8 @@ pub enum Event {
     PreviewOpened,
     /// The group details' embedded project board was opened, saved, or quoted into the chat draft.
     GroupKanban,
+    /// The group details' reply routing (who answers) was read or changed, or a save lost a revision race.
+    GroupMeta,
     /// Group by computer or Group by status was switched on the desktop's Bots or Threads list.
     ListLayoutChanged,
     /// A folded Threads heading showed a coral mark: whose thread gave it and whether bot threads' status shows.
@@ -554,6 +556,7 @@ impl Event {
             Self::PanelMaximized => "panel_maximized",
             Self::PreviewOpened => "preview_opened",
             Self::GroupKanban => "group_kanban",
+            Self::GroupMeta => "group_meta",
             Self::ListLayoutChanged => "list_layout_changed",
             Self::ThreadsHeadingMark => "threads_heading_mark",
             Self::BotDragRefused => "bot_drag_refused",

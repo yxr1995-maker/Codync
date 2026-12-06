@@ -2857,5 +2857,17 @@
   "Extension views": "Erweiterungsansichten",
   "Group settings": "Gruppeneinstellungen",
   "Main conversation": "Hauptunterhaltung",
-  "Back to main conversation": "Zurück zur Hauptunterhaltung"
-}
+  "Back to main conversation": "Zurück zur Hauptunterhaltung",
+  "Acceptance criteria": "Abnahmekriterien",
+  "Add criterion": "Kriterium hinzufügen",
+  "Criterion title": "Titel des Kriteriums",
+  "Mark done": "Als erledigt markieren",
+  "Remove criterion": "Kriterium entfernen",
+  "Group announcement": "Gruppenankündigung",
+  "Add announcement": "Ankündigung hinzufügen",
+  "Edit announcement": "Ankündigung bearbeiten",
+  "Who answers": "Wer antwortet",
+  "Auto route": "Automatische Zustellung",
+  "Admin moderates": "Admin moderiert",
+  "Mentions only": "Nur Erwähnungen",
+  "Conflict reloaded": "Konflikt – neu geladen"}

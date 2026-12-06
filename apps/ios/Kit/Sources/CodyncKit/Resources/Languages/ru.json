@@ -2857,5 +2857,17 @@
   "Extension views": "Представления расширений",
   "Group settings": "Настройки группы",
   "Main conversation": "Основной разговор",
-  "Back to main conversation": "Вернуться к основному разговору"
-}
+  "Back to main conversation": "Вернуться к основному разговору",
+  "Acceptance criteria": "Критерии приемки",
+  "Add criterion": "Добавить критерий",
+  "Criterion title": "Название критерия",
+  "Mark done": "Отметить выполненным",
+  "Remove criterion": "Удалить критерий",
+  "Group announcement": "Объявление группы",
+  "Add announcement": "Добавить объявление",
+  "Edit announcement": "Изменить объявление",
+  "Who answers": "Кто отвечает",
+  "Auto route": "Автоматическая маршрутизация",
+  "Admin moderates": "Отвечает администратор",
+  "Mentions only": "Только упоминания",
+  "Conflict reloaded": "Конфликт: данные перезагружены"}

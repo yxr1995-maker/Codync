@@ -2857,5 +2857,17 @@
   "Extension views": "拡張ビュー",
   "Group settings": "グループ設定",
   "Main conversation": "メイン会話",
-  "Back to main conversation": "メイン会話に戻る"
-}
+  "Back to main conversation": "メイン会話に戻る",
+  "Acceptance criteria": "受け入れ基準",
+  "Add criterion": "基準を追加",
+  "Criterion title": "基準のタイトル",
+  "Mark done": "完了にする",
+  "Remove criterion": "基準を削除",
+  "Group announcement": "グループのお知らせ",
+  "Add announcement": "お知らせを追加",
+  "Edit announcement": "お知らせを編集",
+  "Who answers": "誰が答えるか",
+  "Auto route": "自動振り分け",
+  "Admin moderates": "管理者が対応",
+  "Mentions only": "メンションのみ",
+  "Conflict reloaded": "競合を検出して再読み込み"}

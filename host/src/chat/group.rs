@@ -19,6 +19,7 @@ pub mod thread;
 
 use crate::agent::bot::{Cmd, NoticeStyle};
 use crate::analytics::{self, Event};
+use crate::api::group_meta::{ReplyPolicy, stored as stored_meta};
 use crate::hub::Hub;
 use crate::remote::push::{self, AlertKind};
 use crate::store::{BotConfig, BotKind, Entry, EntryKind, Lane, RemoteWorkspaceAccess, Store};
@@ -371,6 +372,8 @@ fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMembe
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
     let mut replies = 0;
     let mut last_reply: Option<(String, String, String)> = None;
+    // Who answers was decided when the turn started: a policy change mid-turn waits for the next message.
+    let meta = stored_meta(hub, group_id);
     'rounds: for round in 0..MAX_SAFETY_CEILING {
         if hub.groups.is_tripped(group_id) {
             return Ok(());
@@ -379,12 +382,23 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         let members = members(hub, &group);
         let since_user = since_for_turn(hub, lane, turn)?;
         let since_late = turn.late.map(|seq| hub.store.messages_after(lane, seq - 1, HISTORY_LINES)).transpose()?;
-        let mut spoke = 0;
-        for member in speakers(&members, &since_user, since_late.as_deref(), round, asked)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>()
+        let round_speakers =
+            speakers(&members, &since_user, since_late.as_deref(), round, asked, meta.reply_policy, &meta.admin_id);
+        if round == 0
+            && since_late.is_none()
+            && meta.reply_policy == ReplyPolicy::Mention
+            && round_speakers.is_empty()
         {
+            // A mentions-only room must not leave the user staring at silence: say why nobody answered.
+            let data = json!({
+                "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
+                "style": NoticeStyle::Info,
+            });
+            hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+            return Ok(());
+        }
+        let mut spoke = 0;
+        for member in round_speakers.into_iter().cloned().collect::<Vec<_>>() {
             if !hub.groups.current(lane, turn.epoch) || hub.groups.is_tripped(group_id) {
                 return Ok(());
             }
@@ -811,17 +825,20 @@ fn answers(since: &[Entry]) -> Vec<String> {
 
 /// Who speaks in `round`, each round starting one member later so the same bot doesn't always speak first. The
 /// user's room turn asks who their message names (or everyone) first; a late one asks who the late answers name,
-/// looking only at messages from the oldest of them on (`since_late`).
+/// looking only at messages from the oldest of them on (`since_late`). The group's reply policy narrows that first
+/// round: `mention` asks only who the message names, `admin` asks the admin when nobody is named.
 fn speakers<'a>(
     members: &'a [GroupMember],
     since_user: &[Entry],
     since_late: Option<&[Entry]>,
     round: usize,
     asked: &HashMap<String, i64>,
+    policy: ReplyPolicy,
+    admin_id: &str,
 ) -> Vec<&'a GroupMember> {
     let mut out = match since_late {
         Some(since) => cited(members, since, asked),
-        None if round == 0 => responders(members, since_user),
+        None if round == 0 => responders(members, since_user, policy, admin_id),
         None => cited(members, since_user, asked),
     };
     if !out.is_empty() {
@@ -833,8 +850,15 @@ fn speakers<'a>(
 
 /// Who answers the user (or a `message_group` sender): the eligible members @-mentioned, listed in `mentions`,
 /// or replied to since the trigger message, or all eligible members when nobody (or `@all` / `@everyone`) is
-/// (unless `directed: true` explicitly narrows routing without broadcast fallback).
-fn responders<'a>(members: &'a [GroupMember], messages: &[Entry]) -> Vec<&'a GroupMember> {
+/// (unless `directed: true` explicitly narrows routing without broadcast fallback). The group's reply policy
+/// replaces that broadcast fallback: `mention` asks nobody, `admin` asks the admin (and nobody while none is set,
+/// which keeps the default `auto`).
+fn responders<'a>(
+    members: &'a [GroupMember],
+    messages: &[Entry],
+    policy: ReplyPolicy,
+    admin_id: &str,
+) -> Vec<&'a GroupMember> {
     let sender =
         messages.first().filter(|e| e.kind == EntryKind::Agent.as_str()).and_then(|e| e.data["author"].as_str());
     let eligible: Vec<&GroupMember> = members.iter().filter(|m| sender.is_none_or(|s| m.id != s)).collect();
@@ -857,12 +881,17 @@ fn responders<'a>(members: &'a [GroupMember], messages: &[Entry]) -> Vec<&'a Gro
         eligible.iter().copied().filter(|m| messages.iter().any(|e| entry_targets(e, m))).collect();
     if everyone {
         eligible
-    } else if explicit_directed {
+    } else if explicit_directed || !named.is_empty() {
         named
-    } else if named.is_empty() {
-        eligible
     } else {
-        named
+        match policy {
+            ReplyPolicy::Auto => eligible,
+            ReplyPolicy::Mention => Vec::new(),
+            ReplyPolicy::Admin => {
+                let admin: Vec<&GroupMember> = eligible.iter().copied().filter(|m| m.id == admin_id).collect();
+                if admin.is_empty() { eligible } else { admin }
+            }
+        }
     }
 }
 

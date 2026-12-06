@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::group_meta::ReplyPolicy;
 use serde_json::json;
 
 fn bot(id: &str, name: &str) -> BotConfig {
@@ -27,7 +28,7 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
         GroupMember::local(bot("c", "尼采課")),
     ];
     let ids = |m: &[GroupMember], text: &str| -> Vec<String> {
-        responders(m, &[said(text)]).into_iter().map(|b| b.id.clone()).collect()
+        responders(m, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect()
     };
     assert_eq!(ids(&members, "hi all"), ["a", "b", "c"]);
     assert_eq!(ids(&members, "@bob can you look"), ["b"]);
@@ -37,8 +38,40 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
     assert_eq!(ids(&members, "@all go"), ["a", "b", "c"]);
     let mut reply = said("why?");
     reply.data["replyTo"] = json!({"id": "x", "author": "b", "text": "done"});
-    let replied: Vec<String> = responders(&members, &[reply]).into_iter().map(|b| b.id.clone()).collect();
+    let replied: Vec<String> = responders(&members, &[reply], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect();
     assert_eq!(replied, ["b"], "a reply asks the bot it quotes");
+}
+
+#[test]
+fn reply_policy_narrows_only_the_broadcast_fallback() {
+    let members = [
+        GroupMember::local(bot("a", "Alice")),
+        GroupMember::local(bot("b", "Bob")),
+        GroupMember::local(bot("c", "Cara")),
+    ];
+    let named_two = {
+        let mut entry = said("@Alice @cara");
+        entry.data["mentions"] = json!(["a", "c"]);
+        entry.data["directed"] = json!(true);
+        entry
+    };
+    let ids = |messages: &[Entry], policy: ReplyPolicy, admin: &str| -> Vec<String> {
+        responders(&members, messages, policy, admin).into_iter().map(|m| m.id.clone()).collect()
+    };
+    let broadcast = [said("hi everyone")];
+    let named = [said("@bob check")];
+    // Auto keeps the existing broadcast and mention behavior.
+    assert_eq!(ids(&broadcast, ReplyPolicy::Auto, "b"), ["a", "b", "c"]);
+    assert_eq!(ids(&named, ReplyPolicy::Auto, "b"), ["b"]);
+    // Admin moderates: an unnamed message goes to the chosen admin; a named one still goes to who was named.
+    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, "b"), ["b"], "the admin answers the room");
+    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, ""), ["a", "b", "c"], "no admin keeps auto");
+    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, "outsider"), ["a", "b", "c"], "an unknown admin keeps auto");
+    assert_eq!(ids(&named, ReplyPolicy::Admin, "b"), ["b"]);
+    // Mentions only: a broadcast asks nobody; mentions still pick their targets.
+    assert_eq!(ids(&broadcast, ReplyPolicy::Mention, "b"), Vec::<String>::new());
+    assert_eq!(ids(&named, ReplyPolicy::Mention, "b"), ["b"]);
+    assert_eq!(ids(&[named_two], ReplyPolicy::Mention, ""), ["a", "c"]);
 }
 
 #[test]
@@ -77,7 +110,7 @@ fn later_rounds_ask_only_the_members_another_member_mentioned() {
         "the user's mentions pick the first round"
     );
     let late_turn = |late: &[Entry]| -> Vec<String> {
-        let first = speakers(&members, &[said("@cara look")], Some(late), 0, &HashMap::new());
+        let first = speakers(&members, &[said("@cara look")], Some(late), 0, &HashMap::new(), ReplyPolicy::Auto, "");
         first.into_iter().map(|b| b.id.clone()).collect()
     };
     assert_eq!(
@@ -522,7 +555,7 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
     };
     let members = [GroupMember::local(bot("owner", "Owner")), remote("coder@laptop", "Coder")];
     let ids =
-        |text: &str| -> Vec<String> { responders(&members, &[said(text)]).into_iter().map(|m| m.id.clone()).collect() };
+        |text: &str| -> Vec<String> { responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|m| m.id.clone()).collect() };
     assert_eq!(ids("@coder@laptop check workspace"), ["coder@laptop"]);
     assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
     // Qualified mention for a different computer must NOT match coder@laptop.
@@ -585,7 +618,7 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
         remote("tester@server.work", "QA Bot"),
     ];
     let ids =
-        |text: &str| -> Vec<String> { responders(&members, &[said(text)]).into_iter().map(|b| b.id.clone()).collect() };
+        |text: &str| -> Vec<String> { responders(&members, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect() };
     assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
     assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
     assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
@@ -1035,7 +1068,7 @@ async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
         remote("chief@oracle-sj-node", "Chief"),
         remote("chief@macbook-pro", "Chief"),
     ];
-    let picked: Vec<String> = responders(&group_members, &[directed_entry]).into_iter().map(|m| m.id.clone()).collect();
+    let picked: Vec<String> = responders(&group_members, &[directed_entry], ReplyPolicy::Auto, "").into_iter().map(|m| m.id.clone()).collect();
     assert_eq!(picked, ["chief@macbook-pro"], "must not wake chief@oracle-sj-node");
     assert_eq!(cfg.members.len(), 3);
 
