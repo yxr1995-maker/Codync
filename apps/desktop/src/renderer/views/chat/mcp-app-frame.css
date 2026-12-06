@@ -1,0 +1,51 @@
+.mcp-app-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.mcp-app-frame.plugin-message-card-frame {
+  max-height: none;
+  overflow: visible;
+}
+
+.mcp-app-iframe {
+  display: block;
+  width: 100%;
+  height: var(--mcp-app-height, 180px);
+  min-height: 180px;
+  max-height: 360px;
+  overflow: hidden;
+  background: var(--panel);
+  border: 0;
+  border-radius: var(--radius-s);
+}
+
+.mcp-app-error,
+.mcp-app-confirm,
+.mcp-app-paused {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+}
+
+.mcp-app-paused,
+.mcp-app-confirm-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.mcp-app-confirm-actions {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.mcp-app-confirm-actions .styled-button {
+  padding: 0 12px;
+}

@@ -2925,5 +2925,11 @@
   "Annotate": "批注",
   "Group concurrency limit": "群并发上限",
   "Auto (up to {cap})": "自动（最多 {cap}）",
-  "Limited by this computer": "受当前计算机限制"
+  "Limited by this computer": "受当前计算机限制",
+  "Allow {name} to call {tool} once?": "允许 {name} 调用 {tool} 一次？",
+  "This tool may change data. It is allowed for this call only.": "此工具可能会更改数据。仅限本次调用。",
+  "Another tool confirmation is already open": "另一个工具确认已打开",
+  "MCP app could not load": "无法加载 MCP 应用",
+  "MCP app is too large to display": "MCP 应用过大，无法显示",
+  "MCP app was stopped for safety": "MCP 应用已因安全原因停止"
 }

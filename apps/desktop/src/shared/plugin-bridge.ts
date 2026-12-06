@@ -79,6 +79,55 @@ export const MCP_APPS_UI_METHODS = [
 ] as const
 
 export type McpAppsUiMethod = (typeof MCP_APPS_UI_METHODS)[number]
+export const MCP_APP_FRAME_METHODS = [
+  'ui/initialize',
+  'ui/size-change',
+  'tools/call',
+  'ui/notifications/initialized',
+  'ui/notifications/tool-input',
+  'ui/notifications/tool-result',
+] as const
+
+export type McpAppFrameMethod = (typeof MCP_APP_FRAME_METHODS)[number]
+
+const MCP_APP_FRAME_METHOD_SET = new Set<string>(MCP_APP_FRAME_METHODS)
+
+export function isMcpAppFrameMethod(method: string): method is McpAppFrameMethod {
+  return MCP_APP_FRAME_METHOD_SET.has(method)
+}
+
+export interface ValidatedMcpAppRpcEnvelope {
+  jsonrpc: '2.0'
+  /** `null` is a real JSON-RPC ID here; an omitted ID is a notification. */
+  id: string | number | null
+  isNotification: boolean
+  method: string
+  params: Record<string, unknown>
+}
+
+/** Validates only the JSON-RPC 2.0 envelope; method allowance is a separate gate. */
+export function validateMcpAppRpcEnvelope(data: unknown): ValidatedMcpAppRpcEnvelope | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const msg = data as Record<string, unknown>
+  if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method) return null
+  if (msg.id !== undefined && msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number') return null
+  const params = msg.params
+  if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) return null
+  return {
+    jsonrpc: '2.0',
+    id: (msg.id as string | number | null | undefined) ?? null,
+    isNotification: !Object.hasOwn(msg, 'id'),
+    method: msg.method,
+    params: (params as Record<string, unknown> | undefined) ?? {},
+  }
+}
+
+/** Validates the envelope and narrows the method to the MCP App frame allowlist. */
+export function validateMcpAppFramePayload(data: unknown): ValidatedMcpAppRpcEnvelope & { method: McpAppFrameMethod } | null {
+  const envelope = validateMcpAppRpcEnvelope(data)
+  if (!envelope || !isMcpAppFrameMethod(envelope.method)) return null
+  return envelope as ValidatedMcpAppRpcEnvelope & { method: McpAppFrameMethod }
+}
 
 export type PluginBridgeMethod = (typeof PLUGIN_BRIDGE_METHODS)[number]
 

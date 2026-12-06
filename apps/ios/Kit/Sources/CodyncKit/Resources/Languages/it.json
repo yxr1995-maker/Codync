@@ -2925,5 +2925,11 @@
   "Annotate": "Annota",
   "Group concurrency limit": "Limite di concorrenza del gruppo",
   "Auto (up to {cap})": "Automatico (fino a {cap})",
-  "Limited by this computer": "Limitato da questo computer"
+  "Limited by this computer": "Limitato da questo computer",
+  "Allow {name} to call {tool} once?": "Consentire a {name} di chiamare {tool} una volta?",
+  "This tool may change data. It is allowed for this call only.": "Questo strumento può modificare i dati. È consentito solo per questa chiamata.",
+  "Another tool confirmation is already open": "È già aperta un’altra conferma dello strumento",
+  "MCP app could not load": "Impossibile caricare l’app MCP",
+  "MCP app is too large to display": "L’app MCP è troppo grande per essere visualizzata",
+  "MCP app was stopped for safety": "L’app MCP è stata arrestata per sicurezza"
 }

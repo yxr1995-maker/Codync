@@ -393,6 +393,20 @@ export class HostClient {
     return this.call('pluginSetSettings', { pluginId, value })
   }
 
+  readMcpUiResource(serverId: string, uri: string): Promise<{ contents: Array<{ uri: string; mimeType: string; text: string }> }> {
+    return this.call('readMcpUiResource', { serverId, uri }, 60_000)
+  }
+
+  callMcpToolFromUi(body: {
+    serverId: string
+    tool: string
+    arguments: Record<string, unknown>
+    confirmationId: string | null
+    origin: { computerId?: string; botId: string; resourceUri: string }
+  }): Promise<unknown> {
+    return this.call('callMcpToolFromUi', body, 60_000)
+  }
+
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */
   constructor(readonly transport: HostTransport, private hostVersion?: string) {}
 

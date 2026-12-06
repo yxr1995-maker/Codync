@@ -2925,5 +2925,11 @@
   "Annotate": "注釈",
   "Group concurrency limit": "グループの並列実行数の上限",
   "Auto (up to {cap})": "自動（最大 {cap}）",
-  "Limited by this computer": "このコンピューターの上限に制限されています"
+  "Limited by this computer": "このコンピューターの上限に制限されています",
+  "Allow {name} to call {tool} once?": "{name} に {tool} を 1 回だけ呼び出させることを許可しますか？",
+  "This tool may change data. It is allowed for this call only.": "このツールはデータを変更する可能性があります。この呼び出しに限り許可されます。",
+  "Another tool confirmation is already open": "別のツール確認がすでに開いています",
+  "MCP app could not load": "MCP アプリを読み込めませんでした",
+  "MCP app is too large to display": "MCP アプリは表示するには大きすぎます",
+  "MCP app was stopped for safety": "MCP アプリは安全のため停止されました"
 }
