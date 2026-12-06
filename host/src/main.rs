@@ -591,6 +591,8 @@ async fn main() -> Result<()> {
     }
 }
 
+const DEFAULT_LOG_FILTER: &str = "codync_host=info,codync_agent=info,codync_network=info";
+
 /// launchd appends to `host.log` forever. The service already holds it open as
 /// stdout (append mode), so truncate in place rather than rotating.
 fn cap_log() {
@@ -614,8 +616,7 @@ async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     cap_log();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "codync_host=info,codync_agent=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
         )
         // A failed log write would be reported with `eprintln!`, which panics when stderr is gone
         // too (a closed terminal, a full disk): a log line must never take a task down.
@@ -778,4 +779,17 @@ async fn statusline(port: u16, wrapped: String) {
         }
     }
     println!("{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_LOG_FILTER;
+
+    #[test]
+    fn default_log_filter_includes_network_info_and_parses() {
+        assert!(DEFAULT_LOG_FILTER.contains("codync_host=info"));
+        assert!(DEFAULT_LOG_FILTER.contains("codync_agent=info"));
+        assert!(DEFAULT_LOG_FILTER.contains("codync_network=info"));
+        tracing_subscriber::EnvFilter::try_new(DEFAULT_LOG_FILTER).expect("default log filter parses");
+    }
 }

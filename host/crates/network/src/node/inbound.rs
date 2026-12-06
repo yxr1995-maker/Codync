@@ -48,11 +48,21 @@ pub(super) async fn take_requests(inner: Weak<Inner>, conn: Connection) {
         // A node dropped without a shutdown answers nothing more.
         let Some(inner) = inner.upgrade() else { return };
         inner.adopt(&conn);
+        inner.touch_conn(&conn);
         tokio::spawn(async move {
             if let Err(e) = serve(&inner, peer, send, recv).await {
                 tracing::debug!(peer = %peer.fmt_short(), error = format!("{e:#}"), "request failed");
             }
         });
+    }
+    if let Some(inner) = inner.upgrade() {
+        let reason = conn.close_reason().map_or_else(|| "closed".to_owned(), |r| format!("{r}"));
+        tracing::info!(
+            peer = %peer.fmt_short(),
+            name = %inner.peer_label(peer),
+            reason = %reason,
+            "p2p connection closed"
+        );
     }
 }
 

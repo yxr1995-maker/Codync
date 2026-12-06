@@ -23,16 +23,22 @@ impl Inner {
         let offer = match answer {
             Ok(Response::Hello { roster, agents, senders, client, managers }) => {
                 self.merge(&roster)?;
+                self.backoff_reset(id);
                 self.clone().flush(id);
                 super::directory::SeenOffer { agents, senders, client, managers }
             }
             Ok(Response::Refused { reason }) => {
                 self.saw(id, None);
+                self.backoff_record_failure(id);
                 bail!("{reason}")
             }
-            Ok(_) => bail!("unexpected answer"),
+            Ok(_) => {
+                self.backoff_record_failure(id);
+                bail!("unexpected answer")
+            }
             Err(e) => {
                 self.saw(id, None);
+                self.backoff_record_failure(id);
                 return Err(e);
             }
         };
@@ -75,6 +81,8 @@ impl Inner {
         let Some(mine) = guard.as_mut() else { return Ok(()) };
         if mine.merge(theirs) {
             self.save(mine)?;
+            drop(guard);
+            self.notify_retry();
         }
         Ok(())
     }
