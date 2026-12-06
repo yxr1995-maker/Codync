@@ -15,18 +15,33 @@ const CLI_TOKEN_FILES: [&str; 2] = ["antigravity-oauth-token", "jetski-cli-oauth
 const CLI_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The running app answers without a download, until `agy` CLI or the ACP server has been installed here.
-pub async fn collect(app: &dyn App) -> Option<Vec<Window>> {
-    collect_with_default_slot(app, default_slot().as_deref()).await
+pub async fn collect(app: &dyn App, gemini_home: Option<&Path>) -> Option<Vec<Window>> {
+    let (slot, explicit_gemini_home) = resolve_default_slot(gemini_home);
+    collect_with_default_slot(app, slot.as_deref(), explicit_gemini_home).await
 }
 
-async fn collect_with_default_slot(app: &dyn App, default_slot: Option<&Path>) -> Option<Vec<Window>> {
+async fn collect_with_default_slot(
+    app: &dyn App,
+    default_slot: Option<&Path>,
+    explicit_gemini_home: bool,
+) -> Option<Vec<Window>> {
     if let Some(cli) = tokio::task::spawn_blocking(crate::backends::antigravity::cli).await.ok().flatten() {
-        if !crate::backends::agent_checks_off()
-            && let Some(slot) = default_slot.filter(|slot| crate::accounts::antigravity_cli_signed_in(slot))
-            && let Some(windows) =
-                super::reading::guarded_optional_for(app, "antigravity", "antigravity", cli_reading(&cli, slot)).await
-        {
-            return Some(windows);
+        if !crate::backends::agent_checks_off() {
+            if let Some(slot) = default_slot.filter(|slot| crate::accounts::antigravity_cli_signed_in(slot)) {
+                if let Some(windows) =
+                    super::reading::guarded_optional_for(app, "antigravity", "antigravity", cli_reading(&cli, slot))
+                        .await
+                {
+                    return Some(windows);
+                }
+            } else if cfg!(not(windows))
+                && !explicit_gemini_home
+                && let Some(windows) =
+                    super::reading::guarded_optional_for(app, "antigravity", "antigravity", cli_reading_keychain(&cli))
+                        .await
+            {
+                return Some(windows);
+            }
         }
         // `agy 1.5.25` ACP mode has no `/usage` command, so skip `acp_read` whenever `agy` CLI is installed.
         let windows = from_language_server().await?;
@@ -38,7 +53,7 @@ async fn collect_with_default_slot(app: &dyn App, default_slot: Option<&Path>) -
     if !server_here && let Some(windows) = from_language_server().await {
         return Some(windows);
     }
-    if signed_in_or_unknown()
+    if signed_in_or_unknown(default_slot)
         && let Some(windows) = super::acp_read::command_reading(app, "antigravity", "usage", parse_report).await
     {
         return Some(windows);
@@ -66,11 +81,14 @@ pub async fn collect_profile(app: &dyn App, profile: &str) -> Option<Vec<Window>
         .await
 }
 
-fn default_slot() -> Option<PathBuf> {
-    std::env::var_os("GEMINI_HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".gemini")))
+fn resolve_default_slot(saved_gemini_home: Option<&Path>) -> (Option<PathBuf>, bool) {
+    if let Some(home) = saved_gemini_home.filter(|home| !home.as_os_str().is_empty()) {
+        return (Some(home.to_path_buf()), true);
+    }
+    if let Some(home) = std::env::var_os("GEMINI_HOME").filter(|home| !home.is_empty()) {
+        return (Some(PathBuf::from(home)), true);
+    }
+    (dirs::home_dir().map(|home| home.join(".gemini")), false)
 }
 
 fn profile_slot(profile: &str) -> Option<PathBuf> {
@@ -89,8 +107,8 @@ fn profile_slot(profile: &str) -> Option<PathBuf> {
 /// Windows has no command `BROWSER` could name to keep the signed-out adapter from opening a
 /// browser, so its reading needs a saved login (off macOS the adapter keeps it only in these files).
 #[cfg(windows)]
-fn signed_in_or_unknown() -> bool {
-    default_slot().is_some_and(|home| {
+fn signed_in_or_unknown(slot: Option<&Path>) -> bool {
+    slot.is_some_and(|home| {
         ["antigravity-oauth-token", "jetski-cli-oauth-token", "acp_token.json", "acp_business_token.json"]
             .iter()
             .any(|file| home.join("antigravity-acp").join(file).is_file())
@@ -98,7 +116,7 @@ fn signed_in_or_unknown() -> bool {
 }
 
 #[cfg(not(windows))]
-const fn signed_in_or_unknown() -> bool {
+const fn signed_in_or_unknown(_slot: Option<&Path>) -> bool {
     true
 }
 
@@ -519,6 +537,36 @@ async fn cli_reading(cli: &crate::backends::antigravity::Cli, slot: &Path) -> Re
     #[cfg(windows)]
     cmd.env("USERPROFILE", &usage_home.root);
 
+    run_cli_usage(cmd, Some(usage_home)).await
+}
+
+/// Non-Windows default account reading when tokens live in the OS keychain rather than files:
+/// preserves real `HOME` so `agy` can reach the login keychain while still disabling auto-update,
+/// browser popups, and env overrides.
+async fn cli_reading_keychain(cli: &crate::backends::antigravity::Cli) -> Result<Option<Vec<Window>>, Stage> {
+    let mut cmd = tokio::process::Command::new(&cli.path);
+    cmd.args(["usage", "--json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("BROWSER", "true")
+        .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        .env_remove("GEMINI_HOME")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(home) = dirs::home_dir() {
+        cmd.current_dir(home);
+    }
+
+    run_cli_usage(cmd, None).await
+}
+
+async fn run_cli_usage(
+    mut cmd: tokio::process::Command,
+    cleanup: Option<UsageHome>,
+) -> Result<Option<Vec<Window>>, Stage> {
     let child = cmd.spawn().map_err(|error| {
         tracing::debug!(error = %error, "failed to spawn agy usage");
         Stage::Start
@@ -530,7 +578,7 @@ async fn cli_reading(cli: &crate::backends::antigravity::Cli, slot: &Path) -> Re
         tracing::debug!(error = %error, "agy usage wait failed");
         Stage::Prompt
     })?;
-    drop(usage_home);
+    drop(cleanup);
 
     let stdout = crate::shell::strip_ansi(&String::from_utf8_lossy(&output.stdout));
     let stderr = crate::shell::strip_ansi(&String::from_utf8_lossy(&output.stderr));
@@ -569,9 +617,20 @@ async fn cli_reading(cli: &crate::backends::antigravity::Cli, slot: &Path) -> Re
 
 fn says_signed_out(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["not authenticated", "authentication failed", "unauthenticated", "logged in", "log in", "signed in", "sign in"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "not authenticated",
+        "authentication failed",
+        "unauthenticated",
+        "logged in",
+        "log in",
+        "signed in",
+        "sign in",
+        "invalid_grant",
+        "expired or revoked",
+        "token has been expired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Parses `agy usage --json` (`*steps.JSONOutput` wrapping `command.data.groups`, or direct `data`/`groups`).
@@ -660,7 +719,7 @@ fn cli_bucket_names(group_name: &str, bucket: &Value) -> (String, String) {
     }
     let name = bucket.get("name").and_then(Value::as_str).unwrap_or_default();
     let window = bucket.get("window").and_then(Value::as_str).unwrap_or_default();
-    let hint = if !window.is_empty() { window } else { name };
+    let hint = if window.is_empty() { name } else { window };
     let hint_lower = hint.to_ascii_lowercase();
     let span = if hint_lower == "5h" || hint_lower.contains("five hour") || hint_lower.contains("five_hour") {
         "5h"
@@ -986,8 +1045,61 @@ exit 0
 fi
 exit 2
 "#,
-            record_cmd = record_cmd,
-            usage_body = usage_body
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn resolve_default_slot_prefers_saved_gemini_home_and_tracks_explicitness() {
+        let custom = Path::new("/tmp/custom-gemini-home");
+        assert_eq!(resolve_default_slot(Some(custom)), (Some(custom.to_path_buf()), true));
+        assert_eq!(
+            resolve_default_slot(Some(Path::new(""))).1,
+            std::env::var_os("GEMINI_HOME").is_some_and(|v| !v.is_empty())
+        );
+        let (fallback, explicit) = resolve_default_slot(None);
+        if let Some(env_home) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
+            assert_eq!(fallback, Some(PathBuf::from(env_home)));
+            assert!(explicit);
+        } else {
+            assert_eq!(fallback, dirs::home_dir().map(|home| home.join(".gemini")));
+            assert!(!explicit);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_agy_exit(
+        dir: &Path,
+        exit_code: i32,
+        stdout_body: &str,
+        stderr_body: &str,
+        record_file: Option<&Path>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("agy");
+        let record_cmd = record_file.map_or_else(String::new, |p| {
+            format!(
+                r#"printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$HOME" "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-unset}}" "$AGY_CLI_DISABLE_AUTO_UPDATE" "$BROWSER" "${{GEMINI_HOME:-unset}}" "${{GEMINI_API_KEY:-unset}}" "${{GOOGLE_API_KEY:-unset}}" > '{}'
+"#,
+                p.display()
+            )
+        });
+        let stdout_cmd =
+            if stdout_body.is_empty() { String::new() } else { format!("cat <<'EOF_OUT'\n{stdout_body}\nEOF_OUT\n") };
+        let stderr_cmd = if stderr_body.is_empty() {
+            String::new()
+        } else {
+            format!("cat <<'EOF_ERR' >&2\n{stderr_body}\nEOF_ERR\n")
+        };
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.25"; exit 0; fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+{record_cmd}{stdout_cmd}{stderr_cmd}exit {exit_code}
+fi
+exit 2
+"#,
         );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1014,7 +1126,7 @@ exit 2
         let app = StubApp::new();
         let (default_windows, default_rec, profile_windows, profile_rec) = {
             let _path = crate::backends::TestSearchPath::set(bin_dir.to_path_buf());
-            let dw = collect_with_default_slot(&app, Some(&default_slot)).await.expect("default usage");
+            let dw = collect_with_default_slot(&app, Some(&default_slot), true).await.expect("default usage");
             let drec = std::fs::read_to_string(&record).unwrap();
             let pw = collect_profile(&app, profile_id).await.expect("profile usage");
             let prec = std::fs::read_to_string(&record).unwrap();
@@ -1046,7 +1158,48 @@ exit 2
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cli_installed_without_cli_tokens_skips_acp_read_and_signed_out_stays_silent() {
+    async fn non_windows_default_without_token_files_uses_keychain_and_explicit_gemini_home_skips_keychain() {
+        let bin_dir = crate::TempDir::new("codync-agy-keychain-bin");
+        let record_dir = crate::TempDir::new("codync-agy-keychain-rec");
+        let record = record_dir.join("env.txt");
+        let body = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":"2026-11-05T21:08:00Z"}]}]}}}"#;
+        write_mock_agy_exit(&bin_dir, 0, body, "", Some(&record));
+
+        let empty_slot = crate::TempDir::new("codync-agy-empty-slot");
+        let app = StubApp::new();
+        let (keychain_windows, recorded) = {
+            let _path = crate::backends::TestSearchPath::set(bin_dir.to_path_buf());
+            let kw = collect_with_default_slot(&app, Some(&empty_slot), false)
+                .await
+                .expect("non-Windows default slot without token files falls back to keychain");
+            let rec = std::fs::read_to_string(&record).unwrap();
+            let _ = std::fs::remove_file(&record);
+            let _ = collect_with_default_slot(&app, Some(&empty_slot), true).await;
+            (kw, rec)
+        };
+
+        assert_eq!(keychain_windows[0].id, "five_hour");
+        assert!((keychain_windows[0].percent - 25.0).abs() < 1e-9);
+        assert_eq!(app.starts.load(std::sync::atomic::Ordering::SeqCst), 0, "never spawns agy acp");
+        assert!(!record.exists(), "explicit GEMINI_HOME without file tokens must not read OS keychain");
+
+        let lines: Vec<_> = recorded.lines().collect();
+        let real_home = std::env::var("HOME").unwrap();
+        assert_eq!(lines[0], real_home, "keychain branch must keep real HOME");
+        assert_eq!(lines[1], "unset", "keychain branch must remove AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+        assert_eq!(lines[2], "true");
+        assert_eq!(lines[3], "true");
+        assert_eq!(lines[4], "unset");
+        assert_eq!(lines[5], "unset");
+        assert_eq!(lines[6], "unset");
+
+        let reports = crate::LockExt::locked(&app.reports);
+        assert!(reports.iter().all(|(_, outcome)| outcome.is_ok()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_installed_without_cli_tokens_skips_acp_read_and_signed_out_or_revoked_stays_silent() {
         let bin_dir = crate::TempDir::new("codync-agy-bin-fallback");
         write_mock_agy(&bin_dir, r#"{"status":"ERROR","error":"Please sign in to view usage"}"#, None);
 
@@ -1062,9 +1215,17 @@ exit 2
         let app = StubApp::new();
         {
             let _path = crate::backends::TestSearchPath::set(bin_dir.to_path_buf());
-            let _ = collect_with_default_slot(&app, Some(&legacy_slot)).await;
-            let profile_res = collect_profile(&app, signed_out_profile).await;
-            assert_eq!(profile_res, None);
+            let _ = collect_with_default_slot(&app, Some(&legacy_slot), true).await;
+            assert_eq!(collect_profile(&app, signed_out_profile).await, None);
+
+            for stderr_msg in [
+                r#"Error: Eligibility check failed: Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": oauth2: "invalid_grant" "Bad Request""#,
+                "OAuth session expired or revoked",
+                "Token has been expired or revoked.",
+            ] {
+                write_mock_agy_exit(&bin_dir, 1, "", stderr_msg, None);
+                assert_eq!(collect_profile(&app, signed_out_profile).await, None);
+            }
         }
         let _ = std::fs::remove_dir_all(&p_slot);
 
@@ -1072,7 +1233,7 @@ exit 2
         let reports = crate::LockExt::locked(&app.reports);
         assert!(
             reports.iter().all(|(_, outcome)| outcome.is_ok()),
-            "signed-out and fallback must not report failure: {reports:?}"
+            "signed-out, invalid_grant, revoked, and fallback must not report failure: {reports:?}"
         );
     }
 
