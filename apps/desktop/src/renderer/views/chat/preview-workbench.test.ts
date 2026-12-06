@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import {
   PreviewWorkbench,
   attachmentDocumentId,
+  newPreviewTab,
   workspaceDocumentId,
   type PreviewDocument,
 } from './preview-workbench.ts'
@@ -170,4 +171,35 @@ test('a document list is memory only: opening documents never touches panelLayou
   const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(chatSource, /panelLayout|prefs\.panelLayout/)
   assert.doesNotMatch(chatSource, /NavRail/)
+})
+
+test('each file gets its own preview panel tab and a second click focuses its tab with the new anchor', () => {
+  const workbench = new PreviewWorkbench()
+  const a = documentAt('reports/a.md')
+  const b = documentAt('docs/b.pdf')
+  const ta = newPreviewTab()
+  const tb = newPreviewTab()
+
+  workbench.showInTab('bot-1', ta, a)
+  workbench.showInTab('bot-1', tb, b)
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), ta)
+  assert.equal(workbench.tabOfDocument('bot-1', b.id), tb)
+  assert.equal(workbench.documentOfTab('bot-1', ta)?.path, 'reports/a.md')
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf')
+
+  const focus = { relativePath: 'reports/a.md', line: 12 }
+  workbench.showInTab('bot-1', ta, a, focus)
+  assert.deepEqual(workbench.documentOfTab('bot-1', ta)?.focus, focus)
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), ta, 'the same file stays in its one tab')
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf', 'the other file keeps its tab')
+
+  const tc = newPreviewTab()
+  workbench.showInTab('bot-1', tc, a)
+  assert.equal(workbench.documentOfTab('bot-1', ta), null, 'a file shown in another tab leaves its old tab empty')
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), tc)
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf')
+
+  workbench.closeTab('bot-1', tc)
+  assert.equal(workbench.documentOfTab('bot-1', tc), null)
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf', 'closing A leaves B alone')
 })

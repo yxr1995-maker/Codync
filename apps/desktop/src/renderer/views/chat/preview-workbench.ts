@@ -4,6 +4,7 @@ import type { WorkbenchMode } from './workbench.ts'
 
 /** One document shown as a tab in a conversation's preview workbench. */
 export interface PreviewDocument {
+  /** Stable file identity: the same path in the same workspace, or the same attachment, is the same document. */
   id: string
   /** Where the document lives: a workspace relative path or a chat attachment. */
   source: 'workspace' | 'attachment'
@@ -12,6 +13,10 @@ export interface PreviewDocument {
   attachment?: AttachmentPreviewTarget
   focus?: PreviewFocus | null
 }
+
+/** A preview tab of the panel, one of as many as are picked (`preview:k3x9`). */
+export type PreviewTabId = `preview:${string}`
+export const newPreviewTab = (): PreviewTabId => `preview:${crypto.randomUUID().slice(0, 8)}`
 
 /** A workspace document's tab id: the same path in the same workspace is the same tab. */
 export function workspaceDocumentId(botId: string, relativePath: string): string {
@@ -24,16 +29,23 @@ export function attachmentDocumentId(botId: string, attachment: AttachmentPrevie
 }
 
 /**
- * The documents a conversation has opened in its preview workbench.
+ * The documents a conversation has opened, keyed by bot.
  *
- * Session memory only: keyed by bot, never written to `panelLayout` or any other preference, so switching
- * away from a conversation and back keeps its tabs and the one it shows.
+ * Session memory only: never written to `panelLayout` or any other preference, so switching away from a
+ * conversation and back keeps its tabs and the one it shows.
+ *
+ * Two ways a conversation shows them. A bot's chat gives each document its own tab of the panel (`preview:<id>`),
+ * which keeps its own document and anchor while it is open; `tabs` is what each of those shows. A group chat has
+ * no panel tabs: its preview workbench shows all of the conversation's documents as tabs of its own, `documents`
+ * with `active`, and closes when the last goes.
  */
 export class PreviewWorkbench extends Observable {
-  /** The documents this device has opened, keyed by bot. */
+  /** The documents this device has opened in the preview workbench, keyed by bot. */
   readonly documents = new Map<string, PreviewDocument[]>()
-  /** Which document each conversation shows. */
+  /** Which document each conversation's preview workbench shows. */
   readonly active = new Map<string, string | null>()
+  /** What each of a conversation's panel preview tabs shows: its document, or nothing yet (a new tab picking a file). */
+  readonly tabs = new Map<string, Map<PreviewTabId, PreviewDocument | null>>()
   /** The right workbench's open mode, kept across view switches just like the documents. */
   readonly modes = new Map<string, WorkbenchMode | null>()
 
@@ -57,7 +69,7 @@ export class PreviewWorkbench extends Observable {
     return this.documentsFor(botId).find((document) => document.id === activeId) ?? null
   }
 
-  /** Opens `document` as a tab and shows it: an already open document is just re-shown, with its focus updated. */
+  /** Opens `document` as a tab of the preview workbench and shows it: an already open one is just re-shown, its focus updated. */
   openDocument(botId: string, document: PreviewDocument, focus: PreviewFocus | null = document.focus ?? null): PreviewDocument {
     const current = this.documentsFor(botId)
     const existing = current.find((item) => item.id === document.id)
@@ -95,6 +107,52 @@ export class PreviewWorkbench extends Observable {
     this.active.set(botId, next.length ? (next[Math.min(index, next.length - 1)]?.id ?? null) : null)
     this.changed()
   }
+
+  /** What one panel preview tab shows, or null while it has no document (a new tab, picking a file). */
+  documentOfTab(botId: string, tabId: string): PreviewDocument | null {
+    return this.tabsFor(botId).get(tabId as PreviewTabId) ?? null
+  }
+
+  /** Where a file is already open among the conversation's panel tabs: the tab showing that exact file. */
+  tabOfDocument(botId: string, id: string): PreviewTabId | null {
+    for (const [tabId, document] of this.tabsFor(botId)) if (document?.id === id) return tabId
+    return null
+  }
+
+  /** Shows `document` in panel tab `tabId`, with `focus` as its anchor. A file is in one panel tab at most: one
+   * it was in before moves here, leaving that tab empty. */
+  showInTab(botId: string, tabId: PreviewTabId, document: PreviewDocument, focus: PreviewFocus | null = document.focus ?? null): PreviewDocument {
+    const tabs = this.tabsFor(botId)
+    const other = this.tabOfDocument(botId, document.id)
+    if (other && other !== tabId) tabs.set(other, null)
+    const shown: PreviewDocument = { ...document, focus }
+    tabs.set(tabId, shown)
+    this.changed()
+    return shown
+  }
+
+  /** Opens a new, empty panel preview tab, for the user to pick a file in. */
+  openTab(botId: string, tabId: PreviewTabId): void {
+    this.tabsFor(botId).set(tabId, null)
+    this.changed()
+  }
+
+  /** Closes panel tab `tabId`: its document goes with it, and every other tab keeps its own. */
+  closeTab(botId: string, tabId: string): void {
+    const tabs = this.tabsFor(botId)
+    if (!tabs.delete(tabId as PreviewTabId)) return
+    this.changed()
+  }
+
+  private tabsFor(botId: string): Map<PreviewTabId, PreviewDocument | null> {
+    let tabs = this.tabs.get(botId)
+    if (!tabs) {
+      tabs = new Map()
+      this.tabs.set(botId, tabs)
+    }
+    return tabs
+  }
+
 }
 
 /** The one workbench store for the whole window: views come and go, the documents stay. */

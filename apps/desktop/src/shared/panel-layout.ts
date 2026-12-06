@@ -28,7 +28,7 @@ export const TERMINAL_HOST = '2.52.0'
 export const hasTerminal = (hostVersion: string | undefined) => !!hostVersion && !isBelow(hostVersion, TERMINAL_HOST)
 
 /** The views a pane opens a new tab of each time one is picked (several web pages, several shells): `<view>:<id>`. */
-export const MULTI_VIEWS = ['browser', 'terminal'] as const satisfies readonly PanelView[]
+export const MULTI_VIEWS = ['preview', 'browser', 'terminal'] as const satisfies readonly PanelView[]
 export type MultiView = (typeof MULTI_VIEWS)[number]
 const isMultiView = (view: string): view is MultiView => (MULTI_VIEWS as readonly string[]).includes(view)
 /** The view a tab of a multi view is one of ('browser' for `browser:k3x9`), else null. */

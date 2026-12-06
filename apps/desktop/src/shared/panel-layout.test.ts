@@ -15,12 +15,13 @@ test('a view has one tab: shown where it is, opened where asked, and gone from t
   assert.deepEqual(toggleSplit(moved), [{ tabs: ['details', 'settings', 'memory'], shown: 'settings' }], 'joined, one pane holds every tab')
 })
 
-test('Preview is a single native view with a unique shortcut', () => {
+test('Preview is a multi view with a unique shortcut', () => {
   const preview = PANEL_VIEWS.find((v) => v.id === 'preview')
   assert.deepEqual(preview, { id: 'preview', label: 'Preview', icon: 'doc.richtext', key: 'p' })
   assert.equal(PANEL_VIEWS.filter((v) => v.key === preview?.key).length, 1)
-  assert.equal((MULTI_VIEWS as readonly string[]).includes('preview'), false)
-  assert.equal(multiView('preview'), null)
+  assert.equal((MULTI_VIEWS as readonly string[]).includes('preview'), true)
+  assert.equal(multiView('preview:k3x9'), 'preview')
+  assert.equal(multiView('preview'), null, 'the bare view is never a tab')
 })
 
 test('a browser or terminal picked opens a new tab each time', () => {
@@ -38,17 +39,19 @@ test('a browser or terminal picked opens a new tab each time', () => {
   assert.deepEqual(multiTabs(['details', a, 'browser:x1', b]).map((t) => [t.view, t.n]), [['terminal', 1], ['browser', 1], ['terminal', 2]], 'numbered per view')
 })
 
-test('Preview coexists with settings, details and library, and moves between split panes', () => {
-  const opened = showView(one, 'preview')
-  assert.deepEqual(opened, [{ tabs: ['details', 'memory', 'settings', 'preview'], shown: 'preview' }])
-  assert.deepEqual(showView(opened, 'preview'), opened, 'opening again shows its one tab')
+test('two files opened as preview tabs coexist with settings, details and library, including split panes', () => {
+  const a = showView(one, 'preview')[0]!.shown!
+  const b = showView(showView(one, 'preview'), 'preview')[0]!.shown!
+  assert.ok(a.startsWith('preview:') && b.startsWith('preview:') && a !== b)
+  const opened = showView(showView(one, 'library'), 'preview')
+  assert.equal(opened[0]!.tabs.length, 5, 'library and one preview tab share the pane')
 
   const two = toggleSplit(showView(one, 'library'))
   const moved = showView(two, 'preview', 1)
-  assert.deepEqual(moved, [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: ['preview'], shown: 'preview' }])
-  assert.deepEqual(showView(moved, 'preview'), moved, 'opening again shows its existing tab')
-  assert.deepEqual(closeView(moved, 1, 'preview'), [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [], shown: null }])
-  assert.deepEqual(toggleSplit(moved), [{ tabs: ['details', 'memory', 'settings', 'library', 'preview'], shown: 'library' }])
+  assert.deepEqual(moved, [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!], shown: moved[1]!.shown! }])
+  assert.deepEqual(showView(moved, 'settings', 1), [{ tabs: ['details', 'memory', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!, 'settings'], shown: 'settings' }], 'preview and settings sit in one pane')
+  assert.deepEqual(closeView(moved, 1, moved[1]!.shown!), [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [], shown: null }])
+  assert.deepEqual(panelLayout(moved, (t) => t === 'preview' || ['details', 'memory', 'settings', 'library'].includes(t)), moved, 'stored preview tabs survive a remount')
 })
 
 test('closing the tab shown shows its neighbor, then the chooser', () => {

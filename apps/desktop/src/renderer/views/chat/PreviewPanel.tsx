@@ -38,9 +38,11 @@ import './preview-panel.css'
 
 interface PreviewPanelProps {
   botId: string
+  tabId?: string | null
   initialPath?: string | null
   focus?: PreviewFocus | null
   attachment?: AttachmentPreviewTarget | null
+  onSelectFile?: (path: string) => void
   onClose?: () => void
 }
 
@@ -71,9 +73,11 @@ function parsePersistedAnnotation(raw: Record<string, unknown>): PreviewAnnotati
 /** Single-instance right-hand preview workbench: native stages, annotations, and chat draft reflow. */
 export const PreviewPanel = memo(function PreviewPanel({
   botId,
+  tabId = null,
   initialPath = null,
   focus = null,
   attachment = null,
+  onSelectFile,
   onClose,
 }: PreviewPanelProps) {
   const tr = useTr()
@@ -144,7 +148,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     store.ready().then((client) => client.previewFiles(botId)).then((result) => {
       if (!alive) return
       setFiles(result.files)
-      setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
+      if (!tabId) setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
     }).catch((reason: unknown) => {
       if (!alive) return
       if (!isUnknownMethodError(reason)) {
@@ -157,12 +161,13 @@ export const PreviewPanel = memo(function PreviewPanel({
       setContent(null)
     })
     return () => { alive = false }
-  }, [shownTarget, activePath, botId, store, reloadNonce])
+  }, [shownTarget, activePath, botId, store, reloadNonce, tabId])
 
   useEffect(() => {
     if (shownTarget) return
     if (!activePath) {
       setContent(null)
+      setError('')
       return
     }
     let alive = true
@@ -304,8 +309,9 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [activeFileId, botId, shownFile?.relativePath, store])
 
   const openFile = useCallback((path: string) => {
-    setActivePath(path)
-  }, [])
+    if (tabId && onSelectFile) onSelectFile(path)
+    else setActivePath(path)
+  }, [tabId, onSelectFile])
 
   useEffect(() => {
     if (!focused || focused.relativePath !== activePath) return
@@ -909,7 +915,26 @@ export const PreviewPanel = memo(function PreviewPanel({
 
       <div className={`preview-scroll ${isPagedStage || isSpreadsheet || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
         {!shownTarget && !shownFile ? (
-          <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
+          tabId && onSelectFile && files.length ? (
+            <div className="preview-file-picker" role="list" aria-label={tr('Preview')}>
+              <div className="preview-picker-title">{tr('Choose a file from this chat to preview it.')}</div>
+              {files.map((file) => (
+                <button
+                  key={file.relativePath}
+                  type="button"
+                  role="listitem"
+                  className="preview-file-choice"
+                  title={file.relativePath}
+                  onClick={() => onSelectFile(file.relativePath)}
+                >
+                  <span>{file.name}</span>
+                  <span className="preview-file-path">{file.relativePath}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
+          )
         ) : null}
         {shownTarget && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
         {shownFile && isTextTab(shownFile) && !isSpreadsheet ? renderDocument() : null}

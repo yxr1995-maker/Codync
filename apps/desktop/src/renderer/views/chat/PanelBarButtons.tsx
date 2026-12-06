@@ -1,5 +1,5 @@
 import type { PluginUiSlotEntry } from '@shared/plugin-slots'
-import { panelLayout } from '@shared/panel-layout'
+import { multiView, panelLayout } from '@shared/panel-layout'
 import { IconButton } from '../../components/Controls'
 import { prefs, usePref } from '../../lib/prefs'
 import { analytics } from '../../store/analytics'
@@ -30,8 +30,9 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
   } : undefined
   const [storedPanel] = usePref(prefs.panelLayout)
   const panel = panelLayout(storedPanel, (tab) => typeof tab === 'string')
-  const previewShown = !!(mode !== 'preview' && panel.some((pane) => pane.shown === 'preview'))
-  const detailsOpen = open && (mode === null || mode === 'details' || mode === 'preview' || previewShown)
+  const previewTabs = panel.some((pane) => pane.tabs.some((tab) => multiView(tab) === 'preview'))
+  const previewShown = panel.some((pane) => pane.shown !== null && multiView(pane.shown) === 'preview')
+  const detailsOpen = open && (mode === null || mode === 'details' || mode === 'preview' || previewTabs)
   return (
     <>
       {detailsOpen && share ? <IconButton title="Create template" icon="square.and.arrow.up" size={28} onClick={share} /> : null}
@@ -49,7 +50,7 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
             />
           ))
         : null}
-      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={open && (mode === 'details' || (mode === null && previewShown))} onClick={toggle} />
+      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={open && mode !== 'preview' && !previewShown && (mode === 'details' || mode === null)} onClick={toggle} />
     </>
   )
 }

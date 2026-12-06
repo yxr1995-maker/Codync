@@ -3,7 +3,7 @@ import { hasLibrary } from '@shared/artifacts'
 import { fill } from '@shared/fill'
 import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
 import { PluginSlotFrame } from '../PluginSlotFrame'
-import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, threadTab, toggleSplit, type PanelView } from '@shared/panel-layout'
+import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, threadTab, toggleSplit, type MultiView, type PanelView } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
 import type { WorkTask } from '@shared/work'
 import type { ReactNode } from 'react'
@@ -27,7 +27,8 @@ import { closeTerminal } from './TerminalTab'
 import { ComputerTab } from './ComputerTab'
 import { MultiTab, multiTabViews, PanelPane, type PaneView } from './PanelPane'
 import { PreviewPanel } from './PreviewPanel'
-import { usePreviewWorkbench } from './preview-workbench'
+import { usePreviewWorkbench, workspaceDocumentId, type PreviewTabId } from './preview-workbench'
+import { previewTabView } from './preview-tab'
 import { ThreadChat } from './ThreadChat'
 import { NO_BAR_SLOTS, WindowBarSlots } from '../WindowBar'
 import { WorkTimeline } from './WorkTimeline'
@@ -45,10 +46,10 @@ export type DetailsTab = PanelView
 const SIDE_CHAT = { id: 'chat', label: 'Side chat', icon: 'bubble.left.and.bubble.right', key: 'h' }
 
 /** Every view, and the threads' tabs (the panel itself knows which are this bot's). */
-const anyTab = (tab: string) => isThreadTab(tab) || tab === SIDE_CHAT.id || PANEL_VIEWS.some((v) => v.id === tab)
+const anyTab = (tab: string) => isThreadTab(tab) || tab === SIDE_CHAT.id || PANEL_VIEWS.some((v) => v.id === tab) || multiView(tab) !== null
 
 /** Shows `view` of the panel, in the pane that has its tab or as a new tab of the first. */
-export const showPanelView = (view: PanelView | 'chat') => prefs.panelLayout.set(showView(panelLayout(prefs.panelLayout.get(), anyTab), view))
+export const showPanelView = (view: PanelView | 'chat' | `${MultiView}:${string}`) => prefs.panelLayout.set(showView(panelLayout(prefs.panelLayout.get(), anyTab), view))
 
 /** Splits the panel into two panes, or joins them. */
 export function splitPanel() {
@@ -89,7 +90,6 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   const tr = useTr()
   const store = useStore()
   const preview = usePreviewWorkbench()
-  const activePreview = preview.activeDocument(botId)
   const bot = store.bots.get(botId) ?? null
   const group = !!bot && isGroup(bot)
   useScreenViewed('bot_details')
@@ -113,9 +113,9 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
     setOpenedPluginTab(null)
     setConfirmDeleteGroup(null)
   }, [botId])
-  const layout = panelLayout(stored, (tab) => fixed.some((v) => v.id === tab))
-  // Browsers and terminals open as many tabs as are picked.
-  const views = [...fixed, ...multiTabViews(layout.flatMap((p) => p.tabs), own, tr)]
+  const layout = panelLayout(stored, (tab) => fixed.some((v) => v.id === tab) || multiView(tab) === 'preview')
+  // Browsers, terminals and previews open as many tabs as are picked. Each preview tab labels itself with its file.
+  const views = [...fixed, ...multiTabViews(layout.flatMap((p) => p.tabs), own, tr).map((v) => (multiView(v.id) === 'preview' ? previewTabView(v.id, preview.documentOfTab(botId, v.id), tr) : v))]
   const view = (id: string, at: number) =>
     !bot ? null : id === 'details' ? (
       <WorkTimeline bot={bot} openCard={openCard} openThread={(taskId) => setStored(showView(layout, threadTab(taskId), at))} openSettings={() => setStored(showView(layout, 'settings', at))}>
@@ -128,14 +128,6 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
       <LibraryView botId={botId} openArtifact={openArtifact} />
     ) : id === 'memory' ? (
       <MemoryCard botId={botId} />
-    ) : id === 'preview' ? (
-      <PreviewPanel
-        key={activePreview?.id ?? 'empty'}
-        botId={botId}
-        initialPath={activePreview?.source === 'workspace' ? activePreview.path ?? null : null}
-        focus={activePreview?.focus ?? null}
-        attachment={activePreview?.attachment ?? null}
-      />
     ) : (
       <BotSettingsPanel botId={botId} />
     )
@@ -210,6 +202,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
               {layout.map((pane, at) => {
                 const task = tabTask(pane.shown)
                 const multi = pane.shown ? multiView(pane.shown) : null
+                const shownPreview = multi === 'preview' ? preview.documentOfTab(botId, pane.shown!) : null
                 return (
                 <PanelPane
                   key={at}
@@ -221,15 +214,35 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                     <IconButton title="Split panel" icon="rectangle.split.1x2" size={26} onClick={splitPanel} />
                     <IconButton title="Close details" icon="xmark" size={26} onClick={close} />
                   </>}
-                  flush={!!multi || pane.shown === SIDE_CHAT.id || !!task || pane.shown === 'preview'}
+                  flush={!!multi || pane.shown === SIDE_CHAT.id || !!task}
                   show={(id) => setStored(showView(layout, id, at))}
                   close={(id) => {
                     closeTerminal(store.client, id)
+                    if (multiView(id) === 'preview') preview.closeTab(botId, id)
                     setStored(closeView(layout, at, id))
                   }}
                   choose={() => setStored(showChooser(layout, at))}
                 >
-                  {multi ? <MultiTab bot={bot} thread={thread?.thread} tab={pane.shown!} />
+                  {multi === 'preview' ? (
+                    <PreviewPanel
+                      key={pane.shown}
+                      tabId={pane.shown}
+                      botId={botId}
+                      initialPath={shownPreview?.source === 'workspace' ? shownPreview.path : null}
+                      focus={shownPreview?.focus ?? null}
+                      attachment={shownPreview?.attachment ?? null}
+                      onSelectFile={(path) => {
+                        const document = { id: workspaceDocumentId(botId, path), source: 'workspace' as const, path }
+                        const existing = preview.tabOfDocument(botId, document.id)
+                        if (existing && existing !== pane.shown) {
+                          // The file already has a tab: show that one, and close this empty tab.
+                          setStored(closeView(showView(layout, existing), at, pane.shown!))
+                          preview.closeTab(botId, pane.shown!)
+                        } else preview.showInTab(botId, pane.shown as PreviewTabId, document)
+                      }}
+                    />
+                  )
+                    : multi ? <MultiTab bot={bot} thread={thread?.thread} tab={pane.shown!} />
                     : pane.shown === SIDE_CHAT.id ? sideChat
                     : task ? /* No window's bar here: the thread's status shows in the tab. */ <WindowBarSlots.Provider key={task.id} value={NO_BAR_SLOTS}><ThreadChat bot={bot} task={task} openChat={() => openCard(task.id)} /></WindowBarSlots.Provider>
                     : pane.shown ? <div key={pane.shown} className="details-tab fade-in">{view(pane.shown, at)}</div> : null}

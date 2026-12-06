@@ -43,12 +43,12 @@ import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAsk
 import { useSideAsk, type SideAskSession } from './use-side-ask'
 import { PreviewPanel } from './PreviewPanel'
 import { PreviewDocumentMenu } from './PreviewDocumentMenu'
-import { attachmentDocumentId, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
+import { attachmentDocumentId, newPreviewTab, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
 import type { PreviewDocument } from './preview-workbench'
 import { VisualZoomPanel } from './VisualCard'
 import { pickCardKey, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import type { AttachmentPreviewTarget } from '@shared/preview'
-import { isPreviewableName } from '@shared/preview'
+import { isPreviewableName, type PreviewFocus } from '@shared/preview'
 import { addPendingReviewNotes } from './review-note-drafts'
 import { parsePreviewAnchor } from '@shared/preview-annotations'
 import { visualAnnotationDraft } from './visual-annotation-draft'
@@ -162,10 +162,15 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const storedWorkbenchMode = workbench.getMode(botId)
   const setWorkbenchMode = useCallback((mode: WorkbenchMode | null) => workbench.setMode(botId, mode), [botId, workbench])
   const group = !!bot && isGroup(bot)
-  const openPreviewTab = useCallback(() => {
-    showPanelView('preview')
+  // Opens a file in the panel's preview tabs: one tab per file. A file already open in a tab shows that tab
+  // again, with its new anchor; without a file, a new empty tab opens for the user to pick one.
+  const openPreviewTab = useCallback((document?: PreviewDocument, focus: PreviewFocus | null = null) => {
+    const tab = (document && workbench.tabOfDocument(botId, document.id)) || newPreviewTab()
+    if (document) workbench.showInTab(botId, tab, document, focus)
+    else workbench.openTab(botId, tab)
+    showPanelView(tab)
     setWorkbenchMode('details')
-  }, [setWorkbenchMode])
+  }, [botId, setWorkbenchMode, workbench])
   const previewDocuments = workbench.documentsFor(botId)
   const activeDocument = workbench.activeDocument(botId)
   const [pluginTarget, setPluginTarget] = useState<PluginWorkbenchTarget | null>(null)
@@ -280,13 +285,14 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       path: target.name,
       attachment: target,
     }
-    workbench.openDocument(botId, document, focusFromAnchor(target.name, anchor))
     setPluginTarget(null)
     setVisualTarget(null)
     setPanelFilled(false)
     setPreviewChoosing(false)
-    if (group) setWorkbenchMode('preview')
-    else openPreviewTab()
+    if (group) {
+      workbench.openDocument(botId, document, focusFromAnchor(target.name, anchor))
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document, focusFromAnchor(target.name, anchor))
   }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const openPluginAttachment = useCallback(async (target: AttachmentPreviewTarget, choice: Extract<AttachmentViewerChoice, { kind: 'plugin' }>) => {
     setPanelFilled(false)
@@ -362,15 +368,17 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     }
     setPluginTarget(null)
     setVisualTarget(null)
-    workbench.openDocument(botId, {
+    const document: PreviewDocument = {
       id: workspaceDocumentId(botId, relativePath),
       source: 'workspace',
       path: relativePath,
-    }, focusFromAnchor(relativePath, anchor))
+    }
     setPanelFilled(false)
     setPreviewChoosing(false)
-    if (group) setWorkbenchMode('preview')
-    else openPreviewTab()
+    if (group) {
+      workbench.openDocument(botId, document, focusFromAnchor(relativePath, anchor))
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document, focusFromAnchor(relativePath, anchor))
   }, [botId, chatEntries, group, openAttachment, openPreviewTab, setWorkbenchMode, workbench])
 
   const annotateVisual = useCallback((card: BubbleVisualCard) => {
@@ -636,13 +644,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     verbatim: true,
   }))
   const openWorkspaceDocument = useCallback((path: string) => {
-    workbench.openDocument(botId, {
-      id: workspaceDocumentId(botId, path),
-      source: 'workspace',
-      path,
-    }, null)
-    if (group) setWorkbenchMode('preview')
-    else openPreviewTab()
+    const document: PreviewDocument = { id: workspaceDocumentId(botId, path), source: 'workspace', path }
+    if (group) {
+      workbench.openDocument(botId, document, null)
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document)
   }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const previewMenu = (effectiveWorkbenchMode === 'preview' ? (
     <PreviewDocumentMenu
