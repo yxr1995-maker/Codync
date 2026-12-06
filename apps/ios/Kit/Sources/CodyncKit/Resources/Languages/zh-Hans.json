@@ -2855,5 +2855,10 @@
   "No tasks yet": "还没有任务",
   "Move to": "移动到",
   "Extension views": "扩展视图",
-  "Group settings": "群设置"
+  "Group settings": "群设置",
+  "Source computer": "所属电脑",
+  "Couldn't save bot": "无法保存 Bot",
+  "Delete {name} on {computer}?": "要删除 {computer} 上的 {name} 吗？",
+  "Couldn't delete bot": "无法删除 Bot",
+  "Remote bots": "远端 Bot"
 }

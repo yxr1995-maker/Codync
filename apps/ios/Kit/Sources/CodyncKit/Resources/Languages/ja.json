@@ -2855,5 +2855,10 @@
   "No tasks yet": "タスクはまだありません",
   "Move to": "移動",
   "Extension views": "拡張ビュー",
-  "Group settings": "グループ設定"
+  "Group settings": "グループ設定",
+  "Source computer": "所属コンピューター",
+  "Couldn't save bot": "ボットを保存できませんでした",
+  "Delete {name} on {computer}?": "{computer} の {name} を削除しますか？",
+  "Couldn't delete bot": "ボットを削除できませんでした",
+  "Remote bots": "リモートボット"
 }

@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 mod remote;
 mod writes;
-pub use remote::{handle_remote, remote_create_from_client};
+pub use remote::{handle_remote, remote_create_from_client, remote_delete_from_client, remote_list_from_client, remote_update_from_client};
 pub use writes::Writes;
 
 const MAX_ROUTINES: usize = 20;

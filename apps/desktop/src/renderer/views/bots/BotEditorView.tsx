@@ -4,13 +4,15 @@ import { restLine, restOf, withBackend, withThreadSettings } from '@shared/fallb
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
 import { DEFAULT_THREADS, MAX_THREADS, threadsOfStep, threadsStep, UNLIMITED_STEP } from '@shared/work'
 import { CharacterAvatar } from '../../components/Avatar'
-import { CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, ValueRow } from '../../components/Controls'
+import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { controlReady } from '../../lib/screen-state'
+import { isRemoteHostOnline, type RemoteBotSummary } from '../../store/bot-store'
 import { useStore } from '../../store/context'
+import { BotNodeBadge, resolveBotSourceMeta } from '../BotRow'
 import { useAgentModels } from './agent-models'
 import { ModelPicker } from './ModelPicker'
 import { useModeMenu } from './mode-menu'
@@ -32,21 +34,91 @@ import { CustomIconEditor } from './CustomIconEditor'
 
 
 /** Edit a bot in a modal: the settings form plus Close / Save. New bots start in `NewBotView`. */
-export function BotEditorView({ draft: initial }: { draft: BotDraft }) {
+/** Target metadata for editing an existing bot on a paired Codync Network node. */
+export interface RemoteBotEditTarget {
+  targetHost: string
+  botId: string
+  handle?: string | null
+  network?: string | null
+  avatarColor?: string
+  avatarShape?: string
+}
+
+/** Merges hydrated remote setup fields from `listRemoteBots` into an open remote edit draft. */
+export function applyRemoteSummaryToDraft(draft: BotDraft, summary: RemoteBotSummary): BotDraft {
+  return {
+    ...draft,
+    id: summary.id || draft.id,
+    name: summary.name || draft.name,
+    description: summary.description,
+    backend: summary.backend || draft.backend,
+    model: summary.model,
+    modelOptions: summary.modelOptions,
+    fallbacks: summary.fallbacks,
+    avatarColor: summary.avatarColor || draft.avatarColor,
+    avatarShape: summary.avatarShape || draft.avatarShape,
+  }
+}
+
+export function BotEditorView({ draft: initial, remote = null }: { draft: BotDraft; remote?: RemoteBotEditTarget | null }) {
   const tr = useTr()
   const store = useStore()
   const dismiss = useDismiss()
   const plugins = usePlugins(store)
   const [draft, setDraft] = useState(initial)
+  const [resolvedRemoteId, setResolvedRemoteId] = useState(remote?.botId ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const online = store.connection.kind === 'online'
-  useFollowSaved(initial.id ? store.bots.get(initial.id) : undefined, setDraft)
+  const remoteOnline = remote ? online && isRemoteHostOnline(store.network, remote.targetHost) : online
+
+  useFollowSaved(!remote && initial.id ? store.bots.get(initial.id) : undefined, setDraft)
+
+  useEffect(() => {
+    if (!remote) return
+    setResolvedRemoteId(remote.botId)
+    const cached = store.getRemoteBot(remote.targetHost, remote.botId) ?? (remote.handle ? store.getRemoteBot(remote.targetHost, remote.handle) : null)
+    if (cached) {
+      setResolvedRemoteId(cached.id || remote.botId)
+      setDraft((prev) => applyRemoteSummaryToDraft(prev, cached))
+    }
+    if (!online || !isRemoteHostOnline(store.network, remote.targetHost)) return
+    let live = true
+    void store
+      .listRemoteBots(remote.targetHost)
+      .then((list) => {
+        if (!live) return
+        const found = list.find(
+          (item) =>
+            item.id === remote.botId ||
+            item.handle === remote.botId ||
+            (remote.handle ? item.handle === remote.handle || item.id === remote.handle : false),
+        )
+        if (found) {
+          setResolvedRemoteId(found.id || remote.botId)
+          setDraft((prev) => applyRemoteSummaryToDraft(prev, found))
+        }
+      })
+      .catch((e: unknown) => {
+        if (live) setError(errorText(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [remote?.targetHost, remote?.botId, remote?.handle, online])
 
   const save = () => {
-    if (!isValid(draft) || saving || !online) return
+    if (!isValid(draft) || saving || !remoteOnline) return
     setSaving(true)
     setError(null)
+    if (remote) {
+      store
+        .updateRemoteBot(remote.targetHost, resolvedRemoteId || remote.botId, normalized(draft))
+        .then(() => dismiss())
+        .catch((e: unknown) => setError(`${tr("Couldn't save bot")}: ${errorText(e)}`))
+        .finally(() => setSaving(false))
+      return
+    }
     store
       .save(normalized(draft))
       .then(dismiss)
@@ -58,10 +130,23 @@ export function BotEditorView({ draft: initial }: { draft: BotDraft }) {
     <SheetPage>
       <ModalHeader
         title={tr(`Settings`)}
-        trailing={saving ? <Spinner /> : <IconButton title="Save" icon="checkmark" disabled={!isValid(draft) || saving || !online} onClick={save} />}
+        trailing={
+          remote ? (
+            <HStack align="center" gap={8}>
+              {saving ? <Spinner /> : null}
+              <Button kind="primary" disabled={!isValid(draft) || saving || !remoteOnline} onClick={save}>
+                {saving ? tr('Saving…') : tr('Save')}
+              </Button>
+            </HStack>
+          ) : saving ? (
+            <Spinner />
+          ) : (
+            <IconButton title="Save" icon="checkmark" disabled={!isValid(draft) || saving || !online} onClick={save} />
+          )
+        }
       />
       <div className="bot-editor-body">
-        <BotSettingsForm draft={draft} onChange={setDraft} error={error} plugins={plugins} />
+        <BotSettingsForm draft={draft} onChange={setDraft} error={error} plugins={plugins} remote={remote} remoteOnline={remoteOnline} />
       </div>
     </SheetPage>
   )
@@ -112,12 +197,14 @@ function CreatedBy({ bot, creator }: { bot: Bot; creator: string }) {
 
 /** Bot settings, in sections in the Settings style (`CardSection`): how the bot is set up, what it is told and what
  * runs it first. In the `inspector` the Computer tab holds the Use the computer switch. */
-function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }: {
+function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, remote = null, remoteOnline = true }: {
   draft: BotDraft
   onChange: (update: (d: BotDraft) => BotDraft) => void
   error: string | null
   plugins: Plugins | null
   inspector?: boolean
+  remote?: RemoteBotEditTarget | null
+  remoteOnline?: boolean
 }) {
   const tr = useTr()
   const store = useStore()
@@ -129,7 +216,8 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
   const setModel = useCallback((model: string | null, modelOptions: Record<string, string>) => onChange((d) => ({ ...d, model, modelOptions })), [onChange])
   const models = useAgentModels(draft.backend, draft.loginProfile)
   const modes = useModeMenu(draft.mode ?? null, models, (mode) => set('mode', mode))
-  const saved = draft.id ? (store.bots.get(draft.id) ?? null) : null
+  const saved = !remote && draft.id ? (store.bots.get(draft.id) ?? null) : null
+  const remoteSourceMeta = remote ? resolveBotSourceMeta({ id: draft.id ?? remote.botId }, store, { computer: remote.targetHost, network: remote.network }) : null
 
   const backends = store.hello?.backends ?? []
   const backend = backends.find((b) => b.id === draft.backend)
@@ -226,9 +314,19 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
         </CardSection>
 
         <CardSection title="Workspace" fold="bot.workspace">
-          <ValueRow label="Computer">
-            <Text truncate>{store.hostName}</Text>
-          </ValueRow>
+          {remote && remoteSourceMeta ? (
+            <ValueRow label="Source computer">
+              <HStack align="center" gap={8}>
+                <BotNodeBadge source={remoteSourceMeta} />
+                {!remoteOnline ? <Text size="caption" tone="secondary">{tr('Offline')}</Text> : null}
+              </HStack>
+            </ValueRow>
+          ) : (
+            <ValueRow label="Computer">
+              <Text truncate>{store.hostName}</Text>
+            </ValueRow>
+          )}
+          {!remote ? <>
           {/* A host whose bots have projects keeps each in its own folder, which a new bot gets once it's created. */}
           {store.hasProjects ? [
             saved ? <HomeFolderRow key="home" bot={saved} /> : null,
@@ -296,8 +394,10 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
               onChange={(on) => set('threadWorktrees', on)}
             />
           ) : null}
+          </> : null}
         </CardSection>
 
+        {!remote ? <>
         <CardSection title="Activity" fold="bot.activity">
           <SwitchRow title="Notifications" detail="Get notified when this bot finishes or needs you" on={draft.notify ?? true} onChange={(on) => set('notify', on)} />
           {store.screen && !inspector ? (
@@ -362,6 +462,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
             if (s) setViewingSkill({ id: s.id, name: s.name, description: s.description })
           }}
         />
+        </> : null}
         {error ? <Text size="footnote" tone="danger" className="fade-in">{error}</Text> : null}
       </div>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>

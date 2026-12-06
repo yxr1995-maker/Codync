@@ -2855,5 +2855,10 @@
   "No tasks yet": "Задач пока нет",
   "Move to": "Переместить в",
   "Extension views": "Представления расширений",
-  "Group settings": "Настройки группы"
+  "Group settings": "Настройки группы",
+  "Source computer": "Исходный компьютер",
+  "Couldn't save bot": "Не удалось сохранить бота",
+  "Delete {name} on {computer}?": "Удалить {name} на {computer}?",
+  "Couldn't delete bot": "Не удалось удалить бота",
+  "Remote bots": "Удалённые боты"
 }

@@ -2855,5 +2855,10 @@
   "No tasks yet": "Nessuna attività ancora",
   "Move to": "Sposta in",
   "Extension views": "Viste estensione",
-  "Group settings": "Impostazioni del gruppo"
+  "Group settings": "Impostazioni del gruppo",
+  "Source computer": "Computer di origine",
+  "Couldn't save bot": "Impossibile salvare il bot",
+  "Delete {name} on {computer}?": "Eliminare {name} su {computer}?",
+  "Couldn't delete bot": "Impossibile eliminare il bot",
+  "Remote bots": "Bot remoti"
 }

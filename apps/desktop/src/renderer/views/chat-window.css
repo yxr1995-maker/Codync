@@ -348,3 +348,77 @@
   right: 0;
   height: 40px;
 }
+
+/* Quiet single-line Node Badge on non-local / remote bots: neutral field fill, zero border/dots/capsules. */
+.bot-node-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--field);
+  max-width: 120px;
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: var(--text-caption);
+  line-height: 1.1;
+}
+.bot-node-badge-host {
+  color: var(--secondary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-node-badge-network {
+  color: var(--tertiary);
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Remote Codync Network bots section in the roster (edit / delete without opening an SSH store). */
+.remote-roster-section {
+  margin-top: 8px;
+}
+.remote-roster-heading {
+  padding: 8px 8px 4px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--tertiary);
+}
+.remote-roster-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 0 8px;
+  border-radius: var(--radius-m);
+  transition: background-color var(--hover);
+}
+.remote-roster-row + .remote-roster-row {
+  margin-top: 4px;
+}
+.remote-roster-row:hover {
+  background: var(--bubble-agent);
+}
+.remote-roster-row.offline .bot-row-text {
+  opacity: 0.72;
+}
+.remote-roster-main {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.remote-roster-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  opacity: 0;
+  transition: opacity var(--hover);
+}
+.remote-roster-row:hover .remote-roster-actions,
+.remote-roster-row:focus-within .remote-roster-actions {
+  opacity: 1;
+}

@@ -2855,5 +2855,10 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Source computer": "所屬電腦",
+  "Couldn't save bot": "無法儲存 Bot",
+  "Delete {name} on {computer}?": "要刪除 {computer} 上的 {name} 嗎？",
+  "Couldn't delete bot": "無法刪除 Bot",
+  "Remote bots": "遠端 Bot"
 }

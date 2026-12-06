@@ -2855,5 +2855,10 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Source computer": "원본 컴퓨터",
+  "Couldn't save bot": "봇을 저장할 수 없습니다",
+  "Delete {name} on {computer}?": "{computer}의 {name}을(를) 삭제할까요?",
+  "Couldn't delete bot": "봇을 삭제할 수 없습니다",
+  "Remote bots": "원격 봇"
 }

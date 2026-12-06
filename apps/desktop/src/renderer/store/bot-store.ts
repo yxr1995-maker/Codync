@@ -22,7 +22,9 @@ import { localEntryId } from '@shared/threads'
 import { pendingCards, type ThreadModel, type ThreadSetup } from '@shared/work'
 import type { Login } from '@shared/fallbacks'
 import type { HostClient } from '../client/host-client'
+import type { NetworkView } from '@shared/network'
 import { readSharedFile } from '../../shared/files.ts'
+import { parseRemoteAddress } from '../lib/remote-members.ts'
 import { errorText } from '../lib/error-text'
 import { latestOnly } from '../lib/latest-only'
 import { trNow } from '../lib/tr-now.ts'
@@ -76,6 +78,7 @@ export class BotStore extends BotSync {
   readonly sections = new BotSections(() => this.bots, () => this.changed(), (op, undo) => this.perform(op, true, undo))
   readonly devServers = new DevServerCommands((op) => this.perform(op), (op) => this.withLink(op))
   readonly botExport = new BotExport(this)
+  readonly remoteBotsByHost = new Map<string, RemoteBotSummary[]>()
 
   override retire() { this.fileDownloads.retire(); super.retire() }
 
@@ -873,10 +876,122 @@ export class BotStore extends BotSync {
     return bot
   }
 
+  /** Cached remote bots returned by `listRemoteBots` for `targetHost`. */
+  getRemoteBots(targetHost: string): RemoteBotSummary[] {
+    return this.remoteBotsByHost.get(remoteHostKey(targetHost)) ?? []
+  }
+
+  /** Finds a cached remote bot on `targetHost` by UUID, network handle, or `handle@host` address. */
+  getRemoteBot(targetHost: string, botIdOrHandle: string): RemoteBotSummary | null {
+    const target = resolveRemoteBotTargetId(targetHost, botIdOrHandle)
+    const list = this.getRemoteBots(targetHost)
+    return list.find((b) => b.id === target || b.id === botIdOrHandle || b.handle === target || b.handle === botIdOrHandle) ?? null
+  }
+
   /** Creates a bot on a paired online Codync Network peer through this host (`targetHost`). */
   async createRemoteBot(targetHost: string, draft: BotDraft) {
     const client = await this.ready()
-    return client.call<{ bot: Bot; targetHost: string }>('createBot', { ...draft, targetHost }, 300_000)
+    const res = await client.call<{ bot: Record<string, unknown>; targetHost: string }>('createBot', { ...draft, targetHost }, 300_000)
+    const host = res.targetHost || targetHost
+    const summary = normalizeRemoteBotSummary(host, res.bot)
+    const key = remoteHostKey(host)
+    const prev = this.remoteBotsByHost.get(key) ?? []
+    this.remoteBotsByHost.set(key, [...prev.filter((b) => b.id !== summary.id), summary])
+    this.changed()
+    return { bot: res.bot as unknown as Bot, targetHost: host }
+  }
+
+  /** Lists all bots on a paired online Codync Network peer through this host (`targetHost`). */
+  async listRemoteBots(targetHost: string): Promise<RemoteBotSummary[]> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const client = await this.ready()
+    const res = await client.call<{ bots?: Record<string, unknown>[]; targetHost?: string }>('listRemoteBots', { targetHost: cleanHost }, 30_000)
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    const list = (res.bots ?? []).map((item) => normalizeRemoteBotSummary(resolvedHost, item))
+    this.remoteBotsByHost.set(remoteHostKey(cleanHost), list)
+    if (remoteHostKey(resolvedHost) !== remoteHostKey(cleanHost)) {
+      this.remoteBotsByHost.set(remoteHostKey(resolvedHost), list)
+    }
+    this.changed()
+    return list
+  }
+
+  /** Updates a bot on a paired online Codync Network peer (`targetHost + botId`) without touching local `this.bots`. */
+  async updateRemoteBot(targetHost: string, botId: string, draft: BotDraft): Promise<RemoteBotSummary> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const cached = this.getRemoteBot(cleanHost, botId)
+    const resolvedId = cached?.id ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const client = await this.ready()
+    const res = await client.call<{ bot: Record<string, unknown>; handle?: string | null; targetHost?: string }>(
+      'updateRemoteBot',
+      {
+        targetHost: cleanHost,
+        botId: resolvedId,
+        name: draft.name.trim(),
+        description: draft.description,
+        model: draft.model ?? null,
+        modelOptions: draft.modelOptions ?? {},
+        fallbacks: draft.fallbacks ?? [],
+        avatarColor: draft.avatarColor,
+        avatarShape: draft.avatarShape,
+      },
+      300_000,
+    )
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    const summary = normalizeRemoteBotSummary(resolvedHost, res.bot, res.handle ?? cached?.handle)
+    for (const key of new Set([remoteHostKey(cleanHost), remoteHostKey(resolvedHost)])) {
+      const prev = this.remoteBotsByHost.get(key) ?? []
+      const without = prev.filter((b) => b.id !== summary.id && b.id !== resolvedId)
+      this.remoteBotsByHost.set(key, [...without, summary])
+    }
+    if (this.network) {
+      this.network = patchNetworkAgentName(this.network, cleanHost, resolvedId, summary.handle ?? cached?.handle ?? resolvedId, summary.name)
+    }
+    this.changed()
+    return summary
+  }
+
+  /** Deletes a bot on a paired online Codync Network peer (`targetHost + botId`); only updates caches after remote confirmation. */
+  async deleteRemoteBot(targetHost: string, botId: string, reason?: string): Promise<{ deleted: boolean; botId: string; name: string; targetHost: string }> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const cached = this.getRemoteBot(cleanHost, botId)
+    const resolvedId = cached?.id ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const client = await this.ready()
+    const payload: Record<string, unknown> = { targetHost: cleanHost, botId: resolvedId }
+    if (reason?.trim()) payload.reason = reason.trim()
+    const res = await client.call<{ deleted?: boolean; botId?: string; handle?: string | null; name?: string; targetHost?: string }>(
+      'deleteRemoteBot',
+      payload,
+      300_000,
+    )
+    if (res.deleted === false) {
+      throw new Error("Couldn't delete bot")
+    }
+    const confirmedId = res.botId?.trim() || resolvedId
+    const confirmedHandle = res.handle ?? cached?.handle ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    for (const key of new Set([remoteHostKey(cleanHost), remoteHostKey(resolvedHost)])) {
+      const prev = this.remoteBotsByHost.get(key)
+      if (prev) {
+        this.remoteBotsByHost.set(
+          key,
+          prev.filter((b) => b.id !== confirmedId && b.id !== resolvedId && b.handle !== confirmedHandle),
+        )
+      }
+    }
+    if (this.network) {
+      this.network = removeNetworkAgent(this.network, cleanHost, confirmedId, confirmedHandle)
+    }
+    this.changed()
+    return {
+      deleted: true,
+      botId: confirmedId,
+      name: res.name?.trim() || cached?.name || confirmedHandle || confirmedId,
+      targetHost: resolvedHost,
+    }
   }
 
   /** Shows the agent list a call answered with. */
@@ -1078,4 +1193,162 @@ export interface AgentGearItem {
   name: string
   description?: string
   detail?: string
+}
+
+export interface RemoteBotSummary {
+  id: string
+  handle?: string | null
+  targetHost: string
+  name: string
+  description: string
+  backend: string
+  model: string | null
+  modelOptions: Record<string, string>
+  fallbacks: Bot['fallbacks']
+  avatarColor: string
+  avatarShape: string
+  hidden: boolean
+  lead: boolean
+}
+
+function remoteHostKey(targetHost: string): string {
+  return targetHost.trim().toLowerCase()
+}
+
+function splitTargetHost(targetHost: string): { computer: string; network: string | null } {
+  const raw = targetHost.trim()
+  const dot = raw.indexOf('.')
+  return {
+    computer: (dot >= 0 ? raw.slice(0, dot) : raw).toLowerCase(),
+    network: dot >= 0 ? raw.slice(dot + 1).toLowerCase() : null,
+  }
+}
+
+/** Whether `targetHost` resolves to an unambiguous online peer computer in `network`. */
+export function isRemoteHostOnline(network: NetworkView | null | undefined, targetHost: string): boolean {
+  if (!network?.networks?.length) return false
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  if (!computer) return false
+  const matches = network.networks.flatMap((net) =>
+    netFilter && net.name.toLowerCase() !== netFilter
+      ? []
+      : net.computers.filter((c) => !c.me && c.name.toLowerCase() === computer),
+  )
+  return matches.length === 1 ? matches[0]!.online : false
+}
+
+/** Extracts the raw bot id or network handle bound to `targetHost` and rejects cross-host mismatches. */
+export function resolveRemoteBotTargetId(targetHost: string, botId: string): string {
+  const cleanHost = targetHost.trim()
+  const cleanBot = botId.trim()
+  if (!cleanHost) throw new Error('targetHost is required')
+  if (!cleanBot) throw new Error('botId is required')
+  const parsed = parseRemoteAddress(cleanBot)
+  if (!parsed) return cleanBot
+  const expected = parsed.network ? `${parsed.computer}.${parsed.network}` : parsed.computer
+  const { computer: hostComp, network: hostNet } = splitTargetHost(cleanHost)
+  if (parsed.computer.toLowerCase() !== hostComp || (parsed.network && hostNet && parsed.network.toLowerCase() !== hostNet)) {
+    throw new Error(`Remote bot '${cleanBot}' does not belong to '${expected !== cleanHost ? cleanHost : expected}'`)
+  }
+  return parsed.agent
+}
+
+function normalizeRemoteFallbacks(raw: unknown): Bot['fallbacks'] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item): Bot['fallbacks'][number] | null => {
+      if (!item || typeof item !== 'object') return null
+      const obj = item as Record<string, unknown>
+      const backend = typeof obj.backend === 'string' ? obj.backend : typeof obj.agent === 'string' ? obj.agent : ''
+      if (!backend) return null
+      const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model : null
+      const command = typeof obj.command === 'string' && obj.command.trim() ? obj.command : undefined
+      const loginProfile = typeof obj.loginProfile === 'string' && obj.loginProfile.trim() ? obj.loginProfile : null
+      const modelOptions =
+        obj.modelOptions && typeof obj.modelOptions === 'object' && !Array.isArray(obj.modelOptions)
+          ? (obj.modelOptions as Record<string, string>)
+          : {}
+      return { backend, command, loginProfile, model, modelOptions }
+    })
+    .filter((item): item is Bot['fallbacks'][number] => item !== null)
+}
+
+export function normalizeRemoteBotSummary(targetHost: string, raw: Record<string, unknown>, handleOverride?: string | null): RemoteBotSummary {
+  const id = typeof raw.id === 'string' ? raw.id : ''
+  const handle = handleOverride ?? (typeof raw.handle === 'string' ? raw.handle : null)
+  const name = typeof raw.name === 'string' ? raw.name : ''
+  const description =
+    typeof raw.description === 'string'
+      ? raw.description
+      : typeof raw.instructions === 'string'
+        ? raw.instructions
+        : ''
+  const backend =
+    typeof raw.backend === 'string'
+      ? raw.backend
+      : typeof raw.agent === 'string'
+        ? raw.agent
+        : 'claude'
+  const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model : null
+  const modelOptions =
+    raw.modelOptions && typeof raw.modelOptions === 'object' && !Array.isArray(raw.modelOptions)
+      ? (raw.modelOptions as Record<string, string>)
+      : {}
+  const avatarColor = typeof raw.avatarColor === 'string' && raw.avatarColor ? raw.avatarColor : 'blue'
+  const avatarShape = typeof raw.avatarShape === 'string' && raw.avatarShape ? raw.avatarShape : 'blob'
+  return {
+    id,
+    handle,
+    targetHost,
+    name,
+    description,
+    backend,
+    model,
+    modelOptions,
+    fallbacks: normalizeRemoteFallbacks(raw.fallbacks),
+    avatarColor,
+    avatarShape,
+    hidden: Boolean(raw.hidden),
+    lead: Boolean(raw.lead),
+  }
+}
+
+function patchNetworkAgentName(network: NetworkView, targetHost: string, botId: string, handle: string, nextName: string): NetworkView {
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  const matchesId = (agentId: string) =>
+    agentId.toLowerCase() === botId.toLowerCase() || (handle ? agentId.toLowerCase() === handle.toLowerCase() : false)
+  let changed = false
+  const networks = network.networks.map((net) => {
+    if (netFilter && net.name.toLowerCase() !== netFilter) return net
+    const computers = net.computers.map((comp) => {
+      if (comp.me || comp.name.toLowerCase() !== computer) return comp
+      const agents = comp.agents.map((agent) => {
+        if (!matchesId(agent.id) || agent.name === nextName) return agent
+        changed = true
+        return { ...agent, name: nextName }
+      })
+      return agents === comp.agents ? comp : { ...comp, agents }
+    })
+    return { ...net, computers }
+  })
+  return changed ? { ...network, networks } : network
+}
+
+function removeNetworkAgent(network: NetworkView, targetHost: string, botId: string, handle?: string | null): NetworkView {
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  const matchesId = (agentId: string) =>
+    agentId.toLowerCase() === botId.toLowerCase() || (handle ? agentId.toLowerCase() === handle.toLowerCase() : false)
+  let changed = false
+  const networks = network.networks.map((net) => {
+    if (netFilter && net.name.toLowerCase() !== netFilter) return net
+    const computers = net.computers.map((comp) => {
+      if (comp.me || comp.name.toLowerCase() !== computer) return comp
+      const nextAgents = comp.agents.filter((agent) => !matchesId(agent.id))
+      if (nextAgents.length === comp.agents.length) return comp
+      changed = true
+      return { ...comp, agents: nextAgents }
+    })
+    return { ...net, computers }
+  })
+  return changed ? { ...network, networks } : network
 }
