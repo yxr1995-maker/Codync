@@ -23,6 +23,7 @@ import {
 } from './plugin-frame-pool.ts'
 
 const artifactCardSource = readFileSync(new URL('./library/ArtifactCard.tsx', import.meta.url), 'utf8')
+const artifactPartsSource = readFileSync(new URL('./library/ArtifactParts.tsx', import.meta.url), 'utf8')
 const inlineAppFrameSource = readFileSync(new URL('./InlineAppFrame.tsx', import.meta.url), 'utf8')
 const libraryCssSource = readFileSync(new URL('./library/library.css', import.meta.url), 'utf8')
 const inlineCssSource = readFileSync(new URL('./inline-app-frame.css', import.meta.url), 'utf8')
@@ -150,10 +151,12 @@ test('prepareArtifactDisplayBytes injects theme, reduced-motion, CSS tokens, and
   const doctypeText = new TextDecoder().decode(prepareArtifactDisplayBytes(doctypeOnly, {
     theme: 'dark',
     reducedMotion: false,
-    tokens: { '--dollar-amp': 'a$&b', '--dollar-dollar': 'a$$b' },
+    tokens: { '--dollar-amp': 'a$&b', '--dollar-dollar': 'a$$b', '--dollar-tick': "a$`b", '--dollar-quote': "a$'b" },
   }))
   assert.match(doctypeText, /--dollar-amp:\s+a\$&b;/)
   assert.match(doctypeText, /--dollar-dollar:\s+a\$\$b;/)
+  assert.match(doctypeText, /--dollar-tick:\s+a\$`b;/)
+  assert.match(doctypeText, /--dollar-quote:\s+a\$'b;/)
 })
 
 test('ArtifactCard removes fake scaled button preview and renders semantic <article> with 1:1 InlineAppFrame', () => {
@@ -165,6 +168,11 @@ test('ArtifactCard removes fake scaled button preview and renders semantic <arti
 
   // Only the footer button and top-right expand button wire `open` / `onExpand`.
   assert.equal((artifactCardSource.match(/onClick=\{open\}/g) ?? []).length + (artifactCardSource.match(/onExpand=\{open\}/g) ?? []).length, 3)
+
+  // Dead scaling / hidden-preview attributes are completely gone.
+  assert.doesNotMatch(artifactPartsSource, /preview\s*=/)
+  assert.doesNotMatch(artifactPartsSource, /tabIndex=\{/)
+  assert.doesNotMatch(artifactPartsSource, /aria-hidden/)
 
   // The card itself is a quiet fill, with no border or fake 1px inset outline (fill-not-border).
   const artifactCardBlock = libraryCssSource.match(/\.artifact-card\s*\{[^}]*\}/)?.[0] ?? ''
