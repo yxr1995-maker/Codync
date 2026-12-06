@@ -16,7 +16,7 @@ impl Actor {
     /// on it.
     pub(in crate::agent::bot) async fn settle_model(&mut self, now: i64) {
         let Some(step) = self.step() else { return };
-        let own = fallback::effective(&self.base, step);
+        let own = fallback::effective_in(&self.hub.store, &self.base, step);
         let wanted = self.model_for(&own, now);
         if wanted == self.cfg.model {
             return;

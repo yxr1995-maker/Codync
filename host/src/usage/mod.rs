@@ -69,12 +69,29 @@ fn spent_window(backend: &str, windows: &[Window], checked: Checked, model: &str
     if stale {
         return None;
     }
+    let is_spent = |w: &Window| w.text.is_none() && w.percent >= 99.5 && w.resets_at.is_none_or(|at| at > now);
+    let mut scoped_spent: Option<Spent> = None;
     for window in for_model(backend, windows, model) {
-        if window.text.is_none() && window.percent >= 99.5 && window.resets_at.is_none_or(|at| at > now) {
-            return Some(Spent { resets_at: window.resets_at, window_id: window.id });
+        if is_spent(&window) {
+            if !codync_agent::models_chain::is_scoped(&window.id) {
+                return Some(Spent { resets_at: window.resets_at, window_id: window.id });
+            }
+            scoped_spent.get_or_insert(Spent { resets_at: window.resets_at, window_id: window.id });
         }
     }
-    None
+    let scoped = scoped_spent?;
+    // A scoped model window (e.g. Claude's Fable/Opus weekly quota) does not spend the login if a cheaper
+    // model in `models_chain` can still run on the same login.
+    let model_opt = (!model.is_empty()).then_some(model);
+    if let Some(family) = codync_agent::models_chain::Family::of(backend, model_opt)
+        && family
+            .next()
+            .iter()
+            .any(|next| for_model(backend, windows, next.as_str()).iter().all(|w| !is_spent(w)))
+    {
+        return None;
+    }
+    Some(scoped)
 }
 
 /// The windows of `backend`'s plan that hold back `model`: a model's own weekly window (Claude's `seven_day_opus`,
@@ -763,6 +780,28 @@ mod tests {
         assert_eq!(
             spent_window("claude", &[full], Checked { updated_at: now, failed_at: None }, "", now).unwrap().window_id,
             "five_hour"
+        );
+    }
+
+    #[test]
+    fn spent_does_not_block_login_when_only_scoped_model_window_is_exhausted() {
+        let now = crate::store::now_ms();
+        let checked = Checked { updated_at: now, failed_at: None };
+        let fable_only = [
+            Window::new("five_hour", "5-hour", 10.0, Some(now + 60_000)),
+            Window::new("seven_day_fable", "Weekly · Fable", 100.0, Some(now + 3_600_000)),
+        ];
+        assert!(spent_window("claude", &fable_only, checked, "fable", now).is_none());
+
+        // When the next model on the chain is also spent (or it's the terminal model), the step is spent.
+        let both_spent = [
+            Window::new("five_hour", "5-hour", 10.0, Some(now + 60_000)),
+            Window::new("seven_day_opus", "Weekly · Opus", 100.0, Some(now + 3_600_000)),
+            Window::new("seven_day_sonnet", "Weekly · Sonnet", 100.0, Some(now + 3_600_000)),
+        ];
+        assert_eq!(
+            spent_window("claude", &both_spent, checked, "opus", now).unwrap().window_id,
+            "seven_day_opus"
         );
     }
 

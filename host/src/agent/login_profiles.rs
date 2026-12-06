@@ -219,6 +219,26 @@ fn all(store: &Store) -> Vec<Profile> {
     store.kv_get(KV).and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
 }
 
+/// Whether `profile` has credentials ready for automatic multi-profile rotation: a signed-in account slot,
+/// or an API key profile with at least one saved variable.
+pub(crate) fn is_usable(profile: &Profile) -> bool {
+    match profile.kind {
+        Kind::Account => profile.account.signed_in,
+        Kind::ApiKey => !profile.vars.is_empty(),
+    }
+}
+
+/// Saved login profiles for `backend` that are ready for automatic rotation and not currently being removed,
+/// in their stored order.
+pub(crate) fn usable_for_backend(store: &Store, backend: &str) -> Vec<Profile> {
+    let agent = agent_id(backend);
+    let removing = REMOVING.locked();
+    all(store)
+        .into_iter()
+        .filter(|p| p.account.agent == agent && !removing.iter().any(|id| id == &p.account.id) && is_usable(p))
+        .collect()
+}
+
 pub(crate) fn find(store: &Store, id: &str) -> Result<Profile> {
     let gone = || anyhow!("That login profile was removed from this computer.");
     if REMOVING.locked().iter().any(|removing| removing == id) {

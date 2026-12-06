@@ -110,7 +110,7 @@ fn set_on(hub: &Hub, bot: &str, id: &str, pick: &Pick, agents: &[Value]) -> Resu
 
 /// Thread `thread` as it runs now: the fallback step it is on, else its own agent.
 fn running(hub: &Hub, thread: &BotConfig) -> BotConfig {
-    crate::agent::fallback::effective(thread, crate::agent::bot::kept_step(&hub.store, thread))
+    crate::agent::fallback::effective_in(&hub.store, thread, crate::agent::bot::kept_step(&hub.store, thread))
 }
 
 /// `setup` with `pick`: a model with its agent and login (none named: the login of `running`, what the thread runs on
@@ -151,7 +151,7 @@ fn switch(
         // one.
         let _g = hub.emit_lock.locked();
         let step = crate::agent::bot::kept_step(&hub.store, &row.config);
-        let from = crate::agent::fallback::effective(&row.config, step);
+        let from = crate::agent::fallback::effective_in(&hub.store, &row.config, step);
         let mut cfg = head(&row.config, setup, chain);
         // A thread that ended may have lost the worktree it worked in: it goes back to its task's folder, as a message
         // to it does (`thread::back_to_folder`).
@@ -240,7 +240,7 @@ pub fn switch_back(hub: &Hub, bot: &str, id: &str) -> Result<()> {
         crate::agent::fallback::end_rest(hub, &login(&row.config, 0));
         return Ok(());
     }
-    let from = crate::agent::fallback::effective(&row.config, step);
+    let from = crate::agent::fallback::effective_in(&hub.store, &row.config, step);
     leave_offline(hub, &from, &row.config, row.session_id, step, true)?;
     crate::analytics::agent_returned(hub, &row.config.backend, crate::analytics::Returned::Manual);
     hub.emit_bot(bot);

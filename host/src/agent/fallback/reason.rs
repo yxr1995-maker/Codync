@@ -80,12 +80,26 @@ pub fn of(error: &anyhow::Error) -> Option<Reason> {
     None
 }
 
+/// Additional quota-exhaustion text emitted by adapters without a structured `errorKind`
+/// (e.g., Antigravity / Gemini ACP `RESOURCE_EXHAUSTED` or quota-exceeded messages).
+const EXTRA_USAGE_LIMIT_TEXT: [&str; 9] = [
+    "usage_limit_exceeded",
+    "resource_exhausted",
+    "quota exceeded",
+    "quota_exceeded",
+    "quota exhausted",
+    "exhausted your capacity",
+    "insufficient_quota",
+    "daily limit reached",
+    "weekly limit reached",
+];
+
 /// Why an agent's error answer moves the bot on (see [`of`]).
 pub fn of_rpc(r: &RpcError) -> Option<Reason> {
     if signed_out(r) {
         return Some(Reason::SignedOut);
     }
-    let usage_text = USAGE_LIMIT_TEXT.iter().any(|t| r.message.contains(t));
+    let usage_text = is_usage_limit_text(&r.message);
     // Claude's adapter sends the Agent SDK's assistant error (`rate_limit`…); codex-acp its `codexErrorInfo`
     // (`usage_limit_exceeded`…); CodeBuddy its `category` (`auth`…).
     Some(match r.kind.as_deref() {
@@ -102,9 +116,66 @@ pub fn of_rpc(r: &RpcError) -> Option<Reason> {
         ) => Reason::Overloaded,
         Some("model_not_found") => Reason::ModelMissing,
         _ if usage_text => Reason::UsageLimit,
+        None if is_rate_limited_text(&r.message) => Reason::RateLimited,
         None if is_transient_rpc_transport(&r.message) => Reason::Overloaded,
         _ => return None,
     })
+}
+
+fn is_usage_limit_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    USAGE_LIMIT_TEXT.iter().any(|t| lower.contains(&t.to_ascii_lowercase()))
+        || EXTRA_USAGE_LIMIT_TEXT.iter().any(|t| lower.contains(t))
+}
+
+fn is_rate_limited_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let has_429 = lower.match_indices("429").any(|(idx, _)| {
+        let before = lower.as_bytes().get(idx.wrapping_sub(1)).filter(|_| idx > 0).copied();
+        let after = lower.as_bytes().get(idx + 3).copied();
+        !before.is_some_and(|b| b.is_ascii_digit()) && !after.is_some_and(|b| b.is_ascii_digit())
+    });
+    has_429
+        || lower.contains("too many requests")
+        || lower.contains("rate_limit_exceeded")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("rate-limit exceeded")
+}
+
+/// Extracts a relative reset or retry-after duration from an error message when no usage window
+/// gives a `resets_at` timestamp (bounded to `[1s, 7d]`).
+pub fn parse_resets_at(message: &str, now: i64) -> Option<i64> {
+    const MAX_DELTA_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    let lower = message.to_ascii_lowercase();
+    for cue in ["resets in ", "reset in ", "retry in ", "retry after ", "retry-after: ", "retry-after ", "try again in "] {
+        let Some(pos) = lower.find(cue) else { continue };
+        let rest = lower[pos + cue.len()..].trim_start();
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let Ok(value) = rest[..digits_len].parse::<i64>() else { continue };
+        if value <= 0 {
+            continue;
+        }
+        let unit = rest[digits_len..].trim_start();
+        let unit_ms = if unit.starts_with("ms") || unit.starts_with("millisecond") {
+            1_i64
+        } else if unit.starts_with('h') || unit.starts_with("hr") {
+            3_600_000_i64
+        } else if unit.starts_with('m') {
+            60_000_i64
+        } else if unit.starts_with('d') {
+            86_400_000_i64
+        } else if unit.starts_with('s') || cue.starts_with("retry") || unit.is_empty() {
+            1_000_i64
+        } else {
+            continue;
+        };
+        let delta = value.saturating_mul(unit_ms).clamp(1_000, MAX_DELTA_MS);
+        return Some(now.saturating_add(delta));
+    }
+    None
 }
 
 fn is_transient_rpc_transport(message: &str) -> bool {
@@ -180,5 +251,18 @@ mod tests {
             assert_eq!(of(&rpc(-32603, message, None)), Some(Reason::Overloaded), "{message}");
         }
         assert_eq!(of(&rpc(-32603, "Internal error", None)), None, "the generic error is not a transport failure");
+    }
+
+    #[test]
+    fn quota_exhausted_and_429_messages_without_error_kind_move_on() {
+        assert_eq!(of(&rpc(-32603, "RESOURCE_EXHAUSTED: quota exceeded for model", None)), Some(Reason::UsageLimit));
+        assert_eq!(of(&rpc(-32603, "Usage limit exceeded · resets in 45m", None)), Some(Reason::UsageLimit));
+        assert_eq!(of(&rpc(-32603, "HTTP 429 Too Many Requests", None)), Some(Reason::RateLimited));
+        assert_eq!(of(&rpc(-32603, "Model gpt-4290 failed", None)), None, "model number 4290 is not HTTP 429");
+        assert_eq!(of(&rpc(-32603, "Quota exceeded", Some("invalid_request"))), Some(Reason::UsageLimit));
+        assert_eq!(parse_resets_at("resets in 45m", 10_000), Some(10_000 + 45 * 60_000));
+        assert_eq!(parse_resets_at("Retry-After: 30", 10_000), Some(10_000 + 30_000));
+        assert_eq!(parse_resets_at("try again in 2 hours", 10_000), Some(10_000 + 2 * 3_600_000));
+        assert_eq!(parse_resets_at("plain failure", 10_000), None);
     }
 }

@@ -4,27 +4,13 @@
 //! profiles the user saved, and only when the bot's `rotate.<bot>` kv says it is on.
 
 use crate::LockExt;
+use crate::agent::fallback::pool::{RotationConfig as Config, rotation_key};
+use crate::agent::fallback::{login as fallback_login, rest};
 use crate::hub::Hub;
-use crate::store::{BotConfig, Store};
+use crate::store::{BotConfig, Store, now_ms};
 use crate::usage;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-
-fn default_cooldown_ms() -> i64 {
-    60 * 60 * 1000
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Config {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    profiles: Vec<String>,
-    #[serde(default = "default_cooldown_ms")]
-    cooldown_ms: i64,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -49,12 +35,8 @@ pub struct State {
 
 type Key = (String, String);
 
-fn key(bot: &str) -> String {
-    format!("rotate.{bot}")
-}
-
 fn config(store: &Store, bot: &str) -> Option<Config> {
-    let config: Config = serde_json::from_str(&store.kv_get(&key(bot))?).ok()?;
+    let config: Config = serde_json::from_str(&store.kv_get(&rotation_key(bot))?).ok()?;
     (config.enabled && !config.profiles.is_empty()).then_some(config)
 }
 
@@ -103,7 +85,8 @@ pub fn pick(hub: &Hub, bot: &BotConfig, thread: &str, now: Instant) -> Option<St
         }
         let mut on = bot.clone();
         on.login_profile = Some(profile.clone()).filter(|profile| !profile.is_empty());
-        if usage::spent(hub, &on).is_some() {
+        let login_key = fallback_login::of(&on);
+        if rest::get(&hub.store, &login_key, now_ms()).is_some() || usage::spent(hub, &on).is_some() {
             state.cooled.insert(key_of(&backend, &profile), now + cooldown);
             continue;
         }
@@ -186,5 +169,18 @@ mod tests {
         assert!(pick(&hub, &cfg, "t3", now).is_none(), "the released profile cools down");
         hub.store.kv_delete("rotate.b").unwrap();
         assert_eq!(pick(&hub, &cfg, "t4", now + Duration::from_mins(2)), None, "unconfigured rotation is a no-op");
+    }
+
+    #[tokio::test]
+    async fn pick_skips_profiles_in_persistent_rest_cooldown() {
+        let hub = hub();
+        let (cfg, one, two) = configured(&hub).await;
+        hub.store
+            .kv_set("rotate.b", &json!({"enabled": true, "profiles": [one, two], "cooldownMs": 60000}).to_string())
+            .unwrap();
+        let one_login = fallback_login::key("claude", None, Some(&one));
+        rest::record(&hub.store, &one_login, crate::agent::fallback::Reason::UsageLimit, now_ms(), None);
+        let picked = pick(&hub, &cfg, "t1", Instant::now());
+        assert_eq!(picked.as_deref(), Some(two.as_str()), "resting profile is skipped");
     }
 }

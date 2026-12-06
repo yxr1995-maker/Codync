@@ -7,6 +7,7 @@
 pub mod carry;
 pub mod chain;
 pub mod login;
+pub mod pool;
 pub mod reason;
 pub mod resend;
 pub mod rest;
@@ -34,6 +35,7 @@ fn fallback_at(cfg: &BotConfig, step: usize) -> Option<&Fallback> {
 }
 
 /// The agent of step `step`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn backend(cfg: &BotConfig, step: usize) -> &str {
     fallback_at(cfg, step).map_or(&cfg.backend, |f| &f.backend)
 }
@@ -75,8 +77,9 @@ pub fn head_back(store: &Store, cfg: &BotConfig) -> bool {
 
 /// The first step, in order, whose login `passed` doesn't pass over and that isn't resting at `now`.
 pub fn first_step(store: &Store, cfg: &BotConfig, now: i64, passed: impl Fn(&str) -> bool) -> Option<usize> {
-    (0..steps(cfg)).find(|&s| {
-        let login = login(cfg, s);
+    let chain = pool::chain_after_zero(store, cfg);
+    (0..=chain.len()).find(|&s| {
+        let login = s.checked_sub(1).and_then(|i| chain.get(i)).map_or_else(|| login::of(cfg), step_login);
         !passed(&login) && rest::get(store, &login, now).is_none()
     })
 }
@@ -84,7 +87,7 @@ pub fn first_step(store: &Store, cfg: &BotConfig, now: i64, passed: impl Fn(&str
 /// The bot as a new turn of its starts at `now`: on the first step whose login isn't resting (its own agent when
 /// every one is).
 pub fn starting(store: &Store, cfg: &BotConfig, now: i64) -> BotConfig {
-    effective(cfg, first_step(store, cfg, now, |_| false).unwrap_or(0))
+    effective_in(store, cfg, first_step(store, cfg, now, |_| false).unwrap_or(0))
 }
 
 /// The step that runs on login `login`, if the chain has it.
@@ -120,6 +123,36 @@ pub fn login(cfg: &BotConfig, step: usize) -> String {
     fallback_at(cfg, step).map_or_else(|| login::of(cfg), step_login)
 }
 
+/// How many steps `cfg`'s resolved runtime chain has, including Step 0, any same-engine profile rotation pool,
+/// and cross-engine fallbacks.
+pub fn steps_in(store: &Store, cfg: &BotConfig) -> usize {
+    1 + pool::chain_after_zero(store, cfg).len()
+}
+
+/// Step `step`'s effective `BotConfig` in `cfg`'s resolved runtime chain.
+pub fn effective_in(store: &Store, cfg: &BotConfig, step: usize) -> BotConfig {
+    let Some(idx) = step.checked_sub(1) else {
+        return cfg.clone();
+    };
+    pool::chain_after_zero(store, cfg).get(idx).map_or_else(|| cfg.clone(), |f| on(cfg, f))
+}
+
+/// The login key (`<agent>` or `<agent>#profile-<id>`) that resolved runtime step `step` runs on.
+pub fn login_in(store: &Store, cfg: &BotConfig, step: usize) -> String {
+    let Some(idx) = step.checked_sub(1) else {
+        return login::of(cfg);
+    };
+    pool::chain_after_zero(store, cfg).get(idx).map_or_else(|| login::of(cfg), step_login)
+}
+
+/// The resolved runtime step index that runs on `login`, if present in `cfg`'s rotation pool or fallbacks.
+pub fn step_of_in(store: &Store, cfg: &BotConfig, target: &str) -> Option<usize> {
+    if login::of(cfg) == target {
+        return Some(0);
+    }
+    pool::chain_after_zero(store, cfg).iter().position(|f| step_login(f) == target).map(|i| i + 1)
+}
+
 /// For each agent of a list that came in order without what it can't show (a bot's own tools), the saved step it stands for: the n-th step of an agent is the n-th saved one of it.
 pub fn saved_steps<'a>(saved: &'a [Fallback], agents: &[&str]) -> Vec<Option<&'a Fallback>> {
     let nth = |i: usize| agents[..i].iter().filter(|a| **a == agents[i]).count();
@@ -132,10 +165,12 @@ pub fn resting(store: &Store, cfg: &BotConfig, now: i64) -> Vec<Value> {
     let mut out = Vec::new();
     // Thread settings' threads' chain as well, so its rows say so too.
     for cfg in chains(cfg) {
-        for s in 0..steps(&cfg) {
-            let on = login(&cfg, s);
-            let profile = fallback_at(&cfg, s).map_or(cfg.login_profile.as_ref(), |f| f.login_profile.as_ref());
-            let agent = backend(&cfg, s);
+        let chain = pool::chain_after_zero(store, &cfg);
+        for s in 0..=chain.len() {
+            let step = s.checked_sub(1).and_then(|i| chain.get(i));
+            let on = step.map_or_else(|| login::of(&cfg), step_login);
+            let profile = step.map_or(cfg.login_profile.as_ref(), |f| f.login_profile.as_ref());
+            let agent = step.map_or(cfg.backend.as_str(), |f| f.backend.as_str());
             let whole = rest::get(store, &on, now).map(|r| (None, r));
             let models = rest::model_rests(store, &on, now).into_iter().map(|(family, r)| (Some(family), r));
             for (model, r) in whole.into_iter().chain(models) {
@@ -161,7 +196,7 @@ fn chains(cfg: &BotConfig) -> impl Iterator<Item = Cow<'_, BotConfig>> {
 pub fn tell_bots(hub: &Hub, rested: &str) {
     let Ok(rows) = hub.store.bots() else { return };
     for row in rows.iter().filter(|r| !r.deleted && !r.config.is_group()) {
-        if chains(&row.config).any(|cfg| (0..steps(&cfg)).any(|s| login(&cfg, s) == rested)) {
+        if chains(&row.config).any(|cfg| (0..steps_in(&hub.store, &cfg)).any(|s| login_in(&hub.store, &cfg, s) == rested)) {
             hub.emit_bot(&row.config.id);
             // A thread's row, which says how its head rests, is its bot's.
             if let Some(owner) = &row.config.thread_of {
