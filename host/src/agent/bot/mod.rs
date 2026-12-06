@@ -49,7 +49,9 @@ pub use compaction::{agents_own_size, context_window, offers_threshold};
 pub(crate) use fallback::{kept_step, leave_fallback, owe_move, owe_switch};
 use inflight::Inflight;
 pub(crate) use inflight::resumable;
-pub(crate) use launch::{Background, launch_commands, select_model, start_agent, start_first, system_prompt};
+pub(crate) use launch::{
+    Background, launch_commands, resolve_candidate, select_model, start_checked_agent, start_first, system_prompt,
+};
 pub use rewind::{Rewound, point as rewind_point};
 
 use crate::agent::shim::{Kept, Unkept};

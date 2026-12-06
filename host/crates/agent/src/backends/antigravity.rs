@@ -39,6 +39,9 @@ pub fn cli() -> Option<Cli> {
 }
 
 fn home_bin() -> Option<PathBuf> {
+    if super::search_path::is_test_override() {
+        return None;
+    }
     let path = dirs::home_dir()?.join(".local/bin/agy");
     is_executable(&path).then_some(path)
 }
@@ -53,17 +56,23 @@ fn version(path: &Path) -> Option<Version> {
     Version::parse(trimmed).ok()
 }
 
-/// The ACP command for a checked CLI. `GEMINI_HOME` from the login profile is
-/// pointed at the account slot already; `--gemini-dir` repeats it explicitly so
-/// the server never falls back to the user's default home.
+/// The ACP command for a checked CLI. `--app-data-dir antigravity-acp` is
+/// always passed so `agy acp` keeps its ACP state separate from `antigravity-cli`,
+/// and `--gemini-dir` repeats `GEMINI_HOME` when a login profile sets it.
 pub fn command(cli: &Cli, env: &[(String, String)]) -> Cmd {
+    command_for_env(Cmd { program: shell::quote(&cli.path.to_string_lossy()), args: String::new() }, env)
+}
+
+/// Rewrites an `agy` candidate command to include `--gemini-dir` (from `env`)
+/// and `--app-data-dir antigravity-acp`, leaving its `program` untouched.
+pub fn command_for_env(cli_cmd: Cmd, env: &[(String, String)]) -> Cmd {
     let mut args = "acp".to_owned();
     if let Some(slot) = gemini_home(env) {
         args.push_str(" --gemini-dir ");
         args.push_str(&shell::quote(&slot));
-        args.push_str(" --app-data-dir antigravity-acp");
     }
-    Cmd { program: shell::quote(&cli.path.to_string_lossy()), args }
+    args.push_str(" --app-data-dir antigravity-acp");
+    Cmd { program: cli_cmd.program, args }
 }
 
 fn gemini_home(env: &[(String, String)]) -> Option<String> {
@@ -91,20 +100,28 @@ pub fn registry_build_available() -> bool {
     registry::agent("antigravity-acp").is_some_and(|agent| registry::launch_kind(&agent).is_some())
 }
 
-/// Removes a stale Google auth override before starting the ACP server. Only
-/// the override file is touched: OAuth tokens and account files stay intact.
+/// Removes a stale `gemini-api-key` auth override before starting the ACP server.
+/// Only the override file is touched: OAuth tokens and account files stay intact.
+/// When `gemini_home` is unset (the default account), `~/.gemini` is checked.
 pub fn clear_stale_auth_state(gemini_home: Option<&str>) {
-    let Some(home) = gemini_home.filter(|value| !value.trim().is_empty()) else {
-        return;
+    let home = match gemini_home.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => match dirs::home_dir() {
+            Some(home) => home.join(".gemini"),
+            None => return,
+        },
     };
-    let path = Path::new(home).join("antigravity-acp/acp-auth-state.json");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let stale = value.get("authType").and_then(Value::as_str) == Some("gemini-api-key")
-            || value.get("type").and_then(Value::as_str) == Some("gemini-api-key")
-            || value.get("provider").and_then(Value::as_str) == Some("gemini-api-key");
-        if stale {
-            let _ = std::fs::remove_file(&path);
+    for rel in ["antigravity-acp/cache/acp-auth-state.json", "antigravity-acp/acp-auth-state.json"] {
+        let path = home.join(rel);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let stale = value.get("methodId").and_then(Value::as_str) == Some("gemini-api-key")
+                || value.get("authType").and_then(Value::as_str) == Some("gemini-api-key")
+                || value.get("type").and_then(Value::as_str) == Some("gemini-api-key")
+                || value.get("provider").and_then(Value::as_str) == Some("gemini-api-key");
+            if stale {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -152,20 +169,32 @@ mod tests {
         assert_eq!(cmd.program, "/bin/agy");
         assert_eq!(cmd.args, "acp --gemini-dir /tmp/slot --app-data-dir antigravity-acp");
         let default = command(&cli, &[]);
-        assert_eq!(default.args, "acp");
+        assert_eq!(default.args, "acp --app-data-dir antigravity-acp");
+        let empty = command(&cli, &[("GEMINI_HOME".into(), "   ".into())]);
+        assert_eq!(empty.args, "acp --app-data-dir antigravity-acp");
+        let rewritten = command_for_env(
+            Cmd { program: "'/path/with space/agy'".into(), args: "acp --app-data-dir antigravity-acp".into() },
+            &[("GEMINI_HOME".into(), "/tmp/other".into())],
+        );
+        assert_eq!(rewritten.program, "'/path/with space/agy'");
+        assert_eq!(rewritten.args, "acp --gemini-dir /tmp/other --app-data-dir antigravity-acp");
     }
 
     #[test]
     fn only_a_stale_api_key_override_is_removed() {
         let dir = std::env::temp_dir().join(format!("codync-agency-auth-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("antigravity-acp/acp-auth-state.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, r#"{"authType":"gemini-api-key"}"#).unwrap();
+        let cache_path = dir.join("antigravity-acp/cache/acp-auth-state.json");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, r#"{"methodId":"gemini-api-key"}"#).unwrap();
         clear_stale_auth_state(dir.to_str());
-        assert!(!path.exists());
-        std::fs::write(&path, r#"{"authType":"oauth-personal"}"#).unwrap();
+        assert!(!cache_path.exists(), "agy 1.5.25 cache auth state with methodId=gemini-api-key must be cleared");
+        std::fs::write(&cache_path, r#"{"methodId":"oauth-personal"}"#).unwrap();
         clear_stale_auth_state(dir.to_str());
-        assert!(path.exists(), "a Google auth state is not an override to discard");
+        assert!(cache_path.exists(), "a Google auth state is not an override to discard");
+        let legacy_path = dir.join("antigravity-acp/acp-auth-state.json");
+        std::fs::write(&legacy_path, r#"{"authType":"gemini-api-key"}"#).unwrap();
+        clear_stale_auth_state(dir.to_str());
+        assert!(!legacy_path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

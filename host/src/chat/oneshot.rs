@@ -160,17 +160,20 @@ pub async fn one_shot_with(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: 
     }
     let (env, grants) = crate::agent::auth::launch_env(&hub.store, &cfg.backend, profile)?;
     let candidates = crate::agent::bot::launch_commands(cfg)?;
+    let custom_command = cfg.command.as_deref().is_some_and(|c| !c.trim().is_empty());
     let codebuddy_no_tools = tools == Tools::Off && suppression == ToolSuppression::CodeBuddyCli;
     let workspace = cwd.as_str();
     let mut conn = crate::agent::bot::start_first(candidates, &env, |candidate, mut env, _| async move {
-        let mut cmd = candidate.resolve(|_| {}).await?;
+        let (mut cmd, official_agy) =
+            crate::agent::bot::resolve_candidate(&cfg.backend, custom_command, candidate, &env, |_| {}).await?;
         if codebuddy_no_tools {
             append_no_tools_flags(&mut cmd);
         }
         let mut command = [cmd.acp()];
         crate::agent::own_memory::turn_off(&cfg.backend, workspace, &mut env, &mut command).await;
-        crate::agent::bot::start_agent(
+        crate::agent::bot::start_checked_agent(
             &cfg.backend,
+            official_agy,
             &command[0],
             workspace,
             &env,

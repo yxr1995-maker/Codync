@@ -299,8 +299,12 @@ pub async fn login_command(id: &str) -> anyhow::Result<String> {
     Ok(login.replace("{bin}", &bin))
 }
 
-/// Where this harness's CLI is installed: on `PATH`, or inside the `WorkBuddy` app.
+/// Where this harness's CLI is installed: on `PATH`, inside the `WorkBuddy` app,
+/// or for `antigravity` via the version-checked `agy` (`>= 1.5.5`) lookup.
 fn installed_cli(h: &Harness) -> Option<std::path::PathBuf> {
+    if h.id == "antigravity" {
+        return antigravity::cli().map(|cli| cli.path);
+    }
     h.bins.iter().find_map(|b| which(b)).or_else(|| (h.id == "workbuddy").then(workbuddy::find).flatten())
 }
 
