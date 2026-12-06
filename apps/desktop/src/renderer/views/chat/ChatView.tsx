@@ -43,12 +43,12 @@ import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAsk
 import { useSideAsk, type SideAskSession } from './use-side-ask'
 import { PreviewPanel } from './PreviewPanel'
 import { PreviewDocumentMenu } from './PreviewDocumentMenu'
-import { attachmentDocumentId, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
+import { attachmentDocumentId, newPreviewTab, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
 import type { PreviewDocument } from './preview-workbench'
 import { VisualZoomPanel } from './VisualCard'
 import { pickCardKey, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import type { AttachmentPreviewTarget } from '@shared/preview'
-import { isPreviewableName } from '@shared/preview'
+import { isPreviewableName, type PreviewFocus } from '@shared/preview'
 import { addPendingReviewNotes } from './review-note-drafts'
 import { parsePreviewAnchor } from '@shared/preview-annotations'
 import { visualAnnotationDraft } from './visual-annotation-draft'
@@ -161,6 +161,16 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const workbench = usePreviewWorkbench()
   const storedWorkbenchMode = workbench.getMode(botId)
   const setWorkbenchMode = useCallback((mode: WorkbenchMode | null) => workbench.setMode(botId, mode), [botId, workbench])
+  const group = !!bot && isGroup(bot)
+  // Opens a file in the panel's preview tabs: one tab per file. A file already open in a tab shows that tab
+  // again, with its new anchor; without a file, a new empty tab opens for the user to pick one.
+  const openPreviewTab = useCallback((document?: PreviewDocument, focus: PreviewFocus | null = null) => {
+    const tab = (document && workbench.tabOfDocument(botId, document.id)) || newPreviewTab()
+    if (document) workbench.showInTab(botId, tab, document, focus)
+    else workbench.openTab(botId, tab)
+    showPanelView(botId, tab)
+    setWorkbenchMode('details')
+  }, [botId, setWorkbenchMode, workbench])
   const previewDocuments = workbench.documentsFor(botId)
   const activeDocument = workbench.activeDocument(botId)
   const [pluginTarget, setPluginTarget] = useState<PluginWorkbenchTarget | null>(null)
@@ -198,9 +208,8 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   useDockHeight(root, dock)
 
   const panelOpen = effectiveWorkbenchMode !== null
-  const covers = !panel.beside || (effectiveWorkbenchMode === 'details' && panelFilled)
+  const covers = !panel.beside || ((effectiveWorkbenchMode === 'details' && panelFilled) || (effectiveWorkbenchMode === 'preview' && panelFilled))
   const covered = panelOpen && covers
-  const group = !!bot && isGroup(bot)
   const chatEntries = store.allEntries(botId)
   const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
   const sideAsk = useSideAsk(botId, sideContextLines, group)
@@ -276,13 +285,15 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       path: target.name,
       attachment: target,
     }
-    workbench.openDocument(botId, document, focusFromAnchor(target.name, anchor))
     setPluginTarget(null)
     setVisualTarget(null)
     setPanelFilled(false)
     setPreviewChoosing(false)
-    setWorkbenchMode('preview')
-  }, [botId, setWorkbenchMode, workbench])
+    if (group) {
+      workbench.openDocument(botId, document, focusFromAnchor(target.name, anchor))
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document, focusFromAnchor(target.name, anchor))
+  }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const openPluginAttachment = useCallback(async (target: AttachmentPreviewTarget, choice: Extract<AttachmentViewerChoice, { kind: 'plugin' }>) => {
     setPanelFilled(false)
     let handleUrl: string | undefined
@@ -357,15 +368,18 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     }
     setPluginTarget(null)
     setVisualTarget(null)
-    workbench.openDocument(botId, {
+    const document: PreviewDocument = {
       id: workspaceDocumentId(botId, relativePath),
       source: 'workspace',
       path: relativePath,
-    }, focusFromAnchor(relativePath, anchor))
+    }
     setPanelFilled(false)
     setPreviewChoosing(false)
-    setWorkbenchMode('preview')
-  }, [botId, chatEntries, openAttachment, setWorkbenchMode, workbench])
+    if (group) {
+      workbench.openDocument(botId, document, focusFromAnchor(relativePath, anchor))
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document, focusFromAnchor(relativePath, anchor))
+  }, [botId, chatEntries, group, openAttachment, openPreviewTab, setWorkbenchMode, workbench])
 
   const annotateVisual = useCallback((card: BubbleVisualCard) => {
     addPendingReviewNotes(botId, [visualAnnotationDraft(card, botId)])
@@ -436,9 +450,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const devServers = devServerSummary(bot?.devServers ?? [])
   // The title's port leads to its row, whichever page the inspector was left on.
   const openFromTitle = useCallback(() => {
-    if (devServers.kind !== 'none') showPanelView('details')
+    if (devServers.kind !== 'none') showPanelView(botId, 'details')
     toggleDetails()
-  }, [devServers.kind, toggleDetails])
+  }, [botId, devServers.kind, toggleDetails])
 
   useEffect(
     () =>
@@ -458,10 +472,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   }, [setWorkbenchMode])
 
   const showDetails = useCallback((tab: DetailsTab) => {
-    showPanelView(tab)
+    showPanelView(botId, tab)
     setWorkbenchMode('details')
     setPanelFilled(false)
-  }, [setWorkbenchMode])
+  }, [botId, setWorkbenchMode])
 
   const presentRoutine = useCallback((id: string | null) => {
     setRoutineId(id)
@@ -592,11 +606,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode(null)
   }, [setWorkbenchMode])
   const switchTempToPanelView = useCallback((id: string) => {
-    showPanelView(id as DetailsTab)
+    showPanelView(botId, id as DetailsTab)
     setPluginTarget(null)
     setPreviewChoosing(false)
     setWorkbenchMode('details')
-  }, [setWorkbenchMode])
+  }, [botId, setWorkbenchMode])
 
   const renderTempPanelPane = (tempView: PaneView, content: React.ReactNode) => (
     <div className="details-panel">
@@ -630,13 +644,12 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     verbatim: true,
   }))
   const openWorkspaceDocument = useCallback((path: string) => {
-    workbench.openDocument(botId, {
-      id: workspaceDocumentId(botId, path),
-      source: 'workspace',
-      path,
-    }, null)
-    setWorkbenchMode('preview')
-  }, [botId, setWorkbenchMode, workbench])
+    const document: PreviewDocument = { id: workspaceDocumentId(botId, path), source: 'workspace', path }
+    if (group) {
+      workbench.openDocument(botId, document, null)
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document)
+  }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const previewMenu = (effectiveWorkbenchMode === 'preview' ? (
     <PreviewDocumentMenu
       botId={botId}
@@ -695,10 +708,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           {/* The window's bar holds the bot, what runs it, and the panel's toggle with the open panel's own buttons
               before it; nothing while another page covers the conversation. */}
           {bar.end ? createPortal(<PanelBarButtons
+            botId={botId}
             open={panelOpen && !!bot}
             mode={effectiveWorkbenchMode}
             filled={covers}
-            setFilled={effectiveWorkbenchMode === 'details' && panel.beside ? setPanelFilled : undefined}
+            setFilled={(effectiveWorkbenchMode === 'details' || effectiveWorkbenchMode === 'preview') && panel.beside ? setPanelFilled : undefined}
             share={effectiveWorkbenchMode === 'details' && !group ? shareBot : undefined}
             toggle={toggleDetails}
             pluginSlots={rightPanelSlots}

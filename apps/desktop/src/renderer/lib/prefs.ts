@@ -1,5 +1,5 @@
 import type { ThreadGrouping } from '@shared/work'
-import { DEFAULT_PANEL, type PanelLayout } from '../../shared/panel-layout.ts'
+import { DEFAULT_PANEL, storedPanelLayout, type PanelLayout } from '../../shared/panel-layout.ts'
 import type { AppLanguage } from '../../shared/l10n'
 import { useSyncExternalStore } from 'react'
 import type { StarAsk } from './star-ask'
@@ -20,27 +20,32 @@ function stored<T>(raw: string | null, fallback: T): T {
   }
 }
 
-/** A per-window preference in localStorage (kit's `@AppStorage`), observable by views. */
-export function pref<T>(key: string, fallback: T) {
+/** A per-window preference in localStorage (kit's `@AppStorage`), observable by views. `sanitize` makes a stored or
+ * assigned value safe before it is drawn and saved, so an older build's unusable value leaves storage on the next read. */
+export function pref<T>(key: string, fallback: T, sanitize: (value: T) => T = (value) => value) {
   const listeners = new Set<() => void>()
   let value: T = (() => {
     try {
-      return stored(localStorage.getItem(key), fallback)
+      const raw = localStorage.getItem(key)
+      const saved = stored(raw, fallback)
+      const next = sanitize(saved)
+      if (raw !== null && JSON.stringify(saved) !== JSON.stringify(next)) localStorage.setItem(key, JSON.stringify(next))
+      return next
     } catch {
       return fallback
     }
   })()
   window.addEventListener('storage', (e) => {
     if (e.key !== key) return
-    value = stored(e.newValue, fallback)
+    value = sanitize(stored(e.newValue, fallback))
     for (const l of listeners) l()
   })
   return {
     get: () => value,
     set(next: T) {
-      value = next
+      value = sanitize(next)
       try {
-        localStorage.setItem(key, JSON.stringify(next))
+        localStorage.setItem(key, JSON.stringify(value))
       } catch (error) {
         console.warn('prefs: could not save', key, error)
       }
@@ -104,7 +109,7 @@ export const prefs = {
   workflowChatOpen: pref('workflowChatOpen', true),
   /** The panel beside a conversation: its panes, their tabs and the one each shows, the same for every bot. Read
    * through `panelLayout`, which makes what is stored safe to draw. */
-  panelLayout: pref<PanelLayout>('panelLayout', DEFAULT_PANEL),
+  panelLayout: pref<PanelLayout>('panelLayout', DEFAULT_PANEL, storedPanelLayout),
   hiddenComputers: pref('hiddenComputers', ''),
   computerOrder: pref<string[]>('computerOrder', []),
   /** How the computers' bots interleave with Group by computer off (`computer/bot` keys, `mergedRoster`): on this device only. */

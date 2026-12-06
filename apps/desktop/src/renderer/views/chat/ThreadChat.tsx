@@ -174,6 +174,7 @@ export function ThreadChat({ bot, task, openChat }: { bot: Bot; task: WorkTask; 
           </>, bar.title) : <div className="thread-chat-status">{status}</div>}
           {/* The bot's chat's buttons, in its order; a thread without a bot has no template and one pane, so only Maximize. */}
           {bar.end ? createPortal(<PanelBarButtons
+            botId={bot.id}
             open={panelOpen}
             filled={panelFilled}
             setFilled={panel.beside ? setPanelFilled : undefined}

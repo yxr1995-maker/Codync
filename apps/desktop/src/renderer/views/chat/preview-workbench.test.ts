@@ -4,11 +4,12 @@ import { readFileSync } from 'node:fs'
 import {
   PreviewWorkbench,
   attachmentDocumentId,
+  newPreviewTab,
   workspaceDocumentId,
   type PreviewDocument,
 } from './preview-workbench.ts'
 import type { AttachmentPreviewTarget } from '../../../shared/preview.ts'
-import { DEFAULT_PANEL, type PanelLayout } from '../../../shared/panel-layout.ts'
+import { closeView, DEFAULT_PANEL, showView, storedPanelLayout, type PanelLayout } from '../../../shared/panel-layout.ts'
 
 const attachment: AttachmentPreviewTarget = {
   botId: 'bot-1',
@@ -145,7 +146,7 @@ test('leaving the conversation and coming back keeps its tabs, active document a
 
 test('slice B resync paths remain: plain initialPath and anchored focus keep updating the open panel', () => {
   const source = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
-  const plain = source.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
+  const plain = source.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setFocused\(null\)\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
   assert.ok(plain, 'initialPath must resynchronize an already mounted panel without an anchor')
   assert.match(plain![0], /\[initialPath\]/)
   const focus = source.match(/useEffect\(\(\) => \{\s*if \(!focus\) return\s*setFocused\(focus\)[\s\S]*?\}, \[focus\]\)/)
@@ -170,4 +171,97 @@ test('a document list is memory only: opening documents never touches panelLayou
   const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(chatSource, /panelLayout|prefs\.panelLayout/)
   assert.doesNotMatch(chatSource, /NavRail/)
+})
+
+test('each file gets its own preview panel tab and a second click focuses its tab with the new anchor', () => {
+  const workbench = new PreviewWorkbench()
+  const a = documentAt('reports/a.md')
+  const b = documentAt('docs/b.pdf')
+  const ta = newPreviewTab()
+  const tb = newPreviewTab()
+
+  workbench.showInTab('bot-1', ta, a)
+  workbench.showInTab('bot-1', tb, b)
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), ta)
+  assert.equal(workbench.tabOfDocument('bot-1', b.id), tb)
+  assert.equal(workbench.documentOfTab('bot-1', ta)?.path, 'reports/a.md')
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf')
+
+  const focus = { relativePath: 'reports/a.md', line: 12 }
+  workbench.showInTab('bot-1', ta, a, focus)
+  assert.deepEqual(workbench.documentOfTab('bot-1', ta)?.focus, focus)
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), ta, 'the same file stays in its one tab')
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf', 'the other file keeps its tab')
+
+  const tc = newPreviewTab()
+  workbench.showInTab('bot-1', tc, a)
+  assert.equal(workbench.documentOfTab('bot-1', ta), null, 'a file shown in another tab leaves its old tab empty')
+  assert.equal(workbench.tabOfDocument('bot-1', a.id), tc)
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf')
+
+  workbench.closeTab('bot-1', tc)
+  assert.equal(workbench.documentOfTab('bot-1', tc), null)
+  assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf', 'closing A leaves B alone')
+})
+
+test('preview tabs are per bot, survive a round trip, and never leak through the shared layout', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }])
+  const report = documentAt('report.md')
+  const tab = workbench.openPreviewTab('bot-a', base)
+  workbench.showInTab('bot-a', tab, report)
+  workbench.showPreviewTab('bot-a', base, tab)
+
+  const layoutA = workbench.layout('bot-a', base)
+  assert.deepEqual(layoutA, [{ tabs: ['details', tab], shown: tab }])
+  assert.deepEqual(workbench.layout('bot-b', base), base, 'Bot B sees only the shared Details tab')
+
+  // Bot B closing its own empty Preview tab must not touch Bot A's tab or shown state.
+  const bTab = workbench.openPreviewTab('bot-b', base)
+  const bLayout = workbench.layout('bot-b', base)
+  workbench.closeTab('bot-b', bTab)
+  workbench.applyEffectiveLayout('bot-b', base, closeView(bLayout, 0, bTab))
+  assert.deepEqual(workbench.layout('bot-a', base), layoutA)
+  assert.deepEqual(workbench.layout('bot-b', base), base)
+
+  // A restart loses the memory overlay, and a legacy stored preview is stripped instead of becoming a zombie tab.
+  assert.deepEqual(storedPanelLayout([{ tabs: ['details', tab], shown: tab }]), [{ tabs: ['details'], shown: null }])
+  assert.deepEqual(new PreviewWorkbench().layout('bot-a', base), base)
+})
+
+test('the shared base can change while a bot keeps its preview tabs mounted', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }])
+  const tab = workbench.openPreviewTab('bot-a', base)
+  workbench.showInTab('bot-a', tab, documentAt('report.md'))
+  workbench.showPreviewTab('bot-a', base, tab)
+
+  const nextBase = showView(base, 'memory')
+  assert.deepEqual(workbench.layout('bot-a', nextBase), [{ tabs: ['details', 'memory', tab], shown: tab }])
+})
+
+test('a per-bot detail override only clears the pane the base tab belongs to', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }])
+  const tab = workbench.openPreviewTab('bot-a', base, 1)
+  assert.deepEqual(workbench.layout('bot-a', base), [
+    { tabs: ['details'], shown: 'details' },
+    { tabs: ['settings', tab], shown: tab },
+  ])
+  workbench.showBaseTab('bot-a', 1)
+  assert.deepEqual(workbench.layout('bot-a', base), [
+    { tabs: ['details'], shown: 'details' },
+    { tabs: ['settings', tab], shown: 'settings' },
+  ], 'the preview stays mounted when a shared tab takes the pane back')
+})
+
+test('a preview tab in a second pane survives another bot unsplitting the panel', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }])
+  const tab = workbench.openPreviewTab('bot-a', base, 1)
+  workbench.showInTab('bot-a', tab, documentAt('reports/a.md'))
+
+  const merged = storedPanelLayout([{ tabs: ['details', 'settings'], shown: 'details' }])
+  assert.deepEqual(workbench.layout('bot-a', merged), [{ tabs: ['details', 'settings', tab], shown: tab }])
+  assert.deepEqual(workbench.layout('bot-b', merged), merged, 'the other bot never sees the preview tab')
 })

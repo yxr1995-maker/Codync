@@ -11,7 +11,8 @@ import type { WorkbenchMode } from './workbench'
  * details toggle (`sidebar.right`), which also closes the right workbench. Side questions open via `/side` or message
  * actions; previews open on demand when clicking attachments, shared file cards, preview links, or visual cards.
  */
-export function PanelBarButtons({ open, mode = null, filled, setFilled, share, toggle, pluginSlots = [], activePluginKey = null, openPluginSlot }: {
+export function PanelBarButtons({ botId, open, mode = null, filled, setFilled, share, toggle, pluginSlots = [], activePluginKey = null, openPluginSlot }: {
+  botId: string
   open: boolean
   mode?: WorkbenchMode | null
   filled: boolean
@@ -30,8 +31,8 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
   return (
     <>
       {detailsOpen && share ? <IconButton title="Create template" icon="square.and.arrow.up" size={28} onClick={share} /> : null}
-      {open && maximize && mode !== 'preview' && mode !== 'plugin' && mode !== 'visual' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
-      {detailsOpen && share ? <IconButton title="Split panel" icon="rectangle.split.1x2" size={28} onClick={splitPanel} /> : null}
+      {open && maximize && mode !== 'plugin' && mode !== 'visual' ? <IconButton title="Maximize panel" icon={filled ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right'} size={28} onClick={maximize} /> : null}
+      {detailsOpen && share ? <IconButton title="Split panel" icon="rectangle.split.1x2" size={28} onClick={() => splitPanel(botId)} /> : null}
       {openPluginSlot
         ? pluginSlots.map((slot) => (
             <IconButton
@@ -44,7 +45,7 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
             />
           ))
         : null}
-      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={mode !== null && open && mode === 'details'} onClick={toggle} />
+      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={open && (mode === 'details' || mode === null)} onClick={toggle} />
     </>
   )
 }

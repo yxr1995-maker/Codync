@@ -16,6 +16,7 @@ export const PANEL_VIEWS = [
   { id: 'library', label: 'Library', icon: 'folder', key: 'l' },
   { id: 'memory', label: 'Memory', icon: 'brain', key: 'm' },
   { id: 'settings', label: 'Settings', icon: 'gearshape', key: 's' },
+  { id: 'preview', label: 'Preview', icon: 'doc.richtext', key: 'p' },
   { id: 'browser', label: 'Browser', icon: 'globe', key: 'b' },
   { id: 'terminal', label: 'Terminal', icon: 'terminal', key: 't' },
 ] as const
@@ -27,11 +28,13 @@ export const TERMINAL_HOST = '2.52.0'
 export const hasTerminal = (hostVersion: string | undefined) => !!hostVersion && !isBelow(hostVersion, TERMINAL_HOST)
 
 /** The views a pane opens a new tab of each time one is picked (several web pages, several shells): `<view>:<id>`. */
-export const MULTI_VIEWS = ['browser', 'terminal'] as const satisfies readonly PanelView[]
+export const MULTI_VIEWS = ['preview', 'browser', 'terminal'] as const satisfies readonly PanelView[]
 export type MultiView = (typeof MULTI_VIEWS)[number]
 const isMultiView = (view: string): view is MultiView => (MULTI_VIEWS as readonly string[]).includes(view)
 /** The view a tab of a multi view is one of ('browser' for `browser:k3x9`), else null. */
 export const multiView = (tab: string): MultiView | null => MULTI_VIEWS.find((v) => tab.startsWith(`${v}:`) && tab.length > v.length + 1) ?? null
+/** A session-only preview tab: never stored in `panelLayout`, since each bot owns its own. */
+export const isPreviewTab = (tab: string): boolean => multiView(tab) === 'preview'
 
 /** The tabs of multi views among `tabs`, each numbered among its view's (`n`: 2 for "Terminal 2"). */
 export function multiTabs(tabs: readonly string[]): { id: string; view: MultiView; n: number }[] {
@@ -91,11 +94,35 @@ export function toggleSplit(layout: PanelLayout): PanelLayout {
 export function panelLayout(raw: unknown, keeps: (tab: string) => boolean): PanelLayout {
   const seen = new Set<string>()
   const panes = (Array.isArray(raw) ? raw : []).slice(0, 2).map((pane: Partial<PanelPane> | null): PanelPane => {
-    const tabs = (Array.isArray(pane?.tabs) ? pane.tabs : []).filter((t) => typeof t === 'string' && !isMultiView(t) && keeps(multiView(t) ?? t) && !seen.has(t) && !!seen.add(t))
+    const tabs = (Array.isArray(pane?.tabs) ? pane.tabs : []).filter((t) => typeof t === 'string' && !isMultiView(t) && !isPreviewTab(t) && keeps(multiView(t) ?? t) && !seen.has(t) && !!seen.add(t))
     const gone = typeof pane?.shown === 'string' && isThreadTab(pane.shown)
     return { tabs, shown: tabs.find((t) => t === pane?.shown) ?? (gone ? (tabs[0] ?? null) : null) }
   })
   return panes.length ? panes : panelLayout(DEFAULT_PANEL, keeps)
+}
+
+/** The tabs `panelLayout` may keep from storage: every built-in view, a thread, and browser or terminal tabs. Preview
+ * tabs are session-only, so a layout stored by an older build drops them on read. */
+export const anyStoredPanelTab = (tab: string): boolean => {
+  const view = multiView(tab)
+  return PANEL_VIEWS.some((v) => v.id === tab) || isThreadTab(tab) || (view !== null && view !== 'preview')
+}
+
+/** A layout safe to persist: `preview:<id>` tabs belong to one bot's session memory, never to the shared preference. */
+export const storedPanelLayout = (raw: unknown): PanelLayout => panelLayout(raw, anyStoredPanelTab)
+
+/** Converts an effective layout back to what may be shared, retaining the previous shared tab while this pane shows a
+ * session-only preview. A newly shared view (e.g. Memory) still overwrites it; closing a shared tab falls back to its
+ * neighbor, matching `toggleSplit` and `closeView`. */
+export function nextSharedLayout(base: PanelLayout, effective: PanelLayout): PanelLayout {
+  const stripped = storedPanelLayout(effective)
+  return stripped.map((pane, at) => {
+    const shown = effective[at]?.shown
+    if (!shown || !isPreviewTab(shown)) return pane
+    const prior = base[at]?.shown ?? (stripped.length < base.length ? base[1]?.shown : null)
+    if (prior && pane.tabs.includes(prior)) return { tabs: pane.tabs, shown: prior }
+    return { tabs: pane.tabs, shown: prior !== null ? (pane.tabs[0] ?? null) : null }
+  })
 }
 
 /** The address a typed line previews, or null when it is not a web address: `localhost:3000` and `example.com` get

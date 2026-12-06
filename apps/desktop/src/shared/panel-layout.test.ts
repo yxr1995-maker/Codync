@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { closeView, DEFAULT_PANEL, multiTabs, multiView, panelLayout, previewAddress, showChooser, showView, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
+import { closeView, DEFAULT_PANEL, MULTI_VIEWS, multiTabs, multiView, nextSharedLayout, panelLayout, PANEL_VIEWS, previewAddress, showChooser, showView, storedPanelLayout, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
 
 const one: PanelLayout = [{ tabs: ['details', 'memory', 'settings'], shown: 'memory' }]
 
@@ -13,6 +13,15 @@ test('a view has one tab: shown where it is, opened where asked, and gone from t
   assert.deepEqual(moved, [{ tabs: ['details', 'settings'], shown: 'settings' }, { tabs: ['memory'], shown: 'memory' }], 'the tab beside it takes its place above')
   assert.deepEqual(showView(moved, 'memory'), moved, 'asked for without a pane, it shows where its tab is')
   assert.deepEqual(toggleSplit(moved), [{ tabs: ['details', 'settings', 'memory'], shown: 'settings' }], 'joined, one pane holds every tab')
+})
+
+test('Preview is a multi view with a unique shortcut', () => {
+  const preview = PANEL_VIEWS.find((v) => v.id === 'preview')
+  assert.deepEqual(preview, { id: 'preview', label: 'Preview', icon: 'doc.richtext', key: 'p' })
+  assert.equal(PANEL_VIEWS.filter((v) => v.key === preview?.key).length, 1)
+  assert.equal((MULTI_VIEWS as readonly string[]).includes('preview'), true)
+  assert.equal(multiView('preview:k3x9'), 'preview')
+  assert.equal(multiView('preview'), null, 'the bare view is never a tab')
 })
 
 test('a browser or terminal picked opens a new tab each time', () => {
@@ -28,6 +37,54 @@ test('a browser or terminal picked opens a new tab each time', () => {
   const views = (tab: string) => ['details', 'browser', 'terminal'].includes(tab)
   assert.deepEqual(toggleSplit(panelLayout(second, views)), [{ tabs: ['details', a, b], shown: b }, { tabs: [], shown: null }], 'kept with their view, split')
   assert.deepEqual(multiTabs(['details', a, 'browser:x1', b]).map((t) => [t.view, t.n]), [['terminal', 1], ['browser', 1], ['terminal', 2]], 'numbered per view')
+})
+
+test('two files opened as preview tabs coexist with settings, details and library, including split panes', () => {
+  const a = showView(one, 'preview')[0]!.shown!
+  const b = showView(showView(one, 'preview'), 'preview')[0]!.shown!
+  assert.ok(a.startsWith('preview:') && b.startsWith('preview:') && a !== b)
+  const opened = showView(showView(one, 'library'), 'preview')
+  assert.equal(opened[0]!.tabs.length, 5, 'library and one preview tab share the pane')
+
+  const two = toggleSplit(showView(one, 'library'))
+  const moved = showView(two, 'preview', 1)
+  assert.deepEqual(moved, [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!], shown: moved[1]!.shown! }])
+  assert.deepEqual(showView(moved, 'settings', 1), [{ tabs: ['details', 'memory', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!, 'settings'], shown: 'settings' }], 'preview and settings sit in one pane')
+  assert.deepEqual(closeView(moved, 1, moved[1]!.shown!), [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [], shown: null }])
+  assert.deepEqual(panelLayout(moved, (t) => t === 'preview' || ['details', 'memory', 'settings', 'library'].includes(t)), [
+    { tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' },
+    { tabs: [], shown: null },
+  ], 'stored preview tabs never survive a remount')
+})
+
+test('a stored layout drops every session-only preview tab, including legacy values', () => {
+  const legacy = [
+    { tabs: ['details', 'preview:old1', 'memory'], shown: 'preview:old1' },
+    { tabs: ['preview:old2', 'settings'], shown: 'preview:old2' },
+  ]
+  assert.deepEqual(storedPanelLayout(legacy), [
+    { tabs: ['details', 'memory'], shown: null },
+    { tabs: ['settings'], shown: null },
+  ], 'restarting never rebuilds a preview tab from localStorage')
+})
+
+test('a session preview keeps the shared tab shown while other views can still replace it', () => {
+  const base: PanelLayout = [{ tabs: ['details', 'memory'], shown: 'memory' }]
+  const preview = 'preview:abc'
+  const effective = [{ tabs: ['details', 'memory', preview], shown: preview }]
+  assert.deepEqual(nextSharedLayout(base, effective), base, 'choosing a preview must not blank another bot\'s shared view')
+  const withMemory = showView(effective, 'memory')
+  assert.deepEqual(nextSharedLayout(base, withMemory), [{ tabs: ['details', 'memory'], shown: 'memory' }], 'a shared view still wins when picked')
+  const closedMemory = [{ tabs: ['details', preview], shown: preview }]
+  assert.deepEqual(nextSharedLayout(base, closedMemory), [{ tabs: ['details'], shown: 'details' }], 'a closed shared tab falls back to its neighbor')
+  const chooser = [{ tabs: ['details', 'memory', preview], shown: null }]
+  assert.deepEqual(nextSharedLayout(base, chooser), [{ tabs: ['details', 'memory'], shown: null }], 'the chooser is itself a shared state')
+})
+
+test('split and unsplit keep the shared shown tab while a preview is active', () => {
+  const base: PanelLayout = [{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }]
+  const effective = [{ tabs: ['details'], shown: 'details' }, { tabs: ['settings', 'preview:abc'], shown: 'preview:abc' }]
+  assert.deepEqual(nextSharedLayout(base, toggleSplit(effective)), [{ tabs: ['details', 'settings'], shown: 'details' }])
 })
 
 test('closing the tab shown shows its neighbor, then the chooser', () => {
