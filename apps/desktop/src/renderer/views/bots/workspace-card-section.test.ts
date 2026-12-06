@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+
+const source = readFileSync(new URL('./BotEditorView.tsx', import.meta.url), 'utf8')
+const controls = readFileSync(new URL('../../components/Controls.tsx', import.meta.url), 'utf8')
+const css = readFileSync(new URL('../../components/controls.css', import.meta.url), 'utf8')
+
+function workspaceSection(): string {
+  const start = source.indexOf('<CardSection title="Workspace"')
+  assert.notEqual(start, -1)
+  const end = source.indexOf('</CardSection>', start)
+  assert.notEqual(end, -1)
+  return source.slice(start, end)
+}
+
+test('Workspace settings rows are direct CardSection children, not one horizontal row fragment', () => {
+  const workspace = workspaceSection()
+
+  assert.match(workspace, /<CardSection title="Workspace"/)
+  assert.doesNotMatch(workspace, /\{!remote\s*\?\s*<>/)
+  assert.doesNotMatch(workspace, /<\/\>\s*:\s*null\}/)
+
+  assert.match(workspace, /\{!remote && store\.hasProjects \? \[/)
+  assert.match(workspace, /\{!remote && !store\.hasProjects \? \(/)
+  assert.match(workspace, /\{!remote && saved && saved\.maxThreads !== null \? \(/)
+  assert.match(workspace, /\{!remote && saved && saved\.slowNearLimit !== null \? \(/)
+  assert.match(workspace, /\{!remote && !store\.hasProjects && saved\?\.gitRepo/)
+
+  assert.match(workspace, /<ValueRow label="Threads at once">/)
+  assert.match(workspace, /title="Slow down near usage limit"/)
+  assert.match(workspace, /title="Worktree per thread"/)
+
+  assert.match(controls, /const rows = Children\.toArray\(children\)/)
+  assert.match(controls, /<div className="card-row">\{row\}<\/div>/)
+  assert.match(css, /\.card-row\s*\{[^}]*display:\s*flex/)
+  assert.match(css, /\.card-row\s*>\s*\*\s*\{[^}]*flex:\s*1/)
+})
