@@ -317,7 +317,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!focused || focused.relativePath !== activePath) return
     let target: Element | null = null
     if ('line' in focused) {
-      target = document.querySelector(`[data-preview-line="${focused.line}"]`)
+      target = panelRef.current?.querySelector(`[data-preview-line="${focused.line}"]`) ?? null
     } else if ('sheet' in focused) {
       const index = ('sheets' in (shown ?? {}) ? (shown as { sheets?: PreviewSheet[] }).sheets ?? [] : [])
         .findIndex((sheet) => sheet.name === focused.sheet)
@@ -326,7 +326,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         return
       }
       setSelectedCell({ row: Math.max(1, focused.row), column: Math.max(0, focused.column - 1) })
-      target = document.querySelector(`[data-preview-cell="${focused.row}-${focused.column}"]`)
+      target = panelRef.current?.querySelector(`[data-preview-cell="${focused.row}-${focused.column}"]`) ?? null
     } else {
       return
     }
@@ -863,6 +863,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   const isPagedStage = shown?.kind === 'pdf' || shown?.kind === 'docx'
   const hasStageToolbar = isPagedStage || isSpreadsheet
+  const pickingFile = Boolean(tabId && !shownTarget && !shownFile)
   const toolbarFilename = shownFile?.name ?? shownTarget?.name ?? tr('Preview and annotate')
   const sheetStatusChip = isSpreadsheet && sheetList.length > 0
     ? (sheetList.length > 1
@@ -872,7 +873,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   return (
     <div ref={panelRef} className="preview-panel" tabIndex={-1}>
-      <PreviewToolbar
+      {pickingFile ? null : <PreviewToolbar
         filename={toolbarFilename}
         statusChip={sheetStatusChip}
         pageCount={isPagedStage ? pageCount : undefined}
@@ -895,7 +896,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         } : undefined}
         onDownload={shown ? handleDownload : undefined}
         onClose={onClose}
-      />
+      />}
 
       {error ? (
         <div className="preview-error-strip" role="alert">

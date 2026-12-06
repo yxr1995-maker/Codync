@@ -9,7 +9,7 @@ import {
   type PreviewDocument,
 } from './preview-workbench.ts'
 import type { AttachmentPreviewTarget } from '../../../shared/preview.ts'
-import { DEFAULT_PANEL, type PanelLayout } from '../../../shared/panel-layout.ts'
+import { closeView, DEFAULT_PANEL, showView, storedPanelLayout, type PanelLayout } from '../../../shared/panel-layout.ts'
 
 const attachment: AttachmentPreviewTarget = {
   botId: 'bot-1',
@@ -202,4 +202,52 @@ test('each file gets its own preview panel tab and a second click focuses its ta
   workbench.closeTab('bot-1', tc)
   assert.equal(workbench.documentOfTab('bot-1', tc), null)
   assert.equal(workbench.documentOfTab('bot-1', tb)?.path, 'docs/b.pdf', 'closing A leaves B alone')
+})
+
+test('preview tabs are per bot, survive a round trip, and never leak through the shared layout', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }])
+  const report = documentAt('report.md')
+  const tab = workbench.openPreviewTab('bot-a', base)
+  workbench.showInTab('bot-a', tab, report)
+  workbench.showPreviewTab('bot-a', base, tab)
+
+  const layoutA = workbench.layout('bot-a', base)
+  assert.deepEqual(layoutA, [{ tabs: ['details', tab], shown: tab }])
+  assert.deepEqual(workbench.layout('bot-b', base), base, 'Bot B sees only the shared Details tab')
+
+  // Bot B closing its own empty Preview tab must not touch Bot A's tab or shown state.
+  const bTab = workbench.openPreviewTab('bot-b', base)
+  const bLayout = workbench.layout('bot-b', base)
+  workbench.closeTab('bot-b', bTab)
+  workbench.applyEffectiveLayout('bot-b', base, closeView(bLayout, 0, bTab))
+  assert.deepEqual(workbench.layout('bot-a', base), layoutA)
+  assert.deepEqual(workbench.layout('bot-b', base), base)
+
+  // A restart loses the memory overlay, and a legacy stored preview is stripped instead of becoming a zombie tab.
+  assert.deepEqual(storedPanelLayout([{ tabs: ['details', tab], shown: tab }]), [{ tabs: ['details'], shown: null }])
+  assert.deepEqual(new PreviewWorkbench().layout('bot-a', base), base)
+})
+
+test('the shared base can change while a bot keeps its preview tabs mounted', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }])
+  const tab = workbench.openPreviewTab('bot-a', base)
+  workbench.showInTab('bot-a', tab, documentAt('report.md'))
+  workbench.showPreviewTab('bot-a', base, tab)
+
+  const nextBase = showView(base, 'memory')
+  assert.deepEqual(workbench.layout('bot-a', nextBase), [{ tabs: ['details', 'memory', tab], shown: tab }])
+})
+
+test('a per-bot detail override only clears the pane the base tab belongs to', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }])
+  const tab = workbench.openPreviewTab('bot-a', base, 1)
+  assert.deepEqual(workbench.layout('bot-a', base), [
+    { tabs: ['details'], shown: 'details' },
+    { tabs: ['settings', tab], shown: tab },
+  ])
+  workbench.showBaseTab('bot-a', 1)
+  assert.deepEqual(workbench.layout('bot-a', base), base)
 })

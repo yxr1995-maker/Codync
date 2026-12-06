@@ -1,4 +1,5 @@
 import { type AttachmentPreviewTarget, type PreviewFocus } from '../../../shared/preview.ts'
+import { isPreviewTab, showView, type PanelLayout } from '../../../shared/panel-layout.ts'
 import { Observable, useModel } from '../../lib/observable.ts'
 import type { WorkbenchMode } from './workbench.ts'
 
@@ -17,6 +18,13 @@ export interface PreviewDocument {
 /** A preview tab of the panel, one of as many as are picked (`preview:k3x9`). */
 export type PreviewTabId = `preview:${string}`
 export const newPreviewTab = (): PreviewTabId => `preview:${crypto.randomUUID().slice(0, 8)}`
+
+/** One pane's session-only preview tabs, and the preview it shows when it overrides the shared pane's shown tab. */
+interface PreviewPaneOverlay {
+  tabs: PreviewTabId[]
+  /** Undefined: the shared pane decides what it shows. Null: the chooser. A tab: this bot shows that preview. */
+  shown?: PreviewTabId | null
+}
 
 /** A workspace document's tab id: the same path in the same workspace is the same tab. */
 export function workspaceDocumentId(botId: string, relativePath: string): string {
@@ -48,6 +56,64 @@ export class PreviewWorkbench extends Observable {
   readonly tabs = new Map<string, Map<PreviewTabId, PreviewDocument | null>>()
   /** The right workbench's open mode, kept across view switches just like the documents. */
   readonly modes = new Map<string, WorkbenchMode | null>()
+  /** The preview tabs mounted in each bot's panes, separate from the shared, persisted panel layout. */
+  readonly panelOverlays = new Map<string, PreviewPaneOverlay[]>()
+
+  /** The bot's effective panel: the shared layout with this bot's preview tabs and shown-preview overrides applied. */
+  layout(botId: string, base: PanelLayout): PanelLayout {
+    const overlay = this.overlayFor(botId, base.length)
+    return base.map((pane, at) => {
+      const own = overlay[at] ?? { tabs: [] }
+      const tabs = [...pane.tabs, ...own.tabs.filter((tab) => !pane.tabs.includes(tab))]
+      const shown = own.shown === undefined ? pane.shown : own.shown
+      return { tabs, shown: shown && tabs.includes(shown) ? shown : null }
+    })
+  }
+
+  /** Saves an effective layout back as session-only preview state, with `base` as the shared layout it overlays. */
+  applyEffectiveLayout(botId: string, base: PanelLayout, effective: PanelLayout): void {
+    const overlay = this.overlayFor(botId, effective.length)
+    const next = effective.map((pane, at): PreviewPaneOverlay => {
+      const shown = pane.shown
+      return {
+        tabs: pane.tabs.filter((tab): tab is PreviewTabId => isPreviewTab(tab)),
+        shown: shown && isPreviewTab(shown) ? shown as PreviewTabId : (shown === null && base[at]?.shown !== null ? null : undefined),
+      }
+    })
+    if (JSON.stringify(next) === JSON.stringify(overlay)) return
+    this.panelOverlays.set(botId, next)
+    this.changed()
+  }
+
+  /** Opens a new empty preview tab in this bot's pane `at` and shows it. */
+  openPreviewTab(botId: string, base: PanelLayout, at = 0): PreviewTabId {
+    const tab = newPreviewTab()
+    this.openTab(botId, tab)
+    this.showPreviewTab(botId, base, tab, at)
+    return tab
+  }
+
+  /** Shows an existing preview tab in this bot's pane `at` (or where it already is). */
+  showPreviewTab(botId: string, base: PanelLayout, tab: PreviewTabId, at?: number): void {
+    const effective = showView(this.layout(botId, base), tab, at)
+    this.applyEffectiveLayout(botId, base, effective)
+  }
+
+  /** Shows the shared view the base layout picked in pane `at`, clearing that pane's preview override. */
+  showBaseTab(botId: string, at: number): void {
+    const overlay = this.panelOverlays.get(botId)
+    if (!overlay?.[at] || overlay[at].shown === undefined) return
+    overlay[at] = { tabs: [] }
+    this.changed()
+  }
+
+  /** Shows this bot's pane `at` chooser, keeping its preview tabs mounted. */
+  showPanelChooser(botId: string, at: number): void {
+    const overlay = this.overlayFor(botId, at + 1)
+    if (overlay[at]?.shown === null) return
+    overlay[at] = { ...overlay[at], tabs: overlay[at]?.tabs ?? [], shown: null }
+    this.changed()
+  }
 
   getMode(botId: string): WorkbenchMode | null {
     return this.modes.get(botId) ?? null
@@ -151,6 +217,14 @@ export class PreviewWorkbench extends Observable {
       this.tabs.set(botId, tabs)
     }
     return tabs
+  }
+
+  private overlayFor(botId: string, panes: number): PreviewPaneOverlay[] {
+    const current = this.panelOverlays.get(botId) ?? []
+    if (current.length >= panes) return current
+    const next = [...current, ...Array.from({ length: panes - current.length }, (): PreviewPaneOverlay => ({ tabs: [] }))]
+    this.panelOverlays.set(botId, next)
+    return next
   }
 
 }

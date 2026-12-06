@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { closeView, DEFAULT_PANEL, MULTI_VIEWS, multiTabs, multiView, panelLayout, PANEL_VIEWS, previewAddress, showChooser, showView, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
+import { closeView, DEFAULT_PANEL, MULTI_VIEWS, multiTabs, multiView, panelLayout, PANEL_VIEWS, previewAddress, showChooser, showView, storedPanelLayout, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
 
 const one: PanelLayout = [{ tabs: ['details', 'memory', 'settings'], shown: 'memory' }]
 
@@ -51,7 +51,21 @@ test('two files opened as preview tabs coexist with settings, details and librar
   assert.deepEqual(moved, [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!], shown: moved[1]!.shown! }])
   assert.deepEqual(showView(moved, 'settings', 1), [{ tabs: ['details', 'memory', 'library'], shown: 'library' }, { tabs: [moved[1]!.shown!, 'settings'], shown: 'settings' }], 'preview and settings sit in one pane')
   assert.deepEqual(closeView(moved, 1, moved[1]!.shown!), [{ tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' }, { tabs: [], shown: null }])
-  assert.deepEqual(panelLayout(moved, (t) => t === 'preview' || ['details', 'memory', 'settings', 'library'].includes(t)), moved, 'stored preview tabs survive a remount')
+  assert.deepEqual(panelLayout(moved, (t) => t === 'preview' || ['details', 'memory', 'settings', 'library'].includes(t)), [
+    { tabs: ['details', 'memory', 'settings', 'library'], shown: 'library' },
+    { tabs: [], shown: null },
+  ], 'stored preview tabs never survive a remount')
+})
+
+test('a stored layout drops every session-only preview tab, including legacy values', () => {
+  const legacy = [
+    { tabs: ['details', 'preview:old1', 'memory'], shown: 'preview:old1' },
+    { tabs: ['preview:old2', 'settings'], shown: 'preview:old2' },
+  ]
+  assert.deepEqual(storedPanelLayout(legacy), [
+    { tabs: ['details', 'memory'], shown: null },
+    { tabs: ['settings'], shown: null },
+  ], 'restarting never rebuilds a preview tab from localStorage')
 })
 
 test('closing the tab shown shows its neighbor, then the chooser', () => {

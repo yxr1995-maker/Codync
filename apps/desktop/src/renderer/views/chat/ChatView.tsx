@@ -168,7 +168,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     const tab = (document && workbench.tabOfDocument(botId, document.id)) || newPreviewTab()
     if (document) workbench.showInTab(botId, tab, document, focus)
     else workbench.openTab(botId, tab)
-    showPanelView(tab)
+    showPanelView(botId, tab)
     setWorkbenchMode('details')
   }, [botId, setWorkbenchMode, workbench])
   const previewDocuments = workbench.documentsFor(botId)
@@ -450,9 +450,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const devServers = devServerSummary(bot?.devServers ?? [])
   // The title's port leads to its row, whichever page the inspector was left on.
   const openFromTitle = useCallback(() => {
-    if (devServers.kind !== 'none') showPanelView('details')
+    if (devServers.kind !== 'none') showPanelView(botId, 'details')
     toggleDetails()
-  }, [devServers.kind, toggleDetails])
+  }, [botId, devServers.kind, toggleDetails])
 
   useEffect(
     () =>
@@ -472,10 +472,10 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   }, [setWorkbenchMode])
 
   const showDetails = useCallback((tab: DetailsTab) => {
-    showPanelView(tab)
+    showPanelView(botId, tab)
     setWorkbenchMode('details')
     setPanelFilled(false)
-  }, [setWorkbenchMode])
+  }, [botId, setWorkbenchMode])
 
   const presentRoutine = useCallback((id: string | null) => {
     setRoutineId(id)
@@ -606,11 +606,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode(null)
   }, [setWorkbenchMode])
   const switchTempToPanelView = useCallback((id: string) => {
-    showPanelView(id as DetailsTab)
+    showPanelView(botId, id as DetailsTab)
     setPluginTarget(null)
     setPreviewChoosing(false)
     setWorkbenchMode('details')
-  }, [setWorkbenchMode])
+  }, [botId, setWorkbenchMode])
 
   const renderTempPanelPane = (tempView: PaneView, content: React.ReactNode) => (
     <div className="details-panel">
@@ -708,6 +708,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           {/* The window's bar holds the bot, what runs it, and the panel's toggle with the open panel's own buttons
               before it; nothing while another page covers the conversation. */}
           {bar.end ? createPortal(<PanelBarButtons
+            botId={botId}
             open={panelOpen && !!bot}
             mode={effectiveWorkbenchMode}
             filled={covers}

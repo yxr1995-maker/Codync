@@ -177,9 +177,9 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
-  padding: 8px 10px;
-  border-radius: var(--radius-l);
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
   text-align: left;
   color: var(--text);
   transition: background-color var(--hover);
