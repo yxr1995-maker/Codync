@@ -326,14 +326,27 @@ pub(super) async fn call_remote(
     }
 }
 
+/// Translates Desktop `fallbacks` (`backend` or `agent`) into manage RPC wire format (`[{agent, model}]`).
+fn client_fallbacks(value: &Value) -> Option<Value> {
+    let items = value.as_array()?;
+    let mapped: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            let agent = item["agent"].as_str().or_else(|| item["backend"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+            let model = item["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            Some(json!({"agent": agent, "model": model}))
+        })
+        .collect();
+    Some(Value::Array(mapped))
+}
+
 /// Routes a Desktop/client `createBot` call when `targetHost` resolves to a remote Codync Network node.
 /// Returns `Ok(None)` when `targetHost` points to this computer so caller handles it locally.
 pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: &Value) -> Result<Option<Value>> {
-    let target = match hub.network.manage_target(target_host)? {
+    let (slot, computer) = match hub.network.manage_target(target_host)? {
         ManageTarget::Here => return Ok(None),
         ManageTarget::There { slot, computer } => (slot, computer),
     };
-    let (slot, computer) = target;
     let mut args = Map::new();
     if let Some(name) = body["name"].as_str() {
         args.insert("name".into(), name.into());
@@ -344,10 +357,12 @@ pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: 
     if let Some(agent) = body["backend"].as_str().or_else(|| body["agent"].as_str()).filter(|s| !s.is_empty()) {
         args.insert("agent".into(), agent.into());
     }
+    if let Some(fallbacks) = body.get("fallbacks").and_then(client_fallbacks) {
+        args.insert("fallbacks".into(), fallbacks);
+    }
     for (from_key, to_key) in [
         ("model", "model"),
         ("modelOptions", "modelOptions"),
-        ("fallbacks", "fallbacks"),
         ("avatarColor", "avatarColor"),
         ("avatarShape", "avatarShape"),
         ("cwd", "folder"),
@@ -370,6 +385,94 @@ pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: 
     Ok(Some(json!({"bot": res["bot"], "targetHost": computer})))
 }
 
+/// Lists bots on a remote Codync Network node for Desktop client inspection/editing.
+/// Returns `Ok(None)` when `targetHost` resolves to this computer.
+pub async fn remote_list_from_client(hub: &Arc<Hub>, target_host: &str) -> Result<Option<Value>> {
+    let (slot, computer) = match hub.network.manage_target(target_host)? {
+        ManageTarget::Here => return Ok(None),
+        ManageTarget::There { slot, computer } => (slot, computer),
+    };
+    let payload = json!({"op": "list_team"});
+    let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
+    Ok(Some(json!({"bots": res["bots"], "targetHost": computer})))
+}
+
+/// Routes a Desktop/client `updateBot` / `updateRemoteBot` call when `targetHost` resolves to a remote node.
+/// Returns `Ok(None)` when `targetHost` resolves to this computer.
+pub async fn remote_update_from_client(hub: &Arc<Hub>, target_host: &str, body: &Value) -> Result<Option<Value>> {
+    let (slot, computer) = match hub.network.manage_target(target_host)? {
+        ManageTarget::Here => return Ok(None),
+        ManageTarget::There { slot, computer } => (slot, computer),
+    };
+    let bot_id = body["botId"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("botId is required")?;
+    let mut args = Map::new();
+    args.insert("botId".into(), bot_id.into());
+    if let Some(name) = body["name"].as_str() {
+        args.insert("name".into(), name.into());
+    }
+    if let Some(desc) = body["description"].as_str().or_else(|| body["instructions"].as_str()) {
+        args.insert("instructions".into(), desc.into());
+    }
+    match body.get("model") {
+        // Explicit `null` clears the bot's pinned model back to the agent's default.
+        Some(Value::Null) => {
+            args.insert("model".into(), "".into());
+        }
+        Some(Value::String(s)) => {
+            args.insert("model".into(), s.clone().into());
+        }
+        _ => {}
+    }
+    if let Some(fallbacks) = body.get("fallbacks").and_then(client_fallbacks) {
+        args.insert("fallbacks".into(), fallbacks);
+    }
+    for key in ["modelOptions", "avatarColor", "avatarShape", "hidden", "routines"] {
+        if let Some(val) = body.get(key).filter(|v| !v.is_null()) {
+            args.insert(key.into(), val.clone());
+        }
+    }
+    let payload = json!({
+        "op": "update_bot",
+        "args": sanitize_update_args(&Value::Object(args)),
+    });
+    let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
+    Ok(Some(json!({"bot": res["bot"], "handle": res["handle"], "routines": res["routines"], "targetHost": computer})))
+}
+
+/// Routes a Desktop/client `deleteBot` / `deleteRemoteBot` call when `targetHost` resolves to a remote node.
+/// Returns `Ok(None)` when `targetHost` resolves to this computer.
+pub async fn remote_delete_from_client(hub: &Arc<Hub>, target_host: &str, body: &Value) -> Result<Option<Value>> {
+    let (slot, computer) = match hub.network.manage_target(target_host)? {
+        ManageTarget::Here => return Ok(None),
+        ManageTarget::There { slot, computer } => (slot, computer),
+    };
+    let bot_id = body["botId"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("botId is required")?;
+    let reason = body["reason"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let payload = json!({
+        "op": "delete_bot",
+        "botId": bot_id,
+        "reason": reason,
+    });
+    let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
+    Ok(Some(json!({
+        "deleted": res["deleted"],
+        "botId": res["botId"],
+        "handle": res["handle"],
+        "name": res["name"],
+        "targetHost": computer,
+    })))
+}
+
 /// Handles an incoming `Request::Manage` RPC on the target host.
 pub async fn handle_remote(hub: &Arc<Hub>, req: ManageRequest) -> Result<Value> {
     let op = req.payload["op"].as_str().context("missing manage op")?;
@@ -378,8 +481,8 @@ pub async fn handle_remote(hub: &Arc<Hub>, req: ManageRequest) -> Result<Value> 
             if req.from_agent != crate::network::CLIENT_HANDLE {
                 bail!("invalid client manage sender '{}'", req.from_agent);
             }
-            if op != "create_bot" {
-                bail!("desktop client callers may only create bots");
+            if !matches!(op, "list_team" | "create_bot" | "update_bot" | "delete_bot") {
+                bail!("unsupported client manage op: {op}");
             }
         }
         ManageCaller::Agent => {
@@ -402,6 +505,17 @@ pub async fn handle_remote(hub: &Arc<Hub>, req: ManageRequest) -> Result<Value> 
     }
 }
 
+/// Resolves a remote manage target bot by UUID or network handle.
+fn resolve_remote_bot(hub: &Hub, id_or_handle: &str) -> Result<BotConfig> {
+    if let Ok(bot) = agent_bot(hub, id_or_handle) {
+        return Ok(bot);
+    }
+    if let Some(id) = hub.network.bot_for(id_or_handle) {
+        return agent_bot(hub, &id);
+    }
+    Err(anyhow!("unknown bot"))
+}
+
 fn handle_remote_list(hub: &Arc<Hub>) -> Result<Value> {
     let bots: Vec<Value> = hub
         .store
@@ -410,6 +524,7 @@ fn handle_remote_list(hub: &Arc<Hub>) -> Result<Value> {
         .filter(is_member)
         .map(|b| {
             let mut s = setup(hub, &b.config);
+            s["handle"] = hub.network.handle_of(&b.config.id).into();
             s["you"] = false.into();
             s["lead"] = b.config.lead.into();
             s
@@ -507,8 +622,9 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
 async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Value> {
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
     let args = &req.payload["args"];
-    let id = text(args, "botId")?.filter(|s| !s.is_empty()).context("botId is required")?;
-    let target = agent_bot(hub, &id)?;
+    let raw_id = text(args, "botId")?.filter(|s| !s.is_empty()).context("botId is required")?;
+    let target = resolve_remote_bot(hub, &raw_id)?;
+    let id = target.id.clone();
     let mut fields = setup_patch(args, &target.fallbacks)?;
     if !args["hidden"].is_null() {
         fields.insert("hidden".into(), args["hidden"].as_bool().context("hidden must be true or false")?.into());
@@ -552,14 +668,15 @@ async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     if !changed.is_empty() {
         notice(hub, &approver.id, &format!("Updated {} ({}) [from {}]", target.name, changed.join(", "), who));
     }
-    Ok(json!({"bot": setup(hub, &agent_bot(hub, &id)?), "routines": saved}))
+    Ok(json!({"bot": setup(hub, &agent_bot(hub, &id)?), "handle": hub.network.handle_of(&id), "routines": saved}))
 }
 
 async fn handle_remote_delete(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Value> {
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
-    let id = text(&req.payload, "botId")?.filter(|s| !s.is_empty()).context("botId is required")?;
+    let raw_id = text(&req.payload, "botId")?.filter(|s| !s.is_empty()).context("botId is required")?;
     let reason = optional_reason(&req.payload)?;
-    let target = agent_bot(hub, &id)?;
+    let target = resolve_remote_bot(hub, &raw_id)?;
+    let id = target.id.clone();
     if target.lead {
         bail!("cannot delete the lead bot");
     }
@@ -600,5 +717,5 @@ async fn handle_remote_delete(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
         let suffix = reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
         notice(hub, &approver.id, &format!("Deleted bot {target_name}{suffix} [requested by {}]", origin_label(req)));
     }
-    Ok(json!({"deleted": true, "botId": id, "name": target_name}))
+    Ok(json!({"deleted": true, "botId": id, "handle": hub.network.handle_of(&id), "name": target_name}))
 }

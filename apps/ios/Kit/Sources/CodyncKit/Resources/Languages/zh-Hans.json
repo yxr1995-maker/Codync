@@ -2870,4 +2870,10 @@
   "Auto route": "自动路由",
   "Admin moderates": "管理员主持",
   "Mentions only": "仅限提及",
-  "Conflict reloaded": "冲突，已重新载入"}
+  "Conflict reloaded": "冲突，已重新载入",
+  "Source computer": "所属电脑",
+  "Couldn't save bot": "无法保存 Bot",
+  "Delete {name} on {computer}?": "要删除 {computer} 上的 {name} 吗？",
+  "Couldn't delete bot": "无法删除 Bot",
+  "Remote bots": "远端 Bot"
+}

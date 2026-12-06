@@ -2870,4 +2870,10 @@
   "Auto route": "Автоматическая маршрутизация",
   "Admin moderates": "Отвечает администратор",
   "Mentions only": "Только упоминания",
-  "Conflict reloaded": "Конфликт: данные перезагружены"}
+  "Conflict reloaded": "Конфликт: данные перезагружены",
+  "Source computer": "Исходный компьютер",
+  "Couldn't save bot": "Не удалось сохранить бота",
+  "Delete {name} on {computer}?": "Удалить {name} на {computer}?",
+  "Couldn't delete bot": "Не удалось удалить бота",
+  "Remote bots": "Удалённые боты"
+}

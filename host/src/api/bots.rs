@@ -340,7 +340,42 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "importBots" => crate::import::apply(hub, &b).await?,
         "exportBots" => crate::import::export(hub, &b).await?,
         "importSkill" => json!({"name": "codync-export", "text": crate::import::EXPORT_SKILL}),
+        "listRemoteBots" => {
+            let target = str_arg(&b, "targetHost")?.trim();
+            if target.is_empty() {
+                anyhow::bail!("`targetHost` is required");
+            }
+            match crate::chat::manage::remote_list_from_client(hub, target).await? {
+                Some(res) => return Ok(ControlFlow::Break(res)),
+                None => anyhow::bail!("`targetHost` resolves to this computer, not a remote node"),
+            }
+        }
+        "updateRemoteBot" => {
+            let target = str_arg(&b, "targetHost")?.trim();
+            if target.is_empty() {
+                anyhow::bail!("`targetHost` is required");
+            }
+            match crate::chat::manage::remote_update_from_client(hub, target, &b).await? {
+                Some(res) => return Ok(ControlFlow::Break(res)),
+                None => anyhow::bail!("`targetHost` resolves to this computer, not a remote node"),
+            }
+        }
+        "deleteRemoteBot" => {
+            let target = str_arg(&b, "targetHost")?.trim();
+            if target.is_empty() {
+                anyhow::bail!("`targetHost` is required");
+            }
+            match crate::chat::manage::remote_delete_from_client(hub, target, &b).await? {
+                Some(res) => return Ok(ControlFlow::Break(res)),
+                None => anyhow::bail!("`targetHost` resolves to this computer, not a remote node"),
+            }
+        }
         "updateBot" => {
+            if let Some(target) = b["targetHost"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(res) = crate::chat::manage::remote_update_from_client(hub, target, &b).await?
+            {
+                return Ok(ControlFlow::Break(res));
+            }
             let hub = hub.clone();
             let updated = tokio::task::spawn_blocking(move || {
                 let bot = hub.update_bot(&b)?;
@@ -398,6 +433,11 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             json!({"text": crate::dev_servers::shown_logs(hub, str_arg(&b, "botId")?, str_arg(&b, "id")?).await?})
         }
         "deleteBot" => {
+            if let Some(target) = b["targetHost"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(res) = crate::chat::manage::remote_delete_from_client(hub, target, &b).await?
+            {
+                return Ok(ControlFlow::Break(res));
+            }
             hub.delete_bot(str_arg(&b, "botId")?)?;
             json!({})
         }

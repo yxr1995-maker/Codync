@@ -2870,4 +2870,10 @@
   "Auto route": "Automatische Zustellung",
   "Admin moderates": "Admin moderiert",
   "Mentions only": "Nur Erwähnungen",
-  "Conflict reloaded": "Konflikt – neu geladen"}
+  "Conflict reloaded": "Konflikt – neu geladen",
+  "Source computer": "Quellcomputer",
+  "Couldn't save bot": "Bot konnte nicht gespeichert werden",
+  "Delete {name} on {computer}?": "{name} auf {computer} löschen?",
+  "Couldn't delete bot": "Bot konnte nicht gelöscht werden",
+  "Remote bots": "Entfernte Bots"
+}

@@ -2870,4 +2870,10 @@
   "Auto route": "자동 라우팅",
   "Admin moderates": "관리자 중재",
   "Mentions only": "멘션만",
-  "Conflict reloaded": "충돌이 있어 다시 불러옴"}
+  "Conflict reloaded": "충돌이 있어 다시 불러옴",
+  "Source computer": "원본 컴퓨터",
+  "Couldn't save bot": "봇을 저장할 수 없습니다",
+  "Delete {name} on {computer}?": "{computer}의 {name}을(를) 삭제할까요?",
+  "Couldn't delete bot": "봇을 삭제할 수 없습니다",
+  "Remote bots": "원격 봇"
+}

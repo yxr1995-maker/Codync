@@ -2870,4 +2870,10 @@
   "Auto route": "自動振り分け",
   "Admin moderates": "管理者が対応",
   "Mentions only": "メンションのみ",
-  "Conflict reloaded": "競合を検出して再読み込み"}
+  "Conflict reloaded": "競合を検出して再読み込み",
+  "Source computer": "所属コンピューター",
+  "Couldn't save bot": "ボットを保存できませんでした",
+  "Delete {name} on {computer}?": "{computer} の {name} を削除しますか？",
+  "Couldn't delete bot": "ボットを削除できませんでした",
+  "Remote bots": "リモートボット"
+}

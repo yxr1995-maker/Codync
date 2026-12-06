@@ -864,7 +864,8 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         remote_create_from_client(&hub_a, "sj-node", &json!({"name": "Should Fail"})).await.unwrap_err().to_string();
     assert!(client_denied.contains("doesn't accept manage requests"), "{client_denied}");
 
-    // 4. Client caller under explicit Ask rule: only `create_bot` allowed, authentic label & empty connectors.
+    // 4. Client caller under explicit Ask rule: supports list/create/update/delete with owner approval,
+    // authentic caller labels, lead-bot delete protection, and unsupported op rejection.
     slot_b
         .node
         .set_rules(vec![
@@ -874,19 +875,13 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
         ])
         .unwrap();
 
-    for op_payload in [
-        json!({"op": "delete_bot", "botId": "worker-b"}),
-        json!({"op": "update_bot", "args": {"botId": "worker-b", "name": "Hacked"}}),
-        json!({"op": "list_team"}),
-    ] {
-        let err = slot_a
-            .node
-            .manage_call_client("sj-node", op_payload, Duration::from_secs(5))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("desktop client callers may only create bots"), "{err}");
-    }
+    let unsupported_err = slot_a
+        .node
+        .manage_call_client("sj-node", json!({"op": "nuke_host"}), Duration::from_secs(5))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unsupported_err.contains("unsupported client manage op"), "{unsupported_err}");
 
     let hub_b_ui = hub_b.clone();
     let responder_ui = tokio::spawn(async move { answer_next_permission(&hub_b_ui, "lead-b", "allow").await });
@@ -905,10 +900,63 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
     let ui_detail = responder_ui.await.unwrap();
     assert!(ui_detail.contains("Requested by: Codync Desktop@mac-studio"), "{ui_detail}");
     assert!(!ui_detail.contains("Evil Caller"), "{ui_detail}");
-    let ui_id = ui_created["bot"]["id"].as_str().unwrap();
-    let ui_cfg = hub_b.store.bot(ui_id).unwrap().unwrap().config;
+    let ui_id = ui_created["bot"]["id"].as_str().unwrap().to_owned();
+    let ui_cfg = hub_b.store.bot(&ui_id).unwrap().unwrap().config;
     assert_eq!(ui_cfg.created_by.as_deref(), Some("codync-desktop@mac-studio"));
     assert_eq!(ui_cfg.connectors, Vec::<String>::new());
+
+    // 4b. Client list + update (with owner Approval) + delete (with owner Approval & lead protection).
+    assert!(remote_list_from_client(&hub_a, "mac-studio").await.unwrap().is_none());
+    let listed = remote_list_from_client(&hub_a, "sj-node").await.unwrap().unwrap();
+    let listed_bots = listed["bots"].as_array().unwrap();
+    assert!(listed_bots.iter().any(|b| b["id"].as_str() == Some(ui_id.as_str())));
+
+    let hub_b_upd = hub_b.clone();
+    let responder_upd = tokio::spawn(async move { answer_next_permission(&hub_b_upd, "lead-b", "allow").await });
+    let updated = remote_update_from_client(
+        &hub_a,
+        "sj-node",
+        &json!({
+            "botId": ui_id,
+            "name": "UI Renamed",
+            "description": "Updated instructions",
+            "model": Value::Null
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let upd_detail = responder_upd.await.unwrap();
+    assert!(upd_detail.contains("Requested by: Codync Desktop@mac-studio"), "{upd_detail}");
+    assert_eq!(updated["bot"]["name"].as_str(), Some("UI Renamed"));
+    assert_eq!(hub_b.store.bot(&ui_id).unwrap().unwrap().config.description, "Updated instructions");
+
+    let lead_del_err = remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": "lead-b"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(lead_del_err.contains("cannot delete the lead bot"), "{lead_del_err}");
+
+    let hub_b_del_deny = hub_b.clone();
+    let responder_del_deny = tokio::spawn(async move { answer_next_permission(&hub_b_del_deny, "lead-b", "deny").await });
+    let del_denied = remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": ui_id}))
+        .await
+        .unwrap_err()
+        .to_string();
+    let _ = responder_del_deny.await.unwrap();
+    assert!(del_denied.contains("didn't allow"), "{del_denied}");
+    assert!(hub_b.store.bot(&ui_id).unwrap().is_some_and(|r| !r.deleted));
+
+    let hub_b_del = hub_b.clone();
+    let responder_del = tokio::spawn(async move { answer_next_permission(&hub_b_del, "lead-b", "allow").await });
+    let deleted = remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": ui_id, "reason": "Cleanup"}))
+        .await
+        .unwrap()
+        .unwrap();
+    let del_detail = responder_del.await.unwrap();
+    assert!(del_detail.contains("Requested by: Codync Desktop@mac-studio"), "{del_detail}");
+    assert_eq!(deleted["deleted"].as_bool(), Some(true));
+    assert!(hub_b.store.bot(&ui_id).unwrap().is_none_or(|r| r.deleted));
 
     // 5. Agent caller cannot spoof `origin` / `callerName` in payload on target approval card or notice.
     let hub_b_agent = hub_b.clone();

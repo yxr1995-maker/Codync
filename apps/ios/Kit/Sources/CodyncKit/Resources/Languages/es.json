@@ -2870,4 +2870,10 @@
   "Auto route": "Enrutamiento automático",
   "Admin moderates": "Modera el administrador",
   "Mentions only": "Solo menciones",
-  "Conflict reloaded": "Conflicto: recargado"}
+  "Conflict reloaded": "Conflicto: recargado",
+  "Source computer": "Computadora de origen",
+  "Couldn't save bot": "No se pudo guardar el bot",
+  "Delete {name} on {computer}?": "¿Eliminar {name} en {computer}?",
+  "Couldn't delete bot": "No se pudo eliminar el bot",
+  "Remote bots": "Bots remotos"
+}
