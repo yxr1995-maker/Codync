@@ -33,8 +33,13 @@ pub use workbuddy::{move_saved_session_aside, session_proves_sign_in};
 /// Variables every Antigravity ACP process gets, whatever login it runs on.
 pub fn apply_process_env(id: &str, env: &mut Vec<(String, String)>) {
     workbuddy::apply_process_env(id, env);
-    if id == "antigravity" && !env.iter().any(|(name, _)| name == "AGY_CLI_DISABLE_AUTO_UPDATE") {
-        env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+    if id == "antigravity" {
+        if !env.iter().any(|(name, _)| name == "AGY_CLI_DISABLE_AUTO_UPDATE") {
+            env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+        }
+        if cfg!(windows) && !env.iter().any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") {
+            env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()));
+        }
     }
 }
 

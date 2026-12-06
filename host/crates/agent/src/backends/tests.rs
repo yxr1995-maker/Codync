@@ -162,3 +162,32 @@ fn antigravity_listing_and_candidates_agree_on_minimum_cli_version() {
 
     registry::set_cache(None);
 }
+
+#[test]
+fn antigravity_process_env_sets_update_disable_and_windows_file_storage() {
+    let mut env = Vec::new();
+    apply_process_env("antigravity", &mut env);
+    assert!(env.contains(&("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into())));
+    if cfg!(windows) {
+        assert!(env.contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())));
+    } else {
+        assert!(!env.iter().any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+    }
+
+    let mut explicit = vec![
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
+        ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
+    ];
+    apply_process_env("antigravity", &mut explicit);
+    assert_eq!(
+        explicit,
+        vec![
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
+        ]
+    );
+
+    let mut other = Vec::new();
+    apply_process_env("claude", &mut other);
+    assert!(other.is_empty());
+}
