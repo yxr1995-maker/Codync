@@ -72,6 +72,36 @@ fn find_plugin(snap: &Value, id: &str) -> Value {
         .unwrap_or_else(|| panic!("plugin {id} missing from snapshot: {snap}"))
 }
 
+/// A server may refuse an oversized body by closing the connection before the client finishes writing it. That
+/// surfaces as a reset, broken pipe or incomplete message instead of the 413 response the route also sends.
+fn closed_while_sending_oversized_body(error: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        let text = error.to_string();
+        if text.contains("IncompleteMessage")
+            || text.contains("connection reset")
+            || text.contains("Connection reset")
+            || text.contains("broken pipe")
+            || text.contains("Broken pipe")
+            || text.contains("connection closed before message completed")
+        {
+            return true;
+        }
+        source = std::error::Error::source(error);
+    }
+    false
+}
+
 async fn get_plugins(host: &common::host::Host) -> (reqwest::StatusCode, Option<String>, Value) {
     let res =
         reqwest::Client::new().get(format!("{}/api/plugins", host.base)).bearer_auth(&host.token).send().await.unwrap();
@@ -910,17 +940,26 @@ async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
     assert!(!host.home.join("plugins/org-chart/data/kv/big_key.json").exists());
 
     // 128 KiB route-level DefaultBodyLimit rejects oversized requests before JSON parsing and never touches disk.
+    // A one-off client with no idle pool and `Connection: close` keeps a reset from poisoning later requests. The
+    // server may answer 413 or close the connection while the body is still being written; both are the rejection.
     let over_body_val = "b".repeat(140 * 1024);
     for method in [reqwest::Method::PUT, reqwest::Method::POST] {
-        let over_limit = client
+        let over_limit = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap()
             .request(method.clone(), format!("{}/api/plugins/bridge/storage/oversize_http", host.base))
             .header("authorization", format!("Bridge {bridge_token}"))
+            .header(reqwest::header::CONNECTION, "close")
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&json!({"value": &over_body_val})).unwrap())
             .send()
-            .await
-            .unwrap();
-        assert_eq!(over_limit.status(), 413, "{method} >128 KiB must fail with 413");
+            .await;
+        match over_limit {
+            Ok(response) => assert_eq!(response.status(), 413, "{method} >128 KiB must fail with 413"),
+            Err(error) if closed_while_sending_oversized_body(&error) => {}
+            Err(error) => panic!("{method} >128 KiB must fail with 413 or a closed connection: {error:?}"),
+        }
         assert!(!host.home.join("plugins/org-chart/data/kv/oversize_http.json").exists());
     }
 
