@@ -19,6 +19,7 @@ pub mod assistant;
 mod ceilings;
 mod cloud_mail;
 pub mod control;
+pub mod coord;
 mod directory;
 mod groups;
 pub mod hops;
@@ -256,6 +257,19 @@ pub struct BotReply {
 }
 
 impl BotReply {
+    #[cfg(test)]
+    pub(crate) fn for_test(request_id: &str, from_name: &str, text: &str, hops: u8, access: Access) -> Self {
+        Self {
+            request_id: request_id.to_owned(),
+            quote: text.to_owned(),
+            from_name: from_name.to_owned(),
+            outcome: Ok(text.to_owned()),
+            hops,
+            access,
+            entry: None,
+        }
+    }
+
     pub fn access(&self) -> Access {
         self.access
     }
@@ -519,7 +533,7 @@ impl MessageLifetime {
             entry: self.entries.first().cloned(),
         };
         // A deleted sender has no chat to take the reply; its notice already shows it.
-        let _ = self.hub.send_cmd(sender, Cmd::BotReply(reply));
+        let _ = coord::send_reply(&self.hub, sender, reply);
     }
 }
 

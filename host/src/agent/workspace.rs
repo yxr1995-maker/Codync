@@ -159,7 +159,7 @@ pub fn check_project_folder(folder: &str) -> Result<()> {
 
 /// Where `cfg`'s code work happens: a thread's own folder, else the bot's default project, else its own folder.
 pub fn work_folder(cfg: &BotConfig) -> &str {
-    if cfg.is_thread() { &cfg.cwd } else { default_project(cfg).unwrap_or(&cfg.cwd) }
+    if cfg.in_box() || cfg.is_room() { &cfg.cwd } else { default_project(cfg).unwrap_or(&cfg.cwd) }
 }
 
 /// Called on a blocking thread before persisting a bot configuration.

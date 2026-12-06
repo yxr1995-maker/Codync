@@ -140,7 +140,7 @@ impl Actor {
     /// A thread's turn begins: what its agent already runs detached isn't what its task leaves running, unless the
     /// task's round began earlier and goes on with what a turn left running ([`Self::turn_over`]).
     pub(super) async fn note_detached(&mut self) {
-        if self.cfg.is_thread()
+        if self.cfg.in_box()
             && self.detached_before.is_none()
             && let Some(conn) = &self.conn
         {
@@ -155,7 +155,7 @@ impl Actor {
     /// any other turn.
     pub(super) async fn left_running(&self, done: &Done) -> Option<Left> {
         let ended = done.as_ref().is_ok_and(|v| StopReason::of(v) == StopReason::EndTurn);
-        if !self.cfg.is_thread() || self.stop_requested || !ended {
+        if !self.cfg.in_box() || self.stop_requested || !ended {
             return None;
         }
         let conn = self.conn.as_ref()?;

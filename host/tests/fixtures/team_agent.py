@@ -1,8 +1,9 @@
 """Deterministic ACP agent for delegation tests; no provider or network access."""
 
 import json
-import re
+import os
 import pathlib
+import re
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ permission_reply = None
 servers = []
 session_params = {}
 model_requests = []
+session_id = f"session-{os.environ.get('CODYNC_BOT', 'bot')}-{os.getpid()}"
 
 
 def send(value):
@@ -28,10 +30,10 @@ def send(value):
 
 
 def update(value):
-    send({"method": "session/update", "params": {"sessionId": "session", "update": value}})
+    send({"method": "session/update", "params": {"sessionId": session_id, "update": value}})
 
 
-def mcp_call(server_name, tool, arguments):
+def mcp_call(server_name, tool, arguments, expect_listed=True):
     server = next(s for s in servers if s["name"] == server_name)
     with subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, encoding="utf-8") as mcp:
@@ -43,7 +45,8 @@ def mcp_call(server_name, tool, arguments):
         initialized = rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
         assert initialized["result"]["serverInfo"]["name"] == "codync-" + server_name
         tools = rpc(2, "tools/list", {})
-        assert any(t["name"] == tool for t in tools["result"]["tools"])
+        if expect_listed:
+            assert any(t["name"] == tool for t in tools["result"]["tools"])
         if server_name == "team":
             assert {"list_bots", "message_bot", "list_groups", "create_group", "update_group", "message_group"} <= {
                 t["name"] for t in tools["result"]["tools"]
@@ -114,6 +117,13 @@ def prompt(request):
         parts = text.split(REPLIES_END, 1)[0].split("\n\n")
         relayed = [p.split(".]\n", 1)[1] if ".]\n" in p else "failed" for p in parts]
         reply = chain() if any("CHAIN" in r for r in relayed) else "Relayed: " + " | ".join(relayed)
+        if (
+            os.environ.get("CODYNC_BOT", "").startswith("thread-coord-")
+            and reply.startswith(("Relayed:", "Chain stopped"))
+            and any(s["name"] == "chat" and pathlib.Path(s["command"]).name.startswith("codync-host") for s in servers)
+        ):
+            sent = mcp_call("chat", "send_message", {"text": reply})
+            assert not sent.get("isError"), sent
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
         # A text update can reach sync before the host handles turn completion.
         # Keep that interval deterministic when the bounded chain stops.
@@ -143,12 +153,14 @@ def prompt(request):
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
     if text.split("\n\n")[-1] == "REPORT":
-        response = mcp_call("chat", "send_message", {"text": "Report for the user"})
         if "Your final reply goes back to" in text:
+            response = mcp_call("chat", "send_message", {"text": "Report for the user"}, expect_listed=False)
             assert response.get("isError"), response
-            assert "requesting bot" in response["content"][0]["text"]
+            err = response["content"][0]["text"]
+            assert "requesting bot" in err or "isn't available in a thread" in err or "isn't available in this turn" in err, response
             reply = "Answer for the requesting bot"
         else:
+            response = mcp_call("chat", "send_message", {"text": "Report for the user"})
             assert not response.get("isError"), response
             response = mcp_call("chat", "send_message", {"text": "Second report for the user"})
             assert not response.get("isError"), response
@@ -290,6 +302,10 @@ for line in sys.stdin:
             caps["_meta"] = {"claudeCode": {}}
         send({"id": request["id"], "result": {"agentCapabilities": caps}})
     elif method in ("session/new", "session/load"):
+        if method == "session/load" and request["params"].get("sessionId"):
+            session_id = request["params"]["sessionId"]
+        else:
+            session_id = f"session-{os.environ.get('CODYNC_BOT', 'bot')}-{os.getpid()}"
         servers = request["params"]["mcpServers"]
         session_params = request["params"]
         model_requests = []
@@ -299,7 +315,7 @@ for line in sys.stdin:
         # modes.json in the bot's folder: the session modes this agent lists (none without it).
         listed = pathlib.Path("modes.json")
         modes = json.loads(listed.read_text()) if listed.exists() else {}
-        send({"id": request["id"], "result": {"sessionId": "session", **modes}})
+        send({"id": request["id"], "result": {"sessionId": session_id, **modes}})
     elif method == "session/prompt":
         cancel = threading.Event()
         permission = threading.Event()

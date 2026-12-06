@@ -150,6 +150,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
             let told = match chat {
                 ChatOf::Bot => crate::chat::outbox::BOT_SERVER.to_owned(),
                 ChatOf::Thread | ChatOf::Room => crate::chat::outbox::instructions(true),
+                ChatOf::Coord => crate::chat::outbox::instructions(false),
             };
             ("codync-chat", told, chat_tools(chat))
         }
@@ -250,11 +251,15 @@ pub(crate) enum ChatOf {
     Thread,
     /// A group reply thread (`chat::group::thread`): a thread that answers a room, so it reacts there.
     Room,
+    /// A bot's coordination thread (`chat::team::coord`): relays `BotReply`s and talks to the user via `send_message`.
+    Coord,
 }
 
 impl ChatOf {
     pub(crate) fn of(bot: &str) -> Self {
-        if crate::store::is_room_id(bot) {
+        if crate::store::is_coord_id(bot) {
+            Self::Coord
+        } else if crate::store::is_room_id(bot) {
             Self::Room
         } else if crate::store::is_thread_id(bot) {
             Self::Thread
@@ -655,6 +660,14 @@ mod tests {
         // A group reply thread reacts in its room, and has no task to ask its bot about.
         assert!(room.iter().any(|n| n == "react") && !room.iter().any(|n| n == "ask_chat" || n == "send_message"));
         assert_eq!(ChatOf::of("thread-room-g.b"), ChatOf::Room);
+        assert_eq!(ChatOf::of("thread-coord-b1"), ChatOf::Coord);
+        let coord = names(ChatOf::Coord);
+        for kept in ["send_message", "send_file", "publish_artifact", "list_artifacts", "work_status", "recall_task"] {
+            assert!(coord.iter().any(|n| n == kept), "{kept} missing from coord {coord:?}");
+        }
+        for gone in ["add_task", "react", "save_skill", "set_name", "set_fallbacks", "ask_chat"] {
+            assert!(!coord.iter().any(|n| n == gone), "{gone} offered to coord");
+        }
     }
 
     #[test]

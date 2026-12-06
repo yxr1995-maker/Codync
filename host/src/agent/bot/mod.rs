@@ -166,6 +166,8 @@ pub struct BotHandle {
     pub tx: mpsc::UnboundedSender<Cmd>,
     /// The actor task; it kills its agent process on the way out.
     pub task: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    pub(crate) is_test_stub: bool,
 }
 
 pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
@@ -266,10 +268,17 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         prompt_id: None,
         #[cfg(test)]
         switch_timeout_override: None,
+        coalesce_deadline: None,
+        user_priority_streak: 0,
         rewinding: None,
     };
     let task = tokio::spawn(actor.run(rx, interrupted, kept));
-    BotHandle { tx, task }
+    BotHandle {
+        tx,
+        task,
+        #[cfg(test)]
+        is_test_stub: false,
+    }
 }
 
 /// How the bot's instructions (identity and memory) reach the agent.
@@ -533,6 +542,10 @@ pub(in crate::agent::bot) struct Actor {
     prompt_id: Option<i64>,
     #[cfg(test)]
     switch_timeout_override: Option<Duration>,
+    /// Coordination track coalescing deadline (`Some` while waiting to flush `BotReply` bursts).
+    coalesce_deadline: Option<Instant>,
+    /// Consecutive user-priority dequeues while background queue items waited (`USER_PRIORITY_STREAK_CAP`).
+    user_priority_streak: u8,
     /// A rewind waiting for the running turn to end (`rewind`).
     rewinding: Option<rewind::Pending>,
 }
@@ -903,6 +916,12 @@ impl Actor {
                 Some(file) = self.files.rx.recv() => self.finish_file(file),
                 inc = recv_incoming(&mut self.conn) => self.on_incoming(inc).await,
                 Some(done) = done_rx.recv() => self.turn_ended(done, &done_tx).await,
+                () = coalesce_sleep(self.coalesce_deadline) => {
+                    self.coalesce_deadline = None;
+                    if self.turn.is_none() && !self.queue.is_empty() {
+                        self.next_in_queue(&done_tx).await;
+                    }
+                }
                 _ = flush_tick.tick() => {
                     self.flush(false);
                     // The agent's shim holds only what this host hasn't handled yet.
@@ -959,7 +978,7 @@ impl Actor {
                     }
                     self.release_idle().await;
                     // The idle check may have queued a compaction.
-                    if self.turn.is_none() && !self.queue.is_empty() {
+                    if self.turn.is_none() && self.coalesce_deadline.is_none() && !self.queue.is_empty() {
                         self.next_in_queue(&done_tx).await;
                     }
                 },
@@ -988,7 +1007,7 @@ impl Actor {
 
     /// Who the entries it writes are by: the bot itself, or a group reply thread's bot (the room shows who spoke).
     fn author(&self) -> &str {
-        if self.cfg.is_room() { self.cfg.owner() } else { &self.cfg.id }
+        if self.cfg.is_room() || self.cfg.is_coord() { self.cfg.owner() } else { &self.cfg.id }
     }
 
     fn set_activity(&self, a: &str) {
@@ -1037,6 +1056,13 @@ const RESUME_PROMPT: &str = "[Codync restarted on this computer and interrupted 
 
 /// How long a cancelled turn may take to wind down before its agent process is stopped.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
+
+async fn coalesce_sleep(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
 
 async fn recv_incoming(conn: &mut Option<Conn>) -> Option<Incoming> {
     match conn {

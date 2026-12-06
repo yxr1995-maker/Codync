@@ -122,7 +122,7 @@ impl Actor {
     /// goes on past a sign-in (its message held for one, or sent again) or waits on what it left running in the
     /// background, which this returns. The bot's own turns always end.
     pub(super) fn end_task(&mut self, outcome: impl FnOnce() -> Outcome) -> Option<Held> {
-        let held = self.relay.held.take().filter(|_| self.cfg.is_thread());
+        let held = self.relay.held.take().filter(|_| self.cfg.in_box());
         if held.is_none() && self.turn_over(outcome()) {
             return Some(Held::Background);
         }

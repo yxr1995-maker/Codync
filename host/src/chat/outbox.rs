@@ -95,7 +95,7 @@ pub async fn call(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result
         bail!("unknown chat tool: {name}");
     }
     let text = message_text(args["text"].as_str().unwrap_or_default())?;
-    let (quote, sent) = reply_quote(hub, bot, args);
+    let (quote, sent) = reply_quote(hub, &crate::chat::work::owner(&hub.store, bot), args);
     deliver(hub, bot, |reply| Cmd::SendToUser { text, quote, reply }).await?;
     Ok(sent)
 }

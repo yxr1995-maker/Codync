@@ -260,6 +260,14 @@ when you have nothing to add. send_message isn't available here, nor messaging b
 const REQUEST: &str = "Away from your chat: another bot asked you something. Its message says who and what; your \
 final reply goes back to that bot as your answer, so write it for that bot.";
 
+/// What a bot's dedicated coordination thread (`chat::team::coord`) is told of where it is.
+const COORD: &str = "Coordination track: you handle replies from bots you messaged with message_bot \
+(each turn starts with [Codync: <bot> replied to your message_bot request ...]) in a dedicated session \
+away from the user's conversation lane so the user is never blocked. You share your bot's memory, can \
+read work_status and recall_task, and can use message_bot to continue team coordination. When you have \
+something worth telling the user, send it to the user's chat with send_message (or send_file / \
+publish_artifact); if nothing needs the user's attention, coordinate silently without send_message.";
+
 /// What every session is told of the user's own settings: Codync's instructions are defaults, and give way to them.
 const PRECEDENCE: &str = "Codync's instructions here and in a task's brief are defaults: follow them where the user's \
 own settings and instructions (project instruction files, your engine's user and global settings, skills, hooks, \
@@ -273,6 +281,8 @@ const OTHER_COMPUTERS: &str = "Other computers: the user's other computers and t
 pub fn render(store: &Store, cfg: &BotConfig) -> String {
     if cfg.is_room() {
         render_room(store, cfg)
+    } else if cfg.is_coord() {
+        render_coord(store, cfg)
     } else if cfg.is_thread() {
         render_thread(store, cfg, &crate::chat::work::source_of(store, cfg))
     } else {
@@ -361,6 +371,26 @@ fn render_bot(store: &Store, cfg: &BotConfig) -> String {
     lines.push(crate::routines::BRIEF.to_owned());
     lines.push(String::new());
     lines.push(crate::chat::work::BRIEF.to_owned());
+    closing(store, cfg, lines, true)
+}
+
+/// A bot's coordination track instructions: identity, shared memory, `send_message`, and `message_bot` team context.
+fn render_coord(store: &Store, cfg: &BotConfig) -> String {
+    let mut lines = identity(cfg);
+    if cfg.lead {
+        lines.push(crate::chat::lead::BRIEF.to_owned());
+    }
+    lines.push(COORD.to_owned());
+    lines.push(String::new());
+    lines.push(environment(cfg, false));
+    lines.push(String::new());
+    lines.push(PRECEDENCE.to_owned());
+    lines.push(String::new());
+    lines.push(format!("Messages: {}", crate::chat::outbox::instructions(false)));
+    lines.push(String::new());
+    lines.push(OTHER_COMPUTERS.to_owned());
+    lines.push(String::new());
+    lines.push(workspace(cfg));
     closing(store, cfg, lines, true)
 }
 

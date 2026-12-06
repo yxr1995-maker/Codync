@@ -27,9 +27,13 @@ impl Drop for Host {
 
 impl Host {
     async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    async fn start_with(env: &[(&str, &std::ffi::OsStr)]) -> Self {
         let home = std::env::temp_dir().join(format!("codync-team-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).expect("create the test folder");
-        let (child, base) = common::serve(&home).await;
+        let (child, base) = common::serve_with(&home, env).await;
         let mut host = Self { child, home, base, token: String::new() };
         std::fs::read_to_string(host.home.join("token")).expect("read the file").trim().clone_into(&mut host.token);
         host
@@ -159,13 +163,15 @@ async fn a_bot_messages_another_and_relays_its_reply_to_the_user() {
     let recipient_history = host.call("history", json!({"botId": reviewer})).await;
     assert_eq!(finals(&recipient_history), Vec::<&str>::new(), "the answer is the lead's, not the reviewer's chat's");
     assert!(recipient_history["entries"].as_array().unwrap().iter().all(|e| e["kind"] != "user"));
+    let thread_id = permission["data"]["thread"]["id"].as_str().expect("boxed request runs in a thread");
+    let thread = host.call("threadEntries", json!({"botId": reviewer, "threadId": thread_id})).await;
     assert!(
-        recipient_history["entries"]
+        thread["entries"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e["kind"] == "agent" && e["data"]["text"] == "reply: PERMISSION review the changes"),
-        "the reply remains available in the trace"
+        "the reply remains available in the boxed request thread trace"
     );
     let lead_history = host.call("history", json!({"botId": lead})).await;
     assert_eq!(finals(&lead_history), ["Message queued", "Relayed: reply: PERMISSION review the changes"]);
@@ -230,12 +236,16 @@ async fn user_report_queued_behind_a_request_is_delivered_in_the_recipient_chat(
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].as_str().unwrap().contains("Your final reply goes back to lead"));
     assert_eq!(prompts[1], "REPORT");
-    assert_eq!(host.fixture_log("reviewer", "sessions.jsonl").len(), 1, "the existing session must be reused");
+    assert_eq!(
+        host.fixture_log("reviewer", "sessions.jsonl").len(),
+        2,
+        "the boxed request and the recipient chat each run in their own session"
+    );
 }
 
 #[tokio::test]
 async fn message_ping_pong_stops_at_the_hop_limit_and_a_new_user_turn_can_delegate() {
-    let host = Host::start().await;
+    let host = Host::start_with(&[("CODYNC_COORD_COALESCE_MS", std::ffi::OsStr::new("50"))]).await;
     let first = host.bot("first").await;
     let second = host.bot("second").await;
     for (name, target) in [("first", &second), ("second", &first)] {

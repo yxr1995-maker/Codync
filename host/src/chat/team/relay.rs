@@ -306,7 +306,7 @@ pub(super) fn finish(hub: &Hub, end: Finish<'_>) {
         access: end.access,
         entry: end.entries.first().cloned(),
     };
-    let _ = hub.send_cmd(&end.chain.origin, Cmd::BotReply(reply));
+    let _ = super::coord::send_reply(hub, &end.chain.origin, reply);
 }
 
 #[cfg(test)]
@@ -330,7 +330,9 @@ mod tests {
     }
 
     fn took(hub: &Hub, bot: &str, n: usize) -> bool {
-        prompts_of(hub, bot).len() == n && hub.runtime(bot).status == BotStatus::Idle
+        prompts_of(hub, bot).len() == n
+            && hub.runtime(bot).status == BotStatus::Idle
+            && hub.runtime(&super::coord::id(bot)).status == BotStatus::Idle
     }
 
     #[test]
@@ -451,7 +453,6 @@ mod tests {
 
         // Now verify loop rejection: A -> B trying to relay back to A is refused with zero leaked capacity.
         let _ = std::fs::remove_file(PathBuf::from(f.hub.store.bot("b").unwrap().unwrap().config.cwd).join("release"));
-        f.hub.set_runtime("a", |r| r.status = BotStatus::Working);
         f.hub.team.start_turn("a", Turn::Chat(0));
         call(
             &f.hub,
@@ -554,7 +555,10 @@ mod tests {
 
         let hub = open_hub();
         tokio::time::timeout(Duration::from_secs(30), async {
-            while prompts_of("a").is_empty() || hub.runtime("a").status != BotStatus::Idle {
+            while prompts_of("a").is_empty()
+                || hub.runtime("a").status != BotStatus::Idle
+                || hub.runtime(&super::coord::id("a")).status != BotStatus::Idle
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -610,7 +614,6 @@ mod tests {
         );
         hub.start().unwrap();
         hub.ceilings.set("a", Access::Ask);
-        hub.set_runtime("a", |r| r.status = BotStatus::Working);
         hub.team.start_turn("a", Turn::Chat(0));
 
         // Verify Access ceiling never escalates across hops (`max` preserves stricter ceiling).
@@ -656,7 +659,10 @@ mod tests {
         std::fs::write(dir.join("b/release"), "").unwrap();
 
         tokio::time::timeout(Duration::from_secs(30), async {
-            while prompts_of("a").is_empty() || hub.runtime("a").status != BotStatus::Idle {
+            while prompts_of("a").is_empty()
+                || hub.runtime("a").status != BotStatus::Idle
+                || hub.runtime(&super::coord::id("a")).status != BotStatus::Idle
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

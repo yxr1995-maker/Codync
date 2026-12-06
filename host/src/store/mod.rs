@@ -21,8 +21,8 @@ pub use devices::{Device, DeviceAccount, DeviceSource, Scope};
 pub use entries::INTERRUPTED;
 pub use model::{
     AVATAR_COLORS, AVATAR_SHAPES, BotConfig, BotKind, BotRow, DEFAULT_THREADS, Entry, EntryKind, Fallback, Lane,
-    MAX_THREADS, ProjectChoice, ROOM_PREFIX, RemoteGroupWorkspace, RemoteWorkspaceAccess, THREAD_PREFIX,
-    WorktreeMode, is_room_id, is_thread_id, message_text, run_session_key,
+    MAX_THREADS, ProjectChoice, ROOM_PREFIX, RemoteGroupWorkspace, RemoteWorkspaceAccess, THREAD_PREFIX, WorktreeMode,
+    coord_id, is_coord_id, is_room_id, is_thread_id, message_text, run_session_key,
 };
 pub use plugins::PluginKvRecord;
 pub use schema::SCHEMA;

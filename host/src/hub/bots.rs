@@ -176,6 +176,7 @@ impl Hub {
                 crate::chat::work::bot_changed(self, &cfg);
             }
             crate::chat::group::thread::follow(self, &cfg);
+            crate::chat::team::coord::follow(self, &cfg);
             self.send_cmd(&id, Cmd::Reconfigure(Box::new(cfg)))?;
         }
         self.emit_bot(&id);
@@ -219,6 +220,9 @@ impl Hub {
             }
         }
         crate::chat::work::forget(self, id);
+        if !crate::store::is_thread_id(id) {
+            crate::chat::team::coord::forget(self, id);
+        }
         if had_rows {
             crate::access::api::applied(self);
         } else {

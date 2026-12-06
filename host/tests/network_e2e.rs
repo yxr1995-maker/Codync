@@ -365,6 +365,7 @@ async fn a_rule_at_ask_holds_a_bot_that_approves_by_itself_to_asking() {
     list_modes(&desk, "Reviewer", &["bypassPermissions", "default"]);
     list_modes(&laptop, "Lead", &["bypassPermissions", "default"]);
     desk.call("updateBot", json!({"id": reviewer, "mode": "approveAll"})).await;
+    laptop.call("updateBot", json!({"id": lead, "mode": "approveAll"})).await;
     let pending = |e: &Value| e["kind"] == "permission" && e["data"]["status"] == "pending";
     let relayed = |text: &'static str| move |e: &Value| is_final(e) && e["data"]["text"] == text;
 
@@ -411,8 +412,9 @@ async fn a_rule_at_ask_holds_a_bot_that_approves_by_itself_to_asking() {
     let prompts = std::fs::read_to_string(common::folder(&laptop.home, "Lead").join("prompts.jsonl")).unwrap();
     let told = prompts.lines().last().unwrap();
     assert!(told.contains("these are bot replies") && told.contains("a computer the user trusts less"), "{told}");
-    // The ceiling stands past that turn's end: background work would run without it.
-    let work = json!({"botId": lead, "name": "add_task", "arguments": {"title": "More", "brief": "More"}});
+    // The ceiling stands past that turn's end on the coordination track while leaving the main chat unpoisoned.
+    let coord = format!("thread-coord-{lead}");
+    let work = json!({"botId": coord, "name": "add_task", "arguments": {"title": "More", "brief": "More"}});
     let refused = laptop.refused("chatCall", work).await;
     assert!(refused.contains("add_task isn't available in this turn"), "{refused}");
 

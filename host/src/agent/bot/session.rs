@@ -144,13 +144,13 @@ impl Actor {
         // A thread on the bot's own work or the user's gets neither `routines` nor `team`; a routine's run and a
         // request keep both, as that turn had them in the chat (a run saves its progress, sets follow-ups and may ask a
         // bot; an asked bot runs its own routine, and its `message_bot` is refused with why).
-        let bots_own = !self.cfg.is_thread() || !self.task_source.own();
+        let bots_own = !self.cfg.in_box() || !self.task_source.own();
         let remote_workspace =
             self.cfg.is_room() && self.effective_remote_workspace().as_ref().is_some_and(|w| w.access.is_enabled());
         let gets = |name: &str| match name {
             "team" | "routines" => bots_own,
-            "manage" => self.cfg.manage_team,
-            "computer" => self.cfg.computer,
+            "manage" => self.cfg.manage_team && !self.cfg.is_coord(),
+            "computer" => self.cfg.computer && !self.cfg.is_coord(),
             "composio" => composio,
             "group-workspace" => remote_workspace,
             "plugins" => self.hub.plugins.has_running_tools(),
@@ -208,7 +208,7 @@ impl Actor {
         env.push((crate::mcp::BOT_ENV.into(), self.cfg.id.clone()));
         self.hub.set_runtime(&self.id(), |r| r.activity = "Starting agent…".into());
         own_memory::apply(&self.cfg, &mut env, &mut command).await;
-        let background = if self.cfg.is_thread() { Background::Reported } else { Background::Unreported };
+        let background = if self.cfg.in_box() { Background::Reported } else { Background::Unreported };
         let conn =
             start_checked_agent(&self.cfg.backend, official_agy, &command[0], &self.cfg.cwd, &env, budget, background)
                 .await
@@ -606,6 +606,8 @@ mod tests {
             prompt_id: None,
             switch_timeout_override: None,
             rewinding: None,
+            coalesce_deadline: None,
+            user_priority_streak: 0,
         }
     }
 

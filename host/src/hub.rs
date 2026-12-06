@@ -190,6 +190,10 @@ pub struct Hub {
     pub project_settings: crate::agent::project_settings::Cache,
     /// This hub, for work a `&self` method hands to another thread.
     me: std::sync::Weak<Self>,
+    #[cfg(test)]
+    pub(crate) coord_track_override: Mutex<Option<bool>>,
+    #[cfg(test)]
+    pub(crate) coord_coalesce_override: Mutex<Option<Duration>>,
 }
 
 /// What tells clients of a saved entry. A thread bot's transcript goes out under a type of its own: an app from before
@@ -261,6 +265,10 @@ impl Hub {
             plugins: crate::plugins::PluginManager::new(service::data_dir().join("plugins"), events_for_plugins),
             workspace_audit: Mutex::default(),
             remote_workspaces: Mutex::default(),
+            #[cfg(test)]
+            coord_track_override: Mutex::default(),
+            #[cfg(test)]
+            coord_coalesce_override: Mutex::default(),
         })
     }
 
@@ -290,6 +298,18 @@ impl Hub {
                     self.set_remote_workspace(&row.config.id, Some(ws));
                 }
                 self.spawn_bot(row.config);
+            }
+        }
+        if crate::chat::team::coord::enabled_for(self) {
+            for row in self.store.thread_bots()? {
+                if row.config.is_coord()
+                    && row.config.thread_of.as_deref().is_some_and(|owner| {
+                        self.store.bot(owner).ok().flatten().is_some_and(|b| !b.deleted && !b.config.is_group())
+                    })
+                    && bot::resumable(&self.store, &row.config.id)
+                {
+                    self.spawn_bot(row.config);
+                }
             }
         }
         crate::chat::work::restore(self);
@@ -435,8 +455,13 @@ impl Hub {
     #[cfg(test)]
     pub fn attach_bot_for_test(&self, id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Cmd> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.bots.locked().insert(id.into(), BotHandle { tx, task: tokio::spawn(async {}) });
+        self.bots.locked().insert(id.into(), BotHandle { tx, task: tokio::spawn(async {}), is_test_stub: true });
         rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_test_stub_actor(&self, bot_id: &str) -> bool {
+        self.bots.locked().get(bot_id).is_some_and(|h| h.is_test_stub)
     }
 
     /// This hub, while it lives.

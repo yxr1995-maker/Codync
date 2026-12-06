@@ -250,6 +250,14 @@ impl Actor {
     /// An entry the user must see or act on, in the running turn: in its lane, or, from a thread, where the user is,
     /// its bot's chat, named by the task it works on.
     pub(super) fn add_for_user(&self, kind: EntryKind, mut data: Value) -> Option<Entry> {
+        if self.cfg.is_coord() {
+            let owner = self.cfg.owner();
+            data["author"] = owner.into();
+            if matches!(kind, EntryKind::Permission) || (kind == EntryKind::Notice && !data["question"].is_null()) {
+                data["thread"] = json!({"id": self.cfg.id, "title": self.cfg.name});
+            }
+            return self.hub.add_entry(&Lane::main(owner), kind, self.hub.store.max_turn(owner), &data);
+        }
         let Some(mark) = crate::chat::work::mark(&self.hub.store, &self.cfg) else {
             let turn = self.turn.unwrap_or_else(|| self.hub.store.max_turn(&self.cfg.id));
             return self.add(kind, turn, data);
@@ -286,7 +294,7 @@ impl Actor {
             &self.hub,
             &target,
             // A group reply thread's card is its bot's, who asks in the room.
-            (!self.cfg.in_box()).then_some(self.author()),
+            (!self.cfg.in_box() && !self.cfg.is_coord()).then_some(self.author()),
             &format!("{} needs you", self.cfg.name),
             title,
             AlertKind::NeedsInput,
@@ -348,7 +356,7 @@ impl Actor {
     pub(super) fn send_to_user(&mut self, text: String, quote: Option<Value>) -> anyhow::Result<()> {
         let mut data = crate::chat::replies::with_quote(json!({"text": text, "final": true}), quote);
         crate::chat::visuals::apply_to_entry_data(&mut data);
-        crate::chat::file_refs::apply_for_bot(&self.hub, &self.cfg.id, &mut data);
+        crate::chat::file_refs::apply_for_bot(&self.hub, self.cfg.owner(), &mut data);
         let text = data["text"].as_str().unwrap_or(&text).to_owned();
         let Some(turn) = self.turn else { return self.send_between_turns(&text, data) };
         // A background result can't be told from this turn's own send (no session in the call): it may try again later.
@@ -361,7 +369,16 @@ impl Actor {
             anyhow::bail!("send_message isn't available in this turn: write your answer as your reply {LATER}");
         }
         self.close_seg();
-        let saved = self.add(EntryKind::Agent, turn, data);
+        let saved = if self.cfg.is_coord() {
+            let owner = self.cfg.owner();
+            data["author"] = owner.into();
+            if let Some(call) = &self.turn_call {
+                data["call"] = call.clone().into();
+            }
+            self.hub.add_entry(&Lane::main(owner), EntryKind::Agent, self.hub.store.max_turn(owner), &data)
+        } else {
+            self.add(EntryKind::Agent, turn, data)
+        };
         self.record_sent(saved, text)?;
         self.set_activity("Working…");
         Ok(())
@@ -381,6 +398,17 @@ impl Actor {
     fn send_between_turns(&self, text: &str, mut data: Value) -> anyhow::Result<()> {
         anyhow::ensure!(self.conn.is_some(), "no turn is running");
         anyhow::ensure!(!self.stop_requested, "the user stopped you: send nothing until they write again");
+        if self.cfg.is_coord() {
+            let owner = self.cfg.owner();
+            data["author"] = owner.into();
+            self.hub
+                .add_entry(&Lane::main(owner), EntryKind::Agent, self.hub.store.max_turn(owner), &data)
+                .ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
+            if let Some(cfg) = self.hub.store.bot(owner).ok().flatten().map(|row| row.config) {
+                push::notify(&self.hub, &cfg, None, &cfg.name, text, AlertKind::Done, None);
+            }
+            return Ok(());
+        }
         data["author"] = self.cfg.id.as_str().into();
         self.add_between_turns(EntryKind::Agent, &data).ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
         push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done, None);

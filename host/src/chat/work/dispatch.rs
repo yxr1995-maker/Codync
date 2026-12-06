@@ -138,9 +138,11 @@ pub(super) fn standings(
         })
         .collect();
     for (task, standing) in waiting.iter().zip(found.iter_mut()).filter(|(_, s)| s.is_none()) {
-        // The user started it by hand: it starts now, past the bot's ceiling and its own turn.
+        // The user started it by hand: it starts now, past the bot's ceiling and its own turn. Another bot's request
+        // runs in the box independently of the bot's own chat turn while still respecting the thread ceiling.
         let user = task.source.is_user();
-        *standing = Some(if !user && (free == 0 || !capacity.chat_free) {
+        let needs_chat_free = !matches!(task.source, Source::User | Source::Request { .. });
+        *standing = Some(if (!user && free == 0) || (needs_chat_free && !capacity.chat_free) {
             in_line(&mut ahead)
         } else if capacity.near_limit && running > 0 && !task.past_limit {
             // Only one that would start now waits for usage: one that waits for a seat waits for that.
@@ -697,6 +699,19 @@ mod tests {
         assert!(!followed_in(&tasks, "t2"), "nothing follows d: its thread ends");
         let stopped = [on("t1", task("a", Status::Stopped, 0)), after("c", 2, "a")];
         assert!(!followed_in(&stopped, "t1"), "c is an ordinary task: it starts in a thread of its own");
+    }
+
+    #[test]
+    fn bot_requests_start_while_main_chat_is_busy_but_respect_thread_ceiling() {
+        let req = Task { source: Source::Request { id: Some("a".into()) }, ..task("req", Status::Waiting, 0) };
+        let own = task("own", Status::Waiting, 1);
+        let busy_chat = Capacity { chat_free: false, ..capacity(1, 0) };
+        assert_eq!(
+            of(&stand(&[req.clone(), own.clone()], busy_chat, ThreadState::Gone)),
+            [("req", &Standing::Start), ("own", &Standing::Wait(Wait::Next))]
+        );
+        let full_and_busy = Capacity { free: 0, running: 1, near_limit: false, chat_free: false };
+        assert_eq!(stand(&[req], full_and_busy, ThreadState::Gone)[0].1, Standing::Wait(Wait::Next));
     }
 
     #[test]

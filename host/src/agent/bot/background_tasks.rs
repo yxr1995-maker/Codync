@@ -90,7 +90,7 @@ impl Actor {
     /// The agent began a turn by itself (to answer what its background work said as it ended): while no turn of the
     /// thread runs, it is one, so what it does shows and asks as a turn's does, and its end ends it as one.
     fn agent_turn_began(&mut self, id: String, session: Option<&str>) {
-        if self.conn.is_none() || !self.cfg.is_thread() {
+        if self.conn.is_none() || !self.cfg.in_box() {
             return;
         }
         if self.turn.is_some() {

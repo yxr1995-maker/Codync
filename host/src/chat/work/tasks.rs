@@ -742,8 +742,11 @@ impl Runs<'_> {
 /// What `thread` runs on ([`Runs`]), from the fallback step it is on or ended on.
 pub(super) fn runs<'a>(store: &Store, thread: &'a BotConfig) -> Runs<'a> {
     let step = crate::agent::bot::kept_step(store, thread);
-    let on =
-        if step == 0 { Cow::Borrowed(thread) } else { Cow::Owned(crate::agent::fallback::effective_in(store, thread, step)) };
+    let on = if step == 0 {
+        Cow::Borrowed(thread)
+    } else {
+        Cow::Owned(crate::agent::fallback::effective_in(store, thread, step))
+    };
     let fallback = (step > 0).then(|| on_fallback(store, thread, &on, step));
     Runs { agent: on.backend.clone(), plan: super::plan_ring::Key::of(store, &on), on, fallback }
 }

@@ -4,9 +4,9 @@ use super::*;
 #[tokio::test]
 async fn sender_quota_survives_sender_stop_and_frees_on_recipient_stop() {
     let f = Fixture::new();
-    f.send_user("BLOCK user work").await;
+    assert!(f.message("BLOCK active message").is_ok());
     f.until(|| f.prompts().len() == 1).await;
-    for _ in 0..MAX_PENDING_MESSAGES_PER_SENDER {
+    for _ in 1..MAX_PENDING_MESSAGES_PER_SENDER {
         let result = f.message("queued message");
         assert!(result.is_ok());
     }
@@ -20,13 +20,14 @@ async fn sender_quota_survives_sender_stop_and_frees_on_recipient_stop() {
     f.sending("c");
     let result = call(&f.hub, "c", "c", "message_bot", &json!({"botId": "b", "message": "another sender"}));
     assert!(result.is_ok());
-    f.hub.send_cmd("b", Cmd::Stop).unwrap();
-    f.until(|| f.hub.team.0.locked().messages == 0 && f.hub.runtime("b").status == BotStatus::Idle).await;
+    f.until(|| f.work_count("b") == MAX_PENDING_MESSAGES_PER_SENDER + 1).await;
+    crate::chat::work::stop(&f.hub, "b", None).unwrap();
+    f.until(|| f.hub.team.0.locked().messages == 0 && f.idle("b")).await;
     assert!(f.hub.team.0.locked().messages_by_sender.is_empty());
     let result = f.message("after capacity released");
     assert!(result.is_ok());
-    f.until(|| f.hub.team.0.locked().messages == 0).await;
-    assert_eq!(f.prompts().len(), 2);
+    f.until(|| f.hub.team.0.locked().messages == 0 && f.idle("b")).await;
+    assert_eq!(f.prompts().len(), 2, "{:?}", f.prompts());
     f.shutdown().await;
 }
 

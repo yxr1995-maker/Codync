@@ -85,7 +85,32 @@ impl Actor {
             }
             Cmd::BotRequest(request) => self.enqueue(Queued::BotRequest(request), done_tx).await,
             Cmd::CancelRequest { request_id } => self.cancel_request(&request_id).await,
-            Cmd::BotReply(reply) => self.enqueue(Queued::BotReply(reply), done_tx).await,
+            Cmd::BotReply(reply) => {
+                if self.cfg.is_coord() {
+                    let access = reply.access();
+                    let hops = reply.hops();
+                    self.queue.push_back(Queued::BotReply(reply));
+                    if self.turn.is_none() && self.coalesce_deadline.is_none() {
+                        let window = crate::chat::team::coord::coalesce_window(&self.hub);
+                        tracing::info!(
+                            bot = %self.cfg.id,
+                            owner = self.cfg.owner(),
+                            hops,
+                            access = ?access,
+                            window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+                            queued = self.queue.len(),
+                            "coordination track arming BotReply coalesce window"
+                        );
+                        if window.is_zero() {
+                            self.next_in_queue(done_tx).await;
+                        } else {
+                            self.coalesce_deadline = Some(Instant::now() + window);
+                        }
+                    }
+                } else {
+                    self.enqueue(Queued::BotReply(reply), done_tx).await;
+                }
+            }
             Cmd::Prompt { text, call } => self.enqueue(Queued::Prompt { text, call }, done_tx).await,
             Cmd::SendToUser { text, quote, reply } => {
                 let _ = reply.send(self.send_to_user(text, quote));
@@ -112,10 +137,37 @@ impl Actor {
             Cmd::PostArtifact { data, reply } => {
                 let _ = reply.send(self.post_artifact(data));
             }
-            Cmd::Stop => self.stop().await,
+            Cmd::Stop => {
+                if !self.cfg.is_thread() {
+                    let cid = crate::chat::team::coord::id(&self.cfg.id);
+                    if self.hub.has_actor(&cid) {
+                        let _ = self.hub.send_cmd(&cid, Cmd::Stop);
+                    }
+                }
+                self.stop().await;
+            }
             Cmd::Permission { entry_id, option_id } => self.answer_permission(&entry_id, option_id).await,
             Cmd::Approve { title, detail, reply } => self.ask_approval(&title, &detail, reply),
             Cmd::NewSession => {
+                if !self.cfg.is_thread() {
+                    let cid = crate::chat::team::coord::id(&self.cfg.id);
+                    if self.hub.has_actor(&cid) {
+                        let _ = self.hub.send_cmd(&cid, Cmd::NewSession);
+                    }
+                }
+                if self.cfg.is_coord() {
+                    self.coalesce_deadline = None;
+                    let mut dropped = Vec::new();
+                    for item in std::mem::take(&mut self.queue) {
+                        match item {
+                            Queued::BotReply(reply) => dropped.push(reply),
+                            other => self.queue.push_back(other),
+                        }
+                    }
+                    if !dropped.is_empty() {
+                        crate::chat::team::relayed(&self.hub, &dropped, &[]);
+                    }
+                }
                 // Only the running turn stops: queued messages and follow-ups run in the new session; queued
                 // routines still run, each in its own.
                 self.cancel_turn().await;
@@ -277,6 +329,7 @@ impl Actor {
     }
 
     pub(super) async fn stop(&mut self) {
+        self.coalesce_deadline = None;
         self.hub.end_turn(&self.cfg.id);
         if let Err(error) = self.hub.routines.cancel_queued(&self.hub.store, &self.cfg.id) {
             tracing::error!(error = format!("{error:#}"), "couldn't cancel queued routines");
@@ -309,7 +362,7 @@ impl Actor {
         self.cancel_turn().await;
         // A thread whose task waited for a sign-in has no turn to cancel: it no longer needs the user, and its box is
         // looked over again (its task stopped or gave way, so the thread ends).
-        if self.turn.is_none() && self.cfg.is_thread() && self.hub.runtime(&self.id()).status == BotStatus::NeedsYou {
+        if self.turn.is_none() && self.cfg.in_box() && self.hub.runtime(&self.id()).status == BotStatus::NeedsYou {
             self.hub.set_runtime(&self.id(), |r| {
                 r.status = BotStatus::Idle;
                 r.activity.clear();
@@ -317,7 +370,7 @@ impl Actor {
             self.turn_over(Outcome::Stopped);
         }
         // Nor does one whose task waits on what its agent runs in the background: that stops with its agent.
-        if self.turn.is_none() && self.cfg.is_thread() && self.runs_in_background() {
+        if self.turn.is_none() && self.cfg.in_box() && self.runs_in_background() {
             self.hub.set_runtime(&self.id(), |r| r.background.clear());
             self.kill_agent().await;
             self.turn_over(Outcome::Stopped);
@@ -416,15 +469,19 @@ impl Actor {
         if self.turn.is_none() && std::mem::take(&mut self.restart_after_turn) {
             self.restart_agent().await;
         }
+        self.coalesce_deadline = None;
         let main = Lane::main(&self.cfg.id);
         while self.turn.is_none() && self.routine_completion.is_none() && !self.queue.is_empty() {
             // What the rest of the queue works on is the user's, or this computer's own: only a bot request and
             // bot replies carry another computer's text.
             self.hub.ceilings.set(&self.cfg.id, Access::Allow);
-            match self.queue.front() {
+            let Some(idx) = select_next_index(&self.queue, &mut self.user_priority_streak) else {
+                break;
+            };
+            match self.queue.get(idx) {
                 Some(Queued::WorkflowStep(_)) => {
-                    let Some(Queued::WorkflowStep(id)) = self.queue.pop_front() else {
-                        unreachable!("front is a workflow step")
+                    let Some(Queued::WorkflowStep(id)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a workflow step")
                     };
                     self.active_workflow = Some(id.clone());
                     match crate::workflows::agent_begin(&self.hub, &id) {
@@ -445,10 +502,11 @@ impl Actor {
                             self.active_workflow = None;
                         }
                     }
-                    continue;
                 }
                 Some(Queued::Routine(_)) => {
-                    let Some(Queued::Routine(id)) = self.queue.pop_front() else { unreachable!("front is a routine") };
+                    let Some(Queued::Routine(id)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a routine")
+                    };
                     self.active_routine = Some(id.clone());
                     self.routine_timed_out = false;
                     match self.hub.routines.begin(&self.hub, &self.cfg.id, &id) {
@@ -468,11 +526,10 @@ impl Actor {
                             self.finish_routine(crate::routines::Status::Failed, Some(why), None);
                         }
                     }
-                    continue;
                 }
                 Some(Queued::BotRequest(_)) => {
-                    let Some(Queued::BotRequest(mut request)) = self.queue.pop_front() else {
-                        unreachable!("front is a bot request")
+                    let Some(Queued::BotRequest(mut request)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a bot request")
                     };
                     if self.cfg.is_room() {
                         self.cfg.remote_group_workspace = self.hub.remote_workspace_for(&self.cfg.id);
@@ -490,24 +547,24 @@ impl Actor {
                     if let Err(e) = result {
                         self.start_error(e, done_tx).await;
                     }
-                    continue;
                 }
                 Some(Queued::BotReply(_)) => {
-                    // Replies that came in while the bot worked are one turn, as the user's messages are, those a
-                    // network rule holds to the same level: a turn that can't start under a ceiling takes no other
-                    // bot's reply down with it.
-                    let mut replies: Vec<crate::chat::team::BotReply> = Vec::new();
-                    while let Some(Queued::BotReply(next)) = self.queue.front()
-                        && replies.first().is_none_or(|first| first.access() == next.access())
-                    {
-                        if let Some(Queued::BotReply(reply)) = self.queue.pop_front() {
-                            replies.push(reply);
-                        }
-                    }
+                    // Replies that came in while the bot worked or within the coalescing window are one turn, keeping
+                    // different Access ceilings strictly isolated.
+                    let replies = take_matching_replies(&mut self.queue, idx);
                     let access = replies.first().map_or(Access::Allow, crate::chat::team::BotReply::access);
                     self.hub.ceilings.set(&self.cfg.id, access);
                     self.enforce_turn_turbo_boundary().await;
                     self.reply_hops = replies.iter().map(crate::chat::team::BotReply::hops).max();
+                    tracing::info!(
+                        bot = %self.cfg.id,
+                        coord = self.cfg.is_coord(),
+                        access = ?access,
+                        hops = self.reply_hops.unwrap_or(0),
+                        coalesced = replies.len(),
+                        remaining = self.queue.len(),
+                        "dispatching BotReply batch"
+                    );
                     let prompt = crate::chat::team::reply_prompt(&replies, access);
                     let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await;
                     let started = result.is_ok();
@@ -519,13 +576,12 @@ impl Actor {
                     // one write that takes them also marks it running.
                     let running = (started && self.resumes()).then(|| self.inflight_row(true));
                     crate::chat::team::relayed(&self.hub, &replies, running.as_slice());
-                    continue;
                 }
                 Some(Queued::TaskReport(_)) => {
                     // Reports that came in while the bot worked are one turn, as replies are.
                     let mut reports = Vec::new();
-                    while let Some(Queued::TaskReport(_)) = self.queue.front() {
-                        if let Some(Queued::TaskReport(report)) = self.queue.pop_front() {
+                    while let Some(Queued::TaskReport(_)) = self.queue.get(idx) {
+                        if let Some(Queued::TaskReport(report)) = self.queue.remove(idx) {
                             reports.push(report);
                         }
                     }
@@ -538,11 +594,10 @@ impl Actor {
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
                         Err(e) => self.start_error(e, done_tx).await,
                     }
-                    continue;
                 }
                 Some(Queued::Watchdog(_)) => {
-                    let Some(Queued::Watchdog(stuck)) = self.queue.pop_front() else {
-                        unreachable!("front is the watchdog's")
+                    let Some(Queued::Watchdog(stuck)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a watchdog")
                     };
                     // The task ended or was set aside while this waited: nothing is left to look at.
                     let Some((prompt, hops)) = stuck.turn(&self.hub.store, &self.cfg.id) else { continue };
@@ -552,11 +607,10 @@ impl Actor {
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
                         Err(e) => self.start_error(e, done_tx).await,
                     }
-                    continue;
                 }
                 Some(Queued::TaskAnswer { .. }) => {
-                    let Some(Queued::TaskAnswer { prompt, hops }) = self.queue.pop_front() else {
-                        unreachable!("front is a thread's answer")
+                    let Some(Queued::TaskAnswer { prompt, hops }) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a thread's answer")
                     };
                     self.host_turn = Some(HostTurn::TaskAnswer);
                     match self.start_turn(main.clone(), &[], &prompt, false, done_tx).await {
@@ -564,22 +618,20 @@ impl Actor {
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
                         Err(e) => self.start_error(e, done_tx).await,
                     }
-                    continue;
                 }
                 Some(Queued::Prompt { .. }) => {
-                    let Some(Queued::Prompt { text, call }) = self.queue.pop_front() else {
-                        unreachable!("front is a prompt")
+                    let Some(Queued::Prompt { text, call }) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a prompt")
                     };
                     self.host_turn = Some(HostTurn::Opening);
                     self.prompt_call = call;
                     if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx).await {
                         self.start_error(e, done_tx).await;
                     }
-                    continue;
                 }
                 Some(Queued::FollowUp(_)) => {
-                    let Some(Queued::FollowUp(id)) = self.queue.pop_front() else {
-                        unreachable!("front is a follow-up")
+                    let Some(Queued::FollowUp(id)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a follow-up")
                     };
                     match self.hub.routines.begin_follow_up(&self.hub, &self.cfg.id, &id) {
                         Ok(Some(prompt)) => {
@@ -594,11 +646,10 @@ impl Actor {
                             tracing::error!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't begin a follow-up");
                         }
                     }
-                    continue;
                 }
                 Some(Queued::Group(_)) => {
-                    let Some(Queued::Group(mut turn)) = self.queue.pop_front() else {
-                        unreachable!("front is a group turn")
+                    let Some(Queued::Group(mut turn)) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a group turn")
                     };
                     // A newer message in the room (or Stop) ended the room turn that queued this.
                     if turn.reply.is_closed() || !self.hub.groups.current(&turn.lane, turn.epoch) {
@@ -622,38 +673,35 @@ impl Actor {
                     if let Err(e) = result {
                         self.start_error(e, done_tx).await;
                     }
-                    continue;
                 }
                 Some(Queued::Compact { .. }) => {
-                    let Some(Queued::Compact { idle }) = self.queue.pop_front() else {
-                        unreachable!("front is a compaction")
+                    let Some(Queued::Compact { idle }) = self.queue.remove(idx) else {
+                        unreachable!("selected item is a compaction")
                     };
                     self.start_compaction(idle, done_tx).await;
-                    continue;
                 }
-                _ => {}
-            }
-            // Messages sent while the agent worked go out together as its next turn
-            // without crossing a bot request or reply or another lane: each gets its own reply.
-            let Some(Queued::User { lane, .. }) = self.queue.front() else { continue };
-            let lane = lane.clone();
-            let mut batch = Vec::new();
-            while let Some(Queued::User { lane: l, .. }) = self.queue.front()
-                && *l == lane
-            {
-                if let Some(Queued::User { entry_id, text, .. }) = self.queue.pop_front() {
-                    batch.push((entry_id, text));
+                Some(Queued::User { lane, .. }) => {
+                    let lane = lane.clone();
+                    let mut batch = Vec::new();
+                    while let Some(Queued::User { lane: l, .. }) = self.queue.get(idx)
+                        && *l == lane
+                    {
+                        if let Some(Queued::User { entry_id, text, .. }) = self.queue.remove(idx) {
+                            batch.push((entry_id, text));
+                        }
+                    }
+                    let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+                    let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+                    // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
+                    // for a turn that couldn't start.
+                    if lane == main {
+                        self.handoff = self.take_handoff().or_else(|| self.handoff.take());
+                    }
+                    if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await {
+                        self.start_error(e, done_tx).await;
+                    }
                 }
-            }
-            let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
-            let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
-            // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
-            // for a turn that couldn't start.
-            if lane == main {
-                self.handoff = self.take_handoff().or_else(|| self.handoff.take());
-            }
-            if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await {
-                self.start_error(e, done_tx).await;
+                None => {}
             }
         }
     }
@@ -727,7 +775,7 @@ impl Actor {
     /// the tasks a bot added in the turn may start. Whether the thread's task goes on with what the turn left running
     /// instead, which then stays as it is ([`work::finished`]).
     pub(super) fn turn_over(&mut self, outcome: Outcome) -> bool {
-        if self.cfg.is_thread() {
+        if self.cfg.in_box() {
             let goes_on = work::finished(&self.hub, &self.cfg, outcome);
             if !goes_on {
                 // Its task's next round begins from what runs then.
@@ -869,6 +917,76 @@ impl Actor {
         });
         Inflight::row(&self.cfg.id, turn)
     }
+}
+
+/// Maximum consecutive user-priority dequeues (`User` / `TaskAnswer`) before yielding one turn to waiting
+/// background queue items so routines, follow-ups, and reports never starve.
+pub(super) const USER_PRIORITY_STREAK_CAP: u8 = 3;
+
+impl Queued {
+    fn is_user_priority(&self) -> bool {
+        matches!(self, Self::User { .. } | Self::TaskAnswer { .. })
+    }
+
+    fn is_background(&self) -> bool {
+        matches!(
+            self,
+            Self::Routine(_)
+                | Self::FollowUp(_)
+                | Self::TaskReport(_)
+                | Self::WorkflowStep(_)
+                | Self::Watchdog(_)
+                | Self::Prompt { .. }
+                | Self::BotRequest(_)
+                | Self::BotReply(_)
+        )
+    }
+}
+
+pub(super) fn select_next_index(queue: &std::collections::VecDeque<Queued>, streak: &mut u8) -> Option<usize> {
+    if queue.is_empty() {
+        return None;
+    }
+    let prio_idx = queue.iter().position(Queued::is_user_priority);
+    let bg_idx = queue.iter().position(Queued::is_background);
+    if let (Some(p), Some(b)) = (prio_idx, bg_idx) {
+        if *streak >= USER_PRIORITY_STREAK_CAP {
+            *streak = 0;
+            return Some(b);
+        }
+        if p <= b || queue[0].is_background() {
+            *streak = streak.saturating_add(1);
+            return Some(p);
+        }
+    }
+    if bg_idx.is_none() || queue[0].is_background() {
+        *streak = 0;
+    } else if queue[0].is_user_priority() {
+        *streak = streak.saturating_add(1);
+    }
+    Some(0)
+}
+
+pub(super) fn take_matching_replies(
+    queue: &mut std::collections::VecDeque<Queued>,
+    idx: usize,
+) -> Vec<crate::chat::team::BotReply> {
+    let Some(Queued::BotReply(first)) = queue.remove(idx) else {
+        unreachable!("selected item is a bot reply");
+    };
+    let access = first.access();
+    let mut replies = vec![first];
+    let mut i = 0;
+    while i < queue.len() {
+        if matches!(queue.get(i), Some(Queued::BotReply(next)) if next.access() == access) {
+            if let Some(Queued::BotReply(reply)) = queue.remove(i) {
+                replies.push(reply);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    replies
 }
 
 #[cfg(test)]
@@ -1243,8 +1361,10 @@ for line in sys.stdin:
             prompt_id: None,
             switch_timeout_override: Some(Duration::from_millis(200)),
             rewinding: None,
+            coalesce_deadline: None,
+            user_priority_streak: 0,
         };
-        let handle = BotHandle { tx: tx.clone(), task: tokio::spawn(actor.run(rx, None, None)) };
+        let handle = BotHandle { tx: tx.clone(), task: tokio::spawn(actor.run(rx, None, None)), is_test_stub: false };
 
         let mut updated = cfg.clone();
         updated.mode = Some("auto".into());
@@ -1257,5 +1377,73 @@ for line in sys.stdin:
             .expect("actor loop must not freeze on stalled Reconfigure")
             .expect("actor task joined");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_and_task_answer_priority_preempt_background_with_batching_and_anti_starvation() {
+        use codync_network::Access;
+
+        let main = Lane::main("a");
+        let other = Lane::main("b");
+        let mut queue = std::collections::VecDeque::from([
+            Queued::Routine("r1".into()),
+            Queued::FollowUp("f1".into()),
+            Queued::User { lane: main.clone(), entry_id: "e1".into(), text: "u1".into() },
+            Queued::User { lane: main.clone(), entry_id: "e2".into(), text: "u2".into() },
+            Queued::User { lane: other.clone(), entry_id: "e3".into(), text: "other".into() },
+            Queued::TaskAnswer { prompt: "ans".into(), hops: 1 },
+            Queued::BotReply(crate::chat::team::BotReply::for_test("req1", "b", "r1", 0, Access::Allow)),
+        ]);
+        let mut streak = 0u8;
+
+        // 1) User preempts Routine & FollowUp; consecutive same-lane User messages drain as one batch.
+        let idx = select_next_index(&queue, &mut streak).expect("first selection");
+        assert_eq!(idx, 2);
+        assert_eq!(streak, 1);
+        let mut batch = Vec::new();
+        while let Some(Queued::User { lane, .. }) = queue.get(idx)
+            && *lane == main
+        {
+            if let Some(Queued::User { text, .. }) = queue.remove(idx) {
+                batch.push(text);
+            }
+        }
+        assert_eq!(batch, ["u1", "u2"]);
+
+        // 2) Next priority item is `other` lane User (streak = 2).
+        let idx = select_next_index(&queue, &mut streak).expect("second selection");
+        assert_eq!(streak, 2);
+        assert!(matches!(queue.remove(idx), Some(Queued::User { text, .. }) if text == "other"));
+
+        // 3) TaskAnswer preempts Routine & FollowUp too (streak = 3 == USER_PRIORITY_STREAK_CAP).
+        let idx = select_next_index(&queue, &mut streak).expect("third selection");
+        assert_eq!(streak, USER_PRIORITY_STREAK_CAP);
+        assert!(matches!(queue.remove(idx), Some(Queued::TaskAnswer { prompt, .. }) if prompt == "ans"));
+
+        // 4) Even with another User waiting, hitting USER_PRIORITY_STREAK_CAP yields 1 turn to background and resets streak.
+        queue.push_back(Queued::User { lane: main.clone(), entry_id: "e4".into(), text: "u4".into() });
+        let idx = select_next_index(&queue, &mut streak).expect("anti-starvation yield");
+        assert_eq!(idx, 0);
+        assert_eq!(streak, 0);
+        assert!(matches!(queue.remove(idx), Some(Queued::Routine(id)) if id == "r1"));
+
+        // 5) Streak reset allows the waiting User to preempt FollowUp again.
+        let idx = select_next_index(&queue, &mut streak).expect("user resumes priority");
+        assert_eq!(streak, 1);
+        assert!(matches!(queue.remove(idx), Some(Queued::User { text, .. }) if text == "u4"));
+
+        // `take_matching_replies` coalesces same-Access replies while isolating different Access levels.
+        let mut reply_queue = std::collections::VecDeque::from([
+            Queued::BotReply(crate::chat::team::BotReply::for_test("1", "b", "allow-1", 0, Access::Allow)),
+            Queued::BotReply(crate::chat::team::BotReply::for_test("2", "c", "ask-1", 0, Access::Ask)),
+            Queued::BotReply(crate::chat::team::BotReply::for_test("3", "d", "allow-2", 0, Access::Allow)),
+        ]);
+        let first_batch = take_matching_replies(&mut reply_queue, 0);
+        assert_eq!(first_batch.len(), 2);
+        assert!(first_batch.iter().all(|r| r.access() == Access::Allow));
+        assert_eq!(reply_queue.len(), 1);
+        let second_batch = take_matching_replies(&mut reply_queue, 0);
+        assert_eq!(second_batch.len(), 1);
+        assert_eq!(second_batch[0].access(), Access::Ask);
     }
 }

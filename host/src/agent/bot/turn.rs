@@ -108,7 +108,7 @@ impl Actor {
     /// routine run, by its time limit from now.
     pub(super) fn begin_task_source(&mut self) {
         self.task_source = work::source_of(&self.hub.store, &self.cfg);
-        if self.cfg.is_thread() {
+        if self.cfg.in_box() {
             // Another computer's request holds the thread's turn to its ceiling, as it holds a turn in the chat.
             self.hub.ceilings.set(&self.cfg.id, work::access_of(&self.hub, &self.cfg));
             // A run worked as a thread: its session's setup ends by the routine's time limit too, where the box's
@@ -211,7 +211,7 @@ impl Actor {
         self.note_detached().await;
         let written = self.written_to_thread(entry_ids);
         let picked_up = self.hear_thread(&written);
-        let fresh_thread = written.is_empty() && self.session_fresh && self.cfg.is_thread();
+        let fresh_thread = written.is_empty() && self.session_fresh && self.cfg.in_box();
         // What its chat passed on reopened its task (`tell_thread`), in a session that isn't the one that did it.
         let told = self.told_to_thread(entry_ids);
         let resumed = (fresh_thread && told > 0)
@@ -358,7 +358,7 @@ impl Actor {
     /// The user's own messages among `entry_ids`, when this is a thread: what they wrote to its thread. Not what
     /// the host wrote there (a task, as the thread is told it).
     fn written_to_thread(&self, entry_ids: &[String]) -> Vec<String> {
-        if !self.cfg.is_thread() {
+        if !self.cfg.in_box() {
             return Vec::new();
         }
         let entries = entry_ids.iter().filter_map(|id| self.hub.store.entry(id)).filter(|e| e.data["from"] != "host");
@@ -389,7 +389,7 @@ impl Actor {
     /// (`work::thread::back_to_folder`): its agent starts again there, resuming its session where the agent can
     /// (`work::went_on` tells a new one what came before).
     async fn leave_gone_folder(&mut self) {
-        if !self.cfg.is_thread() || tokio::fs::metadata(&self.cfg.cwd).await.is_ok_and(|meta| meta.is_dir()) {
+        if !self.cfg.in_box() || tokio::fs::metadata(&self.cfg.cwd).await.is_ok_and(|meta| meta.is_dir()) {
             return;
         }
         let row = match self.hub.store.bot(&self.cfg.id) {
@@ -413,7 +413,7 @@ impl Actor {
     /// A thread's first turn: when its task gets a git worktree (`work::worktree`), the thread works there from here,
     /// and `text` says so. Otherwise `text` as it is.
     async fn enter_worktree(&mut self, text: &str) -> String {
-        if !self.cfg.is_thread() {
+        if !self.cfg.in_box() {
             return text.to_owned();
         }
         let Some(worktree) = work::enter_worktree(&self.hub, &self.cfg).await else { return text.to_owned() };
@@ -527,8 +527,10 @@ impl Actor {
                 final_text = e.data["text"].as_str().map(str::to_owned).or(text);
             }
         }
+        let files_summary = self.files.summary.take();
+        let had_files = files_summary.is_some();
         if final_text.is_none() {
-            final_text = self.files.summary.take();
+            final_text = files_summary;
         }
         let stop_reason = match &done {
             Ok(v) => StopReason::of(v).as_str().to_owned(),
@@ -690,14 +692,26 @@ impl Actor {
             && !delegated
             && !grouped
             && host_turn.is_none_or(HostTurn::alerts)
+            && (!self.cfg.is_coord() || failed || !sent.is_empty() || had_files)
             && let Some(kind) = turn_alert(failed, &stop_reason, more || held_back || passed)
         {
-            let body = final_text.unwrap_or_else(|| match (kind, reacted) {
-                (AlertKind::Done, Reacted::With(emoji)) => format!("Reacted {emoji} to your message"),
-                (AlertKind::Done, _) => "Finished.".into(),
-                _ => "The agent didn't finish.".into(),
-            });
-            push::notify(&self.hub, &self.cfg, None, &self.cfg.name, &body, kind, None);
+            let body = if self.cfg.is_coord() && !sent.is_empty() {
+                sent.join("\n\n")
+            } else {
+                final_text.unwrap_or_else(|| match (kind, reacted) {
+                    (AlertKind::Done, Reacted::With(emoji)) => format!("Reacted {emoji} to your message"),
+                    (AlertKind::Done, _) => "Finished.".into(),
+                    _ => "The agent didn't finish.".into(),
+                })
+            };
+            let notify_cfg = if self.cfg.is_coord() {
+                self.hub.store.bot(self.cfg.owner()).ok().flatten().map(|row| row.config)
+            } else {
+                Some(self.cfg.clone())
+            };
+            if let Some(cfg) = notify_cfg {
+                push::notify(&self.hub, &cfg, None, &cfg.name, &body, kind, None);
+            }
         }
         waits
     }

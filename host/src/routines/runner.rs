@@ -426,7 +426,7 @@ fn tick(hub: &Arc<Hub>) -> Result<()> {
         };
         // A task in the bot's box: it waits its turn there, and the chat stays free.
         // One with a folder of its own too: only a thread can work elsewhere than the bot's folder.
-        if crate::chat::work::boxed(&bot.config) || hub.routines.has_folder(&run.routine_id) {
+        if crate::chat::work::boxed_routine(&bot.config) || hub.routines.has_folder(&run.routine_id) {
             hub.routines.put_in_box(hub, &run)?;
             continue;
         }

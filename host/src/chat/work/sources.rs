@@ -18,10 +18,15 @@ use codync_network::Access;
 use serde_json::json;
 use std::sync::Arc;
 
-/// Whether `cfg`'s routine runs and the requests other bots send it are tasks in its box. A bot that uses the
-/// computer or manages the team still keeps them as turns in its chat, as before its threads got both (under the
-/// computer and team locks); moving them to the box, and deleting the chat's run and request turns, is its own change.
+/// Whether the requests other bots send `cfg` are tasks in its box: every main bot runs incoming `BotRequest`s in
+/// background box threads so `Lane::main` stays free for the user.
 pub fn boxed(cfg: &BotConfig) -> bool {
+    !(cfg.is_thread() || cfg.is_group())
+}
+
+/// Whether `cfg`'s routine runs are tasks in its box. A bot that uses the computer or manages the team still keeps
+/// scheduled routines in its chat where existing workflows rely on the main chat session.
+pub fn boxed_routine(cfg: &BotConfig) -> bool {
     !(cfg.is_thread() || cfg.is_group() || cfg.computer || cfg.manage_team)
 }
 
@@ -193,13 +198,28 @@ pub(super) fn add_thread_by(
 /// was cancelled.
 pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
     let source = Source::Request { id: request.sender().map(str::to_owned) };
-    let task = Task { source, ..Task::waiting(&title(request.quote()), &request.prompt, None, None, 0) };
+    let mut task = Task { source, ..Task::waiting(&title(request.quote()), &request.prompt, None, None, 0) };
     let (id, source) = (task.id.clone(), task.source.clone());
     hub.work.requests.locked().insert(id.clone(), request);
-    if let Err(error) = put(hub, bot, task) {
-        host_error!(hub, "couldn't put a bot's request in the box", bot, error = format!("{error:#}"));
-        hub.work.requests.locked().remove(&id);
-        return;
+    let saved = tasks::change(hub, bot, |tasks| {
+        if hub.store.bot(bot)?.is_none_or(|row| row.deleted) {
+            return Ok(false);
+        }
+        task.order = tasks::last(tasks);
+        tasks.push(task);
+        Ok(true)
+    });
+    match saved {
+        Ok(true) => {}
+        Ok(false) => {
+            hub.work.requests.locked().remove(&id);
+            return;
+        }
+        Err(error) => {
+            host_error!(hub, "couldn't put a bot's request in the box", bot, error = format!("{error:#}"));
+            hub.work.requests.locked().remove(&id);
+            return;
+        }
     }
     added(hub, &source);
     dispatch(hub, bot);
@@ -475,13 +495,17 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_with_the_computer_or_the_team_keeps_runs_and_requests_in_its_chat() {
+    fn requests_box_for_all_main_bots_while_routines_follow_computer_and_team() {
         let store = Store::open(std::path::Path::new(":memory:")).expect("a store");
         let plain = crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp");
         assert!(boxed(&plain));
-        assert!(!boxed(&BotConfig { computer: true, ..plain.clone() }));
-        assert!(!boxed(&BotConfig { manage_team: true, ..plain.clone() }));
+        assert!(boxed(&BotConfig { computer: true, ..plain.clone() }));
+        assert!(boxed(&BotConfig { manage_team: true, ..plain.clone() }));
         assert!(!boxed(&BotConfig { thread_of: Some("b1".into()), ..plain.clone() }));
+        assert!(boxed_routine(&plain));
+        assert!(!boxed_routine(&BotConfig { computer: true, ..plain.clone() }));
+        assert!(!boxed_routine(&BotConfig { manage_team: true, ..plain.clone() }));
+        assert!(!boxed_routine(&BotConfig { thread_of: Some("b1".into()), ..plain.clone() }));
         assert_eq!(source_of(&store, &plain), Source::Bot);
     }
 }

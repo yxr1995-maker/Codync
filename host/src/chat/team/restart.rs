@@ -136,7 +136,7 @@ fn settle(hub: &Arc<Hub>, notices: &[Entry]) {
 }
 
 /// An outcome the sender's reply turn never took goes to that turn again, as its notice keeps it.
-fn relay(hub: &Hub, notice: &Entry) {
+fn relay(hub: &Arc<Hub>, notice: &Entry) {
     let (data, message) = (&notice.data, &notice.data["botMessage"]);
     let (Some(id), Some(sender), Some(target)) =
         (data["delegationId"].as_str(), message["sourceBotId"].as_str(), message["targetBotId"].as_str())
@@ -185,7 +185,7 @@ fn relay(hub: &Hub, notice: &Entry) {
         )
     };
     // A sender that was deleted has no turn to take it.
-    if let Err(cmd) = hub.offer_cmd(&recipient, Cmd::BotReply(reply))
+    if let Err(cmd) = super::coord::offer_reply(hub, &recipient, reply)
         && let Cmd::BotReply(reply) = *cmd
     {
         relayed(hub, &[reply], &[]);

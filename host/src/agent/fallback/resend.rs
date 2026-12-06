@@ -105,7 +105,7 @@ fn arm(hub: &Arc<Hub>, bot: String, pending: Pending) {
 fn fire(hub: &Hub, bot: &str, pending: &Pending) -> Result<()> {
     hub.store.kv_delete(&key(bot))?;
     let Some(row) = hub.store.bot(bot)?.filter(|b| !b.deleted) else { return Ok(()) };
-    if row.config.is_thread() && crate::chat::work::card_task(&hub.store, &row.config).is_none() {
+    if row.config.in_box() && crate::chat::work::card_task(&hub.store, &row.config).is_none() {
         mark(hub, pending, State::Cancelled);
         return Ok(());
     }

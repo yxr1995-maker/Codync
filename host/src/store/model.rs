@@ -295,6 +295,9 @@ pub const THREAD_PREFIX: &str = "thread-";
 /// A group reply thread's id starts with this (a thread bot's prefix too): `chat::group::thread`.
 pub const ROOM_PREFIX: &str = "thread-room-";
 
+/// A coordination thread's id starts with this (a thread bot's prefix too): `chat::team::coord`.
+pub const COORD_PREFIX: &str = "thread-coord-";
+
 /// A thread bot started before this release keeps the id it had: its transcript, session and cards are keyed by it.
 const OLD_THREAD_PREFIX: &str = "task-";
 
@@ -313,6 +316,16 @@ pub fn is_room_id(id: &str) -> bool {
     id.starts_with(ROOM_PREFIX)
 }
 
+/// Whether `id` is a coordination thread's (`chat::team::coord`).
+pub fn is_coord_id(id: &str) -> bool {
+    id.starts_with(COORD_PREFIX)
+}
+
+/// The coordination thread id for `bot`.
+pub fn coord_id(bot: &str) -> String {
+    format!("{COORD_PREFIX}{bot}")
+}
+
 impl BotConfig {
     pub fn is_group(&self) -> bool {
         self.kind == BotKind::Group
@@ -327,9 +340,14 @@ impl BotConfig {
         self.is_thread() && is_room_id(&self.id)
     }
 
-    /// A thread of the bot's box, on a task: a thread that isn't a group reply thread.
+    /// A coordination thread (`chat::team::coord`): a bot's persistent track for `BotReply`s, outside the box.
+    pub fn is_coord(&self) -> bool {
+        self.is_thread() && is_coord_id(&self.id)
+    }
+
+    /// A thread of the bot's box, on a task: a thread that isn't a group reply thread or a coordination thread.
     pub fn in_box(&self) -> bool {
-        self.is_thread() && !self.is_room()
+        self.is_thread() && !self.is_room() && !self.is_coord()
     }
 
     /// Effective workspace sharing access for a group.

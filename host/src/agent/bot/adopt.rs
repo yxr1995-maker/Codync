@@ -218,7 +218,7 @@ impl Actor {
             return false;
         };
         // Work left detached ends the thread's task (`LeftRunning`), so `work::pick_up` would never take it over.
-        if self.cfg.is_thread() && !self.waits_on_background().await {
+        if self.cfg.in_box() && !self.waits_on_background().await {
             return false;
         }
         self.leave(None, session, None).await

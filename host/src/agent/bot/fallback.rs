@@ -970,6 +970,8 @@ mod tests {
             prompt_id: None,
             switch_timeout_override: None,
             rewinding: None,
+            coalesce_deadline: None,
+            user_priority_streak: 0,
         }
     }
 

@@ -44,7 +44,7 @@ pub fn acting_as(hub: &Hub, bot: &str, what: &str) -> Result<String> {
     let Some(cfg) = hub.store.bot(bot)?.map(|row| row.config).filter(crate::store::BotConfig::is_thread) else {
         return Ok(bot.to_owned());
     };
-    if sources::source_of(&hub.store, &cfg).own() {
+    if !cfg.is_coord() && sources::source_of(&hub.store, &cfg).own() {
         refuse_in_thread(hub, bot, what)?;
     }
     Ok(cfg.owner().to_owned())
@@ -64,7 +64,12 @@ fn chat_only(name: &str) -> bool {
 /// Whether `chat`'s `chat` server lists and answers tool `name`: a bot's every tool, a thread's none of the
 /// [`chat_only`] ones but `react` for a group reply thread, which answers its room's messages.
 pub fn thread_may(chat: ChatOf, name: &str) -> bool {
-    chat == ChatOf::Bot || !chat_only(name) || (chat == ChatOf::Room && name == crate::chat::reactions::TOOL)
+    match chat {
+        ChatOf::Bot => true,
+        ChatOf::Coord => matches!(name, "send_message" | "work_status" | "recall_task") || !chat_only(name),
+        ChatOf::Room => !chat_only(name) || name == crate::chat::reactions::TOOL,
+        ChatOf::Thread => !chat_only(name),
+    }
 }
 
 /// Refuses a thread a call to a tool its `chat` server doesn't list ([`thread_may`]).
@@ -151,8 +156,14 @@ fn call_now(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result<Value
         "steer_task" => steer_task(hub, bot, args),
         TELL => tell(hub, bot, args),
         super::ask_chat::ANSWER => super::ask_chat::answer(hub, bot, args),
-        "work_status" => status(hub, bot),
-        "recall_task" => recall::call(hub, bot, args),
+        "work_status" => {
+            let owner = if crate::store::is_coord_id(bot) { super::owner(&hub.store, bot) } else { bot.to_owned() };
+            status(hub, &owner)
+        }
+        "recall_task" => {
+            let owner = if crate::store::is_coord_id(bot) { super::owner(&hub.store, bot) } else { bot.to_owned() };
+            recall::call(hub, &owner, args)
+        }
         _ => bail!("unknown work tool: {name}"),
     }
 }

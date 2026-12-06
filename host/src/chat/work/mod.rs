@@ -50,7 +50,9 @@ pub use prompts::Writer;
 pub use prompts::{BRIEF, EACH_TURN, asked, in_thread, relayed, report_notice, report_prompt};
 pub use rename::rename;
 pub use seen::{card_alert_target, mark_seen, user_started};
-pub use sources::{access_of, add_request, add_routine, add_thread, boxed, routines_changed, source_of, stop_request};
+pub use sources::{
+    access_of, add_request, add_routine, add_thread, boxed, boxed_routine, routines_changed, source_of, stop_request,
+};
 pub use steer::{Steer, cut_in, drop_task, first, retry, start_anyway, stop};
 #[cfg(test)]
 pub use tasks::put_working_for_test;
@@ -317,6 +319,7 @@ fn align_threads(hub: &Hub) {
         .thread_bots()
         .unwrap_or_default()
         .into_iter()
+        .filter(|row| row.config.in_box())
         .filter_map(|row| {
             let was = row.config;
             let bot = bots.entry(was.owner().to_owned()).or_insert_with_key(|owner| {
@@ -424,7 +427,7 @@ pub fn mark(store: &Store, cfg: &BotConfig) -> Option<TaskMark> {
 /// Thread `cfg`'s session began on its task: once, so a later session of the thread (a restart, a fallback) doesn't
 /// make the task's worktree again.
 pub fn began(hub: &Hub, cfg: &BotConfig) {
-    if cfg.is_thread() && task_of(&hub.store, cfg).is_some_and(|task| !task.began) {
+    if cfg.in_box() && task_of(&hub.store, cfg).is_some_and(|task| !task.began) {
         update(hub, cfg, "its start", |task| task.began = true);
     }
 }
@@ -685,11 +688,15 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
 
 /// A deleted bot's box goes with it, and so do the requests it hadn't answered.
 pub fn forget(hub: &Hub, bot: &str) {
-    let tasks = tasks::load(&hub.store, bot);
+    let tasks = {
+        let _g = hub.work.boxes.locked();
+        let tasks = tasks::load(&hub.store, bot);
+        tasks::forget(&hub.store, bot);
+        tasks
+    };
     sources::forget_requests(hub, &tasks);
     worktree::leave(None, &tasks);
     plain::forget_folders(&tasks);
-    tasks::forget(&hub.store, bot);
     archive::forget(hub, bot);
     hub.work.rings.forget(bot);
 }

@@ -79,7 +79,7 @@ fn move_bot(hub: &Hub, mut cfg: BotConfig, session: Option<String>) -> Result<()
     move_uploads(&crate::chat::uploads::data_root(&cfg.id), &home.join("uploads"))?;
     // A bot whose routines run in its chat (computer use, Manage the team) keeps them there, with those tools; a
     // folder would move each run into a thread without them. They run at home from here.
-    if crate::chat::work::boxed(&cfg) {
+    if crate::chat::work::boxed_routine(&cfg) {
         crate::routines::stamp_folder(&hub.store, &cfg.id, &old)?;
     }
     crate::agent::bot::owe_move(&hub.store, &cfg, session)?;

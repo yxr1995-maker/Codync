@@ -2270,7 +2270,7 @@ fn replied(
         access,
         entry: None,
     };
-    let _ = hub.send_cmd(&sender, Cmd::BotReply(reply));
+    let _ = super::coord::send_reply(hub, &sender, reply);
 }
 
 #[cfg(test)]
