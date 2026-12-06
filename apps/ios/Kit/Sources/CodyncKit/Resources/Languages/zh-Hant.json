@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "讀寫權限允許此群組中的遠端智能體修改與刪除所選資料夾中的檔案。",
   "Based on the current context · Not written to the main chat": "基於目前上下文 · 不寫入主聊",
   "Referenced {count} messages · {name}": "已引用 {count} 則訊息 · {name}",
-  "Bring conclusion to chat": "將結論帶回主聊",
   "Keep asking, won't write to the main chat…": "繼續追問，不會寫入主聊…",
   "Clear": "清空",
   "Close side question": "關閉旁問",
@@ -2931,5 +2930,6 @@
   "Another tool confirmation is already open": "另一個工具確認已開啟",
   "MCP app could not load": "無法載入 MCP 應用程式",
   "MCP app is too large to display": "MCP 應用程式過大，無法顯示",
-  "MCP app was stopped for safety": "MCP 應用程式已因安全因素停止"
+  "MCP app was stopped for safety": "MCP 應用程式已因安全因素停止",
+  "Side question conclusion: {text}": "側問結論：{text}"
 }

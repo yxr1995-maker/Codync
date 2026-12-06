@@ -262,22 +262,50 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await expect(transcript).not.toContainText('TRY_ECHO')
     expect(await mainMessages.count()).toBe(beforeMessages)
 
-    // Back closes the window but keeps its draft and its questions for the next open.
+    // No second bring-back control in the footer; the top-left button carries that action.
+    await expect(panel.getByRole('button', { name: 'Bring conclusion to chat' })).toHaveCount(0)
+
+    // With no answer yet, the top-left button only closes: no quote, no draft injection, no transcript change.
+    await back.click()
+    await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
+    await expect(draft).toHaveAttribute('data-value', '')
+    expect(await mainMessages.count()).toBe(beforeMessages)
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
+
     await panel.locator('.side-ask-input').fill('draft kept')
     const turns = await panel.locator('.side-ask-turn').count()
     await back.click()
     await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toContainText('Side question conclusion: Question: TRY_ECHO second?')
+    await expect(draft).toHaveAttribute('data-value', '')
+    expect(await mainMessages.count()).toBe(beforeMessages)
+    await page.locator('.composer-reply').getByRole('button', { name: 'Cancel reply' }).click()
+    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
+
     await draft.fill('/side')
     await draft.press('Enter')
     await expect(panel).toBeVisible()
     await expect(panel.locator('.side-ask-input')).toHaveValue('draft kept')
     await expect(panel.locator('.side-ask-turn')).toHaveCount(turns)
 
-    await panel.getByRole('button', { name: 'Bring conclusion to chat' }).click()
-    await expect(draft).toHaveAttribute('data-value', /Question: TRY_ECHO second\?/)
-    expect(await mainMessages.count()).toBe(beforeMessages)
-    await panel.getByRole('button', { name: 'Clear', exact: true }).click()
-    await expect(panel.locator('.side-ask-bubble')).toHaveCount(0)
+    await back.click()
+    await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toContainText('Side question conclusion: Question: TRY_ECHO second?')
+    await draft.fill('Please check this one.')
+    await draft.press('Enter')
+    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
+    await expect(transcript.locator('.bubble.user').last()).toContainText('Side question conclusion: Question: TRY_ECHO second?')
+    expect(await mainMessages.count()).toBe(beforeMessages + 1)
+
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
+    await panel.getByRole('button', { name: 'Close side question' }).click()
+    await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toContainText('Side question conclusion: Question: TRY_ECHO second?')
 
     // Esc closes; a composing IME keeps its own Escape.
     await page.evaluate(() => {

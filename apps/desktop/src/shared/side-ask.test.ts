@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   EMPTY_SIDE_ASK,
-  draftWithConclusion,
   latestConclusion,
   sideActionsShown,
   sideAskBody,
@@ -68,11 +67,7 @@ test('a follow-up carries this side conversation and the main chat snapshot, whi
   assert.deepEqual(entries, before, 'asking beside the chat leaves the main conversation exactly as it was')
 })
 
-test('the conclusion edits the main draft only, and clear resets the side conversation', () => {
-  const existing = 'my own note'
-  assert.equal(draftWithConclusion(existing, 'the side conclusion'), 'my own note\n\nthe side conclusion')
-  assert.equal(existing, 'my own note', 'the draft in hand is not changed behind the composer')
-  assert.equal(draftWithConclusion('', 'the side conclusion'), 'the side conclusion')
+test('clear resets the side conversation', () => {
   const state = run(
     EMPTY_SIDE_ASK,
     { type: 'draft', draft: 'why?' },

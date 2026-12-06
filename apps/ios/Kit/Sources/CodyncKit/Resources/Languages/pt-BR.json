@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Leitura e gravação permite que agentes remotos deste grupo modifiquem e excluam arquivos na pasta selecionada.",
   "Based on the current context · Not written to the main chat": "Com base no contexto atual · Não é escrito no chat principal",
   "Referenced {count} messages · {name}": "{count} mensagens citadas · {name}",
-  "Bring conclusion to chat": "Trazer conclusão para o chat",
   "Keep asking, won't write to the main chat…": "Continuar perguntando, sem escrever no chat principal…",
   "Clear": "Limpar",
   "Close side question": "Fechar pergunta lateral",
@@ -2931,5 +2930,6 @@
   "Another tool confirmation is already open": "Outra confirmação de ferramenta já está aberta",
   "MCP app could not load": "Não foi possível carregar o app MCP",
   "MCP app is too large to display": "O app MCP é grande demais para ser exibido",
-  "MCP app was stopped for safety": "O app MCP foi interrompido por segurança"
+  "MCP app was stopped for safety": "O app MCP foi interrompido por segurança",
+  "Side question conclusion: {text}": "Conclusão da pergunta à parte: {text}"
 }

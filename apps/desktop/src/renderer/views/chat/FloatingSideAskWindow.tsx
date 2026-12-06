@@ -13,12 +13,13 @@ import './floating-side-ask.css'
  * stay open next to it. Drag and resize use Pointer Events so a mouse, pen or trackpad all behave the same; a
  * press on one of its own controls (the back and close buttons first of all) is never taken as the start of a drag.
  */
-export function FloatingSideAskWindow({ open, name, onClose, children }: {
+export function FloatingSideAskWindow({ open, name, onClose, onBack, children }: {
   open: boolean
   /** Whose chat this asks about, shown after the title. */
   name?: string
   children: ReactNode
   onClose: () => void
+  onBack: () => void
 }) {
   const tr = useTr()
   const [box, setBox] = useState<FloatingGeometry | null>(null)
@@ -124,7 +125,7 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
           className="floating-side-ask-back"
           aria-label={tr('Back to main conversation')}
           title={tr('Back to main conversation')}
-          onClick={onClose}
+          onClick={onBack}
         >
           <Icon name="arrow.left" size={14} />
           <span className="floating-side-ask-back-text">{tr('Main conversation')}</span>

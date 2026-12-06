@@ -2767,7 +2767,6 @@
   "Read & write lets remote agents in this group modify and delete files inside the selected folder.": "Режим «Чтение и запись» позволяет удалённым агентам группы изменять и удалять файлы в выбранной папке.",
   "Based on the current context · Not written to the main chat": "На основе текущего контекста · Не записывается в основной чат",
   "Referenced {count} messages · {name}": "Использовано сообщений: {count} · {name}",
-  "Bring conclusion to chat": "Вернуть вывод в чат",
   "Keep asking, won't write to the main chat…": "Продолжить спрашивать, не записывая в основной чат…",
   "Clear": "Очистить",
   "Close side question": "Закрыть боковой вопрос",
@@ -2931,5 +2930,6 @@
   "Another tool confirmation is already open": "Другое подтверждение инструмента уже открыто",
   "MCP app could not load": "Не удалось загрузить приложение MCP",
   "MCP app is too large to display": "Приложение MCP слишком велико для отображения",
-  "MCP app was stopped for safety": "Приложение MCP остановлено в целях безопасности"
+  "MCP app was stopped for safety": "Приложение MCP остановлено в целях безопасности",
+  "Side question conclusion: {text}": "Вывод побочного вопроса: {text}"
 }
