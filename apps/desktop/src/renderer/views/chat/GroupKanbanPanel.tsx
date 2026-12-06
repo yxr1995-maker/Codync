@@ -289,6 +289,7 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
               <Text size="caption" tone="tertiary">{tr('Edit')}</Text>
             </button>
             <GoalAddMenu
+              disabled={!loaded}
               onAddCriterion={startAddFirstCriterion}
               onAddAnnouncement={announcement ? undefined : startEditAnnouncement}
             />
@@ -336,11 +337,11 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
           <div
             key={item.id}
             className="kanban-criterion-row"
-            title={tr(item.done ? 'Acceptance criteria' : 'Mark done')}
           >
             <button
               type="button"
               className="kanban-criterion-main"
+              title={tr(item.done ? 'Acceptance criteria' : 'Mark done')}
               onClick={() => toggleCriterion(item.id)}
             >
               <span className="kanban-criterion-check" aria-hidden="true">
@@ -606,7 +607,7 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
             </CardForm>
             <div className="kanban-sheet-footer">
               <DialogButton onClick={() => setEditingAnnouncement(false)}>{tr('Cancel')}</DialogButton>
-              <DialogButton kind="prominent" disabled={!announcementDraft.trim()} onClick={saveAnnouncement}>
+              <DialogButton kind="prominent" onClick={saveAnnouncement}>
                 {tr('Save')}
               </DialogButton>
             </div>
@@ -617,7 +618,7 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   )
 }
 
-function GoalAddMenu({ onAddCriterion, onAddAnnouncement }: { onAddCriterion: () => void; onAddAnnouncement?: () => void }) {
+function GoalAddMenu({ disabled, onAddCriterion, onAddAnnouncement }: { disabled: boolean; onAddCriterion: () => void; onAddAnnouncement?: () => void }) {
   const tr = useTr()
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -630,6 +631,7 @@ function GoalAddMenu({ onAddCriterion, onAddAnnouncement }: { onAddCriterion: ()
         size={26}
         iconSize={14}
         menuOpen={open}
+        disabled={disabled}
         className="kanban-goal-menu"
         onClick={() => setOpen((value) => !value)}
       />

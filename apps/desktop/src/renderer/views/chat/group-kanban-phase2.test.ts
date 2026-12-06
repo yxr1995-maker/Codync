@@ -85,6 +85,7 @@ test('a save carries the revision so the host can compare and set', () => {
 test('Phase 2 CSS keeps the 4px ruler, 52px rows and no status dots or strikethrough on criteria', () => {
   const kanbanCss = readFileSync(new URL('./group-kanban.css', import.meta.url), 'utf8')
   const detailsCss = readFileSync(new URL('./details-panel.css', import.meta.url), 'utf8')
+  const groupSectionCss = detailsCss.slice(detailsCss.indexOf('/* Group sidebar:'), detailsCss.indexOf('.group-plugin-sheet-body'))
   const panel = readFileSync(new URL('./GroupKanbanPanel.tsx', import.meta.url), 'utf8')
   const details = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
 
@@ -97,8 +98,13 @@ test('Phase 2 CSS keeps the 4px ruler, 52px rows and no status dots or strikethr
 
   assert.match(panel, /setChecklistOpen\(true\)/)
   assert.match(panel, /setAddingCriterion\(true\)/)
-  assert.match(panel, /tr\(item\.done \? 'Acceptance criteria' : 'Mark done'\)/)
+  assert.match(panel, /className="kanban-criterion-main"\n\s+title=\{tr\(item\.done \? 'Acceptance criteria' : 'Mark done'\)\}/)
   assert.match(panel, /if \(announcement === board\.announcement\) return/)
+  assert.doesNotMatch(panel, /disabled=\{!announcementDraft\.trim\(\)\}/)
+  assert.doesNotMatch(kanbanCss, /\.kanban-checklist\s*\{/)
+  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-row:hover\)/)
+  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-row:focus-within\)/)
+  assert.match(groupSectionCss, /\.card-row:has\(> \.kanban-criterion-add:hover\)/)
 
   assert.doesNotMatch(kanbanCss, /\.kanban-criterion[\w-]*\s*\{[^}]*?text-decoration/)
   assert.doesNotMatch(kanbanCss, /\.kanban-criterion[\w-]*\s*\{[^}]*?border-/)

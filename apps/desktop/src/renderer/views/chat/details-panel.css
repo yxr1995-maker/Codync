@@ -376,7 +376,10 @@
 .group-details-flow .card-row:has(.group-member-add:hover),
 .group-details-flow .card-row:has(.group-card-action-row:hover),
 .group-details-flow .card-row:has(.kanban-goal-row:hover),
-.group-details-flow .card-row:has(.kanban-task-main:hover) {
+.group-details-flow .card-row:has(.kanban-task-main:hover),
+.group-details-flow .card-row:has(> .kanban-criterion-row:hover),
+.group-details-flow .card-row:has(> .kanban-criterion-row:focus-within),
+.group-details-flow .card-row:has(> .kanban-criterion-add:hover) {
   background: var(--field);
 }
 .group-details-flow .member-row {
