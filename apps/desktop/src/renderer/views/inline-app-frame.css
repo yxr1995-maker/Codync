@@ -1,0 +1,93 @@
+/* Reusable 1:1 interactive inline canvas container (Artifacts & future MCP Apps ui:// cards). */
+
+.inline-app-frame {
+  position: relative;
+  width: 100%;
+  height: 320px;
+  min-height: 240px;
+  max-height: 520px;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.inline-app-frame-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.inline-app-frame-viewport.interacting {
+  box-shadow: inset 0 0 0 1px var(--stroke-strong);
+}
+
+.inline-app-frame-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: var(--surface);
+}
+
+.inline-app-frame-iframe.resting,
+.inline-app-frame-viewport.resting .sandboxed-frame-outer {
+  pointer-events: none;
+}
+
+.inline-app-frame-iframe.interactive,
+.inline-app-frame-viewport.interactive .sandboxed-frame-outer {
+  pointer-events: auto;
+}
+
+.inline-app-frame-viewport .sandboxed-frame-shell {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  min-height: 0;
+  height: 100%;
+}
+
+/* Captures wheel passthrough to the chat transcript before pointerdown/focus activates canvas interaction. */
+.inline-app-frame-guard {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.inline-app-frame-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.inline-app-frame-expand {
+  background: var(--frosted);
+  color: var(--secondary);
+  backdrop-filter: blur(8px);
+}
+
+.inline-app-frame-expand:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.inline-app-frame-state,
+.inline-app-frame-paused {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  padding: 16px;
+  background: var(--surface);
+  text-align: center;
+}

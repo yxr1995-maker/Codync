@@ -2855,5 +2855,10 @@
   "No tasks yet": "Задач пока нет",
   "Move to": "Переместить в",
   "Extension views": "Представления расширений",
-  "Group settings": "Настройки группы"
+  "Group settings": "Настройки группы",
+  "Expand in right panel": "Развернуть в правой панели",
+  "Open in preview": "Открыть в предпросмотре",
+  "Interactive preview": "Интерактивный предпросмотр",
+  "Preview paused": "Предпросмотр приостановлен",
+  "Resume interaction": "Возобновить взаимодействие"
 }

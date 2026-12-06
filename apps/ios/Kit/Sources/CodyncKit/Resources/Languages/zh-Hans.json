@@ -2855,5 +2855,10 @@
   "No tasks yet": "还没有任务",
   "Move to": "移动到",
   "Extension views": "扩展视图",
-  "Group settings": "群设置"
+  "Group settings": "群设置",
+  "Expand in right panel": "在右侧面板中展开",
+  "Open in preview": "在预览中打开",
+  "Interactive preview": "可交互预览",
+  "Preview paused": "预览已暂停",
+  "Resume interaction": "恢复交互"
 }

@@ -2855,5 +2855,10 @@
   "No tasks yet": "Noch keine Aufgaben",
   "Move to": "Verschieben nach",
   "Extension views": "Erweiterungsansichten",
-  "Group settings": "Gruppeneinstellungen"
+  "Group settings": "Gruppeneinstellungen",
+  "Expand in right panel": "Im rechten Bereich erweitern",
+  "Open in preview": "In Vorschau öffnen",
+  "Interactive preview": "Interaktive Vorschau",
+  "Preview paused": "Vorschau pausiert",
+  "Resume interaction": "Interaktion fortsetzen"
 }

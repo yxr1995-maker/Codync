@@ -2855,5 +2855,10 @@
   "No tasks yet": "Aucune tâche pour le moment",
   "Move to": "Déplacer vers",
   "Extension views": "Vues d’extension",
-  "Group settings": "Paramètres du groupe"
+  "Group settings": "Paramètres du groupe",
+  "Expand in right panel": "Développer dans le panneau droit",
+  "Open in preview": "Ouvrir dans l’aperçu",
+  "Interactive preview": "Aperçu interactif",
+  "Preview paused": "Aperçu en pause",
+  "Resume interaction": "Reprendre l’interaction"
 }

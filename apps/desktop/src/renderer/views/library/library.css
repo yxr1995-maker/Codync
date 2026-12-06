@@ -1,38 +1,34 @@
-/* The Library: artifact cards in the chat, an artifact over its chat, and the details panel's list. */
+/* The Library: inline interactive artifact cards in chat, full artifact view over chat, and the details panel list. */
 
-/* The card: the top of the artifact, drawn at a desktop width and scaled to half, cut off at the footer. */
 .artifact-card {
   display: flex;
   flex-direction: column;
-  width: 380px;
+  width: min(100%, var(--column));
   max-width: 100%;
   text-align: left;
-  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
   border-radius: var(--radius-l);
   overflow: hidden;
-  transition: transform var(--press);
 }
-.artifact-card:active {
-  transform: scale(0.98);
-}
-.artifact-card-preview {
-  position: relative;
-  height: 220px;
-  /* The frame is its own layer: clipped by this path, its corners follow the card's (just inside its border). */
-  clip-path: inset(0 round calc(var(--radius-l) - 1px) calc(var(--radius-l) - 1px) 0 0);
-}
-/* White behind an artifact without a background of its own, kept off the clipped edge: under the frame's
-   antialiased corners it would show as light slivers. */
-.artifact-card-preview::before {
-  content: '';
-  position: absolute;
-  inset: 2px 2px 0;
-  background: white;
-  border-radius: var(--radius-m) var(--radius-m) 0 0;
-}
+
 .artifact-card-footer {
-  padding: 12px 14px;
-  border-top: 1px solid var(--border);
+  display: block;
+  width: 100%;
+  padding: 12px 16px;
+  text-align: left;
+  color: var(--text);
+  background: transparent;
+  box-shadow: inset 0 1px 0 var(--border);
+  transition: background-color var(--hover), transform var(--press);
+}
+
+.artifact-card-footer:hover {
+  background: var(--field);
+}
+
+.artifact-card-footer:active {
+  transform: scale(0.99);
 }
 
 .artifact-frame {
@@ -40,16 +36,7 @@
   width: 100%;
   height: 100%;
   border: none;
-  background: white;
-}
-.artifact-frame.preview {
-  position: relative;
-  background: none;
-  width: 760px;
-  height: 440px;
-  transform: scale(0.5);
-  transform-origin: 0 0;
-  pointer-events: none;
+  background: var(--surface);
 }
 
 /* The artifact over its chat: the chat's own chrome on top, the artifact under it, the message box floating below. */
@@ -88,16 +75,16 @@
 .artifact-error {
   max-width: var(--column);
   margin: 0 auto;
-  padding: 0 24px 6px;
+  padding: 0 24px 8px;
 }
 
 /* The details panel's Library. */
 .library-empty {
-  padding: 14px 16px;
+  padding: 12px 16px;
 }
 .library-row {
-  min-height: 46px;
-  padding: 4px 6px 4px 14px;
+  min-height: 44px;
+  padding: 4px 8px 4px 16px;
 }
 .library-row-main {
   min-width: 0;
@@ -111,13 +98,13 @@
 .library-row-open {
   flex: 1;
   min-width: 0;
-  padding: 6px 0;
+  padding: 8px 0;
   text-align: left;
 }
 .library-row-field {
   flex: 1;
   min-width: 0;
-  padding: 6px 0;
+  padding: 8px 0;
   font: inherit;
   font-size: var(--text-callout);
   color: var(--text);

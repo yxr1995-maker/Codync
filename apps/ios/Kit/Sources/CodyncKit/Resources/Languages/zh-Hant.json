@@ -2855,5 +2855,10 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Expand in right panel": "在右側面板中展開",
+  "Open in preview": "在預覽中開啟",
+  "Interactive preview": "互動式預覽",
+  "Preview paused": "預覽已暫停",
+  "Resume interaction": "恢復互動"
 }

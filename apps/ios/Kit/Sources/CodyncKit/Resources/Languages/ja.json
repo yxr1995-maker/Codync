@@ -2855,5 +2855,10 @@
   "No tasks yet": "タスクはまだありません",
   "Move to": "移動",
   "Extension views": "拡張ビュー",
-  "Group settings": "グループ設定"
+  "Group settings": "グループ設定",
+  "Expand in right panel": "右パネルで展開",
+  "Open in preview": "プレビューで開く",
+  "Interactive preview": "インタラクティブプレビュー",
+  "Preview paused": "プレビューは一時停止中です",
+  "Resume interaction": "操作を再開"
 }

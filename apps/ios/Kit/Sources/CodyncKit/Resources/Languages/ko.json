@@ -2855,5 +2855,10 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Expand in right panel": "오른쪽 패널에서 펼치기",
+  "Open in preview": "미리 보기에서 열기",
+  "Interactive preview": "대화형 미리 보기",
+  "Preview paused": "미리 보기가 일시 중지됨",
+  "Resume interaction": "상호작용 재개"
 }
