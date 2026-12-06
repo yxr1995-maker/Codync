@@ -293,7 +293,7 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
         setConflictNotice(true)
         return
       }
-      if (result.meta) setMeta(parseGroupMeta(result.meta))
+      if (result.meta) setMeta((prev) => prev === next ? parseGroupMeta(result.meta) : prev)
     }).catch(() => undefined)
   }, [store, botId])
 

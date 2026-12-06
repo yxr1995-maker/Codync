@@ -179,10 +179,15 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
     setEditingAnnouncement(true)
   }
 
+  const startAddFirstCriterion = () => {
+    setChecklistOpen(true)
+    setAddingCriterion(true)
+  }
+
   const saveAnnouncement = () => {
     const announcement = announcementDraft.trim()
     setEditingAnnouncement(false)
-    if (!announcement || announcement === board.announcement) return
+    if (announcement === board.announcement) return
     analytics.track({ event: 'group_kanban', action: 'announcement' })
     update({ ...board, announcement })
   }
@@ -283,7 +288,10 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
             <button type="button" className="kanban-goal-edit" disabled={!loaded} onClick={startEditGoal}>
               <Text size="caption" tone="tertiary">{tr('Edit')}</Text>
             </button>
-            {announcement ? null : <AnnouncementAddMenu onAdd={startEditAnnouncement} />}
+            <GoalAddMenu
+              onAddCriterion={startAddFirstCriterion}
+              onAddAnnouncement={announcement ? undefined : startEditAnnouncement}
+            />
           </div>
         ) : null}
       >
@@ -324,58 +332,55 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
             </Text>
           </button>
         )}
-        {!checklistOpen ? null : (
-          <div className="kanban-checklist">
-            {board.checklist.map((item) => (
-              <Fragment key={item.id}>
-                <div className="kanban-criterion-row">
-                  <button
-                    type="button"
-                    className="kanban-criterion-main"
-                    title={tr(item.done ? 'Mark done' : 'Acceptance criteria')}
-                    onClick={() => toggleCriterion(item.id)}
-                  >
-                    <span className="kanban-criterion-check" aria-hidden="true">
-                      {item.done ? <Icon name="checkmark" size={11} weight="semibold" /> : null}
-                    </span>
-                    <Text size="body" tone={item.done ? 'secondary' : 'text'} truncate title={item.title}>
-                      {item.title}
-                    </Text>
-                  </button>
-                  <CriterionRowMenu title={item.title} onRemove={() => removeCriterion(item.id)} />
-                </div>
-              </Fragment>
-            ))}
-            {addingCriterion ? (
-              <div className="kanban-criterion-row kanban-criterion-add-row">
-                <input
-                  className="kanban-criterion-input"
-                  autoFocus
-                  value={criterionDraft}
-                  placeholder={tr('Criterion title')}
-                  aria-label={tr('Criterion title')}
-                  onChange={(event) => setCriterionDraft(event.target.value)}
-                  onBlur={commitCriterion}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-                      event.preventDefault()
-                      commitCriterion()
-                    } else if (event.key === 'Escape') {
-                      event.preventDefault()
-                      setAddingCriterion(false)
-                      setCriterionDraft('')
-                    }
-                  }}
-                />
-              </div>
-            ) : (
-              <button type="button" className="kanban-criterion-row kanban-criterion-add" onClick={() => setAddingCriterion(true)}>
-                <Icon name="plus" size={11} weight="semibold" color="var(--tertiary)" />
-                <Text size="body" tone="tertiary">{tr('Add criterion')}</Text>
-              </button>
-            )}
+        {checklistOpen ? board.checklist.map((item) => (
+          <div
+            key={item.id}
+            className="kanban-criterion-row"
+            title={tr(item.done ? 'Acceptance criteria' : 'Mark done')}
+          >
+            <button
+              type="button"
+              className="kanban-criterion-main"
+              onClick={() => toggleCriterion(item.id)}
+            >
+              <span className="kanban-criterion-check" aria-hidden="true">
+                {item.done ? <Icon name="checkmark" size={11} weight="semibold" /> : null}
+              </span>
+              <Text size="body" tone={item.done ? 'secondary' : 'text'} truncate title={item.title}>
+                {item.title}
+              </Text>
+            </button>
+            <CriterionRowMenu title={item.title} onRemove={() => removeCriterion(item.id)} />
           </div>
-        )}
+        )) : null}
+        {checklistOpen && addingCriterion ? (
+          <div className="kanban-criterion-row kanban-criterion-add-row">
+            <input
+              className="kanban-criterion-input"
+              autoFocus
+              value={criterionDraft}
+              placeholder={tr('Criterion title')}
+              aria-label={tr('Criterion title')}
+              onChange={(event) => setCriterionDraft(event.target.value)}
+              onBlur={commitCriterion}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  event.preventDefault()
+                  commitCriterion()
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setAddingCriterion(false)
+                  setCriterionDraft('')
+                }
+              }}
+            />
+          </div>
+        ) : checklistOpen ? (
+          <button type="button" className="kanban-criterion-row kanban-criterion-add" onClick={() => setAddingCriterion(true)}>
+            <Icon name="plus" size={11} weight="semibold" color="var(--tertiary)" />
+            <Text size="body" tone="tertiary">{tr('Add criterion')}</Text>
+          </button>
+        ) : null}
       </CardSection>
 
       {announcement ? (
@@ -612,7 +617,7 @@ export function GroupKanbanPanel({ group, botId, onFocusComposer }: {
   )
 }
 
-function AnnouncementAddMenu({ onAdd }: { onAdd: () => void }) {
+function GoalAddMenu({ onAddCriterion, onAddAnnouncement }: { onAddCriterion: () => void; onAddAnnouncement?: () => void }) {
   const tr = useTr()
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -620,7 +625,7 @@ function AnnouncementAddMenu({ onAdd }: { onAdd: () => void }) {
     <>
       <IconButton
         buttonRef={anchor}
-        title={tr('Add announcement')}
+        title={tr('Add criterion')}
         icon="ellipsis"
         size={26}
         iconSize={14}
@@ -633,7 +638,10 @@ function AnnouncementAddMenu({ onAdd }: { onAdd: () => void }) {
         onClose={() => setOpen(false)}
         anchor={anchor}
         side="trailing"
-        items={() => [{ title: tr('Add announcement'), icon: 'text.bubble', action: onAdd }]}
+        items={() => [
+          { title: tr('Add criterion'), icon: 'plus', action: onAddCriterion },
+          ...(onAddAnnouncement ? [{ title: tr('Add announcement'), icon: 'text.bubble', action: onAddAnnouncement }] : []),
+        ]}
       />
     </>
   )
