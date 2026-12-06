@@ -90,7 +90,7 @@ test('clampWorkbenchWidth strictly enforces 420-760px bounds', () => {
 
 test('temporary Artifact Tab helpers keep PANEL_VIEWS untouched and resolve labels/icons', () => {
   const ids: string[] = PANEL_VIEWS.map((v) => v.id)
-  assert.equal(ids.includes('preview'), false)
+  assert.equal(ids.includes('preview'), true)
   assert.equal(ids.includes(ARTIFACT_PREVIEW_TAB_ID), false)
   assert.equal(ids.includes(ARTIFACT_PLUGIN_TAB_ID), false)
 
@@ -107,7 +107,7 @@ test('temporary Artifact Tab helpers keep PANEL_VIEWS untouched and resolve labe
 
 test('a plain workspace preview link switches an already open pane through initialPath', () => {
   const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
-  const effect = previewSource.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
+  const effect = previewSource.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setFocused\(null\)\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
   assert.ok(effect, 'initialPath must resynchronize activePath when the panel is already mounted')
   assert.match(effect![0], /\[initialPath\]/)
 })
@@ -126,7 +126,30 @@ test('UI-1 removes preview-tabs-row and Plugin view bar while keeping PreviewPan
   const previewMatch = chatSource.match(/<PreviewPanel[\s\S]*?\/>/)
   assert.ok(previewMatch, 'PreviewPanel JSX expected')
   assert.doesNotMatch(previewMatch[0], /\bonClose=/)
+  assert.match(chatSource, /const openPreviewTab = useCallback/)
+  assert.match(chatSource, /showPanelView\('preview'\)/)
   assert.match(paneSource, /choices = views\.filter\(\(v\) => v\.key\)/)
   assert.match(rightSource, /WORKBENCH_MIN/)
   assert.match(rightSource, /WORKBENCH_KEYBOARD_STEP/)
+})
+
+test('preview is a DetailsPanel tab entry for normal chats and a mode fallback for groups and plugins', () => {
+  const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
+  const detailsSource = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
+  const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  const barSource = readFileSync(new URL('./PanelBarButtons.tsx', import.meta.url), 'utf8')
+
+  assert.match(chatSource, /const group = !!bot && isGroup\(bot\)/)
+  assert.match(chatSource, /const openPreviewTab = useCallback\(\(\) => \{[\s\S]*?showPanelView\('preview'\)[\s\S]*?setWorkbenchMode\('details'\)/)
+  assert.match(chatSource, /if \(group\) setWorkbenchMode\('preview'\)\s*else openPreviewTab\(\)/)
+  assert.match(chatSource, /openPreview=\{openPreviewPath\}/)
+  assert.match(chatSource, /openAttachmentPreview=\{openAttachment\}/)
+  assert.match(chatSource, /onUseNativePreview=\{\(\) => \{[\s\S]*?openNativeAttachment\(pluginTarget\.attachment\)/)
+  assert.match(detailsSource, /id === 'preview' \? \(\s*<PreviewPanel/)
+  assert.match(detailsSource, /usePreviewWorkbench\(\)/)
+  const detailsPreview = detailsSource.match(/<PreviewPanel[\s\S]*?\/>/)
+  assert.ok(detailsPreview, 'embedded PreviewPanel JSX expected')
+  assert.doesNotMatch(detailsPreview[0], /\bonClose=/)
+  assert.match(previewSource, /if \(!initialPath\) return\s*setFocused\(null\)\s*setActivePath\(initialPath\)/)
+  assert.match(barSource, /mode === 'preview'/)
 })

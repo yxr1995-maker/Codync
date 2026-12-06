@@ -1,5 +1,7 @@
 import type { PluginUiSlotEntry } from '@shared/plugin-slots'
+import { panelLayout } from '@shared/panel-layout'
 import { IconButton } from '../../components/Controls'
+import { prefs, usePref } from '../../lib/prefs'
 import { analytics } from '../../store/analytics'
 import { splitPanel } from './DetailsPanel'
 import type { WorkbenchMode } from './workbench'
@@ -26,7 +28,10 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
     analytics.track({ event: 'panel_maximized', on: !filled })
     setFilled(!filled)
   } : undefined
-  const detailsOpen = open && (mode === null || mode === 'details')
+  const [storedPanel] = usePref(prefs.panelLayout)
+  const panel = panelLayout(storedPanel, (tab) => typeof tab === 'string')
+  const previewShown = !!(mode !== 'preview' && panel.some((pane) => pane.shown === 'preview'))
+  const detailsOpen = open && (mode === null || mode === 'details' || mode === 'preview' || previewShown)
   return (
     <>
       {detailsOpen && share ? <IconButton title="Create template" icon="square.and.arrow.up" size={28} onClick={share} /> : null}
@@ -44,7 +49,7 @@ export function PanelBarButtons({ open, mode = null, filled, setFilled, share, t
             />
           ))
         : null}
-      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={mode !== null && open && mode === 'details'} onClick={toggle} />
+      <IconButton title="Conversation details" icon="sidebar.right" size={28} selected={open && (mode === 'details' || (mode === null && previewShown))} onClick={toggle} />
     </>
   )
 }

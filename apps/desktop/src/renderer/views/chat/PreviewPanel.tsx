@@ -123,6 +123,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   useEffect(() => {
     if (!initialPath) return
+    setFocused(null)
     setActivePath(initialPath)
   }, [initialPath])
 

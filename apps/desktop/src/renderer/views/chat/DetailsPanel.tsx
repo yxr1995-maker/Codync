@@ -26,6 +26,8 @@ import { DevServersSection } from './DevServersSection'
 import { closeTerminal } from './TerminalTab'
 import { ComputerTab } from './ComputerTab'
 import { MultiTab, multiTabViews, PanelPane, type PaneView } from './PanelPane'
+import { PreviewPanel } from './PreviewPanel'
+import { usePreviewWorkbench } from './preview-workbench'
 import { ThreadChat } from './ThreadChat'
 import { NO_BAR_SLOTS, WindowBarSlots } from '../WindowBar'
 import { WorkTimeline } from './WorkTimeline'
@@ -86,6 +88,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
 }) {
   const tr = useTr()
   const store = useStore()
+  const preview = usePreviewWorkbench()
+  const activePreview = preview.activeDocument(botId)
   const bot = store.bots.get(botId) ?? null
   const group = !!bot && isGroup(bot)
   useScreenViewed('bot_details')
@@ -124,6 +128,14 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
       <LibraryView botId={botId} openArtifact={openArtifact} />
     ) : id === 'memory' ? (
       <MemoryCard botId={botId} />
+    ) : id === 'preview' ? (
+      <PreviewPanel
+        key={activePreview?.id ?? 'empty'}
+        botId={botId}
+        initialPath={activePreview?.source === 'workspace' ? activePreview.path ?? null : null}
+        focus={activePreview?.focus ?? null}
+        attachment={activePreview?.attachment ?? null}
+      />
     ) : (
       <BotSettingsPanel botId={botId} />
     )
@@ -209,7 +221,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                     <IconButton title="Split panel" icon="rectangle.split.1x2" size={26} onClick={splitPanel} />
                     <IconButton title="Close details" icon="xmark" size={26} onClick={close} />
                   </>}
-                  flush={!!multi || pane.shown === SIDE_CHAT.id || !!task}
+                  flush={!!multi || pane.shown === SIDE_CHAT.id || !!task || pane.shown === 'preview'}
                   show={(id) => setStored(showView(layout, id, at))}
                   close={(id) => {
                     closeTerminal(store.client, id)

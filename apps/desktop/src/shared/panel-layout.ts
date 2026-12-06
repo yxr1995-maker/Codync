@@ -16,6 +16,7 @@ export const PANEL_VIEWS = [
   { id: 'library', label: 'Library', icon: 'folder', key: 'l' },
   { id: 'memory', label: 'Memory', icon: 'brain', key: 'm' },
   { id: 'settings', label: 'Settings', icon: 'gearshape', key: 's' },
+  { id: 'preview', label: 'Preview', icon: 'doc.richtext', key: 'p' },
   { id: 'browser', label: 'Browser', icon: 'globe', key: 'b' },
   { id: 'terminal', label: 'Terminal', icon: 'terminal', key: 't' },
 ] as const

@@ -161,6 +161,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const workbench = usePreviewWorkbench()
   const storedWorkbenchMode = workbench.getMode(botId)
   const setWorkbenchMode = useCallback((mode: WorkbenchMode | null) => workbench.setMode(botId, mode), [botId, workbench])
+  const group = !!bot && isGroup(bot)
+  const openPreviewTab = useCallback(() => {
+    showPanelView('preview')
+    setWorkbenchMode('details')
+  }, [setWorkbenchMode])
   const previewDocuments = workbench.documentsFor(botId)
   const activeDocument = workbench.activeDocument(botId)
   const [pluginTarget, setPluginTarget] = useState<PluginWorkbenchTarget | null>(null)
@@ -198,9 +203,8 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   useDockHeight(root, dock)
 
   const panelOpen = effectiveWorkbenchMode !== null
-  const covers = !panel.beside || (effectiveWorkbenchMode === 'details' && panelFilled)
+  const covers = !panel.beside || ((effectiveWorkbenchMode === 'details' && panelFilled) || (effectiveWorkbenchMode === 'preview' && panelFilled))
   const covered = panelOpen && covers
-  const group = !!bot && isGroup(bot)
   const chatEntries = store.allEntries(botId)
   const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
   const sideAsk = useSideAsk(botId, sideContextLines, group)
@@ -281,8 +285,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setVisualTarget(null)
     setPanelFilled(false)
     setPreviewChoosing(false)
-    setWorkbenchMode('preview')
-  }, [botId, setWorkbenchMode, workbench])
+    if (group) setWorkbenchMode('preview')
+    else openPreviewTab()
+  }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const openPluginAttachment = useCallback(async (target: AttachmentPreviewTarget, choice: Extract<AttachmentViewerChoice, { kind: 'plugin' }>) => {
     setPanelFilled(false)
     let handleUrl: string | undefined
@@ -364,8 +369,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     }, focusFromAnchor(relativePath, anchor))
     setPanelFilled(false)
     setPreviewChoosing(false)
-    setWorkbenchMode('preview')
-  }, [botId, chatEntries, openAttachment, setWorkbenchMode, workbench])
+    if (group) setWorkbenchMode('preview')
+    else openPreviewTab()
+  }, [botId, chatEntries, group, openAttachment, openPreviewTab, setWorkbenchMode, workbench])
 
   const annotateVisual = useCallback((card: BubbleVisualCard) => {
     addPendingReviewNotes(botId, [visualAnnotationDraft(card, botId)])
@@ -635,8 +641,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       source: 'workspace',
       path,
     }, null)
-    setWorkbenchMode('preview')
-  }, [botId, setWorkbenchMode, workbench])
+    if (group) setWorkbenchMode('preview')
+    else openPreviewTab()
+  }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const previewMenu = (effectiveWorkbenchMode === 'preview' ? (
     <PreviewDocumentMenu
       botId={botId}
@@ -698,7 +705,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             open={panelOpen && !!bot}
             mode={effectiveWorkbenchMode}
             filled={covers}
-            setFilled={effectiveWorkbenchMode === 'details' && panel.beside ? setPanelFilled : undefined}
+            setFilled={(effectiveWorkbenchMode === 'details' || effectiveWorkbenchMode === 'preview') && panel.beside ? setPanelFilled : undefined}
             share={effectiveWorkbenchMode === 'details' && !group ? shareBot : undefined}
             toggle={toggleDetails}
             pluginSlots={rightPanelSlots}

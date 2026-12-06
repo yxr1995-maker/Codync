@@ -145,7 +145,7 @@ test('leaving the conversation and coming back keeps its tabs, active document a
 
 test('slice B resync paths remain: plain initialPath and anchored focus keep updating the open panel', () => {
   const source = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
-  const plain = source.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
+  const plain = source.match(/useEffect\(\(\) => \{\s*if \(!initialPath\) return\s*setFocused\(null\)\s*setActivePath\(initialPath\)\s*\}, \[initialPath\]\)/)
   assert.ok(plain, 'initialPath must resynchronize an already mounted panel without an anchor')
   assert.match(plain![0], /\[initialPath\]/)
   const focus = source.match(/useEffect\(\(\) => \{\s*if \(!focus\) return\s*setFocused\(focus\)[\s\S]*?\}, \[focus\]\)/)
