@@ -33,6 +33,7 @@ export function FloatingSideAskWindow({ open, name, onClose, onBack, children }:
   const [box, setBox] = useState<FloatingGeometry | null>(null)
   const [resizing, setResizing] = useState(false)
   const [motionState, setMotionState] = useState<SideAskMotionState>(() => initialSideAskMotionState(open))
+  const shell = useRef<HTMLDivElement | null>(null)
   const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const gesture = useRef<{
     kind: 'move' | FloatingResizeDirection
@@ -73,6 +74,14 @@ export function FloatingSideAskWindow({ open, name, onClose, onBack, children }:
     }
     setMotionState('closed')
   }, [])
+
+  const focusInput = useCallback(() => {
+    shell.current?.querySelector<HTMLInputElement>('.side-ask-input')?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (open && motionState === 'open') focusInput()
+  }, [open, motionState, focusInput])
 
   const onShellAnimationEnd = useCallback((event: AnimationEvent<HTMLDivElement>) => {
     if (!shouldFinishSideAskExit(motionState, open, event.target === event.currentTarget, event.animationName)) return
@@ -154,56 +163,56 @@ export function FloatingSideAskWindow({ open, name, onClose, onBack, children }:
   if (motionState === 'closed') return null
   return (
     <div
+      ref={shell}
       className={`floating-side-ask${resizing ? ' is-resizing' : ''}`}
       data-state={motionState}
+      inert={motionState === 'closing' ? true : undefined}
       style={box ? { left: box.x, top: box.y, width: box.width, height: box.height } : { visibility: 'hidden' }}
       role="dialog"
       aria-label={tr('Side question')}
       onBlur={stopGesture}
       onAnimationEnd={onShellAnimationEnd}
     >
-      <div className="floating-side-ask-motion">
+      <div
+        className="floating-side-ask-titlebar"
+        title={tr('Drag to move')}
+        onPointerDown={(event) => begin('move', event)}
+        onPointerMove={continueGesture}
+        onPointerUp={end}
+        onPointerCancel={end}
+        onLostPointerCapture={stopGesture}
+      >
+        <button
+          type="button"
+          className="floating-side-ask-back"
+          aria-label={tr('Back to main conversation')}
+          title={tr('Back to main conversation')}
+          onClick={onBack}
+        >
+          <Icon name="arrow.left" size={14} />
+          <span className="floating-side-ask-back-text">{tr('Main conversation')}</span>
+        </button>
+        <span className="floating-side-ask-divider" />
+        <Icon name="bubble.left.and.bubble.right" size={13} color="var(--secondary)" />
+        <span className="floating-side-ask-title">{tr('Side question')}</span>
+        {name ? <span className="floating-side-ask-name">· {name}</span> : null}
+        <span className="floating-side-ask-space" />
+        <IconButton title={tr('Close side question')} icon="xmark" size={24} onClick={onClose} />
+      </div>
+      <div className="floating-side-ask-body" data-no-drag>{children}</div>
+      {resizeHandles.map((direction) => (
         <div
-          className="floating-side-ask-titlebar"
-          title={tr('Drag to move')}
-          onPointerDown={(event) => begin('move', event)}
+          key={direction}
+          className={`floating-side-ask-resize resize-${direction}`}
+          data-resize={direction}
+          title={tr('Drag to resize')}
+          onPointerDown={beginResize}
           onPointerMove={continueGesture}
           onPointerUp={end}
           onPointerCancel={end}
           onLostPointerCapture={stopGesture}
-        >
-          <button
-            type="button"
-            className="floating-side-ask-back"
-            aria-label={tr('Back to main conversation')}
-            title={tr('Back to main conversation')}
-            onClick={onBack}
-          >
-            <Icon name="arrow.left" size={14} />
-            <span className="floating-side-ask-back-text">{tr('Main conversation')}</span>
-          </button>
-          <span className="floating-side-ask-divider" />
-          <Icon name="bubble.left.and.bubble.right" size={13} color="var(--secondary)" />
-          <span className="floating-side-ask-title">{tr('Side question')}</span>
-          {name ? <span className="floating-side-ask-name">· {name}</span> : null}
-          <span className="floating-side-ask-space" />
-          <IconButton title={tr('Close side question')} icon="xmark" size={24} onClick={onClose} />
-        </div>
-        <div className="floating-side-ask-body" data-no-drag>{children}</div>
-        {resizeHandles.map((direction) => (
-          <div
-            key={direction}
-            className={`floating-side-ask-resize resize-${direction}`}
-            data-resize={direction}
-            title={tr('Drag to resize')}
-            onPointerDown={beginResize}
-            onPointerMove={continueGesture}
-            onPointerUp={end}
-            onPointerCancel={end}
-            onLostPointerCapture={stopGesture}
-          />
-        ))}
-      </div>
+        />
+      ))}
     </div>
   )
 }
