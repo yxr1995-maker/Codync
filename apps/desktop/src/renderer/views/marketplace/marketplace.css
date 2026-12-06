@@ -665,3 +665,77 @@ textarea.market-field {
   gap: 8px;
   padding: 16px 20px 20px;
 }
+
+/* Extensions → Plugins keeps actions out of the heading accessory, so Install never clips. */
+.market-plugin-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 12px;
+}
+
+.market-plugin-entry {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 12px 16px;
+}
+
+.market-plugin-row {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.market-plugin-row > .styled-button,
+.market-plugin-row > .switch {
+  flex: none;
+}
+
+.market-plugin-glyph {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-xs);
+  background: var(--field);
+}
+
+.market-plugin-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.market-plugin-name {
+  min-width: 0;
+}
+
+.market-plugin-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.market-plugin-pill {
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+
+.market-plugin-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  color: var(--secondary);
+}

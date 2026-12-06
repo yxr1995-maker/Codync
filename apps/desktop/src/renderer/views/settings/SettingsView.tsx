@@ -28,7 +28,7 @@ import { FormSheet } from '../marketplace/pieces'
 import { AnalyticsSheet } from './AnalyticsSheet'
 import { BotTransferSection } from './BotTransferSection'
 import { HiddenBotsSection } from './HiddenBotsSection'
-import { PluginsSettingsView } from './PluginsSettingsView'
+import { PluginSettingsLink } from './PluginSettingsLink'
 
 /** The chat window's settings pages. Computers, Network and Usage are each an entry of the window's rail; the rest
  * are the Settings entry's, listed in its sidebar (ChatGPT's settings layout). */
@@ -97,7 +97,7 @@ function PageContent({ page }: { page: SettingsPage }) {
     case 'access':
       return <ComputerAccessView />
     case 'plugins':
-      return <PluginsSettingsView />
+      return <PluginSettingsLink />
     case 'general':
       return <GeneralSettings />
     case 'computers':

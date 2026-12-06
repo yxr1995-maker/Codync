@@ -1017,6 +1017,12 @@ export interface PluginSummary {
   activationEvents?: string[]
   /** Optional v2 contributes block; absent on v1. */
   contributes?: PluginContributes
+  /** Which plugin ecosystem the bundle came from; older hosts omit it. */
+  pluginFormat?: 'codex' | 'claude' | 'codync'
+  /** Skills and connectors owned by this plugin; absent on older hosts. */
+  includedSkills?: string[]
+  includedConnectors?: string[]
+  mcpServers?: string[]
 }
 
 /** Short-lived same-origin attachment handle returned to plugin iframes (no Base64 payload). */

@@ -49,8 +49,8 @@ test('the count is the number of running plugins', () => {
   assert.equal(runningPluginCount([plugin, { ...plugin, id: 'b', state: 'disabled' }, { ...plugin, id: 'c', state: 'running' }]), 2)
 })
 
-test('the native settings page uses Switch and keeps internals collapsed', () => {
-  const source = readFileSync(new URL('./settings/PluginsSettingsView.tsx', import.meta.url), 'utf8')
+test('the Extensions plugins page uses Switch and keeps internals collapsed', () => {
+  const source = readFileSync(new URL('./marketplace/PluginsPanel.tsx', import.meta.url), 'utf8')
   assert.match(source, /<Switch\b/)
   assert.doesNotMatch(source, /plugin\.ui|bundleHash|ui:\$\{|scopes\.map|data-plugin-row/)
   assert.match(source, /expanded \? \(/)

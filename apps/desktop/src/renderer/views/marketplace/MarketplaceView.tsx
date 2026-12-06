@@ -20,6 +20,7 @@ import { ConnectorCatalog } from './connector-catalog'
 import { errorText, market, needsSignIn, type ExtensionFocus, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
 import { LoginProfilesPanel } from './LoginProfilesPanel'
 import { AgentsPanel, ConnectorsPanel, MarketPanel, SkillsPanel } from './MarketplacePanel'
+import { PluginsPanel } from './PluginsPanel'
 import { AppLogo, ExtensionTabs, FormSheet, ItemGrid, ItemRow, MarketSection, ScreenHeader, ServiceLogo, SkillGlyph, SlideStack } from './pieces'
 import { usePlugins } from './plugins'
 import { useTr } from '../../lib/use-language'
@@ -73,6 +74,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
   const agents = query ? allAgents.filter((b) => matches(b.name)) : allAgents
   const shownSkills = query ? skills.filter((s) => matches(s.name) || matches(s.description)) : skills
   const installedCount = plugins.installedConnectors.length + plugins.installedSkills.length
+  const pluginCount = store.plugins.length
   const installedConnectorPreview = plugins.installedConnectors.slice(0, 3)
   const installedSkillPreview = plugins.installedSkills.slice(0, Math.max(0, 3 - installedConnectorPreview.length))
 
@@ -127,7 +129,17 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
       </HStack>
       <Spacer />
       <Button kind="secondary" onClick={() => setShowCredentials(true)}><Icon name="lock.shield" size={12} />{tr('Credentials')}</Button>
-      {installedCount > 0 ? (
+      {section === 'plugins' && pluginCount > 0 ? (
+        <div className="market-installed">
+          <HStack as="span" align="center" className="market-installed-logos">
+            <span className="market-logo"><Icon name="puzzlepiece" size={15} color="var(--secondary)" /></span>
+          </HStack>
+          <VStack as="span" align="flex-start" className="market-installed-text">
+            <Text tone="secondary">{tr('{count} plugins').replaceAll('{count}', String(pluginCount))}</Text>
+            <Text size="caption" tone="secondary">{tr('Installed here')}</Text>
+          </VStack>
+        </div>
+      ) : installedCount > 0 ? (
         <button className="press market-installed" onClick={() => setShowInstalled(true)}>
           <HStack as="span" align="center" className="market-installed-logos">
             {installedConnectorPreview.map((c) => (
@@ -195,6 +207,8 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
             />
           ) : section === 'logins' ? (
             <LoginProfilesPanel agents={agents} query={query} focus={focus?.agent} onAgent={(backend) => setAgent({ backend, install: false })} />
+          ) : section === 'plugins' ? (
+            <PluginsPanel connectors={plugins.installedConnectors} onConnectors={() => setSection('connectors')} />
           ) : section === 'connectors' ? (
             <ConnectorsPanel
               catalog={connectors}
