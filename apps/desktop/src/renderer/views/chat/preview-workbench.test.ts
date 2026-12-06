@@ -249,5 +249,19 @@ test('a per-bot detail override only clears the pane the base tab belongs to', (
     { tabs: ['settings', tab], shown: tab },
   ])
   workbench.showBaseTab('bot-a', 1)
-  assert.deepEqual(workbench.layout('bot-a', base), base)
+  assert.deepEqual(workbench.layout('bot-a', base), [
+    { tabs: ['details'], shown: 'details' },
+    { tabs: ['settings', tab], shown: 'settings' },
+  ], 'the preview stays mounted when a shared tab takes the pane back')
+})
+
+test('a preview tab in a second pane survives another bot unsplitting the panel', () => {
+  const workbench = new PreviewWorkbench()
+  const base = storedPanelLayout([{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }])
+  const tab = workbench.openPreviewTab('bot-a', base, 1)
+  workbench.showInTab('bot-a', tab, documentAt('reports/a.md'))
+
+  const merged = storedPanelLayout([{ tabs: ['details', 'settings'], shown: 'details' }])
+  assert.deepEqual(workbench.layout('bot-a', merged), [{ tabs: ['details', 'settings', tab], shown: tab }])
+  assert.deepEqual(workbench.layout('bot-b', merged), merged, 'the other bot never sees the preview tab')
 })

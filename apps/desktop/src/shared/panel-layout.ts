@@ -111,6 +111,20 @@ export const anyStoredPanelTab = (tab: string): boolean => {
 /** A layout safe to persist: `preview:<id>` tabs belong to one bot's session memory, never to the shared preference. */
 export const storedPanelLayout = (raw: unknown): PanelLayout => panelLayout(raw, anyStoredPanelTab)
 
+/** Converts an effective layout back to what may be shared, retaining the previous shared tab while this pane shows a
+ * session-only preview. A newly shared view (e.g. Memory) still overwrites it; closing a shared tab falls back to its
+ * neighbor, matching `toggleSplit` and `closeView`. */
+export function nextSharedLayout(base: PanelLayout, effective: PanelLayout): PanelLayout {
+  const stripped = storedPanelLayout(effective)
+  return stripped.map((pane, at) => {
+    const shown = effective[at]?.shown
+    if (!shown || !isPreviewTab(shown)) return pane
+    const prior = base[at]?.shown ?? (stripped.length < base.length ? base[1]?.shown : null)
+    if (prior && pane.tabs.includes(prior)) return { tabs: pane.tabs, shown: prior }
+    return { tabs: pane.tabs, shown: prior !== null ? (pane.tabs[0] ?? null) : null }
+  })
+}
+
 /** The address a typed line previews, or null when it is not a web address: `localhost:3000` and `example.com` get
  * their scheme (plain http for this computer, https for the rest), and only http and https pages show. The app's own
  * page (`own`, its origin) is refused: framed in itself it would hold the app's access. */

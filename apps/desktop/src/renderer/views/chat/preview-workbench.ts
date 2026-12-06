@@ -62,12 +62,19 @@ export class PreviewWorkbench extends Observable {
   /** The bot's effective panel: the shared layout with this bot's preview tabs and shown-preview overrides applied. */
   layout(botId: string, base: PanelLayout): PanelLayout {
     const overlay = this.overlayFor(botId, base.length)
-    return base.map((pane, at) => {
+    const panes = base.map((pane, at) => {
       const own = overlay[at] ?? { tabs: [] }
       const tabs = [...pane.tabs, ...own.tabs.filter((tab) => !pane.tabs.includes(tab))]
       const shown = own.shown === undefined ? pane.shown : own.shown
       return { tabs, shown: shown && tabs.includes(shown) ? shown : null }
     })
+    const last = panes[panes.length - 1]
+    if (!last) return panes
+    for (const own of overlay.slice(base.length)) {
+      for (const tab of own.tabs) if (!last.tabs.includes(tab)) last.tabs.push(tab)
+      if (own.shown && last.tabs.includes(own.shown)) last.shown = own.shown
+    }
+    return panes
   }
 
   /** Saves an effective layout back as session-only preview state, with `base` as the shared layout it overlays. */
@@ -103,7 +110,7 @@ export class PreviewWorkbench extends Observable {
   showBaseTab(botId: string, at: number): void {
     const overlay = this.panelOverlays.get(botId)
     if (!overlay?.[at] || overlay[at].shown === undefined) return
-    overlay[at] = { tabs: [] }
+    overlay[at] = { tabs: overlay[at].tabs }
     this.changed()
   }
 

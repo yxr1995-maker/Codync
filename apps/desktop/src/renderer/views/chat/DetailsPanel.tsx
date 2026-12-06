@@ -3,7 +3,7 @@ import { hasLibrary } from '@shared/artifacts'
 import { fill } from '@shared/fill'
 import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
 import { PluginSlotFrame } from '../PluginSlotFrame'
-import { closeView, hasTerminal, isThreadTab, multiView, PANEL_VIEWS, panelLayout, showChooser, showView, storedPanelLayout, threadTab, toggleSplit, type MultiView, type PanelView } from '@shared/panel-layout'
+import { closeView, hasTerminal, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, showView, storedPanelLayout, threadTab, toggleSplit, type MultiView, type PanelView } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
 import type { WorkTask } from '@shared/work'
 import type { ReactNode } from 'react'
@@ -65,7 +65,7 @@ export const showPanelView = (botId: string, view: PanelView | 'chat' | `${Multi
 export function splitPanel(botId: string) {
   const base = storedPanelLayout(prefs.panelLayout.get())
   const next = toggleSplit(previewWorkbench.layout(botId, base))
-  const nextBase = storedPanelLayout(next)
+  const nextBase = nextSharedLayout(base, next)
   previewWorkbench.applyEffectiveLayout(botId, nextBase, next)
   analytics.track({ event: 'panel_split', on: next.length > 1 })
   prefs.panelLayout.set(nextBase)
@@ -131,7 +131,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   // Browsers, terminals and previews open as many tabs as are picked. Each preview tab labels itself with its file.
   const views = [...fixed, ...multiTabViews(layout.flatMap((p) => p.tabs), own, tr).map((v) => (multiView(v.id) === 'preview' ? previewTabView(v, preview.documentOfTab(botId, v.id)) : v))]
   const commit = (effective: typeof layout) => {
-    const nextBase = storedPanelLayout(effective)
+    const nextBase = nextSharedLayout(base, effective)
     preview.applyEffectiveLayout(botId, nextBase, effective)
     setStored(nextBase)
   }
@@ -249,7 +249,6 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                   }}
                   choose={() => {
                     preview.showPanelChooser(botId, at)
-                    commit(showChooser(layout, at))
                   }}
                 >
                   {multi === 'preview' ? (

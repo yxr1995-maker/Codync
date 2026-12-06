@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { closeView, DEFAULT_PANEL, MULTI_VIEWS, multiTabs, multiView, panelLayout, PANEL_VIEWS, previewAddress, showChooser, showView, storedPanelLayout, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
+import { closeView, DEFAULT_PANEL, MULTI_VIEWS, multiTabs, multiView, nextSharedLayout, panelLayout, PANEL_VIEWS, previewAddress, showChooser, showView, storedPanelLayout, threadTab, toggleSplit, type PanelLayout } from './panel-layout.ts'
 
 const one: PanelLayout = [{ tabs: ['details', 'memory', 'settings'], shown: 'memory' }]
 
@@ -66,6 +66,25 @@ test('a stored layout drops every session-only preview tab, including legacy val
     { tabs: ['details', 'memory'], shown: null },
     { tabs: ['settings'], shown: null },
   ], 'restarting never rebuilds a preview tab from localStorage')
+})
+
+test('a session preview keeps the shared tab shown while other views can still replace it', () => {
+  const base: PanelLayout = [{ tabs: ['details', 'memory'], shown: 'memory' }]
+  const preview = 'preview:abc'
+  const effective = [{ tabs: ['details', 'memory', preview], shown: preview }]
+  assert.deepEqual(nextSharedLayout(base, effective), base, 'choosing a preview must not blank another bot\'s shared view')
+  const withMemory = showView(effective, 'memory')
+  assert.deepEqual(nextSharedLayout(base, withMemory), [{ tabs: ['details', 'memory'], shown: 'memory' }], 'a shared view still wins when picked')
+  const closedMemory = [{ tabs: ['details', preview], shown: preview }]
+  assert.deepEqual(nextSharedLayout(base, closedMemory), [{ tabs: ['details'], shown: 'details' }], 'a closed shared tab falls back to its neighbor')
+  const chooser = [{ tabs: ['details', 'memory', preview], shown: null }]
+  assert.deepEqual(nextSharedLayout(base, chooser), [{ tabs: ['details', 'memory'], shown: null }], 'the chooser is itself a shared state')
+})
+
+test('split and unsplit keep the shared shown tab while a preview is active', () => {
+  const base: PanelLayout = [{ tabs: ['details'], shown: 'details' }, { tabs: ['settings'], shown: 'settings' }]
+  const effective = [{ tabs: ['details'], shown: 'details' }, { tabs: ['settings', 'preview:abc'], shown: 'preview:abc' }]
+  assert.deepEqual(nextSharedLayout(base, toggleSplit(effective)), [{ tabs: ['details', 'settings'], shown: 'details' }])
 })
 
 test('closing the tab shown shows its neighbor, then the chooser', () => {
