@@ -2855,5 +2855,17 @@
   "No tasks yet": "タスクはまだありません",
   "Move to": "移動",
   "Extension views": "拡張ビュー",
-  "Group settings": "グループ設定"
+  "Group settings": "グループ設定",
+  "Import skill pack": "スキルパックを読み込む",
+  "Add a GitHub repository or a local folder to your library": "GitHub リポジトリまたはローカルフォルダーをライブラリに追加",
+  "GitHub repository URL or local folder path": "GitHub リポジトリの URL またはローカルフォルダーのパス",
+  "Optional subpath": "任意のサブパス",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "スキルはライブラリに追加され、有効にするまで既存の Bot ではオフのままです。",
+  "Importing…": "読み込み中…",
+  "Import another": "別のものを読み込む",
+  "Import result": "読み込み結果",
+  "Added {count}": "追加: {count}",
+  "Skipped {count}": "スキップ: {count}",
+  "Failed {count}": "失敗: {count}",
+  "Subpath": "サブパス"
 }

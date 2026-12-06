@@ -2855,5 +2855,17 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Import skill pack": "匯入技能包",
+  "Add a GitHub repository or a local folder to your library": "將 GitHub 存放庫或本機資料夾新增到技能庫",
+  "GitHub repository URL or local folder path": "GitHub 存放庫 URL 或本機資料夾路徑",
+  "Optional subpath": "可選子路徑",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "技能會新增到技能庫，在你開啟之前不會為既有 Bot 啟用。",
+  "Importing…": "匯入中…",
+  "Import another": "繼續匯入",
+  "Import result": "匯入結果",
+  "Added {count}": "已新增 {count}",
+  "Skipped {count}": "已略過 {count}",
+  "Failed {count}": "失敗 {count}",
+  "Subpath": "子路徑"
 }

@@ -2855,5 +2855,17 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Import skill pack": "스킬 팩 가져오기",
+  "Add a GitHub repository or a local folder to your library": "GitHub 저장소 또는 로컬 폴더를 라이브러리에 추가",
+  "GitHub repository URL or local folder path": "GitHub 저장소 URL 또는 로컬 폴더 경로",
+  "Optional subpath": "선택 하위 경로",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "스킬은 라이브러리에 추가되며, 켜기 전까지 기존 봇에서는 꺼진 상태로 유지됩니다.",
+  "Importing…": "가져오는 중…",
+  "Import another": "다른 항목 가져오기",
+  "Import result": "가져오기 결과",
+  "Added {count}": "추가됨: {count}",
+  "Skipped {count}": "건너뜀: {count}",
+  "Failed {count}": "실패: {count}",
+  "Subpath": "하위 경로"
 }

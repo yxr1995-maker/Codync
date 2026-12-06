@@ -2855,5 +2855,17 @@
   "No tasks yet": "Задач пока нет",
   "Move to": "Переместить в",
   "Extension views": "Представления расширений",
-  "Group settings": "Настройки группы"
+  "Group settings": "Настройки группы",
+  "Import skill pack": "Импортировать набор навыков",
+  "Add a GitHub repository or a local folder to your library": "Добавить репозиторий GitHub или локальную папку в библиотеку",
+  "GitHub repository URL or local folder path": "URL репозитория GitHub или путь к локальной папке",
+  "Optional subpath": "Необязательный подпуть",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "Навыки добавляются в библиотеку и остаются выключенными для существующих ботов, пока вы их не включите.",
+  "Importing…": "Импорт…",
+  "Import another": "Импортировать ещё",
+  "Import result": "Результат импорта",
+  "Added {count}": "Добавлено: {count}",
+  "Skipped {count}": "Пропущено: {count}",
+  "Failed {count}": "Ошибок: {count}",
+  "Subpath": "Подпуть"
 }

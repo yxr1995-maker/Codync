@@ -11,7 +11,7 @@ import type { ComputerChoice } from '../computer-choice'
 import { ComputerBadge } from '../ComputerBadge'
 import { AgentSheet } from './AgentSheet'
 import { CredentialsView } from './CredentialsView'
-import { CustomConnectorSheet, NewSkillSheet } from './ConnectorSheets'
+import { CustomConnectorSheet, ImportSkillPackSheet, NewSkillSheet } from './ConnectorSheets'
 import { ConnectorDetailSheet } from './ConnectorDetail'
 import { InstallSheet } from './InstallSheet'
 import { SkillSheet, type SkillRef } from './SkillSheet'
@@ -52,6 +52,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
   const [busySkill, setBusySkill] = useState<string | null>(null)
   const [addingConnector, setAddingConnector] = useState(false)
   const [writingSkill, setWritingSkill] = useState(false)
+  const [importingSkillPack, setImportingSkillPack] = useState(false)
   const [viewingSkill, setViewingSkill] = useState<SkillRef | null>(null)
   /** The agent sheet open; `install`: on its install's progress (from a notice). */
   const [agent, setAgent] = useState<{ backend: Backend; install: boolean } | null>(null)
@@ -210,6 +211,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
               isAdded={(s) => plugins.hasSkill(s)}
               busySkill={busySkill}
               onWriteSkill={() => setWritingSkill(true)}
+              onImportSkillPack={() => setImportingSkillPack(true)}
               onInstallSkill={(s) => void installSkill(s)}
               onViewSkill={setViewingSkill}
             />
@@ -230,6 +232,9 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
       </FormSheet>
       <FormSheet open={writingSkill} onClose={() => setWritingSkill(false)}>
         <NewSkillSheet />
+      </FormSheet>
+      <FormSheet open={importingSkillPack} onClose={() => setImportingSkillPack(false)}>
+        {importingSkillPack ? <ImportSkillPackSheet /> : null}
       </FormSheet>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>
         {viewingSkill ? <SkillSheet key={viewingSkill.name} skill={viewingSkill} /> : null}

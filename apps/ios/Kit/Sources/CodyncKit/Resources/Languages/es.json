@@ -2855,5 +2855,17 @@
   "No tasks yet": "Aún no hay tareas",
   "Move to": "Mover a",
   "Extension views": "Vistas de extensión",
-  "Group settings": "Configuración del grupo"
+  "Group settings": "Configuración del grupo",
+  "Import skill pack": "Importar paquete de habilidades",
+  "Add a GitHub repository or a local folder to your library": "Agrega un repositorio de GitHub o una carpeta local a tu biblioteca",
+  "GitHub repository URL or local folder path": "URL del repositorio de GitHub o ruta de carpeta local",
+  "Optional subpath": "Subruta opcional",
+  "Skills are added to your library and stay off for existing bots until you turn them on.": "Las habilidades se agregan a tu biblioteca y permanecen desactivadas para los bots existentes hasta que las actives.",
+  "Importing…": "Importando…",
+  "Import another": "Importar otro",
+  "Import result": "Resultado de importación",
+  "Added {count}": "Agregados: {count}",
+  "Skipped {count}": "Omitidos: {count}",
+  "Failed {count}": "Fallidos: {count}",
+  "Subpath": "Subruta"
 }

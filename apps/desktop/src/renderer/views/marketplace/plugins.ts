@@ -1,6 +1,6 @@
 import { Observable, useModel } from '../../lib/observable'
 import type { BotStore } from '../../store/bot-store'
-import { installedSkillId, market, sleep, type InstalledConnector, type InstalledSkill, type MarketConnector, type MarketSkill } from './market-models'
+import { installedSkillId, market, sleep, type ImportSkillsResponse, type InstalledConnector, type InstalledSkill, type MarketConnector, type MarketSkill } from './market-models'
 import { signInCode } from './sign-in-code'
 
 /** What's installed on one computer, for the Marketplace and bot settings (kit BotStore's plugin state). */
@@ -89,6 +89,14 @@ export class Plugins extends Observable {
 
   async addSkill(name: string, description: string, instructions: string) {
     await this.after(market.addSkill(await this.store.ready(), name, description, instructions))
+  }
+
+  /** The host's returned list is the new library: don't refetch, and don't enable skills for bots. */
+  async importSkills(source: string, subpath: string): Promise<ImportSkillsResponse> {
+    const result = await market.importSkills(await this.store.ready(), source, subpath)
+    this.installedSkills = result.items
+    this.changed()
+    return result
   }
 
   async removeSkill(id: string) {

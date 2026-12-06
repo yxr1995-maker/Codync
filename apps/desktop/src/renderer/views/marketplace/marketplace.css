@@ -638,3 +638,30 @@ textarea.market-field {
   min-width: 160px;
   min-height: calc(40px * var(--scale));
 }
+
+/* Import skill pack: neutral result rows, 4px spacing only, fill and text with no outline around a fill. */
+.import-skills-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px 0;
+}
+.import-skills-details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 0;
+}
+.import-skills-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.import-skills-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px 20px 20px;
+}
