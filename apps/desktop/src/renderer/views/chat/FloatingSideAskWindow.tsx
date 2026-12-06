@@ -1,9 +1,17 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type AnimationEvent, type PointerEvent, type ReactNode } from 'react'
 import { IconButton } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { clampGeometry, defaultGeometry, moveGeometry, resizeGeometry, type FloatingGeometry, type FloatingResizeDirection } from '@shared/floating-window'
 import { closesSideAskOnKey, resizeDirectionOf, startsWindowGesture } from './floating-drag'
+import {
+  prefersReducedSideAskMotion,
+  shouldFinishSideAskExit,
+  SIDE_ASK_EXIT_MS,
+  initialSideAskMotionState,
+  nextSideAskMotionState,
+  type SideAskMotionState,
+} from './floating-side-ask-motion'
 import { SideAskPanel } from './SideAskPanel'
 import './floating-side-ask.css'
 
@@ -24,11 +32,61 @@ export function FloatingSideAskWindow({ open, name, onClose, onBack, children }:
   const tr = useTr()
   const [box, setBox] = useState<FloatingGeometry | null>(null)
   const [resizing, setResizing] = useState(false)
+  const [motionState, setMotionState] = useState<SideAskMotionState>(() => initialSideAskMotionState(open))
+  const shell = useRef<HTMLDivElement | null>(null)
+  const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const gesture = useRef<{
     kind: 'move' | FloatingResizeDirection
     start: { x: number; y: number }
     origin: FloatingGeometry
   } | null>(null)
+
+  useEffect(() => {
+    if (open) {
+      if (exitTimer.current !== null) {
+        clearTimeout(exitTimer.current)
+        exitTimer.current = null
+      }
+      setMotionState('open')
+      return
+    }
+    setMotionState((current) => nextSideAskMotionState(false, current, prefersReducedSideAskMotion()))
+  }, [open])
+
+  useEffect(() => {
+    if (motionState !== 'closing' || open) return
+    exitTimer.current = setTimeout(() => {
+      exitTimer.current = null
+      setMotionState('closed')
+    }, SIDE_ASK_EXIT_MS)
+    return () => {
+      if (exitTimer.current !== null) {
+        clearTimeout(exitTimer.current)
+        exitTimer.current = null
+      }
+    }
+  }, [motionState, open])
+
+  const finishExit = useCallback(() => {
+    if (exitTimer.current !== null) {
+      clearTimeout(exitTimer.current)
+      exitTimer.current = null
+    }
+    setMotionState('closed')
+  }, [])
+
+  const focusInput = useCallback(() => {
+    shell.current?.querySelector<HTMLInputElement>('.side-ask-input')?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (open && motionState === 'open') focusInput()
+  }, [open, motionState, focusInput])
+
+  const onShellAnimationEnd = useCallback((event: AnimationEvent<HTMLDivElement>) => {
+    if (!shouldFinishSideAskExit(motionState, open, event.target === event.currentTarget, event.animationName)) return
+    finishExit()
+  }, [motionState, open, finishExit])
 
   const place = useCallback(() => {
     setBox((current) => clampGeometry(current ?? defaultGeometry({ width: window.innerWidth, height: window.innerHeight }), {
@@ -102,14 +160,18 @@ export function FloatingSideAskWindow({ open, name, onClose, onBack, children }:
 
   const resizeHandles = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const
 
-  if (!open) return null
+  if (motionState === 'closed') return null
   return (
     <div
+      ref={shell}
       className={`floating-side-ask${resizing ? ' is-resizing' : ''}`}
+      data-state={motionState}
+      inert={motionState === 'closing' ? true : undefined}
       style={box ? { left: box.x, top: box.y, width: box.width, height: box.height } : { visibility: 'hidden' }}
       role="dialog"
       aria-label={tr('Side question')}
       onBlur={stopGesture}
+      onAnimationEnd={onShellAnimationEnd}
     >
       <div
         className="floating-side-ask-titlebar"

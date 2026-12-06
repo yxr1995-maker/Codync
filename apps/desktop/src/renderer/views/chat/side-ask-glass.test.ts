@@ -7,12 +7,19 @@ const sideCss = readFileSync(new URL('./side-ask.css', import.meta.url), 'utf8')
 const windowTsx = readFileSync(new URL('./FloatingSideAskWindow.tsx', import.meta.url), 'utf8')
 const e2eSpec = readFileSync(new URL('../../../../e2e/side-ask.spec.ts', import.meta.url), 'utf8')
 
-test('floating side-ask shell uses Apple frosted glass tokens and reduced-transparency fallback', () => {
-  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*background:\s*var\(--frosted\);/s)
-  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*-webkit-backdrop-filter:\s*blur\(20px\)\s+saturate\(160%\);/s)
-  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*backdrop-filter:\s*blur\(20px\)\s+saturate\(160%\);/s)
-  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*box-shadow:\s*var\(--shadow-xl\);/s)
+test('floating side-ask shell uses Apple liquid glass tokens and reduced-transparency fallback', () => {
+  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*background:\s*color-mix\(in\s+srgb,\s*var\(--frosted\)\s+72%,\s*transparent\);/s)
+  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*-webkit-backdrop-filter:\s*blur\(28px\)\s+saturate\(190%\);/s)
+  assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*backdrop-filter:\s*blur\(28px\)\s+saturate\(190%\);/s)
   assert.match(floatingCss, /\.floating-side-ask\s*\{[^}]*border:\s*1px\s+solid\s+color-mix\(in\s+srgb,\s*var\(--outline\)\s+72%,\s*transparent\);/s)
+  assert.match(floatingCss, /--side-ask-glass-edge:\s*rgba\(255,\s*255,\s*255,\s*0\.34\)/)
+  assert.match(floatingCss, /--side-ask-glass-glint:\s*rgba\(var\(--text-rgb\),\s*0\.1\)/)
+  assert.match(floatingCss, /--side-ask-glass-sheen:\s*rgba\(255,\s*255,\s*255,\s*0\.2\)/)
+  assert.match(floatingCss, /--side-ask-glass-sheen-soft:\s*rgba\(255,\s*255,\s*255,\s*0\.06\)/)
+  assert.match(floatingCss, /--side-ask-glass-halo:\s*rgba\(255,\s*255,\s*255,\s*0\.16\)/)
+  assert.match(floatingCss, /inset\s+0\s+1px\s+0\s+var\(--side-ask-glass-edge\)/)
+  assert.match(floatingCss, /inset\s+0\s+-1px\s+0\s+var\(--side-ask-glass-glint\)/)
+  assert.match(floatingCss, /box-shadow:[\s\S]*?0\s+18px\s+48px\s+rgba\(0,\s*0,\s*0,\s*0\.16\),[\s\S]*?0\s+4px\s+12px\s+rgba\(0,\s*0,\s*0,\s*0\.1\)/)
 
   // Only the floating shell owns backdrop-filter (plus its reduced-transparency override).
   const backdropLines = floatingCss.split('\n').filter((line) => line.includes('backdrop-filter:'))
@@ -39,9 +46,26 @@ test('floating side-ask removes resize-hover and active-resize border highlight 
   assert.match(e2eSpec, /expect\(await panel\.evaluate\(\(el\) => getComputedStyle\(el\)\.borderColor\)\)\.toBe\(idleBorder\)/)
 })
 
+test('liquid glass refraction layer stays behind content and does not animate the backdrop filter', () => {
+  assert.doesNotMatch(windowTsx, /className="floating-side-ask-motion"/)
+  assert.match(floatingCss, /\.floating-side-ask::before\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;[^}]*border-radius:\s*inherit;/s)
+  assert.match(floatingCss, /\.floating-side-ask::before\s*\{[^}]*background:[\s\S]*?linear-gradient\(135deg,\s*var\(--side-ask-glass-sheen\)[\s\S]*?radial-gradient\(120%\s+80%\s+at\s+50%\s+-20%,\s*var\(--side-ask-glass-halo\)/s)
+  assert.match(floatingCss, /\.floating-side-ask-body\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;/s)
+  assert.doesNotMatch(floatingCss, /@keyframes[^{]*\{[^}]*backdrop-filter:/s)
+  assert.doesNotMatch(floatingCss, /\.floating-side-ask:hover\b/)
+})
+
+test('titlebar controls stay above resize handles and dark glass softens its highlights', () => {
+  assert.doesNotMatch(floatingCss, /\.floating-side-ask-titlebar\s*\{[^}]*z-index\s*:/s)
+  assert.match(floatingCss, /\.floating-side-ask-back\s*\{[^}]*z-index:\s*3;/s)
+  assert.match(floatingCss, /\.floating-side-ask-titlebar\s*>\s*\.icon-button\s*\{[^}]*z-index:\s*3;/s)
+  assert.match(floatingCss, /\.floating-side-ask-resize\s*\{[^}]*z-index:\s*2;/s)
+  assert.match(floatingCss, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*\.floating-side-ask\s*\{[^}]*--side-ask-glass-edge:\s*rgba\(255,\s*255,\s*255,\s*0\.14\);[^}]*--side-ask-glass-glint:\s*rgba\(var\(--text-rgb\),\s*0\.07\);[^}]*--side-ask-glass-sheen:\s*rgba\(255,\s*255,\s*255,\s*0\.08\);[^}]*--side-ask-glass-sheen-soft:\s*rgba\(255,\s*255,\s*255,\s*0\.035\);[^}]*--side-ask-glass-halo:\s*rgba\(255,\s*255,\s*255,\s*0\.07\);/s)
+})
+
 test('side-ask CSS aligns spacing to the 4px grid with zero negative margins and clean glass surfaces', () => {
   assert.match(floatingCss, /--side-ask-corner-hit:\s*16px;/)
-  assert.match(floatingCss, /\.floating-side-ask-titlebar\s*\{[^}]*gap:\s*8px;[^}]*padding:\s*0\s+8px\s+0\s+12px;[^}]*background:\s*color-mix\(in\s+srgb,\s*var\(--window-chrome\)\s+64%,\s*transparent\);/s)
+  assert.match(floatingCss, /\.floating-side-ask-titlebar\s*\{[^}]*gap:\s*8px;[^}]*padding:\s*0\s+8px\s+0\s+12px;[^}]*background:\s*color-mix\(in\s+srgb,\s*var\(--window-chrome\)\s+48%,\s*transparent\);/s)
   assert.doesNotMatch(floatingCss, /\.floating-side-ask-titlebar\s*\{[^}]*border-bottom:/s)
   assert.match(floatingCss, /\.floating-side-ask-back\s*\{[^}]*border-radius:\s*8px;/s)
 
