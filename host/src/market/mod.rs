@@ -39,15 +39,18 @@ mod remote_update;
 mod skills;
 mod updates;
 
+pub(crate) use command_line::split_command;
 pub use connector_update::update_connector;
+pub(crate) use custom::validate_url;
 pub use custom::{add_custom_connector, request_custom_connector};
 pub use install::{InstallRefused, import_connectors, install_connector, list_connectors, remove_connector};
 pub use registry::{browse_connectors, connector_info, refresh_first_page};
 pub use skills::{
-    SkillPlace, Words, add_custom_skill, asked_skills, browse_skills, expand_command, install_skill, list_skills,
-    remove_skill, skill_details, skills_brief, slash_command, turn_on_installed_once, update_custom_skill,
+    ImportSkillsResult, SkillPlace, Words, add_custom_skill, asked_skills, browse_skills, expand_command,
+    import_skills, install_skill, list_skills, remove_skill, skill_details, skills_brief, slash_command,
+    turn_on_installed_once, update_custom_skill,
 };
-pub(crate) use skills::{body as skill_body, front_matter};
+pub(crate) use skills::{body as skill_body, front_matter, import_plugin_skills_from_dir, restore_plugin_skill};
 
 pub use updates::{automatic_loop, refresh_connector};
 
@@ -394,6 +397,10 @@ pub(crate) fn unique_id(base: &str, taken: &[String]) -> String {
         n += 1;
     }
     id
+}
+
+pub(crate) fn unique_connector_id(base: &str, taken: &[String]) -> String {
+    unique_id(base, taken)
 }
 
 async fn get_json(url: &str) -> Result<Value> {

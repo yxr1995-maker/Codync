@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::SigningKey;
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,36 @@ fn find_plugin(snap: &Value, id: &str) -> Value {
         .and_then(|arr| arr.iter().find(|p| p["id"] == id))
         .cloned()
         .unwrap_or_else(|| panic!("plugin {id} missing from snapshot: {snap}"))
+}
+
+/// A server may refuse an oversized body by closing the connection before the client finishes writing it. That
+/// surfaces as a reset, broken pipe or incomplete message instead of the 413 response the route also sends.
+fn closed_while_sending_oversized_body(error: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        let text = error.to_string();
+        if text.contains("IncompleteMessage")
+            || text.contains("connection reset")
+            || text.contains("Connection reset")
+            || text.contains("broken pipe")
+            || text.contains("Broken pipe")
+            || text.contains("connection closed before message completed")
+        {
+            return true;
+        }
+        source = std::error::Error::source(error);
+    }
+    false
 }
 
 async fn get_plugins(host: &common::host::Host) -> (reqwest::StatusCode, Option<String>, Value) {
@@ -909,17 +940,26 @@ async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
     assert!(!host.home.join("plugins/org-chart/data/kv/big_key.json").exists());
 
     // 128 KiB route-level DefaultBodyLimit rejects oversized requests before JSON parsing and never touches disk.
+    // A one-off client with no idle pool and `Connection: close` keeps a reset from poisoning later requests. The
+    // server may answer 413 or close the connection while the body is still being written; both are the rejection.
     let over_body_val = "b".repeat(140 * 1024);
     for method in [reqwest::Method::PUT, reqwest::Method::POST] {
-        let over_limit = client
+        let over_limit = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap()
             .request(method.clone(), format!("{}/api/plugins/bridge/storage/oversize_http", host.base))
             .header("authorization", format!("Bridge {bridge_token}"))
+            .header(reqwest::header::CONNECTION, "close")
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&json!({"value": &over_body_val})).unwrap())
             .send()
-            .await
-            .unwrap();
-        assert_eq!(over_limit.status(), 413, "{method} >128 KiB must fail with 413");
+            .await;
+        match over_limit {
+            Ok(response) => assert_eq!(response.status(), 413, "{method} >128 KiB must fail with 413"),
+            Err(error) if closed_while_sending_oversized_body(&error) => {}
+            Err(error) => panic!("{method} >128 KiB must fail with 413 or a closed connection: {error:?}"),
+        }
         assert!(!host.home.join("plugins/org-chart/data/kv/oversize_http.json").exists());
     }
 
@@ -1414,4 +1454,207 @@ async fn l4_workspace_bridge_scopes_traversal_symlinks_and_plugin_rpc() {
 
     let ro_rpc = call_bridge(tok_ro, "plugin.call", json!({"method": "board.ping", "params": {}})).await;
     assert_eq!(ro_rpc.status(), 403);
+}
+
+#[tokio::test]
+async fn v2_bundle_preview_install_expands_plugin_dir_and_uninstalls() {
+    let host = common::host::Host::start().await;
+    let client = reqwest::Client::new();
+    let src_dir = host.home.join("bundle-src");
+    std::fs::create_dir_all(src_dir.join("skills/e2e-bundle-skill")).unwrap();
+    std::fs::create_dir_all(src_dir.join("mcp")).unwrap();
+    std::fs::write(src_dir.join("mcp/server.mjs"), "console.log('ready');\n").unwrap();
+    std::fs::write(
+        src_dir.join("skills/e2e-bundle-skill/SKILL.md"),
+        "---\nname: e2e-bundle-skill\ndescription: E2E bundled skill\n---\nUse it.\n",
+    )
+    .unwrap();
+    let runner = src_dir.join("run.sh");
+    std::fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let manifest = json!({
+        "id": "e2e.bundle",
+        "name": "E2E Bundle",
+        "version": "1.0.0",
+        "apiVersion": "codync/plugin/v2",
+        "entry": "run.sh",
+        "skills": ["skills"],
+        "mcpServers": {
+            "e2e-helper": {
+                "command": "node",
+                "args": ["${PLUGIN_DIR}/mcp/server.mjs"],
+                "env": {"API_SECRET": "must-not-leak"}
+            }
+        }
+    });
+    std::fs::write(src_dir.join("plugin.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+    // 1. Preview returns summary with zero writes.
+    let prev_res = client
+        .post(format!("{}/api/plugins/install", host.base))
+        .bearer_auth(&host.token)
+        .json(&json!({"source": src_dir.to_string_lossy(), "action": "preview"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prev_res.status(), 200);
+    let prev_body: Value = prev_res.json().await.unwrap();
+    assert_eq!(prev_body["preview"]["preview"], true);
+    assert_eq!(prev_body["preview"]["skills"], 1);
+    assert_eq!(prev_body["preview"]["mcpServers"][0]["needsSignIn"], true);
+    assert!(!prev_body.to_string().contains("must-not-leak"));
+    assert!(!host.home.join("plugins/e2e.bundle").exists());
+
+    // 2. Install registers skill & expands `${PLUGIN_DIR}` in connector vault on disk-backed Store.
+    let inst_res = client
+        .post(format!("{}/api/plugins/install", host.base))
+        .bearer_auth(&host.token)
+        .json(&json!({"source": src_dir.to_string_lossy()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inst_res.status(), 200);
+
+    let conns_res = client
+        .post(format!("{}/api/connectors", host.base))
+        .bearer_auth(&host.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conns_res.status(), 200);
+    let conns: Value = conns_res.json().await.unwrap();
+    let items = conns["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "e2e-helper");
+    assert_eq!(items[0]["keys"], json!([]));
+
+    let skills_res = client
+        .post(format!("{}/api/skills", host.base))
+        .bearer_auth(&host.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(skills_res.status(), 200);
+    let skills: Value = skills_res.json().await.unwrap();
+    assert!(skills["items"].as_array().unwrap().iter().any(|s| s["source"] == "plugin:e2e.bundle"));
+
+    // 3. Uninstall removes ledger connector and retains skill.
+    let uninst_res = client
+        .post(format!("{}/api/plugins/e2e.bundle/uninstall", host.base))
+        .bearer_auth(&host.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uninst_res.status(), 200);
+    let uninst: Value = uninst_res.json().await.unwrap();
+    assert_eq!(uninst["bundle"]["retainedSkills"], 1);
+    assert_eq!(uninst["bundle"]["removedConnectors"], 1);
+    assert_eq!(uninst["bundle"]["promptMcpCredentialCleanup"], true);
+}
+
+fn portable_bundle_snapshot(root: &Path) -> Vec<(String, String)> {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let path = entry.path();
+            let rel = rel.join(&name);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                walk(&path, &rel, out);
+            } else {
+                assert!(meta.is_file(), "unexpected entry {}", path.display());
+                let mut hasher = sha2::Sha256::new();
+                hasher.update(std::fs::read(&path).unwrap());
+                out.push((
+                    rel.to_string_lossy().into_owned(),
+                    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+                ));
+            }
+        }
+        out.sort();
+    }
+
+    let mut snapshot = Vec::new();
+    walk(root, Path::new(""), &mut snapshot);
+    snapshot
+}
+
+fn copy_portable_bundle(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            copy_portable_bundle(&path, &target);
+        } else {
+            assert!(meta.is_file(), "unexpected entry {}", path.display());
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn portable_bundles_expose_compatible_metadata_and_implicit_skills() {
+    let Some(bundles_dir) = std::env::var_os("CODYNC_PLUGIN_BUNDLES_DIR") else {
+        return;
+    };
+    let bundles_dir = PathBuf::from(bundles_dir);
+    let cases = [("pstack-skills", 29usize), ("superpowers-skills", 14usize)];
+    let before: Vec<_> =
+        cases.iter().map(|(id, _)| (id.to_string(), portable_bundle_snapshot(&bundles_dir.join(id)))).collect();
+
+    let mut host = common::host::Host::start().await;
+    let client = reqwest::Client::new();
+    for (id, expected_skills) in cases {
+        let source = bundles_dir.join(id);
+        let res = client
+            .post(format!("{}/api/plugins/install", host.base))
+            .bearer_auth(&host.token)
+            .json(&json!({"source": source.to_string_lossy(), "action": "preview"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "preview {id}: {}", res.text().await.unwrap());
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["preview"]["preview"], true);
+        assert_eq!(body["preview"]["skills"], expected_skills);
+        assert_eq!(body["preview"]["skillItems"].as_array().unwrap().len(), expected_skills);
+    }
+
+    host.restart(|home| {
+        for (id, _) in cases {
+            copy_portable_bundle(&bundles_dir.join(id), &home.join("plugins").join(id));
+        }
+    })
+    .await;
+
+    let res = client.get(format!("{}/api/plugins", host.base)).bearer_auth(&host.token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let snapshot: Value = res.json().await.unwrap();
+    for (id, expected_skills) in cases {
+        let plugin = snapshot["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {}", snapshot));
+        assert_eq!(plugin["pluginFormat"], "codync");
+        assert_eq!(plugin["includedSkills"].as_array().unwrap().len(), expected_skills);
+        assert_eq!(plugin["includedConnectors"], json!([]));
+        assert_eq!(plugin["mcpServers"], json!([]));
+    }
+
+    for (id, snapshot) in before {
+        assert_eq!(portable_bundle_snapshot(&bundles_dir.join(&id)), snapshot, "{id} source bundle changed");
+    }
 }

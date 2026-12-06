@@ -115,7 +115,8 @@ const LOCAL_ONLY: &[&str] = &[
     // read-only, and change only a bot's own Reachable by cloud assistants row (`updateBot`).
     "setNetworkRules",
     "setAccessRules",
-    // Plugins are enabled, disabled, reloaded, or uninstalled from this computer only; paired devices read snapshots and UI assets.
+    // Plugins are installed, enabled, disabled, reloaded, or uninstalled from this computer only; paired devices read snapshots and UI assets.
+    "pluginInstall",
     "pluginEnable",
     "pluginDisable",
     "pluginReload",
@@ -317,7 +318,15 @@ mod tests {
         for m in ["mcpClientCreate", "mcpClientUpdate", "setAccessRules", "agentCall"] {
             assert!(permit(&control, m).is_err(), "{m} is decided at the computer");
         }
-        for m in ["pluginEnable", "pluginDisable", "pluginReload", "pluginUninstall", "pluginGetSettings", "pluginSetSettings"] {
+        for m in [
+            "pluginInstall",
+            "pluginEnable",
+            "pluginDisable",
+            "pluginReload",
+            "pluginUninstall",
+            "pluginGetSettings",
+            "pluginSetSettings",
+        ] {
             assert!(permit(&control, m).is_err(), "{m} is local-only");
             assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
         }
