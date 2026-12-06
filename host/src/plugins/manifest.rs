@@ -315,14 +315,33 @@ pub fn validate_plugin_id(id: &str) -> Result<()> {
 
 /// Validates a `ui://<pluginId>/<path>` MCP App resource URI without touching the filesystem.
 pub fn validate_ui_uri(uri: &str) -> Result<()> {
+    validate_ui_uri_with_owner(uri, validate_plugin_id)
+}
+
+/// Validates a third-party `ui://<owner>/<path>` MCP App resource URI without touching the filesystem.
+pub fn validate_third_party_ui_uri(uri: &str) -> Result<()> {
+    validate_ui_uri_with_owner(uri, validate_ui_uri_owner)
+}
+
+fn validate_ui_uri_with_owner(uri: &str, check_owner: fn(&str) -> Result<()>) -> Result<()> {
     let rest = uri.strip_prefix("ui://").ok_or_else(|| anyhow!("UI resource URI must start with `ui://`"))?;
     ensure!(!rest.contains('\0'), "UI resource URI contains a NUL byte");
     ensure!(!rest.contains('\\'), "UI resource URI must use '/' separators");
     ensure!(!rest.contains('?') && !rest.contains('#'), "UI resource URI must not carry a query or fragment");
-    let (plugin_id, path) = rest.split_once('/').ok_or_else(|| anyhow!("UI resource URI needs `<pluginId>/<path>`"))?;
-    validate_plugin_id(plugin_id)?;
+    let (owner, path) = rest.split_once('/').ok_or_else(|| anyhow!("UI resource URI needs `<owner>/<path>`"))?;
+    check_owner(owner)?;
     ensure!(!path.is_empty(), "UI resource URI path must not be empty");
     validate_rel_path(path, "UI resource URI path")?;
+    Ok(())
+}
+
+fn validate_ui_uri_owner(owner: &str) -> Result<()> {
+    ensure!(!owner.is_empty() && owner.len() <= 128, "invalid UI resource owner");
+    ensure!(
+        owner.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
+        "invalid UI resource owner"
+    );
+    ensure!(!owner.contains(".."), "invalid UI resource owner");
     Ok(())
 }
 

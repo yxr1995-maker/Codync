@@ -13,6 +13,8 @@ mod local;
 mod push;
 mod remote;
 pub use local::serve_local;
+pub(crate) mod tool_bridge;
+pub(crate) mod ui_resource;
 pub use remote::serve_remote;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
