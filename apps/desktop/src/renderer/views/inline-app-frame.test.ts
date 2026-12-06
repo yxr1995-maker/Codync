@@ -23,7 +23,6 @@ import {
 } from './plugin-frame-pool.ts'
 
 const artifactCardSource = readFileSync(new URL('./library/ArtifactCard.tsx', import.meta.url), 'utf8')
-const artifactPartsSource = readFileSync(new URL('./library/ArtifactParts.tsx', import.meta.url), 'utf8')
 const inlineAppFrameSource = readFileSync(new URL('./InlineAppFrame.tsx', import.meta.url), 'utf8')
 const libraryCssSource = readFileSync(new URL('./library/library.css', import.meta.url), 'utf8')
 const inlineCssSource = readFileSync(new URL('./inline-app-frame.css', import.meta.url), 'utf8')
@@ -103,16 +102,32 @@ test('prepareArtifactDisplayBytes injects theme, reduced-motion, CSS tokens, and
   })
   assert.deepEqual(tokens, { '--surface': '#141414', '--text': '#ededed' })
 
+  const cleaned = sanitizeCssCustomProperties({
+    '--dollar-amp': 'a$&b',
+    '--dollar-dollar': 'a$$b',
+    '--dollar-tick': "a$`b",
+    '--dollar-quote': "a$'b",
+    '--comment-open': 'a/*b',
+    '--comment-close': 'a*/b',
+    '--backslash': 'a\\b',
+  })
+  assert.deepEqual(cleaned, { '--dollar-amp': 'a$&b', '--dollar-dollar': 'a$$b', '--dollar-tick': "a$`b", '--dollar-quote': "a$'b" })
+
   const sample = new TextEncoder().encode('<!DOCTYPE html><html><head><meta charset="utf-8"><title>看板</title></head><body><div>Hello</div></body></html>')
   const prepared = prepareArtifactDisplayBytes(sample, {
     theme: 'dark',
     reducedMotion: true,
-    tokens,
+    tokens: { ...tokens, ...cleaned },
   })
   const text = new TextDecoder().decode(prepared)
 
   assert.match(text, /color-scheme:\s+dark;/)
   assert.match(text, /--surface:\s+#141414;/)
+  assert.match(text, /--dollar-amp:\s+a\$&b;/)
+  assert.match(text, /--dollar-dollar:\s+a\$\$b;/)
+  assert.match(text, /--dollar-tick:\s+a\$`b;/)
+  assert.match(text, /--dollar-quote:\s+a\$'b;/)
+  assert.doesNotMatch(text, /--comment-open|--comment-close|--backslash/)
   assert.match(text, /data-codync-reduced-motion="true"/)
   assert.match(text, /data-codync-host-bridge/)
   assert.match(text, /codync:escape/)
@@ -122,14 +137,23 @@ test('prepareArtifactDisplayBytes injects theme, reduced-motion, CSS tokens, and
   // Idempotent if called again on already-prepared bytes.
   assert.equal(new TextDecoder().decode(prepareArtifactDisplayBytes(prepared, { theme: 'light', reducedMotion: false })), text)
 
-  const themePayload = buildInlineThemePayload('light', false, tokens)
+  const themePayload = buildInlineThemePayload('light', false, { ...tokens, ...cleaned })
   assert.deepEqual(themePayload, {
     type: 'codync:theme',
     theme: 'light',
     colorScheme: 'light',
     reducedMotion: false,
-    tokens: { '--surface': '#141414', '--text': '#ededed' },
+    tokens: { '--surface': '#141414', '--text': '#ededed', ...cleaned },
   })
+
+  const doctypeOnly = new TextEncoder().encode('<!DOCTYPE html><div>no head</div>')
+  const doctypeText = new TextDecoder().decode(prepareArtifactDisplayBytes(doctypeOnly, {
+    theme: 'dark',
+    reducedMotion: false,
+    tokens: { '--dollar-amp': 'a$&b', '--dollar-dollar': 'a$$b' },
+  }))
+  assert.match(doctypeText, /--dollar-amp:\s+a\$&b;/)
+  assert.match(doctypeText, /--dollar-dollar:\s+a\$\$b;/)
 })
 
 test('ArtifactCard removes fake scaled button preview and renders semantic <article> with 1:1 InlineAppFrame', () => {
@@ -142,10 +166,11 @@ test('ArtifactCard removes fake scaled button preview and renders semantic <arti
   // Only the footer button and top-right expand button wire `open` / `onExpand`.
   assert.equal((artifactCardSource.match(/onClick=\{open\}/g) ?? []).length + (artifactCardSource.match(/onExpand=\{open\}/g) ?? []).length, 3)
 
-  // Dead scaling / hidden-preview attributes are completely gone.
-  assert.doesNotMatch(artifactPartsSource, /preview\s*=/)
-  assert.doesNotMatch(artifactPartsSource, /tabIndex=\{/)
-  assert.doesNotMatch(artifactPartsSource, /aria-hidden/)
+  // The card itself is a quiet fill, with no border or fake 1px inset outline (fill-not-border).
+  const artifactCardBlock = libraryCssSource.match(/\.artifact-card\s*\{[^}]*\}/)?.[0] ?? ''
+  assert.match(artifactCardBlock, /background:\s*var\(--bubble-agent\)/)
+  assert.doesNotMatch(artifactCardBlock, /(?:^|[;\s])border\s*:/)
+  assert.doesNotMatch(artifactCardBlock, /box-shadow\s*:\s*inset[^;]*1px/i)
   assert.doesNotMatch(libraryCssSource, /scale\(0\.5\)|760px|440px|pointer-events:\s+none/)
 
   // InlineAppFrame supports SandboxedHtmlFrame reuse, IntersectionObserver, and wheel anti-hijack guard.
@@ -166,6 +191,11 @@ test('library.css, inline-app-frame.css, and chat.css adhere to column width and
     assert.doesNotMatch(css, /\bwhite\b/i, `${name} must not hardcode white`)
     assert.doesNotMatch(css, /margin[^:]*:\s+[^;]*-\d+px/, `${name} must not use negative margins`)
   }
+
+  // The interaction outline rule must match the class the component actually sets.
+  assert.match(inlineCssSource, /\.inline-app-frame-viewport\.interactive\s*\{[^}]*box-shadow:\s*inset 0 0 0 1px var\(--stroke-strong\)/)
+  assert.doesNotMatch(inlineCssSource, /\.inline-app-frame-viewport\.interacting/)
+  assert.match(inlineAppFrameSource, /interacting \? 'interactive' : 'resting'/)
 
   // Verify no border + non-transparent background fill mixing inside any rule block in our artifact card CSS.
   const blocks = `${libraryCssSource}\n${inlineCssSource}`.match(/\{[^}]*\}/g) ?? []

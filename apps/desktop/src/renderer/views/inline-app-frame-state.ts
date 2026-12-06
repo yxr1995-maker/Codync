@@ -92,7 +92,7 @@ export function sanitizeCssCustomProperties(tokens: Record<string, string> = {})
     if (!/^--[a-zA-Z0-9-]+$/.test(name)) continue
     if (typeof value !== 'string') continue
     const trimmed = value.trim()
-    if (!trimmed || /[<>\{\};\r\n]|<\/style/i.test(trimmed)) continue
+    if (!trimmed || /[<>\{\};\r\n\\]|\/\*|\*\/|<\/style/i.test(trimmed)) continue
     safe[name] = trimmed
   }
   return safe
@@ -164,11 +164,11 @@ export function prepareArtifactDisplayBytes(
   const headInjection = `${styleTag}${scriptTag}`
   let outHtml: string
   if (/<head[\s>]/i.test(rawHtml)) {
-    outHtml = rawHtml.replace(/<head([^>]*)>/i, `<head$1>${headInjection}`)
+    outHtml = rawHtml.replace(/<head([^>]*)>/i, (_match, attrs: string) => `<head${attrs}>${headInjection}`)
   } else if (/<html[\s>]/i.test(rawHtml)) {
-    outHtml = rawHtml.replace(/<html([^>]*)>/i, `<html$1><head>${headInjection}</head>`)
+    outHtml = rawHtml.replace(/<html([^>]*)>/i, (_match, attrs: string) => `<html${attrs}><head>${headInjection}</head>`)
   } else if (/<!doctype[^>]*>/i.test(rawHtml)) {
-    outHtml = rawHtml.replace(/(<!doctype[^>]*>)/i, `$1<head>${headInjection}</head>`)
+    outHtml = rawHtml.replace(/(<!doctype[^>]*>)/i, (match) => `${match}<head>${headInjection}</head>`)
   } else {
     outHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`
   }
