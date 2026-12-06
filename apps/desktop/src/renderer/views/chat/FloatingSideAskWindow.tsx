@@ -122,12 +122,12 @@ export function FloatingSideAskWindow({ open, name, onClose, children }: {
         <button
           type="button"
           className="floating-side-ask-back"
-          aria-label="Back to main conversation"
-          title="Back to main conversation"
+          aria-label={tr('Back to main conversation')}
+          title={tr('Back to main conversation')}
           onClick={onClose}
         >
           <Icon name="arrow.left" size={14} />
-          <span className="floating-side-ask-back-text">Main conversation</span>
+          <span className="floating-side-ask-back-text">{tr('Main conversation')}</span>
         </button>
         <span className="floating-side-ask-divider" />
         <Icon name="bubble.left.and.bubble.right" size={13} color="var(--secondary)" />

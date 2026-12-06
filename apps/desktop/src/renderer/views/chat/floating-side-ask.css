@@ -1,4 +1,4 @@
-/* The floating window is its own small surface inside the app window: a press anywhere in it must never be taken
+/* The floating side question stays interactive even over a draggable header, and moving it by its own bar is not the same
    as dragging the app window itself (its own bar moves it with pointer events). */
 .floating-side-ask,
 .floating-side-ask * {
@@ -8,9 +8,8 @@
 .floating-side-ask {
   --side-ask-titlebar-h: 40px;
   --side-ask-edge-hit: 8px;
-  --side-ask-corner-hit: 14px;
+  --side-ask-corner-hit: 16px;
   --side-ask-back-h: 28px;
-  --side-ask-resize-line: color-mix(in srgb, var(--accent-fill) 55%, transparent);
   --side-ask-hover: color-mix(in srgb, var(--text) 6%, transparent);
   position: fixed;
   z-index: 80;
@@ -19,21 +18,13 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--outline) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--outline) 72%, transparent);
   border-radius: var(--radius-l);
-  background: color-mix(in srgb, var(--panel) 82%, transparent);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: var(--shadow-xl), 0 18px 48px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  background: var(--frosted);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: var(--shadow-xl);
   color: var(--text);
-}
-
-.floating-side-ask:hover {
-  border-color: var(--side-ask-resize-line);
-}
-
-.floating-side-ask.is-resizing {
-  border-color: var(--accent-fill);
 }
 
 .floating-side-ask-titlebar {
@@ -41,10 +32,9 @@
   height: var(--side-ask-titlebar-h);
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 8px 0 10px;
-  background: color-mix(in srgb, var(--window-chrome) 72%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--outline) 52%, transparent);
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  background: color-mix(in srgb, var(--window-chrome) 64%, transparent);
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -64,7 +54,7 @@
   align-items: center;
   gap: 4px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: 8px;
   color: var(--secondary);
   font-size: 12.5px;
   font-weight: 500;
@@ -95,7 +85,6 @@
   flex: none;
   width: 1px;
   height: 16px;
-  margin-right: 1px;
   background: var(--border);
 }
 
@@ -132,7 +121,9 @@
   overflow: hidden;
 }
 
-.floating-side-ask-body .side-ask {
+.floating-side-ask-body .side-ask,
+.floating-side-ask .side-ask-turns,
+.floating-side-ask .side-ask-footer {
   background: transparent;
 }
 
@@ -185,19 +176,16 @@
 .floating-side-ask-resize.resize-se { bottom: 0; right: 0; cursor: nwse-resize; }
 .floating-side-ask-resize.resize-sw { bottom: 0; left: 0; cursor: nesw-resize; }
 
-.floating-side-ask:has(.floating-side-ask-resize:hover) {
-  border-color: var(--side-ask-resize-line);
-}
-
 @container side-ask (max-width: 379px) {
   .floating-side-ask-back-text {
     display: none;
   }
 }
 
-@supports not selector(:has(*)) {
-  .floating-side-ask-resize:hover {
-    outline: 1px solid var(--side-ask-resize-line);
-    outline-offset: -1px;
+@media (prefers-reduced-transparency: reduce) {
+  .floating-side-ask {
+    background: var(--panel);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
