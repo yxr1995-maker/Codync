@@ -1,6 +1,6 @@
-import { PLUGIN_MCP_APPS_PROTOCOL_VERSION } from '../../../shared/plugin-bridge'
+import { PLUGIN_MCP_APPS_PROTOCOL_VERSION } from '../../../shared/plugin-bridge.ts'
 
-import type { McpAppFrameMethod } from '../../../shared/plugin-bridge'
+import type { McpAppFrameMethod } from '../../../shared/plugin-bridge.ts'
 
 export type McpAppsMethod = McpAppFrameMethod
 
@@ -61,6 +61,47 @@ export const MCP_APP_MIN_HEIGHT = 180
 export const MCP_APP_MAX_HEIGHT = 360
 export const MCP_APP_MAX_UI_BYTES = 2 * 1024 * 1024
 export const MCP_APP_DEFAULT_CONFIRM_SECONDS = 60
+export const MCP_APP_HOST_PATH = './mcp-app-host.html'
+
+export const MCP_APP_INNER_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+
+export function resolveMcpAppHostUrl(baseHref?: string): string {
+  const ref = baseHref ?? (typeof window !== 'undefined' ? window.location.href : undefined)
+  if (!ref) return MCP_APP_HOST_PATH
+  try {
+    return new URL('mcp-app-host.html', ref).href
+  } catch {
+    return MCP_APP_HOST_PATH
+  }
+}
+
+export function serializeForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+/**
+ * Injects the strict inner CSP and its violation monitors into the third-party
+ * document itself. The result is assigned to the inner frame's `srcdoc`, so the
+ * app's own HTML, styles and scripts run instead of being stored as inert data.
+ */
+export function buildMcpAppDoc(rawHtml: string, channelId: string): string {
+  const monitor = `<script>(function(){var channel=${serializeForInlineScript(channelId)};document.addEventListener('securitypolicyviolation',function(e){try{window.parent.postMessage({channelId:channel,type:'csp',violatedDirective:e.violatedDirective||''},'*')}catch(_err){}},true);window.addEventListener('beforeunload',function(){try{window.parent.postMessage({channelId:channel,type:'navigation',detail:'inner frame navigation'},'*')}catch(_err){}},true);})();<\/script>`
+  const injection = `<meta http-equiv="Content-Security-Policy" content="${MCP_APP_INNER_CSP}">${monitor}`
+
+  if (/<head[\s>]/i.test(rawHtml)) {
+    return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${injection}`)
+  }
+  if (/<html[\s>]/i.test(rawHtml)) {
+    return rawHtml.replace(/<html([^>]*)>/i, `<html$1><head>${injection}</head>`)
+  }
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${injection}</head><body>${rawHtml}</body></html>`
+}
 
 export function rpcError(id: McpAppsRequest['id'], code: number, message: string): McpAppsRpcResponse {
   return { jsonrpc: '2.0', id, error: { code, message } }
@@ -91,14 +132,16 @@ export function mcpUiResourceText(value: unknown): { ok: true; html: string } | 
   const item = contents.find((entry) => (
     entry
     && typeof entry === 'object'
+    && typeof entry.mimeType === 'string'
     && (entry.mimeType === 'text/html' || entry.mimeType === 'text/html+mcp')
     && typeof entry.text === 'string'
   ))
-  if (!item || !item.text.startsWith('<!DOCTYPE html>') && !item.text.startsWith('<html')) {
+  const html = item?.text.trimStart()
+  if (!html || !/^(?:<!doctype\s+html[^>]*>\s*)?<(?:[a-z][a-z0-9-]*\b|!--)/i.test(html)) {
     return { ok: false, reason: 'load' }
   }
-  if (new TextEncoder().encode(item.text).byteLength > MCP_APP_MAX_UI_BYTES) return { ok: false, reason: 'large' }
-  return { ok: true, html: item.text }
+  if (new TextEncoder().encode(item!.text).byteLength > MCP_APP_MAX_UI_BYTES) return { ok: false, reason: 'large' }
+  return { ok: true, html: item!.text }
 }
 
 export function isConfirmationRequired(value: unknown): value is McpConfirmationRequired {
@@ -108,4 +151,3 @@ export function isConfirmationRequired(value: unknown): value is McpConfirmation
     && typeof row.confirmationId === 'string'
     && row.confirmationId.length > 0
 }
-

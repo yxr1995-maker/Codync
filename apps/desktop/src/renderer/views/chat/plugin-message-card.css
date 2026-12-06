@@ -21,7 +21,5 @@
 
 .plugin-message-card-frame {
   min-height: 180px;
-  max-height: 360px;
   border-radius: var(--radius-m);
-  overflow: hidden;
 }
