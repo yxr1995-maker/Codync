@@ -1,7 +1,10 @@
 //! Codync plugin runtime: manifest verification, process supervision, UI bundle serving, and L2 hooks.
 
 pub mod bridge;
+pub(crate) mod bundle;
+pub(crate) mod compat;
 pub mod hooks;
+mod install;
 pub mod manifest;
 pub mod rpc;
 pub mod supervisor;
@@ -9,11 +12,12 @@ pub mod ui;
 
 pub use bridge::{
     ALL_BRIDGE_SCOPES, ATTACHMENT_CHUNK_BYTES, BridgeAuth, BridgeError, IssuedBridgeToken, SCOPE_BOTS_READ,
-    SCOPE_CHAT_ANNOTATIONS_READ, SCOPE_CHAT_ANNOTATIONS_WRITE, SCOPE_CHAT_ATTACHMENTS_READ,
-    SCOPE_CHAT_CONTEXT_READ, SCOPE_GROUP_READ, SCOPE_PLUGIN_RPC, SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ,
-    SCOPE_STORAGE_WRITE, SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE, SETTINGS_KV_KEY,
+    SCOPE_CHAT_ANNOTATIONS_READ, SCOPE_CHAT_ANNOTATIONS_WRITE, SCOPE_CHAT_ATTACHMENTS_READ, SCOPE_CHAT_CONTEXT_READ,
+    SCOPE_GROUP_READ, SCOPE_PLUGIN_RPC, SCOPE_ROUTINES_READ, SCOPE_STORAGE_READ, SCOPE_STORAGE_WRITE,
+    SCOPE_WORKSPACE_READ, SCOPE_WORKSPACE_WRITE, SETTINGS_KV_KEY,
 };
 pub use hooks::{EVENT_AFTER_REPLY, EVENT_BEFORE_TURN, EVENT_ON_GROUP_TURN, HookContext, HookVerdict};
+pub use install::{InstallAction, InstallPluginRequest, InstallPluginResult};
 pub use ui::{UiAsset, UiAssetError};
 
 use crate::LockExt as _;
@@ -107,6 +111,18 @@ pub struct PluginSummary {
     pub activation_events: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contributes: Option<manifest::PluginContributesSpec>,
+    /// Manifest layout: `codex`, `claude` or `codync`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_format: Option<compat::PluginFormat>,
+    /// Skill ids owned by this plugin (from `SKILL.md` front matter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_skills: Option<Vec<String>>,
+    /// Connector ids owned by this plugin, including `.app.json` references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_connectors: Option<Vec<String>>,
+    /// MCP server names contributed by the plugin bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +130,9 @@ pub struct PluginSummary {
 pub struct PluginsSnapshot {
     pub rev: u64,
     pub plugins: Vec<PluginSummary>,
+    /// Bundle cleanup summary attached to uninstall responses; absent from ordinary snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<Value>,
 }
 
 /// Typed 404 error when an unknown plugin is addressed via API.
@@ -198,6 +217,10 @@ impl PluginEntry {
                 contributes: (verified.manifest.api_version == API_VERSION_V2)
                     .then(|| verified.manifest.contributes.clone())
                     .flatten(),
+                plugin_format: Some(verified.plugin_format),
+                included_skills: Some(verified.included_skills.clone()),
+                included_connectors: Some(verified.included_connectors.clone()),
+                mcp_servers: Some(verified.mcp_servers.clone()),
             }
         } else {
             PluginSummary {
@@ -216,6 +239,10 @@ impl PluginEntry {
                 last_error: rt.last_error.clone(),
                 activation_events: None,
                 contributes: None,
+                plugin_format: None,
+                included_skills: None,
+                included_connectors: None,
+                mcp_servers: None,
             }
         }
     }
@@ -228,6 +255,7 @@ pub struct PluginManager {
     hub_ref: Mutex<Option<Weak<Hub>>>,
     shutting_down: AtomicBool,
     pub(crate) bridge: BridgeRegistry,
+    install_lock: tokio::sync::Mutex<()>,
 }
 
 impl PluginManager {
@@ -239,6 +267,7 @@ impl PluginManager {
             hub_ref: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             bridge: BridgeRegistry::default(),
+            install_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -361,7 +390,7 @@ impl PluginManager {
                 entry.summary(&rec)
             })
             .collect();
-        Ok(PluginsSnapshot { rev: kv.plugins_rev, plugins })
+        Ok(PluginsSnapshot { rev: kv.plugins_rev, plugins, bundle: None })
     }
 
     /// Cross-host capability summary for `Hello` (`"<id>@<apiVersion>"` of `Running` plugins).
@@ -472,6 +501,11 @@ impl PluginManager {
         Ok(summary)
     }
 
+    /// Installs or upgrades a plugin from a local directory or whitelisted GitHub repository.
+    pub async fn install(self: &Arc<Self>, hub: &Arc<Hub>, req: InstallPluginRequest) -> Result<InstallPluginResult> {
+        install::install_plugin(self, hub, req).await
+    }
+
     /// Stops and removes a plugin directory ONLY after canonical direct-child verification under `self.root`.
     pub async fn uninstall(&self, hub: &Arc<Hub>, id: &str) -> Result<PluginsSnapshot> {
         validate_plugin_id(id)?;
@@ -504,6 +538,10 @@ impl PluginManager {
         );
         ensure!(canon_target.is_dir(), "plugin path is not a directory");
 
+        if bundle::has_connectors(&hub.store, id)? {
+            crate::market::vault::unlock(Arc::clone(hub)).await?;
+        }
+
         std::fs::remove_dir_all(&canon_target)
             .with_context(|| format!("removing plugin directory {}", canon_target.display()))?;
 
@@ -522,8 +560,12 @@ impl PluginManager {
             })?;
         }
 
+        let bundle_summary = bundle::uninstall(&hub.store, id)?;
+
         analytics::plugin_lifecycle(hub, PluginLifecycleAction::Uninstalled, 0);
-        self.broadcast_changed(hub)
+        let mut snap = self.broadcast_changed(hub)?;
+        snap.bundle = Some(bundle_summary);
+        Ok(snap)
     }
 
     /// Ensures a lazily indexed v2 plugin is running before it serves a request.
@@ -687,10 +729,9 @@ impl PluginManager {
         validate_settings_value(&schema, value).map_err(|e| BridgeError::BadRequest(format!("{e:#}")))?;
         let canon_plugin_dir = {
             let rt = entry.runtime.locked();
-            rt.verified
-                .as_ref()
-                .map(|verified| verified.canon_plugin_dir.clone())
-                .ok_or_else(|| BridgeError::Internal(anyhow::anyhow!("plugin `{plugin_id}` has no verified manifest")))?
+            rt.verified.as_ref().map(|verified| verified.canon_plugin_dir.clone()).ok_or_else(|| {
+                BridgeError::Internal(anyhow::anyhow!("plugin `{plugin_id}` has no verified manifest"))
+            })?
         };
         self.bridge.kv_set(&canon_plugin_dir, SETTINGS_KV_KEY, value)?;
         Ok(json!({"ok": true, "pluginId": plugin_id, "value": value}))
@@ -1196,6 +1237,30 @@ impl PluginManager {
         Ok(snap)
     }
 
+    /// Marks a retained bundle skill as no longer enabled for any bot without deleting it.
+    pub(crate) fn plugin_skill_disable(store: &Store, id: &str) -> bool {
+        let skills = crate::market::skills(store);
+        if !skills.iter().any(|s| s.id == id) {
+            return false;
+        }
+        for mut row in match store.bots() {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "couldn't read bots to disable a bundled skill");
+                return false;
+            }
+        } {
+            if row.deleted || !row.config.skills.iter().any(|s| s == id) {
+                continue;
+            }
+            row.config.skills.retain(|s| s != id);
+            if let Err(err) = store.save_bot(&row.config) {
+                tracing::warn!(bot = %row.config.id, error = %format!("{err:#}"), "couldn't disable a bundled skill");
+            }
+        }
+        true
+    }
+
     /// Builds the plugin→host JSON-RPC handler (currently `host/chat.oneshot` only).
     fn host_request_handler(self: &Arc<Self>, entry: &Arc<PluginEntry>) -> HostRequestHandler {
         let mgr = Arc::clone(self);
@@ -1507,11 +1572,19 @@ mod tests {
                     ui: None,
                     activation_events: Vec::new(),
                     contributes: None,
+                    skills: Vec::new(),
+                    mcp_servers: None,
+                    app_connector_refs: Vec::new(),
+                    bundle_skill_dirs: Vec::new(),
                 },
                 plugin_dir: plugin_dir.clone(),
                 canon_plugin_dir: std::fs::canonicalize(&plugin_dir).unwrap(),
                 canon_entry: std::fs::canonicalize(&entry_file).unwrap(),
                 ui: None,
+                plugin_format: compat::PluginFormat::Codync,
+                included_skills: Vec::new(),
+                included_connectors: Vec::new(),
+                mcp_servers: Vec::new(),
             });
         }
 
@@ -1948,9 +2021,8 @@ for line in sys.stdin:
         let err = mgr.set_plugin_settings("settings.host", &json!({"limit": 99})).unwrap_err();
         assert!(matches!(err, BridgeError::BadRequest(_)));
 
-        let oversized = mgr
-            .set_plugin_settings("settings.host", &json!({"limit": 4, "mode": "a".repeat(65 * 1024)}))
-            .unwrap_err();
+        let oversized =
+            mgr.set_plugin_settings("settings.host", &json!({"limit": 4, "mode": "a".repeat(65 * 1024)})).unwrap_err();
         match oversized {
             BridgeError::BadRequest(msg) => assert!(msg.contains("byte limit"), "unexpected message: {msg}"),
             other => panic!("expected BadRequest, got {other:?}"),
@@ -2020,14 +2092,23 @@ for line in sys.stdin:
             .insert_entry(&lane_a, crate::store::EntryKind::Agent, 1, &json!({"text": "Alpha quarterly revenue 42"}))
             .unwrap();
         let side_a = store
-            .insert_entry(&lane_a, crate::store::EntryKind::User, 2, &json!({"text": "Alpha secret side ask", "side": true}))
+            .insert_entry(
+                &lane_a,
+                crate::store::EntryKind::User,
+                2,
+                &json!({"text": "Alpha secret side ask", "side": true}),
+            )
             .unwrap();
         let removed_a = store
-            .insert_entry(&lane_a, crate::store::EntryKind::User, 3, &json!({"text": "Alpha deleted message", "removed": true}))
+            .insert_entry(
+                &lane_a,
+                crate::store::EntryKind::User,
+                3,
+                &json!({"text": "Alpha deleted message", "removed": true}),
+            )
             .unwrap();
-        let msg_b = store
-            .insert_entry(&lane_b, crate::store::EntryKind::User, 1, &json!({"text": "Alpha on bot b"}))
-            .unwrap();
+        let msg_b =
+            store.insert_entry(&lane_b, crate::store::EntryKind::User, 1, &json!({"text": "Alpha on bot b"})).unwrap();
 
         let hub = test_hub(store, &root);
         let mut events_rx = hub.events.subscribe();
@@ -2080,7 +2161,12 @@ for line in sys.stdin:
         assert_eq!(listed["annotations"].as_array().unwrap().len(), 1);
 
         let err = mgr
-            .bridge_call(&hub, &dm_token.token, "chat.annotations.list", &json!({"botId": "dm_b", "fileId": "uploads/report.pdf"}))
+            .bridge_call(
+                &hub,
+                &dm_token.token,
+                "chat.annotations.list",
+                &json!({"botId": "dm_b", "fileId": "uploads/report.pdf"}),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, BridgeError::Forbidden(_)));
@@ -2111,15 +2197,15 @@ for line in sys.stdin:
         assert_eq!(deleted["deleted"], true);
 
         // Search excludes side/removed/other bot; jump verifies ownership
-        let search = mgr
-            .bridge_call(&hub, &dm_token.token, "chat.searchMessages", &json!({"query": "Alpha"}))
-            .await
-            .unwrap();
+        let search =
+            mgr.bridge_call(&hub, &dm_token.token, "chat.searchMessages", &json!({"query": "Alpha"})).await.unwrap();
         let matches = search["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["messageId"], msg_a.id);
 
-        assert!(mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": msg_a.id})).await.is_ok());
+        assert!(
+            mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": msg_a.id})).await.is_ok()
+        );
         assert!(matches!(
             mgr.bridge_call(&hub, &dm_token.token, "chat.jumpToMessage", &json!({"messageId": msg_b.id})).await,
             Err(BridgeError::Forbidden(_))
@@ -2135,13 +2221,14 @@ for line in sys.stdin:
 
         // Single chat calling group.* is 403
         for m in ["group.getContext", "group.listMembers", "group.listSharedFiles"] {
-            assert!(matches!(mgr.bridge_call(&hub, &dm_token.token, m, &json!({})).await, Err(BridgeError::Forbidden(_))));
+            assert!(matches!(
+                mgr.bridge_call(&hub, &dm_token.token, m, &json!({})).await,
+                Err(BridgeError::Forbidden(_))
+            ));
         }
 
         // Group token missing chat:attachments:read fails group.listSharedFiles (403) while getContext/listMembers pass
-        let grp_only = mgr
-            .issue_bridge_token("v21.test", "local", &[SCOPE_GROUP_READ], Some("grp_1".into()))
-            .unwrap();
+        let grp_only = mgr.issue_bridge_token("v21.test", "local", &[SCOPE_GROUP_READ], Some("grp_1".into())).unwrap();
         let ctx = mgr.bridge_call(&hub, &grp_only.token, "group.getContext", &json!({})).await.unwrap();
         assert_eq!(ctx["groupId"], "grp_1");
         assert!(!ctx.to_string().contains("sk-must-not-leak"));
@@ -2154,7 +2241,12 @@ for line in sys.stdin:
         ));
 
         let grp_full = mgr
-            .issue_bridge_token("v21.test", "local", &[SCOPE_GROUP_READ, SCOPE_CHAT_ATTACHMENTS_READ], Some("grp_1".into()))
+            .issue_bridge_token(
+                "v21.test",
+                "local",
+                &[SCOPE_GROUP_READ, SCOPE_CHAT_ATTACHMENTS_READ],
+                Some("grp_1".into()),
+            )
             .unwrap();
         assert!(mgr.bridge_call(&hub, &grp_full.token, "group.listSharedFiles", &json!({})).await.is_ok());
 
@@ -2177,10 +2269,8 @@ for line in sys.stdin:
         // workspace.watch max 4 quota, change emission, unwatch & revoke cleanup
         let mut watch_ids = Vec::new();
         for _ in 0..4 {
-            let w = mgr
-                .bridge_call(&hub, &dm_token.token, "workspace.watch", &json!({"debounceMs": 100}))
-                .await
-                .unwrap();
+            let w =
+                mgr.bridge_call(&hub, &dm_token.token, "workspace.watch", &json!({"debounceMs": 100})).await.unwrap();
             assert_eq!(w["debounceMs"], 250);
             watch_ids.push(w["watchId"].as_str().unwrap().to_owned());
         }
@@ -2261,9 +2351,8 @@ for line in sys.stdin:
             Err(BridgeError::Forbidden(_))
         ));
 
-        let rt_token = mgr
-            .issue_bridge_token("v21.test", "local", &[SCOPE_ROUTINES_READ], Some("dm_a".into()))
-            .unwrap();
+        let rt_token =
+            mgr.issue_bridge_token("v21.test", "local", &[SCOPE_ROUTINES_READ], Some("dm_a".into())).unwrap();
         let listed = mgr.bridge_call(&hub, &rt_token.token, "routines.list", &json!({})).await.unwrap();
         let arr = listed["routines"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
@@ -2287,10 +2376,8 @@ for line in sys.stdin:
             Err(BridgeError::BadRequest(_))
         ));
 
-        let last_run = mgr
-            .bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({"routineId": "rt_a"}))
-            .await
-            .unwrap();
+        let last_run =
+            mgr.bridge_call(&hub, &rt_token.token, "routines.getLastRun", &json!({"routineId": "rt_a"})).await.unwrap();
         assert_eq!(last_run["run"]["runId"], "run_a_1");
         assert!(last_run["run"].get("event").is_none());
         let det = last_run["run"]["detail"].as_str().unwrap();
@@ -2304,5 +2391,4 @@ for line in sys.stdin:
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

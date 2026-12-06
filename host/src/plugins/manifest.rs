@@ -208,6 +208,18 @@ pub struct PluginManifest {
     pub activation_events: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contributes: Option<PluginContributesSpec>,
+    /// Optional skill directories bundled with a v2 plugin (a `SKILL.md` in each folder).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Optional MCP servers bundled with a v2 plugin, registered as sign-in-required placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Value>,
+    /// Connector ids/slugs referenced by a portable `.app.json`; no credentials are carried.
+    #[serde(skip)]
+    pub app_connector_refs: Vec<String>,
+    /// Filled in by validation: canonical, confinement-checked skill directories.
+    #[serde(skip)]
+    pub bundle_skill_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +236,10 @@ pub struct VerifiedManifest {
     pub canon_plugin_dir: PathBuf,
     pub canon_entry: PathBuf,
     pub ui: Option<VerifiedUi>,
+    pub plugin_format: super::compat::PluginFormat,
+    pub included_skills: Vec<String>,
+    pub included_connectors: Vec<String>,
+    pub mcp_servers: Vec<String>,
 }
 
 impl VerifiedManifest {
@@ -331,7 +347,10 @@ fn validate_safe_when(when: &str) -> Result<()> {
         if ch == '(' {
             ensure!(expect_operand, "unexpected `(` in `when` predicate `{when}`");
             paren_depth += 1;
-            ensure!(paren_depth + unary_depth <= MAX_WHEN_DEPTH, "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit");
+            ensure!(
+                paren_depth + unary_depth <= MAX_WHEN_DEPTH,
+                "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit"
+            );
             i += 1;
             continue;
         }
@@ -345,7 +364,10 @@ fn validate_safe_when(when: &str) -> Result<()> {
         if ch == '!' && bytes.get(i + 1) != Some(&b'=') {
             ensure!(expect_operand, "unexpected `!` in `when` predicate `{when}`");
             unary_depth += 1;
-            ensure!(paren_depth + unary_depth <= MAX_WHEN_DEPTH, "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit");
+            ensure!(
+                paren_depth + unary_depth <= MAX_WHEN_DEPTH,
+                "`when` predicate exceeds {MAX_WHEN_DEPTH} nesting limit"
+            );
             i += 1;
             continue;
         }
@@ -633,7 +655,10 @@ fn validate_protocol_extensions(manifest: &mut PluginManifest) -> Result<()> {
     if manifest.api_version != API_VERSION_V2 {
         // v1 manifests keep their original behavior: unknown activation events and slots are ignored.
         ensure!(
-            manifest.contributes.is_none() && manifest.activation_events.is_empty(),
+            manifest.contributes.is_none()
+                && manifest.activation_events.is_empty()
+                && manifest.skills.is_empty()
+                && manifest.mcp_servers.is_none(),
             "v2-only fields require apiVersion `{API_VERSION_V2}`"
         );
         validate_slots(&manifest.slots, false)?;
@@ -761,23 +786,8 @@ fn validate_protocol_extensions(manifest: &mut PluginManifest) -> Result<()> {
     Ok(())
 }
 
-/// Loads, parses, and security-verifies `<plugin_dir>/plugin.json`.
-pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<VerifiedManifest> {
-    let manifest_path = plugin_dir.join("plugin.json");
-    let canon_plugin_dir = std::fs::canonicalize(plugin_dir)
-        .with_context(|| format!("canonicalizing plugin directory {}", plugin_dir.display()))?;
-    ensure!(canon_plugin_dir.is_dir(), "plugin path is not a directory");
-
-    // Ensure `plugin.json` itself is not a symlink escaping the plugin directory.
-    let canon_manifest = std::fs::canonicalize(&manifest_path)
-        .with_context(|| format!("reading plugin manifest {}", manifest_path.display()))?;
-    ensure!(canon_manifest.starts_with(&canon_plugin_dir), "plugin.json escapes the plugin directory");
-
-    let raw =
-        std::fs::read_to_string(&canon_manifest).with_context(|| format!("reading {}", canon_manifest.display()))?;
-    let mut manifest: PluginManifest =
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", canon_manifest.display()))?;
-
+/// Validates `plugin.json` metadata, tools, hooks, and v2 protocol extensions without disk writes.
+pub(crate) fn validate_manifest_fields(manifest: &mut PluginManifest, expected_id: Option<&str>) -> Result<()> {
     validate_plugin_id(&manifest.id)?;
     for scope in &manifest.scopes {
         ensure!(!scope.trim().is_empty(), "plugin scope must not be empty");
@@ -810,7 +820,21 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         }
         validate_tool_meta(&tool.name, tool.meta.as_ref())?;
     }
-    validate_protocol_extensions(&mut manifest)?;
+    validate_protocol_extensions(manifest)?;
+    Ok(())
+}
+
+/// Loads, parses, and security-verifies a plugin manifest (Codex, Claude Code or Codync layout).
+pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<VerifiedManifest> {
+    let canon_plugin_dir = std::fs::canonicalize(plugin_dir)
+        .with_context(|| format!("canonicalizing plugin directory {}", plugin_dir.display()))?;
+    ensure!(canon_plugin_dir.is_dir(), "plugin path is not a directory");
+
+    let (mut manifest, plugin_format) = super::compat::locate_and_normalize(&canon_plugin_dir, expected_id)?;
+
+    validate_manifest_fields(&mut manifest, expected_id)?;
+    super::compat::apply_compatible_mcp(&mut manifest, &canon_plugin_dir)?;
+    manifest.app_connector_refs = super::compat::app_connector_refs(&canon_plugin_dir)?;
 
     let entry_rel = validate_rel_path(&manifest.entry, "entry")?;
     let entry_joined = canon_plugin_dir.join(&entry_rel);
@@ -854,7 +878,60 @@ pub fn load_and_verify(plugin_dir: &Path, expected_id: Option<&str>) -> Result<V
         ensure!(canon_data.is_dir(), "plugin data path must be a directory");
     }
 
-    Ok(VerifiedManifest { manifest, plugin_dir: plugin_dir.to_path_buf(), canon_plugin_dir, canon_entry, ui })
+    super::bundle::validate_bundle(&mut manifest, Some(&canon_plugin_dir))?;
+    let _marketplace = super::compat::read_marketplace_index(&canon_plugin_dir)?;
+
+    let included_skills = super::bundle::collect_skill_ids(&manifest.bundle_skill_dirs);
+    let mcp_servers = super::bundle::mcp_server_names(&manifest);
+    let mut included_connectors = super::bundle::mcp_connector_ids(&manifest);
+    for connector in &manifest.app_connector_refs {
+        if !included_connectors.iter().any(|existing| existing == connector) {
+            included_connectors.push(connector.clone());
+        }
+    }
+
+    Ok(VerifiedManifest {
+        manifest,
+        plugin_dir: plugin_dir.to_path_buf(),
+        canon_plugin_dir,
+        canon_entry,
+        ui,
+        plugin_format,
+        included_skills,
+        included_connectors,
+        mcp_servers,
+    })
+}
+
+/// Pre-validates a `.staging-*` directory before atomic activation: verifies `plugin.json`
+/// without constraining the folder name and rejects any symlinks or escaping paths inside.
+pub(crate) fn validate_staging_dir(staging_dir: &Path) -> Result<VerifiedManifest> {
+    let root_meta = std::fs::symlink_metadata(staging_dir)
+        .with_context(|| format!("inspecting staging directory {}", staging_dir.display()))?;
+    ensure!(!root_meta.file_type().is_symlink(), "staging plugin directory must not be a symlink");
+    ensure!(root_meta.is_dir(), "staging plugin path must be a directory");
+
+    let verified = load_and_verify(staging_dir, None)?;
+    verify_no_symlinks_under(staging_dir, &verified.canon_plugin_dir, 0)?;
+    Ok(verified)
+}
+
+fn verify_no_symlinks_under(dir: &Path, canon_root: &Path, depth: usize) -> Result<()> {
+    ensure!(depth <= 32, "plugin directory nesting exceeds limit");
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        ensure!(!meta.file_type().is_symlink(), "plugin package must not contain symlinks");
+        let canon = std::fs::canonicalize(&path)?;
+        ensure!(canon.starts_with(canon_root), "plugin package path escapes root");
+        if meta.is_dir() {
+            verify_no_symlinks_under(&path, canon_root, depth + 1)?;
+        } else {
+            ensure!(meta.is_file(), "plugin package contains unsupported file type");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1091,7 +1168,8 @@ mod tests {
         assert_eq!(cmd.slot_target.as_deref(), Some("chat-right-panel"));
         let too_long = format!("botId == '{}'", "a".repeat(MAX_WHEN_LENGTH));
         assert!(validate_safe_when(&too_long).is_err());
-        let too_deep = format!("{}chatKind == 'single'{}", "(".repeat(MAX_WHEN_DEPTH + 1), ")".repeat(MAX_WHEN_DEPTH + 1));
+        let too_deep =
+            format!("{}chatKind == 'single'{}", "(".repeat(MAX_WHEN_DEPTH + 1), ")".repeat(MAX_WHEN_DEPTH + 1));
         assert!(validate_safe_when(&too_deep).is_err());
         let ok_nested = format!("{}chatKind == 'single'{}", "(".repeat(MAX_WHEN_DEPTH), ")".repeat(MAX_WHEN_DEPTH));
         assert!(validate_safe_when(&ok_nested).is_ok());

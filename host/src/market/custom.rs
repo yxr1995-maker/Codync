@@ -186,7 +186,7 @@ pub(super) async fn custom(name: &str, b: &Value, all: &[Connector]) -> Result<C
     Ok(c)
 }
 
-pub(super) fn validate_url(raw: &str) -> Result<()> {
+pub(crate) fn validate_url(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|_| anyhow!("Invalid remote URL"))?;
     let loopback = url.host_str().is_some_and(|h| {
         h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())

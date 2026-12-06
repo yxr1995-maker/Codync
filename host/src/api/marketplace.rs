@@ -213,6 +213,40 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             enable_new(hub, Installed::Skills, &before)?;
             json!({"skill": s})
         }
+        "importSkills" => {
+            let source = str_arg(&b, "source")?.trim();
+            if source.is_empty() {
+                bail!("`source` is required");
+            }
+            if !matches!(caller, Caller::Local) && !source.starts_with("https://github.com/") {
+                bail!("Local directories can only be imported from this computer.");
+            }
+            let subpath = b["subpath"].as_str();
+            let enable_for_bots = parse_enable_for_bots(&b)?;
+            let result: market::ImportSkillsResult = market::import_skills(&hub.store, source, subpath).await?;
+            // Default is library-only import; never auto-enable on existing bots via `enable_new`.
+            if !enable_for_bots.is_empty() {
+                let added_ids: Vec<String> =
+                    result.added.iter().filter_map(|s| s["id"].as_str().map(str::to_owned)).collect();
+                if !added_ids.is_empty() {
+                    for bot_id in &enable_for_bots {
+                        let valid = hub
+                            .store
+                            .bot(bot_id)?
+                            .is_some_and(|row| !row.deleted && !row.config.is_group() && !row.config.is_thread());
+                        if valid {
+                            market::turn_on(hub, Installed::Skills, &added_ids, Some(bot_id))?;
+                        }
+                    }
+                }
+            }
+            json!({
+                "added": result.added,
+                "skipped": result.skipped,
+                "errors": result.errors,
+                "items": market::list_skills(&hub.store)["items"],
+            })
+        }
         "removeSkill" => {
             market::remove_skill(&hub.store, str_arg(&b, "id")?)?;
             json!({})
@@ -252,6 +286,175 @@ fn auth_revision(hub: &Hub, id: &str) -> Option<String> {
     market::connectors(&hub.store).ok()?.into_iter().find(|c| c.id == id).map(|c| c.auth_revision)
 }
 
+fn parse_enable_for_bots(b: &Value) -> Result<Vec<String>> {
+    let raw = &b["enableForBots"];
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw.as_array().ok_or_else(|| anyhow!("`enableForBots` must be an array of bot ids"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let id = item.as_str().ok_or_else(|| anyhow!("`enableForBots` must contain string bot ids"))?.trim();
+        if !id.is_empty() && !out.iter().any(|seen| seen == id) {
+            out.push(id.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[path = "connector_credentials_tests.rs"]
 mod credential_tests;
+
+#[cfg(test)]
+mod import_skills_tests {
+    use super::*;
+    use crate::analytics::{answered, observe_call};
+    use crate::remote::identity::Identity;
+    use crate::store::{BotConfig, Scope, Store};
+    use std::path::{Path, PathBuf};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct InstalledSkillsCleanup(Vec<String>);
+
+    impl Drop for InstalledSkillsCleanup {
+        fn drop(&mut self) {
+            let base = crate::service::data_dir().join("skills");
+            for id in &self.0 {
+                let _ = std::fs::remove_dir_all(base.join(id));
+            }
+        }
+    }
+
+    fn test_hub(dir: &Path) -> Arc<Hub> {
+        let store = Store::open(Path::new(":memory:")).expect("memory store");
+        for id in ["bot-a", "bot-b"] {
+            let cfg: BotConfig = serde_json::from_value(json!({
+                "id": id,
+                "name": id,
+                "backend": "fixture",
+                "command": "true",
+                "cwd": dir,
+                "notify": false,
+            }))
+            .expect("bot config");
+            store.save_bot(&cfg).expect("save bot");
+        }
+        let hub = Hub::new(store, "test".into(), Identity::load_or_create(dir).expect("identity"), "test".into(), 0);
+        hub.start().expect("start hub");
+        hub
+    }
+
+    #[tokio::test]
+    async fn import_skills_defaults_off_for_existing_bots_and_respects_enable_for_bots() {
+        let root = TempDirGuard::new("codync-api-import-skills");
+        let pack = root.0.join("pack");
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let skill_name = format!("api-skill-{tag}");
+        let skill_dir = pack.join("skills").join(&skill_name);
+        std::fs::create_dir_all(skill_dir.join("references")).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {skill_name}\ndescription: \"API import test\"\n---\n\n# Body\n"),
+        )
+        .expect("write SKILL.md");
+        std::fs::write(skill_dir.join("references/guide.md"), "guide\n").expect("write ref");
+
+        let hub_dir = root.0.join("hub");
+        std::fs::create_dir_all(&hub_dir).expect("mkdir hub");
+        let hub = test_hub(&hub_dir);
+        let mut cleanup = InstalledSkillsCleanup(Vec::new());
+
+        // 1. Default import without enableForBots leaves all existing bots' cfg.skills empty.
+        let ControlFlow::Break(res) =
+            call(&hub, &Caller::Local, "importSkills", json!({"source": pack.to_string_lossy()}))
+                .await
+                .expect("importSkills default")
+        else {
+            panic!("expected Break");
+        };
+        let added = res["added"].as_array().expect("added array");
+        assert_eq!(added.len(), 1);
+        let imported_id = added[0]["id"].as_str().expect("id").to_owned();
+        cleanup.0.push(imported_id.clone());
+        assert!(res["items"].as_array().is_some_and(|items| items.iter().any(|i| i["id"] == imported_id)));
+        assert_eq!(hub.store.bot("bot-a").expect("bot-a").expect("row").config.skills, Vec::<String>::new());
+        assert_eq!(hub.store.bot("bot-b").expect("bot-b").expect("row").config.skills, Vec::<String>::new());
+
+        // 2. Targeted import with enableForBots enables ONLY bot-a, leaving bot-b untouched.
+        let pack2 = root.0.join("pack2");
+        let second_skill_name = format!("api-skill2-{tag}");
+        let second_skill_dir = pack2.join("skills").join(&second_skill_name);
+        std::fs::create_dir_all(&second_skill_dir).expect("mkdir skill2");
+        std::fs::write(
+            second_skill_dir.join("SKILL.md"),
+            format!("---\nname: {second_skill_name}\ndescription: \"Targeted import\"\n---\n\n# Body 2\n"),
+        )
+        .expect("write SKILL.md 2");
+
+        let ControlFlow::Break(res2) = call(
+            &hub,
+            &Caller::Local,
+            "importSkills",
+            json!({"source": pack2.to_string_lossy(), "enableForBots": ["bot-a"]}),
+        )
+        .await
+        .expect("importSkills targeted") else {
+            panic!("expected Break");
+        };
+        let added2 = res2["added"].as_array().expect("added2 array");
+        assert_eq!(added2.len(), 1);
+        let id2 = added2[0]["id"].as_str().expect("id2").to_owned();
+        cleanup.0.push(id2.clone());
+        assert_eq!(hub.store.bot("bot-a").expect("bot-a").expect("row").config.skills, vec![id2]);
+        assert_eq!(hub.store.bot("bot-b").expect("bot-b").expect("row").config.skills, Vec::<String>::new());
+
+        // 3. Remote caller cannot import local directories.
+        let remote = Caller::Device { key: "dev1".into(), scopes: vec![Scope::Control] };
+        let err = call(&hub, &remote, "importSkills", json!({"source": pack.to_string_lossy()}))
+            .await
+            .expect_err("remote local path must be refused");
+        assert!(err.to_string().contains("this computer"));
+
+        // 4. Analytics event sanitizes URL and path.
+        let (event, props) = observe_call(
+            &hub,
+            &Caller::Local,
+            "importSkills",
+            &json!({"source": pack.to_string_lossy(), "subpath": "skills"}),
+        )
+        .expect("observe local");
+        let out = answered(event, props, &res).expect("answered");
+        let serialized = Value::Object(out).to_string();
+        assert!(!serialized.contains(&pack.to_string_lossy().to_string()));
+        assert!(serialized.contains("\"kind\":\"local\""));
+        assert!(serialized.contains("\"added\":1"));
+
+        let (gh_event, gh_props) = observe_call(
+            &hub,
+            &Caller::Local,
+            "importSkills",
+            &json!({"source": "https://github.com/acme/private-skills"}),
+        )
+        .expect("observe github");
+        let gh_out = answered(gh_event, gh_props, &res).expect("answered github");
+        let gh_serialized = Value::Object(gh_out).to_string();
+        assert!(!gh_serialized.contains("private-skills") && !gh_serialized.contains("github.com"));
+        assert!(gh_serialized.contains("\"kind\":\"github\""));
+    }
+}

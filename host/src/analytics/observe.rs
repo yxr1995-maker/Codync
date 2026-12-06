@@ -297,7 +297,25 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("custom".into(), (!b["source"].is_string()).into());
             Event::SkillInstalled
         }
+        // Only source kind and outcome counts (via `answered`), never URL, local path, or contents.
+        "importSkills" => {
+            let source = b["source"].as_str().map(str::trim).unwrap_or_default();
+            let kind = if source.starts_with("https://github.com/") { "github" } else { "local" };
+            p.insert("import".into(), true.into());
+            p.insert("kind".into(), kind.into());
+            Event::SkillInstalled
+        }
         "removeSkill" => Event::SkillRemoved,
+        // Never the repository URL, local path, or plugin id: only source kind and overwrite flag.
+        "pluginInstall" => {
+            let src_raw = b["source"].as_str().unwrap_or_default().trim();
+            let kind = if src_raw.to_ascii_lowercase().starts_with("https://github.com/") { "github" } else { "local" };
+            p.insert("action".into(), "installed".into());
+            p.insert("previewOnly".into(), (b["action"] == "preview").into());
+            p.insert("kind".into(), kind.into());
+            p.insert("overwrite".into(), (b["overwrite"] == true).into());
+            Event::PluginLifecycle
+        }
         // A bot's `save_skill`: a new skill, or new text for one (`id`).
         "chatCall" if b["name"] == crate::chat::skills::TOOL => {
             let rewrite = crate::chat::skills::rewritten_id(&b["arguments"]).is_some();
@@ -458,6 +476,11 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
         Event::ConnectorsImported => {
             p.insert("count".into(), answer["items"].as_array().map_or(0, Vec::len).into());
         }
+        Event::SkillInstalled if p.get("import").and_then(Value::as_bool) == Some(true) => {
+            for key in ["added", "skipped", "errors"] {
+                p.insert(key.into(), answer[key].as_array().map_or(0, Vec::len).into());
+            }
+        }
         // The file names its app: only the ones Codync reads leave the computer.
         Event::BotsImported => {
             let source = answer["source"].as_str().filter(|s| matches!(*s, "grok-bot" | "openbot"));
@@ -519,6 +542,9 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
         // Connect again rebuilt an install left with a set value's `{name}` parts unfilled (issue #711).
         Event::ConnectorInstalled if answer["connector"]["rebuilt"] == true => {
             p.insert("outcome".into(), "rebuilt".into());
+        }
+        Event::PluginLifecycle if p.get("action").and_then(Value::as_str) == Some("installed") => {
+            p.insert("enabled".into(), (answer["plugin"]["enabled"] == true).into());
         }
         _ => {}
     }

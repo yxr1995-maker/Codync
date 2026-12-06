@@ -29,6 +29,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/hooks/workflows/{id}", post(workflow_hook))
         .route("/events", get(events))
         .route("/api/plugins", get(super::plugins::list))
+        .route("/api/plugins/install", post(super::plugins::install))
         .route("/api/plugins/{id}/enable", post(super::plugins::enable))
         .route("/api/plugins/{id}/disable", post(super::plugins::disable))
         .route("/api/plugins/{id}/reload", post(super::plugins::reload))

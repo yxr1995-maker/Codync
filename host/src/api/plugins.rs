@@ -5,7 +5,9 @@ use super::devices::Caller;
 use super::http::{ApiError, authorized, is_loopback, unauthorized};
 use super::{error_status, str_arg};
 use crate::hub::Hub;
-use crate::plugins::{ALL_BRIDGE_SCOPES, BridgeError, UiAssetError};
+use crate::plugins::{
+    ALL_BRIDGE_SCOPES, BridgeError, InstallAction, InstallPluginRequest, PluginManager, UiAssetError,
+};
 use crate::store::Scope;
 use anyhow::{Result, anyhow};
 use axum::Json;
@@ -22,6 +24,24 @@ use std::sync::Arc;
 #[derive(Default, Deserialize)]
 pub(super) struct ListQuery {
     since_rev: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InstallBody {
+    source: String,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default = "default_enable")]
+    enable: bool,
+    #[serde(default)]
+    action: Option<InstallAction>,
+}
+
+fn default_enable() -> bool {
+    true
 }
 
 #[derive(Default, Deserialize)]
@@ -104,6 +124,45 @@ pub(super) async fn list(
         .into_response()
 }
 
+pub(super) async fn install(
+    State(hub): State<Arc<Hub>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<InstallBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !authorized(&hub, &headers, peer) {
+        return Err(unauthorized());
+    }
+    install_with_manager(&hub.plugins, &hub, &Caller::Local, body).await.map(Json).map_err(|e| {
+        let (status, msg) = error_status(&e);
+        ApiError(status, msg)
+    })
+}
+
+async fn install_with_manager(
+    mgr: &Arc<PluginManager>,
+    hub: &Arc<Hub>,
+    caller: &Caller,
+    body: InstallBody,
+) -> Result<Value> {
+    if !matches!(caller, Caller::Local) {
+        return Err(anyhow::Error::new(super::devices::Forbidden));
+    }
+    let res = mgr
+        .install(
+            hub,
+            InstallPluginRequest {
+                source: body.source,
+                subpath: body.subpath,
+                overwrite: body.overwrite,
+                enable: body.enable,
+                action: body.action,
+            },
+        )
+        .await?;
+    Ok(serde_json::to_value(res)?)
+}
+
 pub(super) async fn enable(
     State(hub): State<Arc<Hub>>,
     Path(id): Path<String>,
@@ -161,7 +220,13 @@ pub(super) async fn uninstall(
     hub.plugins
         .uninstall(&hub, &id)
         .await
-        .map(|snap| Json(json!({"type": "plugins.snapshot", "rev": snap.rev, "plugins": snap.plugins})))
+        .map(|snap| {
+            let mut value = json!({"type": "plugins.snapshot", "rev": snap.rev, "plugins": snap.plugins});
+            if let Some(bundle) = snap.bundle {
+                value["bundle"] = bundle;
+            }
+            Json(value)
+        })
         .map_err(|e| {
             let (status, msg) = error_status(&e);
             ApiError(status, msg)
@@ -409,10 +474,22 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let id = str_arg(&b, "id")?;
             serde_json::to_value(hub.plugins.reload(hub, id).await?)?
         }
+        "pluginInstall" => {
+            if !matches!(caller, Caller::Local) {
+                return Err(anyhow::Error::new(super::devices::Forbidden));
+            }
+            let body: InstallBody =
+                serde_json::from_value(b).map_err(|e| anyhow!("invalid pluginInstall payload: {e}"))?;
+            install_with_manager(&hub.plugins, hub, caller, body).await?
+        }
         "pluginUninstall" => {
             let id = str_arg(&b, "id")?;
             let snap = hub.plugins.uninstall(hub, id).await?;
-            json!({"type": "plugins.snapshot", "rev": snap.rev, "plugins": snap.plugins})
+            let mut value = json!({"type": "plugins.snapshot", "rev": snap.rev, "plugins": snap.plugins});
+            if let Some(bundle) = snap.bundle {
+                value["bundle"] = bundle;
+            }
+            value
         }
         "pluginBridgeToken" => {
             let id = str_arg(&b, "id")?;
@@ -440,4 +517,180 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         }
         _ => return Ok(ControlFlow::Continue(b)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics::{answered, observe_call};
+    use crate::api::{dispatch, error_status};
+    use crate::store::Store;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_hub(dir: &std::path::Path) -> Arc<Hub> {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("in-memory store");
+        let identity = crate::remote::identity::Identity::load_or_create(dir).expect("identity");
+        Hub::new(store, "api-plugin-install-test".into(), identity, "test".into(), 0)
+    }
+
+    fn write_sample_plugin(dir: &std::path::Path, id: &str, version: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let entry = dir.join("run.sh");
+        std::fs::write(&entry, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = json!({
+            "id": id,
+            "name": "API Sample Plugin",
+            "version": version,
+            "apiVersion": "codync/plugin/v2",
+            "entry": "run.sh"
+        });
+        std::fs::write(dir.join("plugin.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_install_rejects_remote_device_and_handles_conflict_and_analytics() {
+        let temp = TempDirGuard(std::env::temp_dir().join(format!("codync-api-plug-install-{}", Uuid::new_v4())));
+        let plugins_root = temp.0.join("plugins");
+        let src_dir = temp.0.join("src-v1");
+        let src_v2 = temp.0.join("src-v2");
+        write_sample_plugin(&src_dir, "demo.api", "1.0.0");
+        write_sample_plugin(&src_v2, "demo.api", "2.0.0");
+
+        let hub = test_hub(&temp.0);
+        let mgr = PluginManager::new(plugins_root, hub.events.clone());
+
+        let device = Caller::Device { key: "phone-1".into(), scopes: vec![Scope::Control, Scope::Screen] };
+        let pairing = Caller::Pairing { key: "pair-1".into() };
+
+        for remote in [&device, &pairing] {
+            let err = dispatch(&hub, remote, "pluginInstall", json!({"source": src_dir.to_string_lossy()}))
+                .await
+                .unwrap_err();
+            let (status, _) = error_status(&err);
+            assert_eq!(status, StatusCode::FORBIDDEN, "remote caller must receive 403 Forbidden");
+
+            let direct_err = install_with_manager(
+                &mgr,
+                &hub,
+                remote,
+                InstallBody {
+                    source: src_dir.to_string_lossy().into_owned(),
+                    subpath: None,
+                    overwrite: false,
+                    enable: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error_status(&direct_err).0, StatusCode::FORBIDDEN);
+        }
+
+        // HTTP endpoint rejects invalid token and non-loopback peer with 401.
+        let bad_peer: SocketAddr = "203.0.113.10:4444".parse().unwrap();
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::AUTHORIZATION, "Bearer wrong-token".parse().unwrap());
+        let http_err = install(
+            State(Arc::clone(&hub)),
+            ConnectInfo(bad_peer),
+            bad_headers,
+            Json(InstallBody {
+                source: src_dir.to_string_lossy().into_owned(),
+                subpath: None,
+                overwrite: false,
+                enable: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(http_err.0, StatusCode::UNAUTHORIZED);
+
+        // Local install succeeds.
+        let answer = install_with_manager(
+            &mgr,
+            &hub,
+            &Caller::Local,
+            InstallBody {
+                source: src_dir.to_string_lossy().into_owned(),
+                subpath: None,
+                overwrite: false,
+                enable: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer["plugin"]["id"], "demo.api");
+        assert_eq!(answer["plugin"]["version"], "1.0.0");
+
+        // Re-install without overwrite yields 409 Conflict.
+        let conflict_err = install_with_manager(
+            &mgr,
+            &hub,
+            &Caller::Local,
+            InstallBody {
+                source: src_v2.to_string_lossy().into_owned(),
+                subpath: None,
+                overwrite: false,
+                enable: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_status(&conflict_err).0, StatusCode::CONFLICT);
+
+        // Overwrite replaces cleanly.
+        let upgraded = install_with_manager(
+            &mgr,
+            &hub,
+            &Caller::Local,
+            InstallBody {
+                source: src_v2.to_string_lossy().into_owned(),
+                subpath: None,
+                overwrite: true,
+                enable: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded["plugin"]["version"], "2.0.0");
+
+        // Analytics sanitization check: never leaks raw source URL, local path, or plugin id.
+        let local_req = json!({"source": "/Users/secret/path/my-plugin", "overwrite": false});
+        let (ev_local, props_local) = observe_call(&hub, &Caller::Local, "pluginInstall", &local_req).unwrap();
+        let props_local = answered(ev_local, props_local, &answer).unwrap();
+        assert_eq!(props_local["action"], "installed");
+        assert_eq!(props_local["kind"], "local");
+        assert_eq!(props_local["overwrite"], false);
+        assert_eq!(props_local["enabled"], true);
+        let serialized_local = serde_json::to_string(&props_local).unwrap();
+        assert!(!serialized_local.contains("/Users/secret"));
+        assert!(!serialized_local.contains("demo.api"));
+
+        let gh_req = json!({"source": "https://github.com/acme/private-repo", "overwrite": true});
+        let (ev_gh, props_gh) = observe_call(&hub, &Caller::Local, "pluginInstall", &gh_req).unwrap();
+        let props_gh = answered(ev_gh, props_gh, &upgraded).unwrap();
+        assert_eq!(props_gh["kind"], "github");
+        assert_eq!(props_gh["overwrite"], true);
+        let serialized_gh = serde_json::to_string(&props_gh).unwrap();
+        assert!(!serialized_gh.contains("github.com"));
+        assert!(!serialized_gh.contains("private-repo"));
+    }
 }
