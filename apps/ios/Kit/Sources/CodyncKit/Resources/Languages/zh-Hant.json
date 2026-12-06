@@ -2855,5 +2855,10 @@
   "No tasks yet": "還沒有任務",
   "Move to": "移動到",
   "Extension views": "擴充檢視",
-  "Group settings": "群組設定"
+  "Group settings": "群組設定",
+  "Gallery": "圖庫",
+  "Media & files": "媒體與檔案",
+  "No media or files in this chat": "此聊天中沒有媒體或檔案",
+  "Drop files to attach": "拖入檔案以新增附件",
+  "Annotate": "註解"
 }

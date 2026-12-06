@@ -2855,5 +2855,10 @@
   "No tasks yet": "Aucune tâche pour le moment",
   "Move to": "Déplacer vers",
   "Extension views": "Vues d’extension",
-  "Group settings": "Paramètres du groupe"
+  "Group settings": "Paramètres du groupe",
+  "Gallery": "Galerie",
+  "Media & files": "Médias et fichiers",
+  "No media or files in this chat": "Aucun média ni fichier dans cette conversation",
+  "Drop files to attach": "Déposez les fichiers à joindre",
+  "Annotate": "Annoter"
 }

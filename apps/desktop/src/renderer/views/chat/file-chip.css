@@ -29,12 +29,11 @@
 .md-file-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   max-width: 100%;
-  padding: 2px 8px 2px 6px;
-  margin: 0 1px;
+  padding: 4px 8px 4px 4px;
+  margin: 0;
   border-radius: 999px;
-  border: 1px solid var(--border);
   background: var(--group);
   color: var(--text);
   font-family: inherit;
@@ -46,13 +45,12 @@
 }
 
 .md-file-chip:hover {
-  border-color: var(--stroke-strong);
   background: var(--field);
 }
 
 .md-file-chip:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 .md-file-chip-badge {
@@ -103,7 +101,7 @@
 
 .md-file-chip-anchor {
   flex: none;
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: 999px;
   background: rgba(var(--text-rgb, 0, 0, 0), 0.07);
   color: var(--secondary);
@@ -124,8 +122,8 @@
 .agent-verified-files {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
   margin-top: 8px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border);
 }

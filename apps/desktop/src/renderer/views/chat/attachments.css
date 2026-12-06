@@ -208,7 +208,7 @@
   height: 160px;
   display: grid;
   place-items: center;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   border-radius: var(--radius-m);
   background: var(--surface);
 }
@@ -217,7 +217,7 @@
   width: 100%;
   max-width: 340px;
   max-height: 240px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   border-radius: var(--radius-m);
   background: var(--surface);
 }
@@ -233,13 +233,12 @@
   width: 380px;
   max-width: 100%;
   padding: 0;
-  border: 1px solid var(--border);
   border-radius: var(--radius-l);
   background: var(--panel);
   overflow: hidden;
   text-align: left;
   cursor: pointer;
-  transition: transform var(--press), border-color var(--hover);
+  transition: transform var(--press), background var(--hover);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -251,8 +250,7 @@
 }
 
 .file-preview-card:hover {
-  border-color: var(--outline);
-  background: var(--panel);
+  background: var(--surface);
 }
 
 .file-preview-card:active {
@@ -275,7 +273,7 @@
 
 .file-preview-card-footer {
   width: 100%;
-  padding: 12px 14px;
+  padding: 12px 16px;
   border-top: 1px solid var(--border);
   background: var(--panel);
 }
@@ -293,7 +291,7 @@
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .file-preview-snippet-doc-head {
@@ -308,8 +306,7 @@
   align-items: center;
   height: 18px;
   padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--surface);
   color: var(--secondary);
   font-size: 10px;
@@ -354,7 +351,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 
 .file-preview-snippet-skeleton i {
@@ -379,16 +376,15 @@
 .file-preview-mini-tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   overflow: hidden;
 }
 
 .file-preview-mini-tab {
   flex: none;
   max-width: 110px;
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
   background: var(--surface);
   color: var(--secondary);
   font-size: 11px;
@@ -398,10 +394,9 @@
 }
 
 .file-preview-mini-tab.active {
-  border-color: var(--outline);
   background: var(--panel);
   color: var(--text);
-  box-shadow: inset 0 -2px var(--accent-fill);
+  box-shadow: inset 0 -4px var(--accent-fill);
   font-weight: 600;
 }
 
@@ -423,7 +418,7 @@
 }
 
 .file-preview-mini-grid span {
-  padding: 0 7px;
+  padding: 0 8px;
   border-right: 1px solid var(--grid-line);
   border-bottom: 1px solid var(--grid-line);
   overflow: hidden;

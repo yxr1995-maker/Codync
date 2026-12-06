@@ -49,7 +49,12 @@ import { VisualZoomPanel } from './VisualCard'
 import { pickCardKey, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import type { AttachmentPreviewTarget } from '@shared/preview'
 import { isPreviewableName } from '@shared/preview'
+import { addPendingReviewNotes } from './review-note-drafts'
 import { parsePreviewAnchor } from '@shared/preview-annotations'
+import { visualAnnotationDraft } from './visual-annotation-draft'
+import { resolveEntryVisuals } from './visual-cards'
+import type { GalleryItem } from './gallery-items'
+import { buildVerifiedFilePreviewTarget } from './drag-out'
 import { chatPreviewTargets } from './preview-panel'
 import {
   extractChatRightPanelSlots,
@@ -341,6 +346,33 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     setWorkbenchMode('preview')
   }, [botId, chatEntries, openAttachment, setWorkbenchMode, workbench])
 
+  const annotateVisual = useCallback((card: BubbleVisualCard) => {
+    addPendingReviewNotes(botId, [visualAnnotationDraft(card, botId)])
+  }, [botId])
+  const openGalleryItem = useCallback((item: GalleryItem) => {
+    if (item.source === 'verifiedFile' && item.relativePath) {
+      openPreviewPath(buildVerifiedFilePreviewTarget({ relativePath: item.relativePath, line: item.line, page: item.page, sheet: item.sheet }))
+      return
+    }
+    if ((item.source === 'attachment' || item.source === 'sharedFile') && item.uploadId) {
+      const target: AttachmentPreviewTarget = {
+        botId: item.botId,
+        uploadId: item.uploadId,
+        name: item.name,
+        ...(item.entryId ? { entryId: item.entryId } : {}),
+        ...(item.source === 'sharedFile' && item.entryId && item.sha256 && item.size !== undefined
+          ? { shared: { entryId: item.entryId, size: item.size, sha256: item.sha256 } }
+          : {}),
+      }
+      openAttachment(target)
+      return
+    }
+    if (item.source !== 'visual' || !item.entryId) return
+    const entry = chatEntries.find((candidate) => candidate.id === item.entryId)
+    if (!entry) return
+    const card = resolveEntryVisuals(entry).cards.find((candidate) => candidate.title === item.name)
+    if (card) openVisual(card, item.entryId, 0)
+  }, [chatEntries, botId, openAttachment, openPreviewPath, openVisual])
   const openRightPanelPlugin = useCallback((
     slot: ReturnType<typeof extractChatRightPanelSlots>[number],
     commandContext?: { command: string; args: string; botId: string; pluginId: string; slotTarget?: string },
@@ -667,7 +699,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           </>, bar.title) : null}
         </div>
         {/* An update card takes the composer's place, so there's nothing to reply with. */}
-        <Transcript botId={botId} reveal={reveal} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} onRewind={onRewind} openRoutine={presentRoutine} openAgent={presentAgent} openBotChat={setBotChat} openArtifact={openArtifact} openCall={setCallLine} openAttachmentPreview={openAttachment} openPluginSlot={openRightPanelPlugin} onComposerDraft={draftText} onSendText={store.mismatch ? undefined : sendVisualPick} onExpandVisual={openVisual} sentPickCards={sentPickCards} onMarkPickSent={markPickSent} openPreview={openPreviewPath} />
+        <Transcript botId={botId} reveal={reveal} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} onRewind={onRewind} openRoutine={presentRoutine} openAgent={presentAgent} openBotChat={setBotChat} openArtifact={openArtifact} openCall={setCallLine} openAttachmentPreview={openAttachment} openPluginSlot={openRightPanelPlugin} onComposerDraft={draftText} onSendText={store.mismatch ? undefined : sendVisualPick} onExpandVisual={openVisual} sentPickCards={sentPickCards} onMarkPickSent={markPickSent} openPreview={openPreviewPath} onAnnotateVisual={annotateVisual} />
         <div className="composer-dock" ref={dock}>
           <div className="composer-fade" />
           {store.mismatch ? (
@@ -687,6 +719,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                 onInterrupt={callSpeaking ? () => interruptCall.current?.() : null}
                 onSideAsk={openSideAsk}
                 focusRequest={composerFocus}
+                onOpenGalleryItem={openGalleryItem}
                 onPluginSlash={(invocation) => {
                   const slotTarget = invocation.slotTarget
                   if (slotTarget === 'floating-window' || slotTarget === 'pip' || slotTarget === 'fullscreen') {
@@ -855,6 +888,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             onSend={store.mismatch ? undefined : sendVisualPick}
             pickSent={sentPickCards.has(pickCardKey(visualTarget.entryId, visualTarget.index))}
             onMarkPickSent={() => markPickSent(pickCardKey(visualTarget.entryId, visualTarget.index))}
+            onAnnotate={() => annotateVisual(visualTarget.card)}
           />
         ) : effectiveWorkbenchMode === 'details' ? details : null}
       </RightWorkbenchPane>
@@ -1035,7 +1069,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact:
 type Reveal = { taskId: string } | { entryId: string }
 
 /** The chat's messages: every loaded one (`ChatLog`), without what voice calls carried and what waits for the bot. */
-const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
+const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
   const store = useStore()
   const bot = store.bots.get(botId) ?? null
   const live = !!bot && isWorkingIn(bot, botId) && !store.isOffline
@@ -1077,13 +1111,13 @@ const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply,
       loadOlder={() => store.loadOlder(botId)}
       revealed={revealed}
       intro={bot ? isGroup(bot) ? <GroupIntroCard group={bot} /> : <IntroCard bot={bot} /> : null}
-      row={(item) => <Row item={item} chat={bot} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} onRewind={onRewind} openRoutine={openRoutine} openAgent={openAgent} openBotChat={openBotChat} openArtifact={openArtifact} openCall={openCall} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} openPluginSlot={openPluginSlot} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />}
+      row={(item) => <Row item={item} chat={bot} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} onRewind={onRewind} openRoutine={openRoutine} openAgent={openAgent} openBotChat={openBotChat} openArtifact={openArtifact} openCall={openCall} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} openPluginSlot={openPluginSlot} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />}
       working={bot ? <WorkingTransition bot={bot} visible={live} steps={steps} /> : null}
     />
   )
 })
 
-function Row({ item, chat, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, sentPickCards, onMarkPickSent }: { item: ChatItem; chat: Bot | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
+function Row({ item, chat, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openBotChat, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: { item: ChatItem; chat: Bot | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openBotChat: (peerId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
   if (item.kind === 'separator') {
     return <TimeSeparator date={item.date} />
   }
@@ -1093,7 +1127,7 @@ function Row({ item, chat, openTrace, onReply, onSideQuestion, onRewind, openRou
   if (e.kind === 'notice' && e.data.routineId) return <RoutineNotice entry={e} open={() => openRoutine(e.data.routineId!)} />
   if (e.kind === 'notice' && e.data.call) return <div className="chat-row notice"><CallLineRow entry={e} open={() => openCall(e.id)} /></div>
 
-  return <ChatRow entry={e} groupStart={item.groupStart} chat={chat} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} onRewind={onRewind} openAgent={openAgent} openArtifact={openArtifact} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} openPluginSlot={openPluginSlot} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
+  return <ChatRow entry={e} groupStart={item.groupStart} chat={chat} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} onRewind={onRewind} openAgent={openAgent} openArtifact={openArtifact} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} openPluginSlot={openPluginSlot} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
 }
 
 /** The start of an empty group chat: who's in it and how the room works. */

@@ -2855,5 +2855,10 @@
   "No tasks yet": "タスクはまだありません",
   "Move to": "移動",
   "Extension views": "拡張ビュー",
-  "Group settings": "グループ設定"
+  "Group settings": "グループ設定",
+  "Gallery": "ギャラリー",
+  "Media & files": "メディアとファイル",
+  "No media or files in this chat": "このチャットにはメディアやファイルがありません",
+  "Drop files to attach": "ファイルをドロップして添付",
+  "Annotate": "注釈"
 }

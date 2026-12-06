@@ -2855,5 +2855,10 @@
   "No tasks yet": "아직 할 일이 없습니다",
   "Move to": "이동",
   "Extension views": "확장 보기",
-  "Group settings": "그룹 설정"
+  "Group settings": "그룹 설정",
+  "Gallery": "갤러리",
+  "Media & files": "미디어 및 파일",
+  "No media or files in this chat": "이 채팅에는 미디어나 파일이 없습니다",
+  "Drop files to attach": "파일을 끌어다 놓아 첨부",
+  "Annotate": "주석"
 }

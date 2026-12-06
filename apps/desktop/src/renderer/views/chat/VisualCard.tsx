@@ -29,6 +29,7 @@ export interface VisualCardProps {
   onSend?: PickSendFn
   pickSent?: boolean
   onMarkPickSent?: () => void
+  onAnnotate?: () => void
 }
 
 const CHART_PALETTE = [
@@ -79,6 +80,7 @@ export function VisualCard({
   onSend,
   pickSent = false,
   onMarkPickSent,
+  onAnnotate,
 }: VisualCardProps) {
   const tr = useTr()
   const openLink = (rawUrl: string) => {
@@ -102,15 +104,18 @@ export function VisualCard({
             <span className={`visual-badge tone-${card.status.tone}`}>{card.status.label}</span>
           ) : null}
         </div>
-        {!zoomed && onExpand ? (
-          <IconButton
-            title="Expand"
-            icon="arrow.up.left.and.arrow.down.right"
-            size={24}
-            className="visual-card-expand"
-            onClick={onExpand}
-          />
-        ) : null}
+        <div className="visual-card-header-actions">
+          {onAnnotate ? <Button kind="secondary" onClick={onAnnotate}>{tr('Annotate')}</Button> : null}
+          {!zoomed && onExpand ? (
+            <IconButton
+              title="Expand"
+              icon="arrow.up.left.and.arrow.down.right"
+              size={24}
+              className="visual-card-expand"
+              onClick={onExpand}
+            />
+          ) : null}
+        </div>
       </header>
 
       {card.type === 'compare' ? (
@@ -571,6 +576,7 @@ export function VisualZoomPanel({
   onSend,
   pickSent = false,
   onMarkPickSent,
+  onAnnotate,
 }: {
   card: BubbleVisualCard
   onClose: () => void
@@ -579,6 +585,7 @@ export function VisualZoomPanel({
   onSend?: PickSendFn
   pickSent?: boolean
   onMarkPickSent?: () => void
+  onAnnotate?: () => void
 }) {
   const tr = useTr()
   const [copied, copyPlain] = useCopied()
@@ -590,6 +597,7 @@ export function VisualZoomPanel({
           {card.title}
         </Text>
         <div className="visual-zoom-actions">
+          {onAnnotate ? <Button kind="secondary" onClick={onAnnotate}>{tr('Annotate')}</Button> : null}
           <Button
             kind="secondary"
             onClick={() => copyPlain(visualToPlainText(card))}
