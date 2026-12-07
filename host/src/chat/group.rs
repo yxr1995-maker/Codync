@@ -179,6 +179,19 @@ struct DispatchGate {
     notify: Notify,
 }
 
+struct MemberFlight<'a> {
+    hub: &'a Hub,
+    group: &'a str,
+    epoch: u64,
+    member: &'a str,
+}
+
+impl Drop for MemberFlight<'_> {
+    fn drop(&mut self) {
+        self.hub.groups.end_member(self.group, self.epoch, self.member);
+    }
+}
+
 struct GatePermit {
     _permit: OwnedSemaphorePermit,
     gate: Arc<DispatchGate>,
@@ -208,9 +221,7 @@ async fn dispatch_member(
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
 ) -> MemberOutcome {
-    let outcome = dispatch_member_inner(&ctx, &member, semaphore, pressure_resources, gate).await;
-    ctx.hub.groups.end_member(&ctx.lane.chat, &member.id);
-    outcome
+    dispatch_member_inner(&ctx, &member, semaphore, pressure_resources, gate).await
 }
 
 async fn dispatch_member_inner(
@@ -228,6 +239,7 @@ async fn dispatch_member_inner(
         tracing::trace!(group = %ctx.lane.chat, member = %member.id, "group member already in flight");
         return MemberOutcome::skipped(member);
     }
+    let _flight = MemberFlight { hub: &ctx.hub, group: &ctx.lane.chat, epoch: ctx.turn.epoch, member: &member.id };
     let _permit = acquire_permit(&semaphore, pressure_resources, &gate).await;
     if !current(&ctx.hub, &ctx.lane, ctx.turn.epoch) {
         return MemberOutcome::skipped(member);
@@ -285,6 +297,7 @@ async fn dispatch_member_inner(
                 Ok(result) => result,
                 Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
             };
+            let asked_seq = shown;
             let (reply, answer) = oneshot::channel();
             local_meta = Some((thread.clone(), cfg.backend.clone()));
             let group_turn = GroupTurn {
@@ -300,12 +313,12 @@ async fn dispatch_member_inner(
                 remote_workspace: ctx.hub.remote_workspace_for(&thread),
             };
             if ctx.hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
-                return MemberOutcome::skipped(member);
+                return MemberOutcome { shown: asked_seq, ..MemberOutcome::skipped(member) };
             }
-            answer
+            (answer, asked_seq)
         }
         MemberKind::Remote { target, .. } => {
-            let (prompt, _shown) = match ask(
+            let (prompt, shown) = match ask(
                 &ctx.hub,
                 &ctx.group,
                 &ctx.members,
@@ -318,26 +331,30 @@ async fn dispatch_member_inner(
                 Ok(result) => result,
                 Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
             };
+            let asked_seq = shown;
             let target = match target.clone() {
                 Some(target) => target,
                 None => match ctx.hub.network.recipient(&member.id) {
                     Ok(crate::network::Recipient::There(target)) => target,
                     Ok(crate::network::Recipient::Here(_)) => {
-                        return MemberOutcome::notice(
-                            member,
-                            format!("{} couldn't answer here: resolved as local unexpectedly", member.name),
-                        );
+                        return MemberOutcome {
+                            shown: asked_seq,
+                            ..MemberOutcome::notice(
+                                member,
+                                format!("{} couldn't answer here: resolved as local unexpectedly", member.name),
+                            )
+                        };
                     }
                     Err(error) => {
-                        return MemberOutcome::notice(
-                            member,
-                            format!("{} couldn't answer here: {error:#}", member.name),
-                        );
+                        return MemberOutcome {
+                            shown: asked_seq,
+                            ..MemberOutcome::notice(member, format!("{} couldn't answer here: {error:#}", member.name))
+                        };
                     }
                 },
             };
             ctx.hub.groups.set_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id, &format!("Asking {}…", member.name));
-            match super::team::remote::ask_group_member(
+            let answer = match super::team::remote::ask_group_member(
                 &ctx.hub,
                 &ctx.group,
                 &member.id,
@@ -350,12 +367,16 @@ async fn dispatch_member_inner(
                 Ok(answer) => answer,
                 Err(error) => {
                     ctx.hub.groups.clear_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id);
-                    return MemberOutcome::notice(member, format!("{} couldn't answer here: {error:#}", member.name));
+                    return MemberOutcome {
+                        shown: asked_seq,
+                        ..MemberOutcome::notice(member, format!("{} couldn't answer here: {error:#}", member.name))
+                    };
                 }
-            }
+            };
+            (answer, asked_seq)
         }
     };
-    let mut answer = answer;
+    let (mut answer, asked_seq) = answer;
     let replied = match tokio::time::timeout(ctx.hub.groups.member_timeout(), &mut answer).await {
         Ok(Ok(Ok(Some(text)))) => Some(text),
         Ok(_) => None,
@@ -367,7 +388,15 @@ async fn dispatch_member_inner(
     if matches!(member.kind, MemberKind::Remote { .. }) {
         ctx.hub.groups.clear_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id);
     }
-    MemberOutcome { member: member.clone(), replied, local_meta, fused: None, notice: None, fatal: None, shown: 0 }
+    MemberOutcome {
+        member: member.clone(),
+        replied,
+        local_meta,
+        fused: None,
+        notice: None,
+        fatal: None,
+        shown: asked_seq,
+    }
 }
 
 async fn acquire_permit(

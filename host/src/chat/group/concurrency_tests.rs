@@ -138,10 +138,10 @@ async fn single_member_never_reenters() {
     assert!(rooms.begin_member("g", turn.epoch, "a"));
     assert!(!rooms.begin_member("g", turn.epoch, "a"));
     assert_eq!(rooms.inflight_len("g"), 1);
-    rooms.end_member("g", "a");
+    rooms.end_member("g", turn.epoch, "a");
     assert_eq!(rooms.inflight_len("g"), 0);
     assert!(rooms.begin_member("g", turn.epoch, "a"));
-    rooms.end_member("g", "a");
+    rooms.end_member("g", turn.epoch, "a");
 }
 
 #[tokio::test]
@@ -159,7 +159,7 @@ async fn epoch_change_aborts_tasks_and_clears_inflight() {
         let member = member.to_owned();
         joins.spawn(async move {
             gate.notified().await;
-            rooms.end_member("g", &member);
+            rooms.end_member("g", turn.epoch, &member);
         });
     }
     let stop = rooms.stop("g");

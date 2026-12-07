@@ -539,6 +539,68 @@ async fn a_member_that_outlives_the_room_still_has_its_mentions_asked() {
     room.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_timed_out_member_is_not_asked_twice_by_a_later_mention() {
+    let room = Room::new();
+    let lane = Lane::main(&room.group);
+    room.hub.add_entry(&lane, EntryKind::User, 1, &json!({"text": "BLOCK"}));
+    let citation = room
+        .hub
+        .add_entry(&lane, EntryKind::Agent, 1, &json!({"author": "a", "text": "@b check", "final": true}))
+        .unwrap();
+    let cited_seq = citation.seq;
+    let mut turn = room.hub.groups.start(&lane);
+    turn.late = Some(cited_seq);
+    room.hub.groups.set_member_timeout(Duration::from_millis(30));
+    let mut asked = HashMap::new();
+    run(&room.hub, &room.group, &lane, &turn, &mut asked).await.unwrap();
+    assert_eq!(asked.get("b").copied(), Some(cited_seq));
+    room.until(|| room.asked("b"), "b is asked once").await;
+    // Re-running with the same mention must not re-send `Cmd::Group` to the timed-out member.
+    run(&room.hub, &room.group, &lane, &turn, &mut asked).await.unwrap();
+    stop(&room.hub, &room.group);
+    room.settle().await;
+    assert_eq!(room.hub.store.kv_get(&thread::turns_key(&room.thread("b"))).as_deref(), Some("1"));
+    let prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
+    assert_eq!(prompts.lines().count(), 1, "the timed-out b is not re-entered: {prompts}");
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn losing_member_dispatch_keeps_the_existing_flight() {
+    let room = Room::new();
+    let lane = Lane::main(&room.group);
+    let turn = room.hub.groups.start(&lane);
+    let cfg = group(&room.hub, &room.group).unwrap();
+    let roster = members(&room.hub, &cfg);
+    let member = roster[0].clone();
+    let ctx = Arc::new(DispatchContext {
+        hub: room.hub.clone(),
+        group: cfg,
+        members: roster,
+        lane,
+        turn: turn.clone(),
+        round: 0,
+        since_user: vec![],
+    });
+    assert!(room.hub.groups.begin_member(&room.group, turn.epoch, &member.id));
+    let outcome = dispatch_member(
+        ctx,
+        member.clone(),
+        Arc::new(Semaphore::new(1)),
+        Arc::new(concurrency::SystemResources),
+        Arc::new(DispatchGate::default()),
+    )
+    .await;
+    assert_eq!(outcome.shown, 0);
+    assert_eq!(room.hub.groups.inflight_len(&room.group), 1);
+    assert!(!room.hub.groups.begin_member(&room.group, turn.epoch, &member.id));
+    assert!(!room.asked(&member.id));
+    room.hub.groups.end_member(&room.group, turn.epoch, &member.id);
+    assert_eq!(room.hub.groups.inflight_len(&room.group), 0);
+    room.shutdown().await;
+}
+
 #[test]
 fn pass_is_recognized_loosely() {
     for t in ["(pass)", " (pass) ", "\"(pass)\"", "pass.", ""] {
