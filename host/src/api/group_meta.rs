@@ -49,7 +49,12 @@ pub struct GroupMeta {
 
 impl Default for GroupMeta {
     fn default() -> Self {
-        Self { revision: default_revision(), reply_policy: ReplyPolicy::Auto, admin_id: String::new(), max_concurrency: None }
+        Self {
+            revision: default_revision(),
+            reply_policy: ReplyPolicy::Auto,
+            admin_id: String::new(),
+            max_concurrency: None,
+        }
     }
 }
 
@@ -67,7 +72,12 @@ fn record(hub: &Hub, group_id: &str) -> Result<GroupMeta> {
 /// The group's routing for its room turns. A missing or unreadable record is the default (`auto`):
 /// a group turn must not fail because a preference row doesn't read.
 pub(crate) fn stored(hub: &Hub, group_id: &str) -> GroupMeta {
-    hub.store.kv_read(&key(group_id)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    hub.store
+        .kv_read(&key(group_id))
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn with_concurrency_hints(meta: &GroupMeta) -> Result<Value> {

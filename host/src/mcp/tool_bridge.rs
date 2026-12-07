@@ -905,7 +905,6 @@ async fn execute_tool(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the locked 4A RPC contract has eight bound fields")]
 pub async fn call_from_ui(
     hub: &Arc<Hub>,
     server_id: &str,

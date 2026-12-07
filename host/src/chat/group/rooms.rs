@@ -226,7 +226,7 @@ impl Rooms {
     }
 
     /// `epoch`'s room turn ended: the next queued user turn or late room turn that follows up, if any.
-    #[cfg_attr(not(test), allow(dead_code, reason = "test-only convenience wrapper"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "test-only convenience wrapper"))]
     pub(super) fn ended(&self, lane: &Lane, epoch: u64) -> Option<Turn> {
         self.ended_at(lane, epoch, None)
     }
@@ -286,7 +286,7 @@ impl Rooms {
 
     /// Stop in `group`: ends its room turn, clears a watchdog trip, and late answers start none until the user
     /// writes again. `false` when no room turn ever ran there.
-    #[cfg_attr(not(test), allow(dead_code, reason = "test-only convenience wrapper"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "test-only convenience wrapper"))]
     pub(super) fn stop(&self, group: &str) -> bool {
         self.stop_and_drain(group).0
     }

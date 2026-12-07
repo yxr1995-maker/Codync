@@ -1026,7 +1026,6 @@ fn diagnostic_last_error_code(
     (status == crate::hub::BotStatus::Failed).then_some("turnFailed")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,7 +1046,7 @@ mod tests {
             let cwd = dir.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
             let store = Store::open(&dir.join("test.db")).unwrap();
-            let cfg: crate::store::BotConfig = serde_json::from_value(json!({
+            let cfg: BotConfig = serde_json::from_value(json!({
                 "id": "b1", "name": "b", "backend": "codex", "cwd": cwd,
             }))
             .unwrap();
@@ -1312,7 +1311,8 @@ mod tests {
         assert_eq!(docx["kind"], "docx");
         assert_eq!(docx["encoding"], "base64");
 
-        let html = fixture.read(&fixture.upload("chart.html", b"<html><body><h1>Chart</h1></body></html>")).await.unwrap();
+        let html =
+            fixture.read(&fixture.upload("chart.html", b"<html><body><h1>Chart</h1></body></html>")).await.unwrap();
         assert_eq!(html["kind"], "html");
         assert!(html["content"].as_str().unwrap().contains("<h1>Chart</h1>"));
 
@@ -1397,7 +1397,7 @@ mod tests {
 
         let err_read_only = call(
             &fixture.hub,
-            &Caller::Device { key: "k".into(), scopes: vec![crate::store::Scope::Screen] },
+            &Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] },
             "cancelBotRequest",
             json!({"requestId": "req-1"}),
         )
@@ -1408,7 +1408,7 @@ mod tests {
         // Caller::Local and Device with Scope::Control pass API auth and reach request validation.
         let err_control = call(
             &fixture.hub,
-            &Caller::Device { key: "k".into(), scopes: vec![crate::store::Scope::Control] },
+            &Caller::Device { key: "k".into(), scopes: vec![Scope::Control] },
             "cancelBotRequest",
             json!({"requestId": "req-missing"}),
         )
@@ -1419,7 +1419,7 @@ mod tests {
 
     use crate::api::{dispatch, error_status};
     use crate::hub::{AgentStep, BackgroundKind, BackgroundTask, BotStatus};
-    use crate::store::{BotConfig, Scope, Store};
+    use crate::store::{BotConfig, Scope};
     use axum::http::StatusCode;
     use std::collections::BTreeSet;
     use std::net::SocketAddr;
@@ -1443,7 +1443,7 @@ mod tests {
     fn make_hub(token: &str) -> (Arc<Hub>, TempDir) {
         let dir = TempDir::new("bot-diagnostics");
         let store = Store::open(std::path::Path::new(":memory:")).expect("open in-memory store");
-        let identity = crate::remote::identity::Identity::load_or_create(&dir.0).expect("identity");
+        let identity = Identity::load_or_create(&dir.0).expect("identity");
         let hub = Hub::new(store, "diag-host".into(), identity, token.into(), 0);
         (hub, dir)
     }

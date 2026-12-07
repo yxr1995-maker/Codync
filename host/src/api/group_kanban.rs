@@ -190,13 +190,7 @@ fn validated_board(hub: &Hub, group_id: &str, body: &Value) -> Result<KanbanBoar
             return Err(anyhow!("duplicate card id"));
         }
     }
-    Ok(KanbanBoard {
-        revision: default_revision(),
-        goal: goal.to_owned(),
-        announcement,
-        checklist,
-        tasks,
-    })
+    Ok(KanbanBoard { revision: default_revision(), goal: goal.to_owned(), announcement, checklist, tasks })
 }
 
 pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
@@ -344,14 +338,20 @@ mod tests {
     #[test]
     fn a_checklist_toggles_and_announcement_edits_round_trip() {
         let hub = fixture();
-        save(&hub, json!({
+        save(
+            &hub,
+            json!({
             "groupId": "g1", "goal": "", "announcement": "One", "checklist": [criterion("k1", "A", false), criterion("k2", "B", true)]
-        , "tasks": []}));
+        , "tasks": []}),
+        );
         let board = get(&hub, "g1");
         assert_eq!(board["board"]["checklist"][1]["done"], true);
-        save(&hub, json!({
+        save(
+            &hub,
+            json!({
             "groupId": "g1", "goal": "", "announcement": "", "checklist": [criterion("k1", "A", true)]
-        , "tasks": []}));
+        , "tasks": []}),
+        );
         let updated = get(&hub, "g1");
         assert_eq!(updated["board"]["announcement"], "");
         assert_eq!(updated["board"]["checklist"].as_array().unwrap().len(), 1);

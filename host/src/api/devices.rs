@@ -339,17 +339,14 @@ mod tests {
         );
         assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, "pluginBridgeToken").is_err());
         assert!(permit(&control, "mcpClients").is_ok() && permit(&control, "mcpClientRevoke").is_ok());
-<<<<<<< HEAD
         // The group details rows read and write this computer's group records from any paired device with control.
         for m in ["groupKanbanGet", "groupKanbanSave", "groupMetaGet", "groupMetaSave"] {
             assert!(permit(&control, m).is_ok(), "{m}");
             assert!(permit(&Caller::Local, m).is_ok(), "{m}");
             assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(), "{m}");
         }
-=======
         assert!(permit(&control, "readMcpUiResource").is_ok() && permit(&Caller::Local, "readMcpUiResource").is_ok());
         assert!(permit(&control, "callMcpToolFromUi").is_err() && permit(&Caller::Local, "callMcpToolFromUi").is_ok());
->>>>>>> c2a7fd2e3 (feat(mcp): proxy ui:// resources and gate UI tool calls)
         assert!(permit(&both, "screenOffer").is_ok());
         assert!(permit(&both, "screenPrepare").is_ok());
         assert!(permit(&control, "screenPrepare").is_err());

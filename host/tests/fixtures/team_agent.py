@@ -95,6 +95,7 @@ def prompt(request):
         return
     if text.split("\n\n")[-1].strip() == "TRY_INSPECT":
         reply = json.dumps({
+            "sessionId": session_id,
             "options": session_params.get("_meta", {}).get("claudeCode", {}).get("options"),
             "mcpServers": session_params.get("mcpServers"),
             "modelRequests": model_requests,

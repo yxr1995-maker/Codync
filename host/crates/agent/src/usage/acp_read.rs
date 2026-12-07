@@ -295,7 +295,6 @@ mod tests {
         }
     }
 
-
     #[tokio::test]
     async fn a_command_the_session_does_not_advertise_is_never_sent() {
         let fake = Fake::new();

@@ -10,10 +10,10 @@ use std::num::NonZero;
 
 pub(super) const MIN_CONCURRENCY: usize = 1;
 pub(super) const MAX_CONCURRENCY: usize = 16;
-#[allow(dead_code, reason = "documented default for future UI display")]
+#[expect(dead_code, reason = "documented default for future UI display")]
 pub(super) const DEFAULT_CONCURRENCY: usize = 4;
 pub(super) const MEMORY_SAFE_FLOOR_BYTES: u64 = 1_500 * 1024 * 1024;
-#[allow(dead_code, reason = "published memory budget constant used by the ratio check below")]
+#[expect(dead_code, reason = "published memory budget constant used by the ratio check below")]
 pub(super) const MEMORY_SAFE_RATIO: f64 = 0.15;
 pub(super) const ENV_OVERRIDE: &str = "CODYNC_MAX_GROUP_CONCURRENCY";
 

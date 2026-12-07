@@ -28,7 +28,7 @@ fn switch_timeout() -> Duration {
 }
 
 impl Actor {
-    #[cfg_attr(not(test), allow(clippy::unused_self, reason = "the test build overrides the timeout"))]
+    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "the test build overrides the timeout"))]
     fn reconfigure_timeout(&self) -> Duration {
         #[cfg(test)]
         if let Some(d) = self.switch_timeout_override {

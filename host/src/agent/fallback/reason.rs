@@ -179,7 +179,9 @@ fn is_rate_limited_text(message: &str) -> bool {
 pub fn parse_resets_at(message: &str, now: i64) -> Option<i64> {
     const MAX_DELTA_MS: i64 = 7 * 24 * 60 * 60 * 1000;
     let lower = message.to_ascii_lowercase();
-    for cue in ["resets in ", "reset in ", "retry in ", "retry after ", "retry-after: ", "retry-after ", "try again in "] {
+    for cue in
+        ["resets in ", "reset in ", "retry in ", "retry after ", "retry-after: ", "retry-after ", "try again in "]
+    {
         let Some(pos) = lower.find(cue) else { continue };
         let rest = lower[pos + cue.len()..].trim_start();
         let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();

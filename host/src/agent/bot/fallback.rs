@@ -82,7 +82,7 @@ pub(super) struct Relay {
 }
 
 /// The bot as it runs on `current`'s agent with `base`'s settings, also when that agent is no longer in its chain.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code, reason = "test-only helper for unit tests"))]
 pub(super) fn running(base: &BotConfig, current: &BotConfig) -> BotConfig {
     match fallback::step_of(base, &fallback::login::of(current)) {
         Some(step) => fallback::effective(base, step),
@@ -100,7 +100,7 @@ pub(super) fn running_in(store: &crate::store::Store, base: &BotConfig, current:
 
 /// A settings change from `old` to `base` while the bot runs as `current`, to run as `next`: a model `settle_model`
 /// put its step on (its own model resting) stays, unless the step's own model is what changed.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code, reason = "test-only helper for unit tests"))]
 pub(super) fn keep_settled_model(old: &BotConfig, base: &BotConfig, current: &BotConfig, next: &mut BotConfig) {
     let login = fallback::login::of(current);
     if fallback::login::of(next) != login {

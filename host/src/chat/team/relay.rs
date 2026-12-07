@@ -2,7 +2,6 @@
 //! admission and a host restart need no new table, column, index or KV prefix. The relay's only visible effect is
 //! that an intermediate bot may hand the request on while answering it; the outcome still reaches the origin once.
 
-use crate::agent::bot::Cmd;
 use crate::hub::Hub;
 use anyhow::{Result, ensure};
 use codync_network::Access;
@@ -148,7 +147,7 @@ pub(super) fn tag(hub: &Hub, entry: &str, relay: &RelayContext) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "loop_detected and budget_exhausted are admission statuses also tested offline")
+    expect(dead_code, reason = "loop_detected and budget_exhausted are admission statuses also tested offline")
 )]
 pub(super) enum RelayStatus {
     Completed,
@@ -330,9 +329,16 @@ mod tests {
     }
 
     fn took(hub: &Hub, bot: &str, n: usize) -> bool {
+        let outside_idle = hub
+            .store
+            .bot(bot)
+            .ok()
+            .flatten()
+            .is_none_or(|row| hub.outside_runtime(&row.config).status == BotStatus::Idle);
         prompts_of(hub, bot).len() == n
+            && outside_idle
             && hub.runtime(bot).status == BotStatus::Idle
-            && hub.runtime(&super::coord::id(bot)).status == BotStatus::Idle
+            && hub.runtime(&crate::chat::team::coord::id(bot)).status == BotStatus::Idle
     }
 
     #[test]
@@ -433,13 +439,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt["status"], "queued");
-        f.until(|| prompts_of(&f.hub, "b").len() == 1).await;
+        f.until(|| prompts_of(&f.hub, "b").len() == 1 && !crate::chat::work::of(&f.hub.store, "b").is_empty()).await;
+        let thread1 = crate::chat::work::of(&f.hub.store, "b").into_iter().next().unwrap().id;
+        let acting1 = crate::chat::work::acting_as(&f.hub, &thread1, "message_bot").unwrap();
         let forward_to_c = json!({
             "botId": "c",
             "message": "final step",
             "relay": {"enabled": true, "origin": "a"},
         });
-        let handed = call(&f.hub, "b", "b", "message_bot", &forward_to_c).unwrap();
+        let handed = call(&f.hub, &acting1, &thread1, "message_bot", &forward_to_c).unwrap();
         assert_eq!(handed["status"], "queued");
         std::fs::write(PathBuf::from(f.hub.store.bot("b").unwrap().unwrap().config.cwd).join("release"), "").unwrap();
         f.until(|| took(&f.hub, "a", 1) && took(&f.hub, "b", 1) && took(&f.hub, "c", 1)).await;
@@ -462,13 +470,19 @@ mod tests {
             &json!({"botId": "b", "message": "BLOCK loop check", "relay": {"enabled": true, "hops": 3}}),
         )
         .unwrap();
-        f.until(|| prompts_of(&f.hub, "b").len() == 2).await;
+        f.until(|| {
+            prompts_of(&f.hub, "b").len() == 2
+                && crate::chat::work::of(&f.hub.store, "b").into_iter().any(|t| t.id != thread1)
+        })
+        .await;
+        let thread2 = crate::chat::work::of(&f.hub.store, "b").into_iter().find(|t| t.id != thread1).unwrap().id;
+        let acting2 = crate::chat::work::acting_as(&f.hub, &thread2, "message_bot").unwrap();
         let loop_to_a = json!({
             "botId": "a",
             "message": "loop back",
             "relay": {"enabled": true, "origin": "a"},
         });
-        let err = call(&f.hub, "b", "b", "message_bot", &loop_to_a).unwrap_err().to_string();
+        let err = call(&f.hub, &acting2, &thread2, "message_bot", &loop_to_a).unwrap_err().to_string();
         assert!(err.contains("already visited"), "{err}");
         assert_eq!(f.hub.team.0.locked().messages, 1);
         std::fs::write(PathBuf::from(f.hub.store.bot("b").unwrap().unwrap().config.cwd).join("release"), "").unwrap();
@@ -506,12 +520,12 @@ mod tests {
                 "test-token".into(),
                 19223,
             );
+            *hub.coord_coalesce_override.locked() = Some(Duration::from_millis(50));
             hub.start().unwrap();
             hub
         };
 
         let hub = open_hub();
-        hub.set_runtime("a", |r| r.status = BotStatus::Working);
         hub.team.start_turn("a", Turn::Chat(0));
         call_async(
             &hub,
@@ -530,22 +544,28 @@ mod tests {
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect()
         };
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while prompts_of("b").is_empty() {
+        let thread_id = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if !prompts_of("b").is_empty()
+                    && let Some(thread) = crate::chat::work::of(&hub.store, "b").into_iter().next()
+                {
+                    break thread.id;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("b started relay turn");
+        let acting = crate::chat::work::acting_as(&hub, &thread_id, "message_bot").unwrap();
         let forward_to_c = json!({
             "botId": "c",
             "message": "BLOCK mid-relay",
             "relay": {"enabled": true, "origin": "a"},
         });
-        call(&hub, "b", "b", "message_bot", &forward_to_c).unwrap();
+        call(&hub, &acting, &thread_id, "message_bot", &forward_to_c).unwrap();
         std::fs::write(dir.join("b/release"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
-            while prompts_of("c").is_empty() || hub.runtime("b").status != BotStatus::Idle {
+            while prompts_of("c").is_empty() || hub.runtime(&thread_id).status != BotStatus::Idle {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -557,7 +577,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), async {
             while prompts_of("a").is_empty()
                 || hub.runtime("a").status != BotStatus::Idle
-                || hub.runtime(&super::coord::id("a")).status != BotStatus::Idle
+                || hub.runtime(&crate::chat::team::coord::id("a")).status != BotStatus::Idle
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -661,7 +681,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), async {
             while prompts_of("a").is_empty()
                 || hub.runtime("a").status != BotStatus::Idle
-                || hub.runtime(&super::coord::id("a")).status != BotStatus::Idle
+                || hub.runtime(&crate::chat::team::coord::id("a")).status != BotStatus::Idle
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

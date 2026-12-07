@@ -414,11 +414,13 @@ mod tests {
         let seen: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(seen["mcpServers"], json!([]));
         assert_eq!(seen["options"], claude_session_options());
+        let session_id = seen["sessionId"].as_str().expect("sessionId");
+        assert!(session_id.starts_with("session"), "{session_id}");
         assert_eq!(
             seen["modelRequests"],
             json!([
-                {"method": "session/set_model", "params": {"sessionId": "session", "modelId": "claude-sonnet-4-6"}},
-                {"method": "session/set_config_option", "params": {"sessionId": "session", "configId": "effort", "value": "high"}},
+                {"method": "session/set_model", "params": {"sessionId": session_id, "modelId": "claude-sonnet-4-6"}},
+                {"method": "session/set_config_option", "params": {"sessionId": session_id, "configId": "effort", "value": "high"}},
             ])
         );
         std::fs::remove_dir_all(&dir).ok();

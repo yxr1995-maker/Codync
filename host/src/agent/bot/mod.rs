@@ -768,6 +768,8 @@ exec python3 -X utf8 -u '{}' "$@"
             prompt_id: None,
             switch_timeout_override: Some(std::time::Duration::from_millis(200)),
             rewinding: None,
+            coalesce_deadline: None,
+            user_priority_streak: 0,
         };
         TurboFixture { actor, log, _search_path: search_path, _running: running }
     }

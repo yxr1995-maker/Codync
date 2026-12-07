@@ -7,8 +7,6 @@
     reason = "integration tests report failures by panicking"
 )]
 
-mod common;
-
 use common::host::Host;
 use serde_json::{Value, json};
 use std::path::Path;

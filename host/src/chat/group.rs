@@ -937,7 +937,7 @@ fn group(hub: &Hub, id: &str) -> Result<BotConfig> {
 
 /// `me`'s prompt for a turn in the room, and the newest message it shows (its `seq`). `fresh`: its reply thread's
 /// session is new.
-#[allow(clippy::too_many_arguments, reason = "room turn prompt context mirrors member_prompt inputs")]
+#[expect(clippy::too_many_arguments, reason = "room turn prompt context mirrors member_prompt inputs")]
 fn ask(
     hub: &Hub,
     group: &BotConfig,
@@ -1286,7 +1286,7 @@ fn mentions_bare(text: &str, handle: &str) -> bool {
     lower.match_indices(&needle).any(|(i, _)| mention_boundary(&lower, i + needle.len(), true))
 }
 
-#[allow(clippy::too_many_arguments, reason = "room prompt needs room, member, lane, freshness, and trigger bounds")]
+#[expect(clippy::too_many_arguments, reason = "room prompt needs room, member, lane, freshness, and trigger bounds")]
 fn member_prompt(
     hub: &Hub,
     group: &BotConfig,
