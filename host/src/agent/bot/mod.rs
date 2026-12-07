@@ -1010,6 +1010,10 @@ impl Actor {
         if self.cfg.is_room() || self.cfg.is_coord() { self.cfg.owner() } else { &self.cfg.id }
     }
 
+    pub(super) fn set_agent_running(&self, running: bool) {
+        self.hub.set_runtime(&self.cfg.id, |r| r.agent_running = running);
+    }
+
     fn set_activity(&self, a: &str) {
         if self.hub.runtime(&self.cfg.id).activity != a {
             let a = a.to_owned();

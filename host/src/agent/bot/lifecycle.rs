@@ -225,6 +225,7 @@ impl Actor {
     /// Stops the agent's process: what it ran in the background goes with it (`background_lost`).
     pub(super) async fn kill_agent(&mut self) {
         let Some(conn) = self.conn.take() else { return };
+        self.set_agent_running(false);
         conn.acp.kill().await;
         self.background_lost();
     }

@@ -368,6 +368,22 @@ mod tests {
     }
 
     #[test]
+    fn permit_bot_diagnostics_requires_control_scope() {
+        let control = Caller::Device { key: "k".into(), scopes: vec![Scope::Control] };
+        let both = Caller::Device { key: "k".into(), scopes: vec![Scope::Control, Scope::Screen] };
+        let screen_only = Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] };
+        let none = Caller::Device { key: "k".into(), scopes: vec![] };
+        let pairing = Caller::Pairing { key: "k".into() };
+
+        assert!(permit(&Caller::Local, "botDiagnostics").is_ok());
+        assert!(permit(&control, "botDiagnostics").is_ok());
+        assert!(permit(&both, "botDiagnostics").is_ok());
+        assert!(permit(&screen_only, "botDiagnostics").is_err(), "screen-only device must get Forbidden");
+        assert!(permit(&none, "botDiagnostics").is_err(), "scopeless device must get Forbidden");
+        assert!(permit(&pairing, "botDiagnostics").is_err(), "pairing channel must get Forbidden");
+    }
+
+    #[test]
     fn codes_are_single_use_and_capped() {
         let mut p = Pairing::default();
         assert!(!p.open());

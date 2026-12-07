@@ -291,6 +291,7 @@ impl Actor {
                 env.iter().find(|(key, home)| key == "CODEX_HOME" && !home.is_empty()).map(|(_, home)| home.clone());
             self.launched_remote_workspace = current_ws;
             self.conn = Some(conn);
+            self.set_agent_running(true);
         }
         self.note_agents_own_size().await;
         if self.conn.as_ref().is_some_and(|c| c.adapter() == Adapter::Codex) {

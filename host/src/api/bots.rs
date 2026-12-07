@@ -916,6 +916,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         }
         "memory" | "memoryFile" => crate::chat::memory::call(hub, method, &b).await?,
         "library" => crate::chat::library::list(hub, str_arg(&b, "botId")?)?,
+        "botDiagnostics" => bot_diagnostics(hub, &b)?,
         "readArtifact" | "renameArtifact" => crate::chat::artifacts::api(hub, method, &b).await?,
         "editHandoff" | "keepConversation" => crate::chat::handoff::call(hub, method, &b)?,
         "react" => {
@@ -936,6 +937,95 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         _ => return Ok(ControlFlow::Continue(b)),
     }))
 }
+
+/// Strictly read-only, non-content operational snapshot for a single bot (`POST /api/botDiagnostics`).
+fn bot_diagnostics(hub: &Hub, args: &Value) -> Result<Value> {
+    let bot_id = str_arg(args, "botId")?;
+    let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted && !r.config.is_thread()).ok_or(super::UnknownBot)?;
+    let cfg = &row.config;
+    let runtime = if cfg.is_group() { hub.group_runtime(cfg) } else { hub.outside_runtime(cfg) };
+    let status = runtime.status;
+    let last_tool_call_at = diagnostic_last_tool_call_at(hub, cfg, &runtime);
+    let active_child_count = diagnostic_active_child_count(hub, cfg);
+    let last_error_code = diagnostic_last_error_code(hub, cfg, &runtime, status);
+    Ok(json!({
+        "botId": cfg.id,
+        "status": status,
+        "lastToolCallAt": last_tool_call_at,
+        "activeChildCount": active_child_count,
+        "lastErrorCode": last_error_code,
+    }))
+}
+
+fn diagnostic_last_tool_call_at(
+    hub: &Hub,
+    cfg: &crate::store::BotConfig,
+    runtime: &crate::hub::Runtime,
+) -> Option<i64> {
+    let mut latest = runtime.last_tool_call_at;
+    let mut observe = |ts: Option<i64>| {
+        if let Some(t) = ts {
+            latest = Some(latest.map_or(t, |cur| cur.max(t)));
+        }
+    };
+    if cfg.is_group() {
+        for member in &cfg.members {
+            let room_id = crate::chat::group::thread::id(&cfg.id, member);
+            observe(hub.runtime(&room_id).last_tool_call_at);
+        }
+    } else {
+        for thread in work::of(&hub.store, &cfg.id) {
+            observe(hub.runtime(&thread.id).last_tool_call_at);
+        }
+    }
+    observe(
+        hub.store
+            .last_of_kind(&Lane::main(&cfg.id), EntryKind::Tool, 0)
+            .map(|entry| entry.updated_at.max(entry.created_at)),
+    );
+    latest
+}
+
+fn diagnostic_active_child_count(hub: &Hub, cfg: &crate::store::BotConfig) -> usize {
+    let mut total = 0usize;
+    if cfg.is_group() {
+        for member in &cfg.members {
+            let room_id = crate::chat::group::thread::id(&cfg.id, member);
+            let rt = hub.runtime(&room_id);
+            total += usize::from(rt.agent_running) + rt.background.len();
+        }
+        return total;
+    }
+    let rt = hub.runtime(&cfg.id);
+    total += usize::from(rt.agent_running) + rt.background.len() + hub.dev_servers.active(&cfg.id).len();
+    for thread in work::of(&hub.store, &cfg.id) {
+        let trt = hub.runtime(&thread.id);
+        total += usize::from(trt.agent_running) + trt.background.len();
+    }
+    total
+}
+
+fn diagnostic_last_error_code(
+    hub: &Hub,
+    cfg: &crate::store::BotConfig,
+    runtime: &crate::hub::Runtime,
+    status: crate::hub::BotStatus,
+) -> Option<&'static str> {
+    if let Some(code) = runtime.last_error_code {
+        return Some(code);
+    }
+    if let Some(reason) = runtime.agent_step.as_ref().and_then(|step| step.reason) {
+        return Some(reason.code());
+    }
+    if !cfg.is_group() {
+        let login = crate::agent::fallback::login::of(cfg);
+        if let Some(rest) = crate::agent::fallback::rest::get(&hub.store, &login, crate::store::now_ms()) {
+            return Some(rest.reason.code());
+        }
+    }
+    (status == crate::hub::BotStatus::Failed).then_some("turnFailed")
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1325,5 +1415,324 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err_control:#}").contains("unknown or inactive request"), "{err_control:#}");
+    }
+
+    use crate::api::{dispatch, error_status};
+    use crate::hub::{AgentStep, BackgroundKind, BackgroundTask, BotStatus};
+    use crate::store::{BotConfig, Scope, Store};
+    use axum::http::StatusCode;
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("codync-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_hub(token: &str) -> (Arc<Hub>, TempDir) {
+        let dir = TempDir::new("bot-diagnostics");
+        let store = Store::open(std::path::Path::new(":memory:")).expect("open in-memory store");
+        let identity = crate::remote::identity::Identity::load_or_create(&dir.0).expect("identity");
+        let hub = Hub::new(store, "diag-host".into(), identity, token.into(), 0);
+        (hub, dir)
+    }
+
+    fn save_bot(hub: &Hub, value: Value) -> BotConfig {
+        let cfg: BotConfig = serde_json::from_value(value).expect("valid bot config");
+        hub.store.save_bot(&cfg).expect("save bot");
+        cfg
+    }
+
+    fn sorted_keys(v: &Value) -> Vec<String> {
+        v.as_object()
+            .expect("diagnostics response must be a JSON object")
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn diagnostics_response_has_exact_five_keys_and_valid_values() {
+        let (hub, _dir) = make_hub("diag-secret-token");
+        let cfg = save_bot(&hub, json!({"id": "b1", "name": "Alpha", "backend": "claude", "cwd": "/tmp"}));
+
+        let idle =
+            dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b1"})).await.expect("idle diagnostics");
+        assert_eq!(sorted_keys(&idle), vec!["activeChildCount", "botId", "lastErrorCode", "lastToolCallAt", "status"]);
+        assert_eq!(idle["botId"], "b1");
+        assert_eq!(idle["status"], "idle");
+        assert!(idle["lastToolCallAt"].is_null());
+        assert_eq!(idle["activeChildCount"], 0);
+        assert!(idle["lastErrorCode"].is_null());
+
+        // Populate in-memory runtime + fallback KV rest metadata and verify projection.
+        hub.set_runtime("b1", |r| {
+            r.status = BotStatus::Working;
+            r.agent_running = true;
+            r.last_tool_call_at = Some(1_733_460_123_456);
+            r.background.push(BackgroundTask {
+                id: "bg-1".into(),
+                kind: BackgroundKind::Shell,
+                name: "build".into(),
+                activity: None,
+                started_at: 1_733_460_100_000,
+            });
+            r.agent_step = Some(AgentStep::new(&cfg, 1, Some(crate::agent::fallback::Reason::UsageLimit)));
+        });
+        let working = dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b1"}))
+            .await
+            .expect("working diagnostics");
+        assert_eq!(
+            sorted_keys(&working),
+            vec!["activeChildCount", "botId", "lastErrorCode", "lastToolCallAt", "status"]
+        );
+        assert_eq!(working["status"], "working");
+        assert_eq!(working["lastToolCallAt"], 1_733_460_123_456_i64);
+        assert_eq!(working["activeChildCount"], 2);
+        assert_eq!(working["lastErrorCode"], "usageLimit");
+
+        // Verify fallback KV rest error code when runtime has no direct error code.
+        hub.set_runtime("b1", |r| {
+            r.status = BotStatus::Idle;
+            r.agent_running = false;
+            r.background.clear();
+            r.agent_step = None;
+            r.last_error_code = None;
+        });
+        let login = crate::agent::fallback::login::of(&cfg);
+        crate::agent::fallback::rest::record(
+            &hub.store,
+            &login,
+            crate::agent::fallback::Reason::RateLimited,
+            crate::store::now_ms(),
+            None,
+        );
+        let rested =
+            dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b1"})).await.expect("rest diagnostics");
+        assert_eq!(rested["lastErrorCode"], "rateLimited");
+
+        // Verify explicit runtime error code takes precedence (e.g., timeout).
+        let timeout_err = codync_agent::acp::Failure::error(
+            codync_agent::acp::FailureKind::Timeout,
+            "timed out with Bearer sk-never-echo /home/ubuntu/.ssh/id_rsa",
+        );
+        let mapped_code = crate::agent::fallback::reason::error_code(&timeout_err);
+        assert_eq!(mapped_code, "timeout");
+        hub.set_runtime("b1", |r| {
+            r.status = BotStatus::Failed;
+            r.last_error_code = Some(mapped_code);
+        });
+        let failed =
+            dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b1"})).await.expect("failed diagnostics");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["lastErrorCode"], "timeout");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_never_leaks_secrets_credentials_paths_or_chat_content() {
+        let (hub, _dir) = make_hub("host-bearer-top-secret-999");
+        save_bot(
+            &hub,
+            json!({
+                "id": "b-secret",
+                "name": "VaultBot",
+                "backend": "claude",
+                "cwd": "/home/ubuntu/.ssh/private_workspace",
+                "instructions": "TOP_SECRET_SYSTEM_PROMPT_VALUE",
+                "env": {"OPENAI_API_KEY": "sk-live-secret-key-12345", "COOKIE": "sid=supersecretcookie"}
+            }),
+        );
+        let lane = Lane::main("b-secret");
+        hub.store
+            .insert_entry(&lane, EntryKind::User, 1, &json!({"text": "PRIVATE_USER_CHAT_BODY_42"}))
+            .expect("insert user entry");
+        hub.store
+            .insert_entry(
+                &lane,
+                EntryKind::Tool,
+                1,
+                &json!({
+                    "toolCallId": "call-1",
+                    "title": "Read /etc/shadow",
+                    "input": {"path": "/etc/shadow", "token": "ghp_secret_token_abc"},
+                    "output": "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI"
+                }),
+            )
+            .expect("insert tool entry");
+        let poisoned = anyhow!(
+            "upstream rejected Authorization: Bearer sk-live-secret-key-12345 reading /home/ubuntu/.ssh/id_rsa"
+        );
+        let safe_code = crate::agent::fallback::reason::error_code(&poisoned);
+        assert_eq!(safe_code, "turnFailed");
+        hub.set_runtime("b-secret", |r| {
+            r.status = BotStatus::Failed;
+            r.activity = "Reading /etc/shadow with sk-live-secret-key-12345".into();
+            r.message = Some("PRIVATE_USER_CHAT_BODY_42".into());
+            r.session = Some("acp-session-secret-id-777".into());
+            r.last_error_code = Some(safe_code);
+        });
+
+        let out =
+            dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b-secret"})).await.expect("diagnostics");
+        assert_eq!(sorted_keys(&out), vec!["activeChildCount", "botId", "lastErrorCode", "lastToolCallAt", "status"]);
+        assert!(out["lastToolCallAt"].as_i64().is_some(), "timestamp projected from tool entry");
+        assert_eq!(out["lastErrorCode"], "turnFailed");
+
+        let serialized = out.to_string();
+        for forbidden in [
+            "host-bearer-top-secret-999",
+            "sk-live-secret-key-12345",
+            "supersecretcookie",
+            "TOP_SECRET_SYSTEM_PROMPT_VALUE",
+            "PRIVATE_USER_CHAT_BODY_42",
+            "acp-session-secret-id-777",
+            "/home/ubuntu/.ssh",
+            "/etc/shadow",
+            "ghp_secret_token_abc",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "Bearer",
+        ] {
+            assert!(!serialized.contains(forbidden), "diagnostics response leaked `{forbidden}`: {serialized}");
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_unknown_deleted_and_thread_bots_return_not_found() {
+        let (hub, _dir) = make_hub("tok");
+        save_bot(&hub, json!({"id": "b-del", "name": "Del", "backend": "claude", "cwd": "/tmp"}));
+        hub.store.delete_bot("b-del").expect("mark deleted");
+        save_bot(
+            &hub,
+            json!({"id": "thread-1", "name": "TaskThread", "backend": "claude", "cwd": "/tmp", "threadOf": "b-del"}),
+        );
+
+        for missing in ["no-such-bot", "b-del", "thread-1", ""] {
+            let err = dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": missing}))
+                .await
+                .expect_err("must reject unknown/deleted/thread bot");
+            let (status, msg) = error_status(&err);
+            assert_eq!(status, StatusCode::NOT_FOUND, "bot `{missing}` must map to 404");
+            assert_eq!(msg, "unknown bot");
+        }
+
+        let bad_req =
+            dispatch(&hub, &Caller::Local, "botDiagnostics", json!({})).await.expect_err("missing botId must fail");
+        let (status, _) = error_status(&bad_req);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_is_strictly_read_only_with_no_side_effects() {
+        let (hub, _dir) = make_hub("tok");
+        save_bot(&hub, json!({"id": "b-ro", "name": "RO", "backend": "claude", "cwd": "/tmp"}));
+        let mut events_rx = hub.events.subscribe();
+
+        let rev_before = hub.store.bot("b-ro").expect("read bot").expect("bot exists").rev;
+        let bots_before = hub.store.bots().expect("list bots").len();
+        let rt_before = hub.runtime("b-ro");
+
+        for _ in 0..3 {
+            let out = dispatch(&hub, &Caller::Local, "botDiagnostics", json!({"botId": "b-ro"}))
+                .await
+                .expect("read-only call");
+            assert_eq!(out["botId"], "b-ro");
+            assert_eq!(out["status"], "idle");
+        }
+
+        let rev_after = hub.store.bot("b-ro").expect("read bot").expect("bot exists").rev;
+        let bots_after = hub.store.bots().expect("list bots").len();
+        let rt_after = hub.runtime("b-ro");
+        assert_eq!(rev_before, rev_after, "bot rev must not change");
+        assert_eq!(bots_before, bots_after, "bot table count must not change");
+        assert_eq!(rt_before.status, rt_after.status);
+        assert_eq!(rt_before.agent_running, rt_after.agent_running);
+        assert_eq!(rt_before.last_tool_call_at, rt_after.last_tool_call_at);
+        assert_eq!(rt_before.last_error_code, rt_after.last_error_code);
+        assert!(events_rx.try_recv().is_err(), "botDiagnostics must not emit any hub events");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_enforces_http_bearer_auth_and_device_scope() {
+        let (hub, _dir) = make_hub("expected-loopback-token");
+        save_bot(&hub, json!({"id": "b-auth", "name": "Auth", "backend": "claude", "cwd": "/tmp"}));
+
+        // 1. Device scope enforcement through dispatch.
+        let control = Caller::Device { key: "dev1".into(), scopes: vec![Scope::Control] };
+        let screen_only = Caller::Device { key: "dev2".into(), scopes: vec![Scope::Screen] };
+        let no_scope = Caller::Device { key: "dev3".into(), scopes: vec![] };
+        let pairing = Caller::Pairing { key: "pair1".into() };
+
+        assert!(dispatch(&hub, &control, "botDiagnostics", json!({"botId": "b-auth"})).await.is_ok());
+        for denied in [&screen_only, &no_scope, &pairing] {
+            let err = dispatch(&hub, denied, "botDiagnostics", json!({"botId": "b-auth"}))
+                .await
+                .expect_err("caller without Scope::Control must be refused");
+            let (status, _) = error_status(&err);
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // 2. Real loopback HTTP middleware auth (401 without/wrong token, 200 valid, 404 unknown bot).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let app = crate::api::router(hub.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().expect("http client");
+        let url = format!("http://{addr}/api/botDiagnostics");
+
+        let no_auth = client.post(&url).json(&json!({"botId": "b-auth"})).send().await.expect("no-auth req");
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_auth = client
+            .post(&url)
+            .bearer_auth("wrong-token")
+            .json(&json!({"botId": "b-auth"}))
+            .send()
+            .await
+            .expect("wrong-auth req");
+        assert_eq!(wrong_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let ok = client
+            .post(&url)
+            .bearer_auth("expected-loopback-token")
+            .json(&json!({"botId": "b-auth"}))
+            .send()
+            .await
+            .expect("ok req");
+        assert_eq!(ok.status(), StatusCode::OK);
+        let payload: Value = ok.json().await.expect("json response");
+        assert_eq!(
+            sorted_keys(&payload),
+            vec!["activeChildCount", "botId", "lastErrorCode", "lastToolCallAt", "status"]
+        );
+        assert_eq!(payload["botId"], "b-auth");
+        assert_eq!(payload["status"], "idle");
+
+        let not_found = client
+            .post(&url)
+            .bearer_auth("expected-loopback-token")
+            .json(&json!({"botId": "missing-bot"}))
+            .send()
+            .await
+            .expect("404 req");
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        server.abort();
     }
 }

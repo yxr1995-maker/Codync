@@ -30,6 +30,7 @@ impl Actor {
                     _ => String::new(),
                 };
                 self.conn = None;
+                self.set_agent_running(false);
                 // The in-flight prompt request resolves with an error; finish_turn reports it with this output.
                 self.exit_tail = Some(tail);
                 self.background_lost();
@@ -126,6 +127,8 @@ impl Actor {
                 crate::chat::memory::turns::touched(&self.hub, &self.cfg, &data);
                 let working = activity(&data, self.renamed()).to_owned();
                 if let Some(e) = self.add(EntryKind::Tool, turn, data) {
+                    let at = e.created_at;
+                    self.hub.set_runtime(&self.cfg.id, |r| r.last_tool_call_at = Some(at));
                     self.tools.insert(tool_id, e.id);
                 }
                 self.set_activity(&working);
@@ -148,6 +151,8 @@ impl Actor {
                 crate::chat::memory::turns::touched(&self.hub, &self.cfg, &e.data);
                 let working = (e.data["status"] == "in_progress").then(|| activity(&e.data, self.renamed()).to_owned());
                 self.hub.set_entry(&entry_id, &e.data);
+                let at = crate::store::now_ms();
+                self.hub.set_runtime(&self.cfg.id, |r| r.last_tool_call_at = Some(at));
                 if let Some(working) = working {
                     self.set_activity(&working);
                 }

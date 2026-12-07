@@ -67,6 +67,12 @@ pub struct Runtime {
     /// What a thread's agent runs apart from its turn, oldest first (`agent::bot::background_tasks`): its task waits
     /// on it.
     pub background: Vec<BackgroundTask>,
+    /// Whether this bot's own agent process is currently running.
+    pub agent_running: bool,
+    /// Epoch ms of the latest tool call observed for this bot.
+    pub last_tool_call_at: Option<i64>,
+    /// Static camelCase error code from the latest failed turn (never raw text).
+    pub last_error_code: Option<&'static str>,
 }
 
 /// A piece of work a thread's agent reports running in the background: a command, a workflow, a monitor.

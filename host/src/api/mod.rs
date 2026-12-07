@@ -48,9 +48,21 @@ impl std::fmt::Display for UnknownMethod {
 
 impl std::error::Error for UnknownMethod {}
 
+/// A `botId` the host does not have (404, not 400).
+#[derive(Debug)]
+pub(super) struct UnknownBot;
+
+impl std::fmt::Display for UnknownBot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unknown bot")
+    }
+}
+
+impl std::error::Error for UnknownBot {}
+
 /// HTTP status and message for a failed call; channels send the same pair in `err`.
 pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
-    if e.is::<UnknownMethod>() || e.is::<PluginNotFoundError>() {
+    if e.is::<UnknownMethod>() || e.is::<UnknownBot>() || e.is::<PluginNotFoundError>() {
         (StatusCode::NOT_FOUND, e.to_string())
     } else if let Some(bridge_err) = e.downcast_ref::<BridgeError>() {
         plugins::bridge_error_status(bridge_err)

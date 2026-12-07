@@ -42,6 +42,38 @@ impl Reason {
             Self::EmptyReply => "finished without a reply",
         }
     }
+
+    /// Stable camelCase diagnostic code for `botDiagnostics`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usageLimit",
+            Self::OutOfCredits => "outOfCredits",
+            Self::RateLimited => "rateLimited",
+            Self::Overloaded => "overloaded",
+            Self::SignedOut => "signedOut",
+            Self::NotStarting => "notStarting",
+            Self::ModelMissing => "modelMissing",
+            Self::ModeMissing => "modeMissing",
+            Self::EmptyReply => "emptyReply",
+        }
+    }
+}
+
+/// Static camelCase diagnostic code for a failed turn; never echoes raw error text.
+pub fn error_code(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(f) = cause.downcast_ref::<Failure>() {
+            return match f.kind {
+                FailureKind::NotSetUp => "notSetUp",
+                FailureKind::Timeout => "timeout",
+                FailureKind::Exited => "exited",
+                FailureKind::NoModel => "modelMissing",
+                FailureKind::ModeMissing => "modeMissing",
+                FailureKind::StartRace => "startRace",
+            };
+        }
+    }
+    of(error).map_or("turnFailed", Reason::code)
 }
 
 /// How Claude's adapter words a usage limit (the Agent SDK's `USAGE_LIMIT_ERROR_PREFIXES`); it reports it as a

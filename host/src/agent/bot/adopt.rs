@@ -54,6 +54,7 @@ impl Actor {
     pub(super) async fn drop_kept(&mut self, kept: &Kept, why: Unkept) {
         self.report_kept(Keeping::Failed(why));
         self.conn = None;
+        self.set_agent_running(false);
         shim::stop(kept).await;
     }
 
@@ -92,7 +93,10 @@ impl Actor {
         self.conn = Some(conn);
         self.restart_when_free = true;
         let background = kept.background.clone();
-        self.hub.set_runtime(&self.id(), |r| r.background = background);
+        self.hub.set_runtime(&self.id(), |r| {
+            r.agent_running = true;
+            r.background = background;
+        });
     }
 
     /// The turn as the last host left it, for what the agent says next to land on it.
@@ -256,6 +260,7 @@ impl Actor {
             return false;
         }
         self.conn = None;
+        self.set_agent_running(false);
         tracing::info!(bot = %self.cfg.id, idle, "left the agent running for the next host");
         self.report_kept(Keeping::Left { idle });
         true

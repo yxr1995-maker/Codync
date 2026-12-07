@@ -666,6 +666,8 @@ impl Actor {
             }
         }
         let needs = goes_on.as_ref().and_then(Held::needs);
+        let err_code = failure.map(crate::agent::fallback::reason::error_code);
+        let clear_err = done.is_ok() && !stopped && stop_reason == "end_turn";
         self.hub.set_runtime(&self.id(), |r| {
             r.status = if needs.is_some() {
                 BotStatus::NeedsYou
@@ -679,6 +681,11 @@ impl Actor {
             r.lane = None;
             r.message = None;
             r.session = None;
+            if let Some(code) = err_code {
+                r.last_error_code = Some(code);
+            } else if clear_err {
+                r.last_error_code = None;
+            }
         });
         self.wait_for_sign_in(goes_on.as_ref());
         self.hub.end_turn(&self.cfg.id);
