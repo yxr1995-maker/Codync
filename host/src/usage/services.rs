@@ -356,11 +356,26 @@ pub(super) mod tests {
     use crate::remote::identity::Identity;
     use crate::store::{BotConfig, Fallback};
 
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     pub(in crate::usage) fn hub() -> std::sync::Arc<Hub> {
-        let dir = std::env::temp_dir().join(format!("codync-usage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestTempDir::new("codync-usage-");
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let identity = Identity::load_or_create(&dir).unwrap();
+        let identity = Identity::load_or_create(&dir.0).unwrap();
         Hub::new(store, "h".into(), identity, "t".into(), 0)
     }
 

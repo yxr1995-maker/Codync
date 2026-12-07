@@ -112,16 +112,31 @@ mod tests {
     use crate::store::{EntryKind, Lane, Store};
     use serde_json::json;
 
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn a_bot_offers_compaction_sizes_once_its_agent_tells_the_window() {
-        let dir = std::env::temp_dir().join(format!("codync-compaction-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("t.db")).unwrap();
+        let dir = TestTempDir::new("codync-compaction-");
+        let store = Store::open(&dir.0.join("t.db")).unwrap();
         for (id, backend) in [("c", "claude"), ("g", "gemini")] {
             let bot = json!({"id": id, "name": id, "backend": backend, "cwd": "/tmp", "compaction": 300_000});
             store.save_bot(&serde_json::from_value(bot).unwrap()).unwrap();
         }
-        let hub = Hub::new(store, "test".into(), Identity::load_or_create(&dir).unwrap(), "token".into(), 0);
+        let hub = Hub::new(store, "test".into(), Identity::load_or_create(&dir.0).unwrap(), "token".into(), 0);
 
         let claude = hub.bot_value_for_test("c");
         assert_eq!(claude["compaction"], 300_000);
@@ -134,7 +149,6 @@ mod tests {
 
         let gemini = hub.bot_value_for_test("g");
         assert!(gemini["compaction"].is_null() && gemini["compactionTokens"].is_null(), "Codync can't compact it");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

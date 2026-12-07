@@ -231,9 +231,25 @@ mod tests {
         assert_eq!(app.0.locked().as_slice(), ["antigravity"]);
     }
 
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A fake agent's scratch folder, and the app's memory of its session.
     struct Fake {
-        dir: std::path::PathBuf,
+        dir: TestTempDir,
         sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
     }
 
@@ -256,14 +272,12 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("codync-usage-agent-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self { dir, sessions: std::sync::Mutex::default() }
+            Self { dir: TestTempDir::new("codync-usage-agent-"), sessions: std::sync::Mutex::default() }
         }
 
         /// One reading from the fake agent, which advertises `advertises`, and the methods it was asked.
         async fn read(&self, advertises: &str) -> (Result<String, Stage>, Vec<String>) {
-            let log = self.dir.join("calls.log");
+            let log = self.dir.0.join("calls.log");
             let _ = std::fs::remove_file(&log);
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usage_command_agent.py");
             let env = [
@@ -274,18 +288,13 @@ mod tests {
                 Acp::spawn(&crate::shell::python(&fixture), env!("CARGO_MANIFEST_DIR"), &env).unwrap();
             let init = acp.request("initialize", json!({"protocolVersion": 1})).await.unwrap();
             let mut talk = Talk { acp: &acp, inbox: &mut inbox, commands: None, text: String::new() };
-            let outcome = talk.run(self, &init, &self.dir, "test-agent", "usage").await;
+            let outcome = talk.run(self, &init, &self.dir.0, "test-agent", "usage").await;
             acp.kill().await;
             let calls = std::fs::read_to_string(&log).unwrap();
             (outcome, calls.lines().map(str::to_owned).collect())
         }
     }
 
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
 
     #[tokio::test]
     async fn a_command_the_session_does_not_advertise_is_never_sent() {

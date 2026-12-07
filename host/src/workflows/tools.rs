@@ -290,11 +290,25 @@ mod tests {
         assert_eq!(save_workflow["inputSchema"]["properties"]["triggers"]["items"], json!({"type": "object"}));
     }
 
-    fn hub() -> Arc<Hub> {
-        let dir = std::env::temp_dir().join(format!("codync-wf-tools-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("a temp dir");
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn hub(dir: &std::path::Path) -> Arc<Hub> {
         let store = Store::open(&dir.join("t.db")).expect("a store");
-        Hub::new(store, "host".into(), Identity::load_or_create(&dir).expect("an identity"), "t".into(), 0)
+        Hub::new(store, "host".into(), Identity::load_or_create(dir).expect("an identity"), "t".into(), 0)
     }
 
     fn bot(hub: &Hub, cfg: Value) {
@@ -304,7 +318,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_building_a_workflow_reaches_that_one_only() {
-        let hub = hub();
+        let dir = TestTempDir::new("codync-wf-tools-");
+        let hub = hub(&dir.0);
         bot(&hub, json!({"id": "dev", "name": "Dev", "backend": "claude", "cwd": "/tmp"}));
         let made = hub.workflows.create(&hub, "Mine", None, None, None, None).expect("created");
         let id = made["workflow"]["id"].as_str().expect("an id").to_owned();
@@ -328,7 +343,8 @@ mod tests {
 
     #[test]
     fn a_step_names_a_bot_on_this_computer() {
-        let hub = hub();
+        let dir = TestTempDir::new("codync-wf-tools-");
+        let hub = hub(&dir.0);
         bot(&hub, json!({"id": "dev", "name": "Dev", "backend": "claude", "cwd": "/tmp"}));
         let script = |bot: &str| {
             let graph: Graph = serde_json::from_value(json!({

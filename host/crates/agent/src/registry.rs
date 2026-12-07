@@ -598,15 +598,31 @@ mod tests {
         assert_eq!(npx_hash("@agentclientprotocol/codex-acp@2.0.0"), "317ff93dc6c5b519");
     }
 
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn keeps_only_the_installed_version() {
-        let root = std::env::temp_dir().join(format!("codync-ver-{}", uuid::Uuid::new_v4()));
+        let root = TestTempDir::new("codync-ver-");
         for v in ["1.0.0", "1.1.0"] {
-            std::fs::create_dir_all(root.join(v)).unwrap();
+            std::fs::create_dir_all(root.0.join(v)).unwrap();
         }
-        remove_other_versions(&root.join("1.1.0"));
-        assert!(!root.join("1.0.0").exists());
-        assert!(root.join("1.1.0").exists());
+        remove_other_versions(&root.0.join("1.1.0"));
+        assert!(!root.0.join("1.0.0").exists());
+        assert!(root.0.join("1.1.0").exists());
     }
 
     /// #500: claude-agent-acp opens each new session with the `claude` beside it. Another start that installed the
