@@ -8,7 +8,11 @@ mod events;
 mod files;
 mod folders;
 mod group_kanban;
+<<<<<<< HEAD
 pub(crate) mod group_meta;
+=======
+mod group_meta;
+>>>>>>> 58470c834 (feat(host): bound group dispatch by computer resources)
 mod host;
 mod http;
 mod marketplace;

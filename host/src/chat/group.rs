@@ -2,7 +2,8 @@
 //!
 //! A group is a roster row (`BotKind::Group`) with a member list and its own
 //! transcript, but no agent. When the user writes, the group runs a *room turn*:
-//! up to [`MAX_SAFETY_CEILING`] rounds in which the members answer one at a time, each in
+//! up to [`MAX_SAFETY_CEILING`] rounds in which eligible members answer concurrently (bounded by the
+//! computer's CPU/RAM and live memory pressure), each in
 //! its reply thread for the group ([`thread`]), away from its own chat, told
 //! what was said since it last spoke. In the first round everyone answers unless
 //! the user @-mentions someone; later rounds only ask the members another member
@@ -14,6 +15,8 @@
 //! An L2 `on_group_turn` Fuse trips the room (Notice + analytics) until the user
 //! writes again or Stop; Fail-open keeps collaboration under the absolute ceiling.
 
+mod concurrency;
+use concurrency::HostResources;
 mod rooms;
 pub mod thread;
 
@@ -30,12 +33,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinSet;
 
 /// Absolute safety ceiling on room rounds / replies per user trigger (host hard floor when L2
 /// watchdog is absent, disabled, timed out, or Degraded — never the abandoned 12-turn hard fuse).
 pub(crate) const MAX_SAFETY_CEILING: usize = 50;
+
+/// Read-only entry points for the API layer (the module itself is private to `chat::group`).
+pub mod concurrency_public {
+    pub fn host_concurrency_cap() -> usize {
+        super::concurrency::system_host_cap()
+    }
+
+    pub fn effective_concurrency_for(configured: Option<u8>) -> usize {
+        super::concurrency::system_effective_concurrency(configured)
+    }
+}
 /// A member's turn that runs longer counts as a pass (a test shortens it: `Rooms::set_member_timeout`).
 const MEMBER_TIMEOUT: Duration = Duration::from_mins(10);
 /// Room lines a member is shown per turn.
@@ -126,6 +142,267 @@ pub struct GroupTurn {
     pub after_seq: Option<i64>,
     /// Optional remote workspace scope bound to this room turn.
     pub remote_workspace: Option<crate::store::RemoteGroupWorkspace>,
+}
+
+/// One member's result, collected by the scheduler so counters and SQLite writes stay single-threaded.
+struct MemberOutcome {
+    member: GroupMember,
+    replied: Option<String>,
+    local_meta: Option<(String, String)>,
+    fused: Option<String>,
+    notice: Option<String>,
+    fatal: Option<anyhow::Error>,
+    shown: i64,
+}
+
+impl MemberOutcome {
+    fn skipped(member: &GroupMember) -> Self {
+        Self {
+            member: member.clone(),
+            replied: None,
+            local_meta: None,
+            fused: None,
+            notice: None,
+            fatal: None,
+            shown: 0,
+        }
+    }
+
+    fn notice(member: &GroupMember, text: String) -> Self {
+        Self { notice: Some(text), ..Self::skipped(member) }
+    }
+}
+
+#[derive(Default)]
+struct DispatchGate {
+    active: AtomicUsize,
+    notify: Notify,
+}
+
+struct GatePermit {
+    _permit: OwnedSemaphorePermit,
+    gate: Arc<DispatchGate>,
+}
+
+impl Drop for GatePermit {
+    fn drop(&mut self) {
+        self.gate.active.fetch_sub(1, Ordering::SeqCst);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+struct DispatchContext {
+    hub: Arc<Hub>,
+    group: BotConfig,
+    members: Vec<GroupMember>,
+    lane: Lane,
+    turn: Turn,
+    round: usize,
+    since_user: Vec<Entry>,
+}
+
+async fn dispatch_member(
+    ctx: Arc<DispatchContext>,
+    member: GroupMember,
+    semaphore: Arc<Semaphore>,
+    pressure_resources: Arc<dyn HostResources>,
+    gate: Arc<DispatchGate>,
+) -> MemberOutcome {
+    let outcome = dispatch_member_inner(&ctx, &member, semaphore, pressure_resources, gate).await;
+    ctx.hub.groups.end_member(&ctx.lane.chat, &member.id);
+    outcome
+}
+
+async fn dispatch_member_inner(
+    ctx: &DispatchContext,
+    member: &GroupMember,
+    semaphore: Arc<Semaphore>,
+    pressure_resources: Arc<dyn HostResources>,
+    gate: Arc<DispatchGate>,
+) -> MemberOutcome {
+    if !current(&ctx.hub, &ctx.lane, ctx.turn.epoch) {
+        return MemberOutcome::skipped(member);
+    }
+    // One reply thread per (group, member): only this task may ready it for this epoch.
+    if !ctx.hub.groups.begin_member(&ctx.lane.chat, ctx.turn.epoch, &member.id) {
+        tracing::trace!(group = %ctx.lane.chat, member = %member.id, "group member already in flight");
+        return MemberOutcome::skipped(member);
+    }
+    let _permit = acquire_permit(&semaphore, pressure_resources, &gate).await;
+    if !current(&ctx.hub, &ctx.lane, ctx.turn.epoch) {
+        return MemberOutcome::skipped(member);
+    }
+    let mut local_meta = None;
+    let answer = match &member.kind {
+        MemberKind::Local(cfg) => {
+            let (thread, fresh) = match thread::ready(&ctx.hub, &ctx.lane.chat, cfg) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    crate::analytics::errors::host_error!(
+                        &ctx.hub,
+                        "couldn't ready a group reply thread",
+                        group = ctx.lane.chat,
+                        member = member.id,
+                        error = format!("{error:#}")
+                    );
+                    return MemberOutcome::notice(member, format!("{} couldn't answer here: {error:#}", member.name));
+                }
+            };
+            let hook_ctx = crate::plugins::HookContext {
+                bot_id: Some(member.id.clone()),
+                chat_id: Some(ctx.lane.chat.clone()),
+                thread_id: Some(thread.clone()),
+                group_id: Some(ctx.lane.chat.clone()),
+                turn: Some(ctx.hub.store.max_turn(&ctx.lane.chat)),
+                source: Some("Group".into()),
+                backend: Some(cfg.backend.clone()),
+                message_len: None,
+                reply_len: None,
+                meta: group_turn_hook_meta(&ctx.lane.chat, ctx.round, 0, fresh, &ctx.members, &ctx.since_user),
+            };
+            match ctx.hub.plugins.invoke_hook(Some(&ctx.hub), crate::plugins::EVENT_ON_GROUP_TURN, &hook_ctx).await {
+                crate::plugins::HookVerdict::Fuse { reason } => {
+                    return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
+                }
+                other => {
+                    crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other);
+                }
+            }
+            if !current(&ctx.hub, &ctx.lane, ctx.turn.epoch) {
+                return MemberOutcome::skipped(member);
+            }
+            let asked_prompt = ask(
+                &ctx.hub,
+                &ctx.group,
+                &ctx.members,
+                member,
+                &ctx.lane,
+                fresh,
+                ctx.turn.entry_id.as_deref(),
+                ctx.turn.after_seq,
+            );
+            let (prompt, shown) = match asked_prompt {
+                Ok(result) => result,
+                Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
+            };
+            let (reply, answer) = oneshot::channel();
+            local_meta = Some((thread.clone(), cfg.backend.clone()));
+            let group_turn = GroupTurn {
+                lane: ctx.lane.clone(),
+                prompt,
+                shown,
+                epoch: ctx.turn.epoch,
+                fresh,
+                reply,
+                answers: answers(&ctx.since_user),
+                since: ctx.turn.since,
+                after_seq: ctx.turn.after_seq,
+                remote_workspace: ctx.hub.remote_workspace_for(&thread),
+            };
+            if ctx.hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
+                return MemberOutcome::skipped(member);
+            }
+            answer
+        }
+        MemberKind::Remote { target, .. } => {
+            let (prompt, _shown) = match ask(
+                &ctx.hub,
+                &ctx.group,
+                &ctx.members,
+                member,
+                &ctx.lane,
+                false,
+                ctx.turn.entry_id.as_deref(),
+                ctx.turn.after_seq,
+            ) {
+                Ok(result) => result,
+                Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
+            };
+            let target = match target.clone() {
+                Some(target) => target,
+                None => match ctx.hub.network.recipient(&member.id) {
+                    Ok(crate::network::Recipient::There(target)) => target,
+                    Ok(crate::network::Recipient::Here(_)) => {
+                        return MemberOutcome::notice(
+                            member,
+                            format!("{} couldn't answer here: resolved as local unexpectedly", member.name),
+                        );
+                    }
+                    Err(error) => {
+                        return MemberOutcome::notice(
+                            member,
+                            format!("{} couldn't answer here: {error:#}", member.name),
+                        );
+                    }
+                },
+            };
+            ctx.hub.groups.set_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id, &format!("Asking {}…", member.name));
+            match super::team::remote::ask_group_member(
+                &ctx.hub,
+                &ctx.group,
+                &member.id,
+                &member.name,
+                &target,
+                &ctx.lane,
+                ctx.turn.epoch,
+                &prompt,
+            ) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    ctx.hub.groups.clear_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id);
+                    return MemberOutcome::notice(member, format!("{} couldn't answer here: {error:#}", member.name));
+                }
+            }
+        }
+    };
+    let mut answer = answer;
+    let replied = match tokio::time::timeout(ctx.hub.groups.member_timeout(), &mut answer).await {
+        Ok(Ok(Ok(Some(text)))) => Some(text),
+        Ok(_) => None,
+        Err(_) => {
+            tokio::spawn(answered_late(ctx.hub.clone(), ctx.lane.clone(), member.id.clone(), answer));
+            None
+        }
+    };
+    if matches!(member.kind, MemberKind::Remote { .. }) {
+        ctx.hub.groups.clear_remote(&ctx.lane.chat, ctx.turn.epoch, &member.id);
+    }
+    MemberOutcome { member: member.clone(), replied, local_meta, fused: None, notice: None, fatal: None, shown: 0 }
+}
+
+async fn acquire_permit(
+    semaphore: &Arc<Semaphore>,
+    resources: Arc<dyn HostResources>,
+    gate: &Arc<DispatchGate>,
+) -> Option<GatePermit> {
+    loop {
+        let pressure = concurrency::runtime_pressure_cap(&*resources);
+        let previous = gate.active.fetch_add(1, Ordering::SeqCst);
+        if pressure == 1 && previous > 0 {
+            gate.active.fetch_sub(1, Ordering::SeqCst);
+            let _ = tokio::time::timeout(Duration::from_millis(50), gate.notify.notified()).await;
+            continue;
+        }
+        if let Ok(permit) = semaphore.clone().acquire_owned().await {
+            return Some(GatePermit { _permit: permit, gate: gate.clone() });
+        }
+        gate.active.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+}
+
+fn current(hub: &Hub, lane: &Lane, epoch: u64) -> bool {
+    hub.groups.current(lane, epoch) && !hub.groups.is_tripped(&lane.chat)
+}
+
+fn group_meta_max_concurrency(hub: &Hub, group_id: &str) -> Option<u8> {
+    let raw = hub.store.kv_get(&format!("group_meta:{group_id}"))?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("maxConcurrency")
+        .and_then(Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&n| n >= 1 && n <= u8::try_from(concurrency::MAX_CONCURRENCY).unwrap_or(u8::MAX))
 }
 
 /// Existing local agent bots or valid remote network addresses (not groups, not the group itself).
@@ -363,19 +640,27 @@ fn spawn(hub: &Arc<Hub>, group_id: String, lane: Lane, turn: Turn) {
     });
 }
 
-fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMember, error: &anyhow::Error) {
-    let text = format!("{} couldn't answer here: {error:#}", member.name);
+fn post_member_notice(hub: &Hub, group_id: &str, lane: &Lane, text: &str) {
     let data = serde_json::json!({"text": text, "style": NoticeStyle::Error});
     hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
 }
 
+async fn abort_joins(joins: &mut JoinSet<MemberOutcome>, hub: &Hub, group_id: &str) {
+    joins.abort_all();
+    while joins.join_next().await.is_some() {}
+    hub.groups.clear_inflight(group_id);
+}
+
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
-    let mut replies = 0;
+    let mut replies: usize = 0;
     let mut last_reply: Option<(String, String, String)> = None;
     // Who answers was decided when the turn started: a policy change mid-turn waits for the next message.
     let meta = stored_meta(hub, group_id);
+    let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
+    let host_cap = concurrency::system_host_cap();
+    let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
     'rounds: for round in 0..MAX_SAFETY_CEILING {
-        if hub.groups.is_tripped(group_id) {
+        if !current(hub, lane, turn.epoch) {
             return Ok(());
         }
         let group = group(hub, group_id)?;
@@ -394,171 +679,93 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
             return Ok(());
         }
+        let pressure_cap = concurrency::runtime_pressure_cap(&*pressure_resources);
+        let effective = concurrency::effective_concurrency(&*pressure_resources, configured, host_cap, pressure_cap);
+        let semaphore = Arc::new(Semaphore::new(effective));
+        let gate = Arc::new(DispatchGate::default());
+        let ctx = Arc::new(DispatchContext {
+            hub: hub.clone(),
+            group: group.clone(),
+            members: members.clone(),
+            lane: lane.clone(),
+            turn: (*turn).clone(),
+            round,
+            since_user: since_user.clone(),
+        });
+        let mut joins = JoinSet::new();
         let mut spoke = 0;
         for member in round_speakers.into_iter().cloned().collect::<Vec<_>>() {
-            if !hub.groups.current(lane, turn.epoch) || hub.groups.is_tripped(group_id) {
+            if !current(hub, lane, turn.epoch) {
+                abort_joins(&mut joins, hub, group_id).await;
                 return Ok(());
             }
-            // Absolute host ceiling: collaboration continues under Fail-open until this hard floor.
             if replies >= MAX_SAFETY_CEILING {
-                break 'rounds;
+                break;
             }
-            let mut local_meta: Option<(String, String)> = None;
-            let answer = match &member.kind {
-                MemberKind::Local(cfg) => {
-                    // Its reply thread answers, so the member's own chat never holds the room up, nor the room the chat.
-                    let (thread, fresh) = match thread::ready(hub, group_id, cfg) {
-                        Ok(ready) => ready,
-                        Err(error) => {
-                            crate::analytics::errors::host_error!(
-                                hub,
-                                "couldn't ready a group reply thread",
-                                group = group_id,
-                                member = member.id,
-                                error = format!("{error:#}")
-                            );
-                            post_member_error(hub, group_id, lane, &member, &error);
-                            continue;
-                        }
-                    };
-                    let group_hook_ctx = crate::plugins::HookContext {
-                        bot_id: Some(member.id.clone()),
+            let ctx = ctx.clone();
+            let semaphore = semaphore.clone();
+            let resources = pressure_resources.clone();
+            let gate = gate.clone();
+            joins.spawn(async move { dispatch_member(ctx, member, semaphore, resources, gate).await });
+        }
+        while let Some(joined) = joins.join_next().await {
+            let outcome = match joined {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(group = group_id, error = format!("{error:#}"), "group member task failed");
+                    continue;
+                }
+            };
+            if let Some(error) = outcome.fatal {
+                abort_joins(&mut joins, hub, group_id).await;
+                return Err(error);
+            }
+            if let Some(text) = outcome.notice {
+                post_member_notice(hub, group_id, lane, &text);
+            }
+            if let Some(reason) = outcome.fused {
+                trip_room(hub, group_id, lane, Some(turn.epoch), &reason);
+                abort_joins(&mut joins, hub, group_id).await;
+                return Ok(());
+            }
+            if outcome.shown > 0 {
+                asked.insert(outcome.member.id.clone(), outcome.shown);
+            }
+            if let Some(text) = outcome.replied {
+                spoke += 1;
+                replies += 1;
+                if replies >= MAX_SAFETY_CEILING {
+                    abort_joins(&mut joins, hub, group_id).await;
+                    break 'rounds;
+                }
+                if let Some((thread_id, backend)) = outcome.local_meta {
+                    let after_hub = Arc::clone(hub);
+                    let after_ctx = crate::plugins::HookContext {
+                        bot_id: Some(outcome.member.id.clone()),
                         chat_id: Some(lane.chat.clone()),
-                        thread_id: Some(thread.clone()),
+                        thread_id: Some(thread_id),
                         group_id: Some(group_id.to_owned()),
                         turn: Some(hub.store.max_turn(group_id)),
                         source: Some("Group".into()),
-                        backend: Some(cfg.backend.clone()),
+                        backend: Some(backend),
                         message_len: None,
-                        reply_len: None,
-                        meta: group_turn_hook_meta(group_id, round, replies, fresh, &members, &since_user),
+                        reply_len: Some(text.len()),
+                        meta: json!({"round": round, "replies": replies, "groupId": group_id}),
                     };
-                    match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await
-                    {
-                        crate::plugins::HookVerdict::Fuse { reason } => {
-                            tracing::info!(
-                                group = group_id,
-                                member = %member.id,
-                                reason = %reason,
-                                "group turn fused by plugin hook"
-                            );
-                            trip_room(hub, group_id, lane, Some(turn.epoch), &reason);
-                            return Ok(());
-                        }
-                        other => {
-                            crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other);
-                        }
-                    }
-                    let (prompt, shown) =
-                        ask(hub, &group, &members, &member, lane, fresh, turn.entry_id.as_deref(), turn.after_seq)?;
-                    asked.insert(member.id.clone(), shown);
-                    let (reply, answer) = oneshot::channel();
-                    local_meta = Some((thread.clone(), cfg.backend.clone()));
-                    let remote_workspace = hub.remote_workspace_for(&thread);
-                    let group_turn = GroupTurn {
-                        lane: lane.clone(),
-                        prompt,
-                        shown,
-                        epoch: turn.epoch,
-                        fresh,
-                        reply,
-                        answers: answers(&since_user),
-                        since: turn.since,
-                        after_seq: turn.after_seq,
-                        remote_workspace,
-                    };
-                    if hub.send_cmd(&thread, Cmd::Group(group_turn)).is_err() {
-                        continue;
-                    }
-                    answer
+                    tokio::spawn(async move {
+                        let verdict = after_hub
+                            .plugins
+                            .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
+                            .await;
+                        crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_AFTER_REPLY, &verdict);
+                    });
                 }
-                MemberKind::Remote { target, .. } => {
-                    let (prompt, shown) =
-                        ask(hub, &group, &members, &member, lane, false, turn.entry_id.as_deref(), turn.after_seq)?;
-                    asked.insert(member.id.clone(), shown);
-                    let target = match target.clone() {
-                        Some(target) => target,
-                        None => match hub.network.recipient(&member.id) {
-                            Ok(crate::network::Recipient::There(target)) => target,
-                            Ok(crate::network::Recipient::Here(_)) => {
-                                post_member_error(
-                                    hub,
-                                    group_id,
-                                    lane,
-                                    &member,
-                                    &anyhow!("resolved as local unexpectedly"),
-                                );
-                                continue;
-                            }
-                            Err(error) => {
-                                post_member_error(hub, group_id, lane, &member, &error);
-                                continue;
-                            }
-                        },
-                    };
-                    hub.groups.set_remote(group_id, turn.epoch, &member.id, &format!("Asking {}…", member.name));
-                    match super::team::remote::ask_group_member(
-                        hub,
-                        &group,
-                        &member.id,
-                        &member.name,
-                        &target,
-                        lane,
-                        turn.epoch,
-                        &prompt,
-                    ) {
-                        Ok(answer) => answer,
-                        Err(error) => {
-                            hub.groups.clear_remote(group_id, turn.epoch, &member.id);
-                            post_member_error(hub, group_id, lane, &member, &error);
-                            continue;
-                        }
-                    }
-                }
-            };
-            // A failed or cancelled member turn counts as a pass; its error shows in the room.
-            let mut answer = answer;
-            match tokio::time::timeout(hub.groups.member_timeout(), &mut answer).await {
-                Ok(Ok(Ok(Some(text)))) => {
-                    spoke += 1;
-                    replies += 1;
-                    if let Some((thread_id, backend)) = local_meta.clone() {
-                        let after_hub = Arc::clone(hub);
-                        let after_ctx = crate::plugins::HookContext {
-                            bot_id: Some(member.id.clone()),
-                            chat_id: Some(lane.chat.clone()),
-                            thread_id: Some(thread_id),
-                            group_id: Some(group_id.to_owned()),
-                            turn: Some(hub.store.max_turn(group_id)),
-                            source: Some("Group".into()),
-                            backend: Some(backend),
-                            message_len: None,
-                            reply_len: Some(text.len()),
-                            meta: json!({
-                                "round": round,
-                                "replies": replies,
-                                "groupId": group_id,
-                            }),
-                        };
-                        tokio::spawn(async move {
-                            let verdict = after_hub
-                                .plugins
-                                .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
-                                .await;
-                            crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_AFTER_REPLY, &verdict);
-                        });
-                    }
-                    last_reply = Some((member.id.clone(), member.name.clone(), text));
-                }
-                Ok(_) => {}
-                // Overdue: the room stops waiting, but the member's answer still lands in the lane.
-                Err(_) => {
-                    tokio::spawn(answered_late(hub.clone(), lane.clone(), member.id.clone(), answer));
-                }
+                last_reply = Some((outcome.member.id.clone(), outcome.member.name.clone(), text));
             }
-            if matches!(member.kind, MemberKind::Remote { .. }) {
-                hub.groups.clear_remote(group_id, turn.epoch, &member.id);
-            }
+        }
+        if !current(hub, lane, turn.epoch) || hub.groups.inflight_len(group_id) > 0 {
+            abort_joins(&mut joins, hub, group_id).await;
+            return Ok(());
         }
         if spoke == 0 {
             break;
@@ -1226,5 +1433,7 @@ fn last_line_ends_in_pass(text: &str) -> bool {
     before.is_empty() || before.ends_with(SENTENCE_END)
 }
 
+#[cfg(test)]
+mod concurrency_tests;
 #[cfg(test)]
 mod tests;

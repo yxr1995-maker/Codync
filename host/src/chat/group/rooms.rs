@@ -7,7 +7,7 @@
 use super::MEMBER_TIMEOUT;
 use crate::LockExt;
 use crate::store::{Lane, now_ms};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -15,6 +15,7 @@ use tokio::sync::watch;
 /// Late room turns per message of the user's, so members handing work back and forth late can't go on forever.
 pub(super) const MAX_LATE_TURNS: u32 = 3;
 /// A room turn to run.
+#[derive(Clone)]
 pub(super) struct Turn {
     pub epoch: u64,
     /// A late turn: the `seq` of the oldest late answer it follows up (`None`: started directly).
@@ -55,7 +56,9 @@ struct Room {
     /// L2 watchdog (`on_group_turn` Fuse) paused automatic replies until the user writes or Stop.
     tripped: bool,
     /// Remote member currently being awaited in the foreground.
-    remote: Option<RemoteActive>,
+    remote: Vec<RemoteActive>,
+    /// `(group, member)` keys whose room turn is in flight; one reply thread at a time.
+    inflight: HashSet<String>,
     epoch_tx: watch::Sender<u64>,
     user_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<u64>,
@@ -73,7 +76,8 @@ impl Default for Room {
             pending: None,
             late_turns: 0,
             tripped: false,
-            remote: None,
+            remote: Vec::new(),
+            inflight: HashSet::new(),
             epoch_tx,
             user_epoch_tx,
             stop_tx,
@@ -85,7 +89,8 @@ impl Room {
     fn begin(&mut self, late: Option<i64>, since: Option<i64>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
-        self.remote = None;
+        self.remote.clear();
+        self.inflight.clear();
         let _ = self.epoch_tx.send(self.epoch);
         Turn { epoch: self.epoch, late, since, entry_id: None, after_seq: None }
     }
@@ -93,7 +98,8 @@ impl Room {
     fn begin_entry(&mut self, entry_id: String, after_seq: Option<i64>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
-        self.remote = None;
+        self.remote.clear();
+        self.inflight.clear();
         let _ = self.epoch_tx.send(self.epoch);
         Turn { epoch: self.epoch, late: None, since: None, entry_id: Some(entry_id), after_seq }
     }
@@ -232,7 +238,8 @@ impl Rooms {
             return None;
         }
         room.running = None;
-        room.remote = None;
+        room.remote.clear();
+        room.inflight.clear();
         if !room.tripped
             && let Some(pos) = room.queued.iter().position(|q| &q.lane == lane)
             && let Some(next) = room.queued.remove(pos)
@@ -250,6 +257,31 @@ impl Rooms {
         self.rooms.locked().get(&lane.chat).is_some_and(|room| room.epoch == epoch)
     }
 
+    /// Reserves one member's slot in the current epoch. A stale epoch or a duplicate is rejected.
+    pub(super) fn begin_member(&self, group: &str, epoch: u64, member: &str) -> bool {
+        self.rooms
+            .locked()
+            .get_mut(group)
+            .is_some_and(|room| room.epoch == epoch && room.inflight.insert(format!("{group}\0{member}")))
+    }
+
+    /// Releases a member's slot, even after its turn was cancelled or timed out.
+    pub(super) fn end_member(&self, group: &str, member: &str) {
+        if let Some(room) = self.rooms.locked().get_mut(group) {
+            room.inflight.remove(&format!("{group}\0{member}"));
+        }
+    }
+
+    pub(super) fn clear_inflight(&self, group: &str) {
+        if let Some(room) = self.rooms.locked().get_mut(group) {
+            room.inflight.clear();
+        }
+    }
+
+    pub(super) fn inflight_len(&self, group: &str) -> usize {
+        self.rooms.locked().get(group).map_or(0, |room| room.inflight.len())
+    }
+
     /// Stop in `group`: ends its room turn, clears a watchdog trip, and late answers start none until the user
     /// writes again. `false` when no room turn ever ran there.
     #[cfg_attr(not(test), allow(dead_code, reason = "test-only convenience wrapper"))]
@@ -263,7 +295,8 @@ impl Rooms {
         let drained = room.queued.drain(..).map(|q| q.entry_id).collect();
         room.epoch += 1;
         room.running = None;
-        room.remote = None;
+        room.remote.clear();
+        room.inflight.clear();
         room.pending = None;
         room.late_turns = MAX_LATE_TURNS;
         room.tripped = false;
@@ -287,7 +320,8 @@ impl Rooms {
         room.tripped = true;
         room.epoch += 1;
         room.running = None;
-        room.remote = None;
+        room.remote.clear();
+        room.inflight.clear();
         room.pending = None;
         room.late_turns = MAX_LATE_TURNS;
         let _ = room.epoch_tx.send(room.epoch);
@@ -308,28 +342,31 @@ impl Rooms {
         if room.epoch != epoch {
             return;
         }
-        let started_at = room
-            .remote
-            .as_ref()
-            .filter(|r| r.epoch == epoch && r.member == member)
-            .map_or_else(now_ms, |r| r.started_at);
-        room.remote =
-            Some(RemoteActive { epoch, member: member.to_owned(), activity: activity.to_owned(), started_at });
+        if let Some(active) = room.remote.iter_mut().find(|r| r.epoch == epoch && r.member == member) {
+            activity.clone_into(&mut active.activity);
+            return;
+        }
+        room.remote.push(RemoteActive {
+            epoch,
+            member: member.to_owned(),
+            activity: activity.to_owned(),
+            started_at: now_ms(),
+        });
     }
 
     pub(super) fn clear_remote(&self, group: &str, epoch: u64, member: &str) {
         let mut rooms = self.rooms.locked();
         if let Some(room) = rooms.get_mut(group)
-            && room.remote.as_ref().is_some_and(|r| r.epoch == epoch && r.member == member)
+            && let Some(pos) = room.remote.iter().position(|r| r.epoch == epoch && r.member == member)
         {
-            room.remote = None;
+            room.remote.remove(pos);
         }
     }
 
     pub(crate) fn remote_runtime(&self, group: &str) -> Option<(String, String, i64)> {
         let rooms = self.rooms.locked();
-        let r = rooms.get(group)?.remote.as_ref()?;
-        Some((r.member.clone(), r.activity.clone(), r.started_at))
+        let active = rooms.get(group)?.remote.iter().max_by_key(|r| r.started_at)?;
+        Some((active.member.clone(), active.activity.clone(), active.started_at))
     }
 
     pub(super) fn member_timeout(&self) -> Duration {
