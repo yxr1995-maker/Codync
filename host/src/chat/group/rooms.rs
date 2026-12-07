@@ -232,6 +232,16 @@ impl Rooms {
     }
 
     pub(super) fn ended_at(&self, lane: &Lane, epoch: u64, after_seq: Option<i64>) -> Option<Turn> {
+        self.ended_at_with_followup(lane, epoch, after_seq, true)
+    }
+
+    pub(super) fn ended_at_with_followup(
+        &self,
+        lane: &Lane,
+        epoch: u64,
+        after_seq: Option<i64>,
+        allow_late_followup: bool,
+    ) -> Option<Turn> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
         if room.running != Some(epoch) {
@@ -249,6 +259,10 @@ impl Rooms {
             let next_user = *room.user_epoch_tx.borrow() + 1;
             let _ = room.user_epoch_tx.send(next_user);
             return Some(room.begin_entry(next.entry_id, after_seq));
+        }
+        if !allow_late_followup {
+            room.pending = None;
+            return None;
         }
         room.follow_up()
     }
@@ -336,6 +350,31 @@ impl Rooms {
 
     pub fn is_tripped(&self, group: &str) -> bool {
         self.rooms.locked().get(group).is_some_and(|room| room.tripped)
+    }
+
+    /// Pauses ongoing automatic group chatter (`chatPaused: true`) without tripping the watchdog
+    /// or cancelling queued user messages: bumps epoch, clears active room state, and suppresses late turns.
+    pub(super) fn pause_chatter(&self, group: &str) -> bool {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group) else { return false };
+        room.epoch += 1;
+        room.running = None;
+        room.remote.clear();
+        room.inflight.clear();
+        room.pending = None;
+        room.late_turns = MAX_LATE_TURNS;
+        let _ = room.epoch_tx.send(room.epoch);
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
+        let next_stop = *room.stop_tx.borrow() + 1;
+        let _ = room.stop_tx.send(next_stop);
+        true
+    }
+
+    pub(super) fn clear_trip(&self, group: &str) {
+        if let Some(room) = self.rooms.locked().get_mut(group) {
+            room.tripped = false;
+        }
     }
 
     pub(super) fn set_remote(&self, group: &str, epoch: u64, member: &str, activity: &str) {
@@ -430,5 +469,25 @@ mod tests {
         assert!(rooms.trip("g", Some(resumed.epoch)).is_some());
         assert!(rooms.stop("g"));
         assert!(!rooms.is_tripped("g"), "Stop clears the trip");
+    }
+
+    #[test]
+    fn pause_chatter_cancels_active_epoch_without_tripping_and_suppresses_followup() {
+        let rooms = Rooms::default();
+        let main = Lane::main("g");
+        let first = rooms.start(&main);
+        assert!(rooms.late(&main, 10).is_none());
+        assert!(rooms.pause_chatter("g"));
+        assert!(!rooms.current(&main, first.epoch), "epoch bumped");
+        assert!(!rooms.is_tripped("g"), "pause_chatter is not a watchdog trip");
+        assert!(!rooms.is_running("g"));
+        assert!(rooms.late(&main, 11).is_none(), "late turns suppressed");
+
+        let second = rooms.start(&main);
+        assert!(rooms.late(&main, 12).is_none());
+        assert!(
+            rooms.ended_at_with_followup(&main, second.epoch, None, false).is_none(),
+            "follow-up late turns are suppressed when allow_late_followup is false"
+        );
     }
 }

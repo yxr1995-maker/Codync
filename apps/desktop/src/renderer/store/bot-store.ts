@@ -1,5 +1,6 @@
 import {
   isWorking,
+  isWorkingIn,
   needsYou,
   normalizeBot,
   unseen,
@@ -16,6 +17,7 @@ import {
   type SharedFile,
   type Usage,
 } from '@shared/models'
+import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-meta'
 import { normalizePullRequest, type PullRequest } from '@shared/pull-request'
 import type { CallLine } from '@shared/calls'
 import { localEntryId } from '@shared/threads'
@@ -83,6 +85,9 @@ export class BotStore extends BotSync {
   override retire() { this.fileDownloads.retire(); super.retire() }
 
   private outgoingFiles = new Map<string, OutgoingFile[]>()
+  private groupMetas = new Map<string, GroupMeta>()
+  private groupMetaLoading = new Map<string, Promise<GroupMeta | null>>()
+  private groupMetaSaving = new Set<string>()
 
   /** The message sent from here last: its row in the queue scrolls into view (`QueuedMessages`). */
   lastSentNonce: string | null = null
@@ -95,9 +100,68 @@ export class BotStore extends BotSync {
     this.changed()
   }
 
-  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<boolean> {
+  groupMeta(botId: string): GroupMeta | null {
+    return this.groupMetas.get(botId) ?? null
+  }
+
+  isGroupMetaSaving(botId: string): boolean {
+    return this.groupMetaSaving.has(botId)
+  }
+
+  loadGroupMeta(botId: string): Promise<GroupMeta | null> {
+    if (this.retired) return Promise.resolve(null)
+    const inflight = this.groupMetaLoading.get(botId)
+    if (inflight) return inflight
+    const task = (async () => {
+      try {
+        const res = await this.withLink((client) => client.groupMetaGet(botId))
+        const parsed = parseGroupMeta(res.meta)
+        this.groupMetas.set(botId, parsed)
+        this.changed()
+        return parsed
+      } catch (error) {
+        this.lastError = errorText(error)
+        return this.groupMetas.get(botId) ?? null
+      } finally {
+        this.groupMetaLoading.delete(botId)
+      }
+    })()
+    this.groupMetaLoading.set(botId, task)
+    return task
+  }
+
+  async setGroupChatPaused(botId: string, chatPaused: boolean): Promise<boolean> {
+    if (this.retired || this.groupMetaSaving.has(botId)) return false
+    this.groupMetaSaving.add(botId)
+    this.changed()
+    try {
+      const saved = await this.withLink(async (client) => {
+        let base = this.groupMetas.get(botId)
+        if (!base) {
+          base = parseGroupMeta((await client.groupMetaGet(botId)).meta)
+        }
+        let result = await client.groupMetaSave(botId, groupMetaForSave({ ...base, chatPaused }))
+        if (result.conflict && result.current) {
+          const fresh = parseGroupMeta(result.current)
+          result = await client.groupMetaSave(botId, groupMetaForSave({ ...fresh, chatPaused }))
+        }
+        return result.meta ?? result.current ?? { ...base, chatPaused }
+      }, true)
+      this.groupMetas.set(botId, parseGroupMeta(saved))
+      this.changed()
+      return true
+    } catch (error) {
+      this.setError(errorText(error))
+      return false
+    } finally {
+      this.groupMetaSaving.delete(botId)
+      this.changed()
+    }
+  }
+
+  private async sendEntry(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<Entry | null> {
     const trimmed = text.trim()
-    if ((!trimmed && !files.length && !replyTo) || this.retired) return Promise.resolve(false)
+    if ((!trimmed && !files.length && !replyTo) || this.retired) return null
     this.lastSentNonce = nonce
     const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
     if (call) data.call = call
@@ -111,27 +175,47 @@ export class BotStore extends BotSync {
       turn: 0, data, createdAt: Date.now(), updatedAt: 0,
     })
     this.changed()
-    return (async () => {
+    try {
+      // Safe to repeat: the computer skips a nonce it already has.
+      const e = await this.withLink(async (client) => {
+        const pending = this.outgoingFiles.get(nonce)
+        const ids = pending ? await uploadFiles(client, botId, pending) : null
+        return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call, { mentions, directed })
+      }, true)
+      this.outgoingFiles.delete(nonce)
+      this.upsert(e)
+      this.changed()
+      // Only once it arrived, so a resend counts once.
+      noteActiveDay()
+      if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
+      return e
+    } catch (error) {
+      if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
+      this.markLocal(nonce, botId, 'failed')
+      return null
+    }
+  }
+
+  send(text: string, botId: string, options: SendOptions = {}): Promise<boolean> {
+    return this.sendEntry(text, botId, options).then((entry) => entry !== null)
+  }
+
+  /** Sends a group correction message and immediately steers it into the running room turn if still active. */
+  async sendAndSteer(text: string, botId: string, options: SendOptions = {}): Promise<boolean> {
+    const entry = await this.sendEntry(text, botId, options)
+    if (!entry) return false
+    const bot = this.bots.get(botId)
+    if (entry.data.status === 'queued' || (bot && isWorkingIn(bot, botId))) {
       try {
-        // Safe to repeat: the computer skips a nonce it already has.
-        const e = await this.withLink(async (client) => {
-          const pending = this.outgoingFiles.get(nonce)
-          const ids = pending ? await uploadFiles(client, botId, pending) : null
-          return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call, { mentions, directed })
-        }, true)
-        this.outgoingFiles.delete(nonce)
-        this.upsert(e)
-        this.changed()
-        // Only once it arrived, so a resend counts once.
-        noteActiveDay()
-        if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
-        return true
+        await this.withLink((client) => client.call('steer', { botId, entryId: entry.id }), true)
       } catch (error) {
-        if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
-        this.markLocal(nonce, botId, 'failed')
-        return false
+        const msg = errorText(error)
+        if (!msg.includes("isn't waiting")) {
+          this.setError(msg)
+        }
       }
-    })()
+    }
+    return true
   }
 
   /** Asks this computer to update itself while it's behind this app (`installHostUpdate`). */

@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "プラグイン {count} 個をインストール済み",
   "{count} skills": "スキル {count} 個",
   "All on": "すべてオン",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "このコンピュータにはまだプラグインがありません。ローカルフォルダ、GitHub、marketplace.json からインストールできます。"
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "このコンピュータにはまだプラグインがありません。ローカルフォルダ、GitHub、marketplace.json からインストールできます。",
+  "Group chat in progress": "グループチャット進行中",
+  "Pause chatter": "自動応答を一時停止",
+  "Steer now": "今すぐ割り込む",
+  "Chatter paused · Background tasks continue": "自動応答を一時停止中 · バックグラウンドタスクは継続",
+  "Resume chat": "チャットを再開"
 }

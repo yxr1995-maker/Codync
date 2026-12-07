@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "已安装 {count} 个插件",
   "{count} skills": "{count} 个技能",
   "All on": "全开",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "这台电脑上还没有插件。可从本地文件夹、GitHub 或 marketplace.json 安装。"
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "这台电脑上还没有插件。可从本地文件夹、GitHub 或 marketplace.json 安装。",
+  "Group chat in progress": "群聊进行中",
+  "Pause chatter": "暂停续聊",
+  "Steer now": "立即插话",
+  "Chatter paused · Background tasks continue": "已暂停续聊 · 后台任务继续",
+  "Resume chat": "恢复群聊"
 }

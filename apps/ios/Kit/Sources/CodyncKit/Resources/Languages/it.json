@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "{count} plugin installati",
   "{count} skills": "{count} skill",
   "All on": "Tutto attivo",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "Su questo computer non ci sono ancora plugin. Installali da una cartella locale, GitHub o marketplace.json."
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "Su questo computer non ci sono ancora plugin. Installali da una cartella locale, GitHub o marketplace.json.",
+  "Group chat in progress": "Chat di gruppo in corso",
+  "Pause chatter": "Metti in pausa",
+  "Steer now": "Intervieni ora",
+  "Chatter paused · Background tasks continue": "Chat in pausa · Le attività in background continuano",
+  "Resume chat": "Riprendi chat"
 }

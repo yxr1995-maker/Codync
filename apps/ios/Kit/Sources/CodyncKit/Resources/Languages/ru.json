@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "Установлено плагинов: {count}",
   "{count} skills": "Навыки: {count}",
   "All on": "Все включено",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "На этом компьютере пока нет плагинов. Установите их из локальной папки, с GitHub или из marketplace.json."
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "На этом компьютере пока нет плагинов. Установите их из локальной папки, с GitHub или из marketplace.json.",
+  "Group chat in progress": "Идёт групповой чат",
+  "Pause chatter": "Приостановить чат",
+  "Steer now": "Вмешаться сейчас",
+  "Chatter paused · Background tasks continue": "Чат приостановлен · Фоновые задачи продолжаются",
+  "Resume chat": "Возобновить чат"
 }

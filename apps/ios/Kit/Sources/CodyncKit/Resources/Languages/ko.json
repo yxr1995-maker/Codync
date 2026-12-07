@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "플러그인 {count}개 설치됨",
   "{count} skills": "스킬 {count}개",
   "All on": "모두 켜짐",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "이 컴퓨터에 아직 플러그인이 없습니다. 로컬 폴더, GitHub 또는 marketplace.json에서 설치할 수 있습니다."
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "이 컴퓨터에 아직 플러그인이 없습니다. 로컬 폴더, GitHub 또는 marketplace.json에서 설치할 수 있습니다.",
+  "Group chat in progress": "그룹 채팅 진행 중",
+  "Pause chatter": "대화 일시 중지",
+  "Steer now": "지금 개입",
+  "Chatter paused · Background tasks continue": "대화 일시 중지됨 · 백그라운드 작업 계속",
+  "Resume chat": "채팅 재개"
 }

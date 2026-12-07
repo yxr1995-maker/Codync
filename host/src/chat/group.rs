@@ -31,9 +31,9 @@ pub use rooms::Rooms;
 use rooms::Turn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinSet;
@@ -63,6 +63,9 @@ const HOOK_META_CHARS: usize = 280;
 const HOOK_META_RECENT: usize = 12;
 const PASS: &str = "(pass)";
 const WATCHDOG_PAUSE_NOTICE: &str = "⚠️ [Watchdog] 群聊检测到无意义循环或协作停滞，已自动暂停。发送新消息即可恢复。";
+const BUILTIN_REPEAT_WINDOW: usize = 3;
+const BUILTIN_REPEAT_SIMILARITY: f64 = 0.85;
+const BUILTIN_PINGPONG_WINDOW: usize = 6;
 
 /// `Letter::meta` key carrying remote group turn and workspace sync metadata.
 pub const GROUP_META_KEY: &str = "codyncGroup";
@@ -177,6 +180,7 @@ impl MemberOutcome {
 struct DispatchGate {
     active: AtomicUsize,
     notify: Notify,
+    baseline_kanban_rev: OnceLock<Option<u64>>,
 }
 
 struct MemberFlight<'a> {
@@ -280,6 +284,15 @@ async fn dispatch_member_inner(
                     crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other);
                 }
             }
+            if let Some(reason) = builtin_fallback_guard(
+                &ctx.hub,
+                &ctx.lane,
+                &ctx.members,
+                &ctx.since_user,
+                gate.baseline_kanban_rev.get().copied().flatten(),
+            ) {
+                return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
+            }
             if !current(&ctx.hub, &ctx.lane, ctx.turn.epoch) {
                 return MemberOutcome::skipped(member);
             }
@@ -318,6 +331,15 @@ async fn dispatch_member_inner(
             (answer, asked_seq)
         }
         MemberKind::Remote { target, .. } => {
+            if let Some(reason) = builtin_fallback_guard(
+                &ctx.hub,
+                &ctx.lane,
+                &ctx.members,
+                &ctx.since_user,
+                gate.baseline_kanban_rev.get().copied().flatten(),
+            ) {
+                return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
+            }
             let (prompt, shown) = match ask(
                 &ctx.hub,
                 &ctx.group,
@@ -519,6 +541,10 @@ pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
 
 /// A bot posted into a group lane via `message_group` at `seq`: start a room turn from that entry.
 pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
+    if stored_meta(hub, &group.id).chat_paused {
+        notify_group_runtime(hub, group);
+        return;
+    }
     let turn = hub.groups.start_from(&lane, seq);
     super::team::remote::cancel_group_waiters(hub, &group.id);
     spawn(hub, group.id.clone(), lane, turn);
@@ -624,6 +650,24 @@ pub fn stop(hub: &Hub, group: &str) {
     notify_group_runtime(hub, &row.config);
 }
 
+/// Pauses automatic group chatter (`chatPaused: true`) without killing member standalone `work` threads.
+pub fn pause_chatter(hub: &Hub, group_id: &str) {
+    let _ = hub.groups.pause_chatter(group_id);
+    super::team::remote::cancel_group_waiters(hub, group_id);
+    if let Ok(Some(row)) = hub.store.bot(group_id) {
+        cancel_local_members(hub, group_id, &row.config.members);
+        notify_group_runtime(hub, &row.config);
+    }
+}
+
+/// Clears any stale trip flag when the user explicitly resumes group chat (`chatPaused: false`).
+pub fn resume_chatter(hub: &Hub, group_id: &str) {
+    hub.groups.clear_trip(group_id);
+    if let Ok(Some(row)) = hub.store.bot(group_id) {
+        notify_group_runtime(hub, &row.config);
+    }
+}
+
 fn notify_group_runtime(hub: &Hub, group: &BotConfig) {
     hub.emit_bot(&group.id);
     push::live_activity_update(hub, &group.id, &hub.group_runtime(group));
@@ -661,7 +705,8 @@ fn spawn(hub: &Arc<Hub>, group_id: String, lane: Lane, turn: Turn) {
                 tracing::warn!(group = group_id, error = format!("{error:#}"), "room turn failed");
             }
             let after_seq = hub.store.messages_after(&lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq));
-            turn = hub.groups.ended_at(&lane, t.epoch, after_seq);
+            let allow_followup = !stored_meta(&hub, &group_id).chat_paused;
+            turn = hub.groups.ended_at_with_followup(&lane, t.epoch, after_seq, allow_followup);
         }
         if let Ok(cfg) = group(&hub, &group_id) {
             notify_group_runtime(&hub, &cfg);
@@ -685,12 +730,19 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     let mut last_reply: Option<(String, String, String)> = None;
     // Who answers was decided when the turn started: a policy change mid-turn waits for the next message.
     let meta = stored_meta(hub, group_id);
+    if (turn.since.is_some() || turn.late.is_some()) && meta.chat_paused {
+        return Ok(());
+    }
+    let baseline_kanban_rev = kanban_revision(hub, group_id);
     let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
     let host_cap = concurrency::system_host_cap();
     let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
     'rounds: for round in 0..MAX_SAFETY_CEILING {
         if !current(hub, lane, turn.epoch) {
             return Ok(());
+        }
+        if round > 0 && stored_meta(hub, group_id).chat_paused {
+            break 'rounds;
         }
         let group = group(hub, group_id)?;
         let members = members(hub, &group);
@@ -712,6 +764,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         let effective = concurrency::effective_concurrency(&*pressure_resources, configured, host_cap, pressure_cap);
         let semaphore = Arc::new(Semaphore::new(effective));
         let gate = Arc::new(DispatchGate::default());
+        let _ = gate.baseline_kanban_rev.set(baseline_kanban_rev);
         let ctx = Arc::new(DispatchContext {
             hub: hub.clone(),
             group: group.clone(),
@@ -866,8 +919,13 @@ fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>
         cancel_local_members(hub, group_id, &row.config.members);
     }
     if hub.groups.is_tripped(group_id) {
+        let notice_text = if reason.trim().is_empty() {
+            WATCHDOG_PAUSE_NOTICE.to_owned()
+        } else {
+            format!("{WATCHDOG_PAUSE_NOTICE}（原因：{reason}）")
+        };
         let data = json!({
-            "text": WATCHDOG_PAUSE_NOTICE,
+            "text": notice_text,
             "style": NoticeStyle::Info,
             "watchdog": true,
             "reason": reason,
@@ -887,7 +945,7 @@ async fn answered_late(
     answer: oneshot::Receiver<Result<Option<String>>>,
 ) {
     let Ok(Ok(Some(text))) = answer.await else { return };
-    if hub.groups.is_tripped(&lane.chat) {
+    if hub.groups.is_tripped(&lane.chat) || stored_meta(&hub, &lane.chat).chat_paused {
         return;
     }
     let Ok(group) = group(&hub, &lane.chat) else { return };
@@ -1462,7 +1520,302 @@ fn last_line_ends_in_pass(text: &str) -> bool {
     before.is_empty() || before.ends_with(SENTENCE_END)
 }
 
+fn kanban_revision(hub: &Hub, group_id: &str) -> Option<u64> {
+    let raw = hub.store.kv_get(&format!("group_kanban:{group_id}"))?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value.get("revision").and_then(Value::as_u64)
+}
+
+fn non_empty_json_field(data: &Value, key: &str) -> bool {
+    match data.get(key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
+fn tool_has_progress(entry: &Entry) -> bool {
+    let completed = entry.data.get("status").and_then(Value::as_str).is_some_and(|s| matches!(s, "completed" | "done"));
+    completed
+        || non_empty_json_field(&entry.data, "output")
+        || non_empty_json_field(&entry.data, "diffs")
+        || non_empty_json_field(&entry.data, "locations")
+}
+
+fn agent_entry_has_progress(entry: &Entry) -> bool {
+    ["verifiedFiles", "files", "diffs", "artifacts", "visuals"].iter().any(|key| non_empty_json_field(&entry.data, key))
+}
+
+fn entry_mentions_other(entry: &Entry, author: &str, members: &[GroupMember]) -> bool {
+    let text = entry.data.get("text").and_then(Value::as_str).unwrap_or_default();
+    let everyone = members.len() > 1 && (mentions_everyone_in_data(entry) || names_everyone(text));
+    everyone || members.iter().any(|m| m.id != author && (mentioned_in_data(entry, m) || names(text, m)))
+}
+
+fn char_bigrams(text: &str) -> HashSet<(char, char)> {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() < 2 {
+        return HashSet::new();
+    }
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn bigram_jaccard(a: &str, b: &str) -> f64 {
+    let norm_a: String = a.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let norm_b: String = b.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if norm_a.is_empty() || norm_b.is_empty() {
+        return 0.0;
+    }
+    if norm_a == norm_b {
+        return 1.0;
+    }
+    let sa = char_bigrams(&norm_a);
+    let sb = char_bigrams(&norm_b);
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let inter = sa.intersection(&sb).count();
+    let union = sa.union(&sb).count();
+    if union == 0 { 0.0 } else { inter as f64 / union as f64 }
+}
+
+fn window_has_progress(
+    hub: &Hub,
+    lane: &Lane,
+    since_user: &[Entry],
+    window: &[&Entry],
+    baseline_kanban_rev: Option<u64>,
+) -> bool {
+    if kanban_revision(hub, &lane.chat) != baseline_kanban_rev {
+        return true;
+    }
+    if window.iter().copied().any(agent_entry_has_progress) {
+        return true;
+    }
+    let first_seq = window.first().map_or(0, |e| e.seq);
+    let window_floor_seq = since_user
+        .iter()
+        .filter(|e| e.seq < first_seq)
+        .map(|e| e.seq)
+        .max()
+        .unwrap_or_else(|| first_seq.saturating_sub(1));
+    hub.store.tools_after(lane, window_floor_seq, None, 32).is_ok_and(|tools| tools.iter().any(tool_has_progress))
+}
+
+/// Host-level builtin safety guard when L2 `on_group_turn` plugin is absent, disabled, degraded, timed out, or allows:
+/// 1. `>= 3` consecutive replies by the same speaker with high similarity (`> 0.85`).
+/// 2. `>= 6` consecutive `@mention`-handoff turns with zero progress (no completed tools/output/diffs/locations, no
+///    agent file/artifact/visual refs, and unchanged group kanban revision).
+fn builtin_fallback_guard(
+    hub: &Hub,
+    lane: &Lane,
+    members: &[GroupMember],
+    since_user: &[Entry],
+    baseline_kanban_rev: Option<u64>,
+) -> Option<String> {
+    let agents: Vec<&Entry> =
+        since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str() && is_active_group_entry(e)).collect();
+
+    if agents.len() >= BUILTIN_REPEAT_WINDOW {
+        let tail = &agents[agents.len() - BUILTIN_REPEAT_WINDOW..];
+        let a0 = tail[0].data.get("author").and_then(Value::as_str).unwrap_or_default();
+        let a1 = tail[1].data.get("author").and_then(Value::as_str).unwrap_or_default();
+        let a2 = tail[2].data.get("author").and_then(Value::as_str).unwrap_or_default();
+        if !a0.is_empty() && a0 == a1 && a1 == a2 {
+            let t0 = tail[0].data.get("text").and_then(Value::as_str).unwrap_or_default();
+            let t1 = tail[1].data.get("text").and_then(Value::as_str).unwrap_or_default();
+            let t2 = tail[2].data.get("text").and_then(Value::as_str).unwrap_or_default();
+            if bigram_jaccard(t0, t1) > BUILTIN_REPEAT_SIMILARITY && bigram_jaccard(t1, t2) > BUILTIN_REPEAT_SIMILARITY
+            {
+                return Some("builtin_fallback_repeat_loop".to_owned());
+            }
+        }
+    }
+
+    if agents.len() >= BUILTIN_PINGPONG_WINDOW {
+        let window = &agents[agents.len() - BUILTIN_PINGPONG_WINDOW..];
+        let authors: Vec<&str> = window
+            .iter()
+            .filter_map(|e| e.data.get("author").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .collect();
+        if authors.len() == BUILTIN_PINGPONG_WINDOW {
+            let unique: HashSet<&str> = authors.iter().copied().collect();
+            let alternating = authors.windows(2).all(|w| w[0] != w[1]);
+            let all_handoff =
+                window.iter().zip(authors.iter()).all(|(entry, author)| entry_mentions_other(entry, author, members));
+            if unique.len() >= 2
+                && alternating
+                && all_handoff
+                && !window_has_progress(hub, lane, since_user, window, baseline_kanban_rev)
+            {
+                return Some("builtin_fallback_pingpong_stagnation".to_owned());
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod concurrency_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod builtin_guard_tests {
+    use super::*;
+    use crate::remote::identity::Identity;
+    use crate::store::Store;
+
+    fn guard_fixture() -> (Arc<Hub>, BotConfig, Vec<GroupMember>, Lane) {
+        let dir = std::env::temp_dir().join(format!("codync-builtin-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::new(
+            Store::open(&dir.join("g.db")).unwrap(),
+            "guard-test".into(),
+            Identity::load_or_create(&dir).unwrap(),
+            "test".into(),
+            0,
+        );
+        for id in ["a", "b"] {
+            let bot: BotConfig = serde_json::from_value(json!({
+                "id": id, "name": if id == "a" { "Alice" } else { "Bob" }, "backend": "claude", "cwd": "/tmp"
+            }))
+            .unwrap();
+            hub.store.save_bot(&bot).unwrap();
+        }
+        let group: BotConfig = serde_json::from_value(json!({
+            "id": "g1", "name": "Room", "kind": "group", "members": ["a", "b"], "backend": "claude"
+        }))
+        .unwrap();
+        hub.store.save_bot(&group).unwrap();
+        let members = members(&hub, &group);
+        (hub, group, members, Lane::main("g1"))
+    }
+
+    #[test]
+    fn builtin_guard_detects_three_repeat_replies_by_same_speaker() {
+        let (hub, _group, members, lane) = guard_fixture();
+        hub.add_entry(&lane, EntryKind::User, 1, &json!({"text": "start", "status": "sent"}));
+        for i in 0..2 {
+            hub.add_entry(
+                &lane,
+                EntryKind::Agent,
+                1,
+                &json!({"author": "a", "text": format!("Waiting on external service check #{i}"), "final": true}),
+            );
+        }
+        let before = since_last_user_message(&hub, &lane).unwrap();
+        assert_eq!(builtin_fallback_guard(&hub, &lane, &members, &before, None), None, "2 repeats must not trigger");
+
+        hub.add_entry(
+            &lane,
+            EntryKind::Agent,
+            1,
+            &json!({"author": "a", "text": "Waiting on external service check #2", "final": true}),
+        );
+        let after = since_last_user_message(&hub, &lane).unwrap();
+        assert_eq!(
+            builtin_fallback_guard(&hub, &lane, &members, &after, None).as_deref(),
+            Some("builtin_fallback_repeat_loop")
+        );
+    }
+
+    #[test]
+    fn builtin_guard_detects_six_turn_pingpong_stagnation_and_clears_on_progress() {
+        let (hub, _group, members, lane) = guard_fixture();
+        hub.add_entry(&lane, EntryKind::User, 1, &json!({"text": "solve it", "status": "sent"}));
+        for i in 0..5 {
+            let (author, target) = if i % 2 == 0 { ("a", "@Bob") } else { ("b", "@Alice") };
+            hub.add_entry(
+                &lane,
+                EntryKind::Agent,
+                1,
+                &json!({"author": author, "text": format!("{target} please check turn {i}"), "final": true}),
+            );
+        }
+        let five = since_last_user_message(&hub, &lane).unwrap();
+        assert_eq!(builtin_fallback_guard(&hub, &lane, &members, &five, None), None, "5 turns below threshold 6");
+
+        hub.add_entry(
+            &lane,
+            EntryKind::Agent,
+            1,
+            &json!({"author": "b", "text": "@Alice please check turn 5", "final": true}),
+        );
+        let six = since_last_user_message(&hub, &lane).unwrap();
+        assert_eq!(
+            builtin_fallback_guard(&hub, &lane, &members, &six, None).as_deref(),
+            Some("builtin_fallback_pingpong_stagnation")
+        );
+
+        // Progress signal 1: completed tool inside the 6-turn window prevents stagnation fuse.
+        hub.add_entry(
+            &lane,
+            EntryKind::Tool,
+            1,
+            &json!({"id": "t1", "title": "Edit", "status": "completed", "output": "updated"}),
+        );
+        assert_eq!(
+            builtin_fallback_guard(&hub, &lane, &members, &six, None),
+            None,
+            "completed tool output indicates progress"
+        );
+
+        // Progress signal 2: kanban revision delta also prevents stagnation fuse.
+        let (hub2, _g2, m2, lane2) = guard_fixture();
+        hub2.add_entry(&lane2, EntryKind::User, 1, &json!({"text": "solve", "status": "sent"}));
+        for i in 0..6 {
+            let (author, target) = if i % 2 == 0 { ("a", "@Bob") } else { ("b", "@Alice") };
+            hub2.add_entry(
+                &lane2,
+                EntryKind::Agent,
+                1,
+                &json!({"author": author, "text": format!("{target} handoff {i}"), "final": true}),
+            );
+        }
+        let six2 = since_last_user_message(&hub2, &lane2).unwrap();
+        hub2.store.kv_set("group_kanban:g1", &json!({"revision": 2}).to_string()).unwrap();
+        assert_eq!(
+            builtin_fallback_guard(&hub2, &lane2, &m2, &six2, Some(1)),
+            None,
+            "kanban revision change indicates progress"
+        );
+    }
+
+    #[test]
+    fn chat_paused_leaves_member_work_untouched_and_suppresses_start_from() {
+        let (hub, group_cfg, _members, lane) = guard_fixture();
+        let alice_work = Lane::main("a");
+        let work_entry = hub
+            .add_entry(&alice_work, EntryKind::User, 1, &json!({"text": "build feature", "status": "sent"}))
+            .unwrap();
+        assert_eq!(work_entry.bot_id, alice_work.chat);
+
+        let res = crate::api::group_meta::call(
+            &hub,
+            "groupMetaSave",
+            &json!({"groupId": "g1", "revision": 1, "chatPaused": true}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res["meta"]["chatPaused"], true);
+
+        // Member posts completion via start_from while chatPaused is true: entry remains, no room turn spawns.
+        let report = hub
+            .add_entry(
+                &lane,
+                EntryKind::Agent,
+                2,
+                &json!({"author": "a", "text": "@Bob task-1 finished", "final": true}),
+            )
+            .unwrap();
+        start_from(&hub, &group_cfg, lane.clone(), report.seq);
+        assert!(!hub.groups.is_running("g1"), "start_from must not start room chatter when chatPaused is true");
+        assert!(hub.store.entry(&work_entry.id).is_some(), "member work lane entry remains untouched");
+    }
+}

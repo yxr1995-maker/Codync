@@ -45,6 +45,9 @@ pub struct GroupMeta {
     /// Optional per-group concurrency limit (`None` lets the host choose from hardware + pressure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u8>,
+    /// Whether automatic group chatter is paused ("停聊推进") while background work continues.
+    #[serde(default)]
+    pub chat_paused: bool,
 }
 
 impl Default for GroupMeta {
@@ -54,6 +57,7 @@ impl Default for GroupMeta {
             reply_policy: ReplyPolicy::Auto,
             admin_id: String::new(),
             max_concurrency: None,
+            chat_paused: false,
         }
     }
 }
@@ -89,23 +93,42 @@ fn with_concurrency_hints(meta: &GroupMeta) -> Result<Value> {
 
 /// Writes `meta` under the next revision. With `expected`, the write only happens over that
 /// revision; any other answer carries the current record for the caller to reload.
-fn save(hub: &Hub, group_id: &str, meta: GroupMeta, expected: Option<u64>) -> Result<Value> {
-    hub.store.with_immediate(|tx| {
+fn save(hub: &Hub, group_id: &str, meta: GroupMeta, chat_paused: Option<bool>, expected: Option<u64>) -> Result<Value> {
+    let (response, transition) = hub.store.with_immediate(|tx| {
         let current = match crate::api::group_kanban::kv_read_tx(tx, &key(group_id))? {
             Some(text) => serde_json::from_str::<GroupMeta>(&text)?,
             None => GroupMeta::default(),
         };
         if expected.is_some_and(|revision| revision != current.revision) {
-            return Ok(json!({ "conflict": true, "current": with_concurrency_hints(&current)? }));
+            return Ok((json!({ "conflict": true, "current": with_concurrency_hints(&current)? }), None));
         }
-        let next = GroupMeta { revision: current.revision + 1, ..meta };
+        let next_chat_paused = chat_paused.unwrap_or(current.chat_paused);
+        let next = GroupMeta { revision: current.revision + 1, chat_paused: next_chat_paused, ..meta };
         let text = serde_json::to_string(&next)?;
         if text.len() > MAX_META_BYTES {
             return Err(anyhow!("reply policy exceeds the size limit"));
         }
         crate::api::group_kanban::kv_write_tx(tx, &key(group_id), &text)?;
-        Ok(json!({ "meta": with_concurrency_hints(&next)? }))
-    })
+        Ok((json!({ "meta": with_concurrency_hints(&next)? }), Some((current.chat_paused, next_chat_paused))))
+    })?;
+    if let Some((prev_paused, next_paused)) = transition {
+        if !prev_paused && next_paused {
+            crate::chat::group::pause_chatter(hub, group_id);
+            let data = json!({
+                "text": "⏸️ 已进入「停聊推进」：暂停群内自动续聊，后台任务将继续完成。",
+                "style": crate::agent::bot::NoticeStyle::Info,
+            });
+            hub.add_entry(
+                &crate::store::Lane::main(group_id),
+                crate::store::EntryKind::Notice,
+                hub.store.max_turn(group_id),
+                &data,
+            );
+        } else if prev_paused && !next_paused {
+            crate::chat::group::resume_chatter(hub, group_id);
+        }
+    }
+    Ok(response)
 }
 
 pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
@@ -144,8 +167,18 @@ pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
                         .ok_or_else(|| anyhow!("invalid `maxConcurrency`"))?,
                 ),
             };
-            let meta = GroupMeta { revision: default_revision(), reply_policy, admin_id, max_concurrency };
-            Ok(Some(save(hub, &group_id, meta, revision_arg(body)?)?))
+            let chat_paused = match body.get("chatPaused") {
+                None => None,
+                Some(value) => Some(value.as_bool().ok_or_else(|| anyhow!("`chatPaused` must be a boolean"))?),
+            };
+            let meta = GroupMeta {
+                revision: default_revision(),
+                reply_policy,
+                admin_id,
+                max_concurrency,
+                chat_paused: chat_paused.unwrap_or(false),
+            };
+            Ok(Some(save(hub, &group_id, meta, chat_paused, revision_arg(body)?)?))
         }
         _ => Ok(None),
     }
@@ -262,5 +295,49 @@ mod tests {
         let hub = fixture();
         hub.store.kv_set(&key("g1"), "{not json").unwrap();
         assert_eq!(stored(&hub, "g1"), GroupMeta::default());
+    }
+
+    #[test]
+    fn chat_paused_toggles_posts_notice_and_stays_preserved_when_omitted() {
+        let hub = fixture();
+        assert_eq!(get(&hub)["meta"]["chatPaused"], false);
+
+        let paused = save(&hub, json!({"groupId": "g1", "revision": 1, "chatPaused": true}));
+        assert_eq!(paused["meta"]["chatPaused"], true);
+        assert!(stored(&hub, "g1").chat_paused);
+        let entries: Vec<_> =
+            hub.store.entries_since(0, 100).unwrap().into_iter().filter(|e| e.bot_id == "g1").collect();
+        assert!(
+            entries.iter().any(|e| {
+                e.kind == crate::store::EntryKind::Notice.as_str()
+                    && e.data["text"].as_str().is_some_and(|t| t.contains("停聊推进"))
+            }),
+            "false -> true transition should append an info notice"
+        );
+
+        // Saving replyPolicy/maxConcurrency without chatPaused must not overwrite chatPaused: true.
+        let preserved = save(
+            &hub,
+            json!({"groupId": "g1", "revision": 2, "replyPolicy": "mention", "adminId": "", "maxConcurrency": 2}),
+        );
+        assert_eq!(preserved["meta"]["chatPaused"], true);
+        assert_eq!(preserved["meta"]["replyPolicy"], "mention");
+        assert!(stored(&hub, "g1").chat_paused);
+
+        let resumed = save(&hub, json!({"groupId": "g1", "revision": 3, "chatPaused": false}));
+        assert_eq!(resumed["meta"]["chatPaused"], false);
+        assert!(!stored(&hub, "g1").chat_paused);
+    }
+
+    #[test]
+    fn non_boolean_chat_paused_is_rejected_without_writing() {
+        let hub = fixture();
+        for bad in [json!(null), json!("true"), json!(1)] {
+            assert!(
+                call(&hub, "groupMetaSave", &json!({"groupId": "g1", "chatPaused": bad})).is_err(),
+                "expected error for chatPaused={bad}"
+            );
+        }
+        assert_eq!(hub.store.kv_prefix(KEY_PREFIX), [] as [String; 0]);
     }
 }

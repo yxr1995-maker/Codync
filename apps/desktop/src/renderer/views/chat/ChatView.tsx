@@ -27,6 +27,7 @@ import { RoutineNotice } from './RoutineNotice'
 import { Composer } from './Composer'
 import { QueuedMessages } from './QueuedMessages'
 import { WorkCapsule } from './WorkCapsule'
+import { GroupTurnBanner } from './GroupTurnBanner'
 import { fill } from '@shared/fill'
 import { outsideQueue } from './queued-messages'
 import { sideContext } from '@shared/side-ask'
@@ -746,6 +747,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             // The artifact over the chat has its own box (two would both take the voice shortcut).
             <>
               <WorkCapsule botId={botId} open={openWork} />
+              <GroupTurnBanner botId={botId} onFocusComposer={() => setComposerFocus((value) => value + 1)} />
               <QueuedMessages botId={botId} />
               <Composer
                 botId={botId}

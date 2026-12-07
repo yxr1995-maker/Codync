@@ -2954,5 +2954,10 @@
   "{count} plugins installed": "已安裝 {count} 個外掛",
   "{count} skills": "{count} 個技能",
   "All on": "全開",
-  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "這台電腦上還沒有外掛。可從本機資料夾、GitHub 或 marketplace.json 安裝。"
+  "No plugins on this computer yet. Install from a local folder, GitHub or marketplace.json.": "這台電腦上還沒有外掛。可從本機資料夾、GitHub 或 marketplace.json 安裝。",
+  "Group chat in progress": "群聊進行中",
+  "Pause chatter": "暫停續聊",
+  "Steer now": "立即插話",
+  "Chatter paused · Background tasks continue": "已暫停續聊 · 後台任務繼續",
+  "Resume chat": "恢復群聊"
 }
