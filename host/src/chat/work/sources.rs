@@ -38,7 +38,13 @@ pub fn source_of(store: &Store, cfg: &BotConfig) -> Source {
 pub fn access_of(hub: &Hub, cfg: &BotConfig) -> Access {
     match super::task_of(&hub.store, cfg) {
         Some(task) if matches!(task.source, Source::Request { .. }) => {
-            hub.work.requests.locked().get(&task.id).map_or(Access::Ask, BotRequest::access)
+            let requests = hub.work.requests.locked();
+            if let Some(request) = requests.get(&task.id) {
+                request.begin_turn(&cfg.id);
+                request.access()
+            } else {
+                Access::Ask
+            }
         }
         // An outside app's thread works at the level it was given, kept on its task across restarts.
         _ => super::external::of_thread(&hub.store, cfg).map_or(Access::Allow, |by| by.level.ceiling()),

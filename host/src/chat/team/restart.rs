@@ -5,8 +5,8 @@
 //! `Store::expire_pending` leaves them.
 
 use super::{
-    Back, BotReply, MessageLifetime, REQUEST_QUOTE_BYTES, RequestStatus, finish_entry, relayed, relaying_key,
-    request_prompt, visible_bot,
+    Back, BotReply, MessageLifetime, REQUEST_QUOTE_BYTES, RequestStatus, finish_entry, relay as relay_mod, relayed,
+    relaying_key, request_prompt, request_prompt_relay, visible_bot,
 };
 use crate::agent::bot::Cmd;
 use crate::analytics::errors::host_error;
@@ -14,6 +14,7 @@ use crate::hub::Hub;
 use crate::store::{Entry, INTERRUPTED};
 use codync_agent::acp::truncate;
 use codync_network::Access;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Why a request the last host process left waiting can't be sent again.
@@ -27,7 +28,29 @@ pub fn restore(hub: &Arc<Hub>) {
         Err(error) => host_error!(hub, "couldn't read the replies bots never took", error = format!("{error:#}")),
     }
     match hub.store.unfinished_requests() {
-        Ok(notices) => requests(notices).iter().for_each(|notices| settle(hub, notices)),
+        Ok(notices) => {
+            let grouped = requests(notices);
+            let mut max_depth: HashMap<String, u8> = HashMap::new();
+            for req in &grouped {
+                if let Some(chain) = relay_mod::from_data(&req[0].data) {
+                    max_depth
+                        .entry(chain.chain_id)
+                        .and_modify(|depth| *depth = (*depth).max(chain.depth))
+                        .or_insert(chain.depth);
+                }
+            }
+            for req in &grouped {
+                if let Some(id) = req[0].data["delegationId"].as_str()
+                    && let Some(chain) = relay_mod::from_data(&req[0].data)
+                    && max_depth.get(&chain.chain_id).is_some_and(|&max| chain.depth < max)
+                {
+                    hub.team.mark_handed_relay(None, id);
+                }
+            }
+            for notices in &grouped {
+                settle(hub, notices);
+            }
+        }
         Err(error) => host_error!(hub, "couldn't read the bot requests left open", error = format!("{error:#}")),
     }
 }
@@ -79,23 +102,32 @@ fn settle(hub: &Arc<Hub>, notices: &[Entry]) {
     ) else {
         return;
     };
+    let chain = relay_mod::from_data(data);
     let hops = data["hops"].as_u64().and_then(|hops| u8::try_from(hops).ok()).unwrap_or(0);
     let recipient = visible_bot(hub, target);
     let name = recipient.as_ref().map_or_else(|_| hub.bot_name(target), |cfg| cfg.name.clone());
     hub.team.readmit(source);
-    let back = Back::Local { sender: source.to_owned() };
+    let back = match chain.clone() {
+        Some(chain) => Back::Relay { sender: source.to_owned(), chain },
+        None => Back::Local { sender: source.to_owned() },
+    };
     let mut lifetime = MessageLifetime::new(hub, id, text, back, &name, hops);
     lifetime.entries = notices.iter().map(|notice| notice.id.clone()).collect();
     lifetime.admitted = true;
+    let access = hub.ceilings.access(source).max(hub.ceilings.access(target));
+    lifetime.access = access;
     let started = notices.iter().any(|notice| notice.data["status"] == "sent");
     match recipient {
         Ok(_) if started => lifetime.end(RequestStatus::Failed, INTERRUPTED, None, Err(INTERRUPTED.to_owned())),
         Ok(cfg) => {
             let sender = hub.bot_name(source);
             let who = format!("Another Codync bot, {sender},");
-            let prompt = request_prompt(&who, &sender, Access::Allow, text);
+            let prompt = match &chain {
+                Some(chain) => request_prompt_relay(&who, &sender, access, text, chain),
+                None => request_prompt(&who, &sender, access, text),
+            };
             // Not taken: the lifetime ends it, and the sender hears so.
-            if let Err(error) = lifetime.deliver(&cfg.id, Access::Allow, prompt) {
+            if let Err(error) = lifetime.deliver(&cfg.id, access, prompt) {
                 tracing::warn!(request = id, error = format!("{error:#}"), "couldn't send a bot request again");
             }
         }
@@ -111,6 +143,7 @@ fn relay(hub: &Hub, notice: &Entry) {
     else {
         return;
     };
+    let status = serde_json::from_value::<RequestStatus>(data["status"].clone()).unwrap_or(RequestStatus::Failed);
     let outcome = if data["status"] == "completed" {
         // The whole reply, not the start the notice shows (that, from a host before the reply was kept whole).
         Ok(hub
@@ -120,17 +153,39 @@ fn relay(hub: &Hub, notice: &Entry) {
     } else {
         Err(message["detail"].as_str().unwrap_or("it ended without a reply").to_owned())
     };
-    let reply = BotReply {
-        request_id: id.to_owned(),
-        quote: truncate(message["text"].as_str().unwrap_or_default(), REQUEST_QUOTE_BYTES),
-        from_name: hub.bot_name(target),
-        outcome,
-        hops: data["hops"].as_u64().and_then(|hops| u8::try_from(hops).ok()).unwrap_or(0),
-        access: Access::Allow,
-        entry: Some(notice.id.clone()),
+    let hops = data["hops"].as_u64().and_then(|hops| u8::try_from(hops).ok()).unwrap_or(0);
+    let (recipient, reply) = if let Some(chain) = relay_mod::from_data(data) {
+        let access = hub.ceilings.access(&chain.origin).max(hub.ceilings.access(target));
+        let reply = BotReply {
+            request_id: chain.chain_id.clone(),
+            quote: format!("relay {}", chain.short_id()),
+            from_name: hub.bot_name(target),
+            outcome: relay_mod::append_terminal(&chain, status, outcome),
+            hops,
+            access,
+            entry: Some(notice.id.clone()),
+        };
+        if !hub.team.settle_relay(&chain.chain_id) {
+            relayed(hub, &[reply], &[]);
+            return;
+        }
+        (chain.origin, reply)
+    } else {
+        (
+            sender.to_owned(),
+            BotReply {
+                request_id: id.to_owned(),
+                quote: truncate(message["text"].as_str().unwrap_or_default(), REQUEST_QUOTE_BYTES),
+                from_name: hub.bot_name(target),
+                outcome,
+                hops,
+                access: Access::Allow,
+                entry: Some(notice.id.clone()),
+            },
+        )
     };
     // A sender that was deleted has no turn to take it.
-    if let Err(cmd) = hub.offer_cmd(sender, Cmd::BotReply(reply))
+    if let Err(cmd) = hub.offer_cmd(&recipient, Cmd::BotReply(reply))
         && let Cmd::BotReply(reply) = *cmd
     {
         relayed(hub, &[reply], &[]);

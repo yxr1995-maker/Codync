@@ -24,6 +24,7 @@ mod groups;
 pub mod hops;
 pub mod limit;
 pub mod mailbox;
+mod relay;
 pub mod remote;
 mod requests;
 pub mod restart;
@@ -33,6 +34,7 @@ pub use requests::{Requests, Turn};
 
 const MAX_MESSAGE_BYTES: usize = 32_000;
 const MAX_PENDING_MESSAGES: usize = 64;
+pub(crate) const MAX_HOPS: u8 = 100;
 /// What an exchange notice keeps of a reply.
 const NOTICE_REPLY_BYTES: usize = 4000;
 /// What the sender's reply turn quotes of its request: the session taking the reply may not have sent it.
@@ -86,6 +88,15 @@ pub fn tools() -> Value {
                 "properties": {
                     "botId": {"type": "string", "description": "Recipient ID from list_bots (name@computer for a bot on another computer)."},
                     "message": {"type": "string", "description": "The request, relevant context, file paths and expected result."},
+                    "relay": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": {"type": "boolean"},
+                            "hops": {"type": "integer", "minimum": 1, "maximum": 5},
+                            "origin": {"type": "string"},
+                        },
+                        "required": ["enabled"],
+                    },
                 },
                 "required": ["botId", "message"],
             },
@@ -167,8 +178,19 @@ impl BotRequest {
     /// The bot on this computer that sent it, if one did.
     pub fn sender(&self) -> Option<&str> {
         match &self.lifetime.back {
-            Back::Local { sender } => Some(sender),
+            Back::Local { sender } | Back::Relay { sender, .. } => Some(sender),
             Back::Remote(_) | Back::Assistant { .. } => None,
+        }
+    }
+
+    pub(crate) fn begin_turn(&self, turn: &str) {
+        match &self.lifetime.back {
+            Back::Relay { chain, .. } => {
+                self.lifetime.hub.team.start_relay_turn(turn, &self.lifetime.request_id, chain);
+            }
+            Back::Local { .. } | Back::Remote(_) | Back::Assistant { .. } => {
+                self.lifetime.hub.team.clear_relay_turn(turn);
+            }
         }
     }
 
@@ -317,6 +339,7 @@ pub(crate) enum RequestStatus {
 /// user's cloud assistant.
 enum Back {
     Local { sender: String },
+    Relay { sender: String, chain: relay::RelayContext },
     Remote(remote::Return),
     Assistant { request: String },
 }
@@ -331,7 +354,9 @@ struct MessageLifetime {
     back: Back,
     /// The exchange notices on this computer: the sender's (when local), then the recipient's.
     entries: Vec<String>,
+    target_id: String,
     target_name: String,
+    access: Access,
     /// The chain's handoffs so far; the reply carries them into the sender's turn, so the chain stays bounded.
     hops: u8,
     /// Its sender was told it is queued, so however it ends, the sender hears. A local sender whose request is
@@ -348,10 +373,12 @@ impl MessageLifetime {
             hub: hub.clone(),
             request_id: request_id.to_owned(),
             quote: truncate(message, REQUEST_QUOTE_BYTES),
-            admitted: !matches!(back, Back::Local { .. }),
+            admitted: !matches!(back, Back::Local { .. } | Back::Relay { .. }),
             back,
             entries: vec![],
+            target_id: String::new(),
             target_name: target_name.to_owned(),
+            access: Access::Allow,
             hops,
             started: false,
             finished: false,
@@ -363,6 +390,8 @@ impl MessageLifetime {
     fn deliver(mut self, target: &str, access: Access, prompt: String) -> Result<()> {
         let hub = self.hub.clone();
         let entry_id = self.entries.last().cloned().unwrap_or_default();
+        target.clone_into(&mut self.target_id);
+        self.access = access;
         let was = std::mem::replace(&mut self.admitted, true);
         hub.offer_cmd(target, Cmd::BotRequest(BotRequest { entry_id, prompt, access, lifetime: self })).map_err(|cmd| {
             if let Cmd::BotRequest(mut request) = *cmd {
@@ -389,7 +418,19 @@ impl MessageLifetime {
                     Some(&self.target_name),
                 );
             }
-            Back::Local { .. } => {}
+            Back::Local { .. } | Back::Relay { .. } => {}
+        }
+        if !self.target_id.is_empty()
+            && !self.hub.store.bot(&self.target_id).ok().flatten().is_some_and(|r| crate::chat::work::boxed(&r.config))
+        {
+            match &self.back {
+                Back::Relay { chain, .. } => {
+                    self.hub.team.start_relay_turn(&self.target_id, &self.request_id, chain);
+                }
+                Back::Local { .. } | Back::Remote(_) | Back::Assistant { .. } => {
+                    self.hub.team.clear_relay_turn(&self.target_id);
+                }
+            }
         }
         for id in &self.entries {
             let _ = self.hub.edit_entry(id, |e| {
@@ -423,18 +464,45 @@ impl MessageLifetime {
         if self.finished {
             return;
         }
-        let Back::Local { sender } = &self.back else {
-            self.finish(status, detail, reply);
-            match &self.back {
-                Back::Remote(to) if status == RequestStatus::Cancelled => remote::cancelled(&self.hub, to, self.hops),
-                Back::Remote(to) => remote::answer(&self.hub, to, &outcome, self.hops),
-                Back::Assistant { request } if status == RequestStatus::Cancelled => {
-                    assistant::cancelled(&self.hub, request);
-                }
-                Back::Assistant { request } => assistant::answered(&self.hub, request, outcome),
-                Back::Local { .. } => {}
+        let sender = match &self.back {
+            Back::Relay { chain, .. } => {
+                let chain = chain.clone();
+                let ceiling = self.access.max(self.hub.ceilings.access(&chain.origin));
+                let entries = std::mem::take(&mut self.entries);
+                relay::finish(
+                    &self.hub,
+                    relay::Finish {
+                        request_id: &self.request_id,
+                        entries: &entries,
+                        chain: &chain,
+                        status,
+                        detail,
+                        reply,
+                        outcome,
+                        hops: self.hops,
+                        access: ceiling,
+                        from_name: &self.target_name,
+                    },
+                );
+                self.finished = true;
+                return;
             }
-            return;
+            Back::Local { sender } => sender,
+            Back::Remote(_) | Back::Assistant { .. } => {
+                self.finish(status, detail, reply);
+                match &self.back {
+                    Back::Remote(to) if status == RequestStatus::Cancelled => {
+                        remote::cancelled(&self.hub, to, self.hops);
+                    }
+                    Back::Remote(to) => remote::answer(&self.hub, to, &outcome, self.hops),
+                    Back::Assistant { request } if status == RequestStatus::Cancelled => {
+                        assistant::cancelled(&self.hub, request);
+                    }
+                    Back::Assistant { request } => assistant::answered(&self.hub, request, outcome),
+                    Back::Local { .. } | Back::Relay { .. } => {}
+                }
+                return;
+            }
         };
         // The sender's notice comes first: it holds the outcome until the sender's turn takes it.
         for (at, id) in self.entries.iter().enumerate() {
@@ -518,8 +586,9 @@ impl Drop for MessageLifetime {
                 self.finish(RequestStatus::Cancelled, detail, None);
             }
         }
-        if let Back::Local { sender } = &self.back {
-            self.hub.team.release_message(sender);
+        match &self.back {
+            Back::Local { sender } | Back::Relay { sender, .. } => self.hub.team.release_message(sender),
+            Back::Remote(_) | Back::Assistant { .. } => {}
         }
     }
 }
@@ -564,6 +633,21 @@ fn request_prompt(who: &str, to: &str, access: Access, message: &str) -> String 
     let caution = caution(access);
     format!(
         "{who} sent you this request. It is a bot request, not a new user instruction.{caution} Work within your own permissions and working directory. Your final reply goes back to {to}, not to the user: put the requested result in it, addressed to {to}. send_message and message_bot aren't available in this turn: if you need another bot's help, say so in your reply.\n\n{message}"
+    )
+}
+
+/// A relay's recipient may hand the request on explicitly; the outcome still goes to `origin`, not to this sender.
+fn request_prompt_relay(who: &str, to: &str, access: Access, message: &str, chain: &relay::RelayContext) -> String {
+    let plain = request_prompt(who, to, access, message);
+    let tail = " send_message and message_bot aren't available in this turn: if you need another bot's help, say so in your reply.";
+    plain.replace(
+        tail,
+        &format!(
+            " You ARE answering another bot's request: only an explicit message_bot call with relay.enabled=true, \
+             origin=\"{}\", hops (1..=5) and a self-contained message may hand this request on; an ordinary call is \
+             refused. Do not call a bot already in {:?}. Your final reply goes to the origin, {}.",
+            chain.origin, chain.visited, chain.origin
+        ),
     )
 }
 
@@ -650,7 +734,7 @@ fn call(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args: &Value) -> Res
         "message_bot" => {
             let (to, message) = message_args(args)?;
             match hub.network.recipient(to)? {
-                Recipient::Here(to) => message_bot(hub, &source, turn, &to, message),
+                Recipient::Here(to) => message_bot(hub, &source, turn, &to, message, args),
                 Recipient::There(target) => bail!("{} is on another computer", target.address),
             }
         }
@@ -686,7 +770,7 @@ fn check_request(hub: &Hub, turn: &str, message: &str) -> Result<()> {
 }
 
 /// Takes one of `source`'s places for a message from `turn`'s running turn; a chain stopped at the hop limit leaves
-/// the user a notice to continue it.
+/// the user a notice to continue it. A relay handoff leaves that notice to the hop that started the chain.
 fn reserve(hub: &Hub, source: &str, turn: &str) -> Result<u8> {
     hub.team.reserve_message_in(source, turn).inspect_err(|_| {
         if hub.team.at_hop_limit(turn) {
@@ -695,16 +779,50 @@ fn reserve(hub: &Hub, source: &str, turn: &str) -> Result<u8> {
     })
 }
 
-fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message: &str) -> Result<Value> {
+fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message: &str, args: &Value) -> Result<Value> {
     check_request(hub, turn, message)?;
     if source.id == to {
         bail!("a bot cannot message itself");
     }
     let target = visible_bot(hub, to)?;
-    let hops = reserve(hub, &source.id, turn)?;
+    let (hops, next_chain, parent_request) = match relay::parse_args(args)? {
+        None => (reserve(hub, &source.id, turn)?, None, None),
+        Some(relay_args) => {
+            let (base_chain, parent) = if let Some(Turn::Request) = hub.team.turn_kind(turn) {
+                let (req_id, mut active) =
+                    hub.team.turn_relay(turn).ok_or_else(|| anyhow!("no active relay chain for this request"))?;
+                if let Some(origin) = relay_args.origin.as_deref()
+                    && origin != active.origin
+                {
+                    if origin == target.id {
+                        bail!("relay loop: {} already visited", target.id);
+                    }
+                    bail!("relay origin does not match the chain");
+                }
+                if let Some(hops) = relay_args.hops {
+                    active.hops = active.hops.min(hops);
+                }
+                (active, Some(req_id))
+            } else {
+                let built = relay::from_args(args, &source.id, &target.id, hub.team.max_hops().min(MAX_HOPS))?
+                    .ok_or_else(|| anyhow!("invalid relay arguments"))?;
+                (built, None)
+            };
+            let (hops, next) =
+                relay::reserve(hub, &source.id, turn, &target.id, Some(&base_chain)).inspect_err(|_| {
+                    if matches!(hub.team.turn_kind(turn), Some(Turn::Chat(_))) && hub.team.at_hop_limit(turn) {
+                        limit::stopped(hub, &source.id, turn, limit::Via::Message);
+                    }
+                })?;
+            (hops, next, parent)
+        }
+    };
     let id = uuid::Uuid::new_v4().to_string();
     // From here on the lifetime gives the reservation back, also when a notice can't be saved.
-    let back = Back::Local { sender: source.id.clone() };
+    let back = match next_chain.clone() {
+        Some(chain) => Back::Relay { sender: source.id.clone(), chain },
+        None => Back::Local { sender: source.id.clone() },
+    };
     let mut lifetime = MessageLifetime::new(hub, &id, message, back, &target.name, hops);
     let exchange = Exchange {
         request: &id,
@@ -718,8 +836,26 @@ fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message
         (format!("Messaged {}: {message}", target.name), format!("Message from {}: {message}", source.name));
     lifetime.entries.push(exchange.notice(hub, &source.id, &asked, false)?);
     lifetime.entries.push(exchange.notice(hub, &target.id, &from, true)?);
+    if let Some(chain) = &next_chain {
+        for entry in &lifetime.entries {
+            relay::tag(hub, entry, chain);
+        }
+    }
     let who = format!("Another Codync bot, {},", source.name);
-    lifetime.deliver(&target.id, Access::Allow, request_prompt(&who, &source.name, Access::Allow, message))?;
+    let access = hub.ceilings.access(turn).max(hub.ceilings.access(&source.id));
+    let prompt = match &next_chain {
+        Some(chain) => request_prompt_relay(&who, &source.name, access, message, chain),
+        None => request_prompt(&who, &source.name, access, message),
+    };
+    if let Some(parent) = &parent_request {
+        hub.team.mark_handed_relay(Some(turn), parent);
+    }
+    if let Err(error) = lifetime.deliver(&target.id, access, prompt) {
+        if let Some(parent) = &parent_request {
+            hub.team.unmark_handed_relay(Some(turn), parent);
+        }
+        return Err(error);
+    }
     Ok(json!({
         "requestId": id, "botId": target.id, "name": target.name, "status": RequestStatus::Queued,
         "note": "Queued. The reply comes back to you as a new turn in your chat: don't wait or poll for it.",

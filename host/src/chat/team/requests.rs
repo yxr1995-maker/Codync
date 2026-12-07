@@ -1,13 +1,14 @@
 //! Admission, capacity and the hop limit for bot messages.
 
 use crate::LockExt;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::MAX_PENDING_MESSAGES;
 use super::hops::{DEFAULT_MAX_HOPS, MAX_MAX_HOPS, MIN_MAX_HOPS};
+use super::relay::{RelayBook, RelayContext};
 
 pub(super) const MAX_PENDING_MESSAGES_PER_SENDER: usize = 16;
 
@@ -38,6 +39,7 @@ pub(super) struct RequestState {
     pub(super) messages_by_sender: HashMap<String, usize>,
     /// Turns whose chain already stopped at the hop limit: the user gets one notice per turn.
     stopped: HashSet<String>,
+    relays: RelayBook,
 }
 
 impl Requests {
@@ -61,16 +63,56 @@ impl Requests {
     pub(super) fn reserve_message_in(&self, from: &str, turn: &str) -> Result<u8> {
         let mut state = self.0.locked();
         let hops = state.next_hop(turn, self.max_hops())?;
-        if state.messages >= MAX_PENDING_MESSAGES {
-            bail!("too many pending bot messages");
-        }
-        let count = state.messages_by_sender.entry(from.to_owned()).or_default();
-        if *count >= MAX_PENDING_MESSAGES_PER_SENDER {
-            bail!("too many pending bot messages from this bot (limit {MAX_PENDING_MESSAGES_PER_SENDER})");
-        }
-        *count += 1;
-        state.messages += 1;
+        state.reserve_slot(from)?;
         Ok(hops)
+    }
+
+    /// A relay handoff uses the chain's budget when one was explicitly supplied; otherwise this is the old reserve.
+    pub(super) fn reserve_message_with(
+        &self,
+        from: &str,
+        turn: &str,
+        to: &str,
+        relay: Option<&RelayContext>,
+    ) -> Result<(u8, Option<RelayContext>)> {
+        match relay {
+            Some(chain) => {
+                let (hops, next) = self.reserve_relay_hop(from, turn, to, chain)?;
+                Ok((hops, Some(next)))
+            }
+            None => Ok((self.reserve_message_in(from, turn)?, None)),
+        }
+    }
+
+    /// Takes a slot for an explicit relay hop under the same `Requests` mutex, so concurrent chains
+    /// cannot overspend capacity, bypass hop budgets or revisit a bot on the chain.
+    pub(super) fn reserve_relay_hop(
+        &self,
+        from: &str,
+        turn: &str,
+        to: &str,
+        relay: &RelayContext,
+    ) -> Result<(u8, RelayContext)> {
+        let mut state = self.0.locked();
+        let global_hops = match state.active.get(turn) {
+            Some(Turn::Request) => relay.origin_hops.saturating_add(relay.depth),
+            Some(&Turn::Chat(hops)) => hops,
+            None => bail!("the requesting bot is no longer working"),
+        };
+        let limit = self.max_hops();
+        if state.at_hop_limit(turn, limit) || global_hops >= limit {
+            bail!(
+                "bot request hop limit ({limit}) reached: the user has a Continue button in the chat to start a new chain; tell them where things stand and end your turn"
+            );
+        }
+        relay.validate(from, to)?;
+        ensure!(relay.depth < relay.hops, "relay budget is exhausted");
+        state.reserve_slot(from)?;
+        let mut next = relay.advance(to);
+        if matches!(state.active.get(turn), Some(Turn::Chat(_))) {
+            next.origin_hops = global_hops;
+        }
+        Ok((global_hops.saturating_add(1), next))
     }
 
     /// Takes `from`'s place again for a message the last host process admitted (`restart`): past the limits, which
@@ -96,6 +138,41 @@ impl Requests {
         let mut state = self.0.locked();
         state.active.insert(bot.to_owned(), turn);
         state.stopped.remove(bot);
+        if matches!(turn, Turn::Chat(_)) {
+            state.relays.clear_turn(bot);
+        }
+    }
+
+    pub(super) fn turn_kind(&self, turn: &str) -> Option<Turn> {
+        self.0.locked().active.get(turn).copied()
+    }
+
+    pub(super) fn start_relay_turn(&self, turn: &str, request_id: &str, chain: &RelayContext) {
+        self.0.locked().relays.set_turn(turn, request_id, chain);
+    }
+
+    pub(super) fn clear_relay_turn(&self, turn: &str) {
+        self.0.locked().relays.clear_turn(turn);
+    }
+
+    pub(super) fn turn_relay(&self, turn: &str) -> Option<(String, RelayContext)> {
+        self.0.locked().relays.turn_chain(turn)
+    }
+
+    pub(super) fn mark_handed_relay(&self, turn: Option<&str>, request_id: &str) {
+        self.0.locked().relays.mark_handed(turn, request_id);
+    }
+
+    pub(super) fn unmark_handed_relay(&self, turn: Option<&str>, request_id: &str) {
+        self.0.locked().relays.unmark_handed(turn, request_id);
+    }
+
+    pub(super) fn take_handed_relay(&self, request_id: &str) -> bool {
+        self.0.locked().relays.take_handed(request_id)
+    }
+
+    pub(super) fn settle_relay(&self, chain_id: &str) -> bool {
+        self.0.locked().relays.settle_once(chain_id)
     }
 
     /// Whether `turn`'s running turn may make no more handoffs.
@@ -118,10 +195,24 @@ impl Requests {
         let mut state = self.0.locked();
         state.active.remove(bot);
         state.stopped.remove(bot);
+        state.relays.clear_turn(bot);
     }
 }
 
 impl RequestState {
+    fn reserve_slot(&mut self, from: &str) -> Result<()> {
+        if self.messages >= MAX_PENDING_MESSAGES {
+            bail!("too many pending bot messages");
+        }
+        let count = self.messages_by_sender.entry(from.to_owned()).or_default();
+        if *count >= MAX_PENDING_MESSAGES_PER_SENDER {
+            bail!("too many pending bot messages from this bot (limit {MAX_PENDING_MESSAGES_PER_SENDER})");
+        }
+        *count += 1;
+        self.messages += 1;
+        Ok(())
+    }
+
     fn at_hop_limit(&self, turn: &str, limit: u8) -> bool {
         matches!(self.active.get(turn), Some(&Turn::Chat(hops)) if hops >= limit)
     }
@@ -262,6 +353,66 @@ mod tests {
         requests.release_message("a");
         requests.reserve_message("e").unwrap();
         assert_eq!(requests.0.locked().messages, MAX_PENDING_MESSAGES);
+    }
+
+    #[test]
+    fn relay_hop_is_refused_without_an_explicit_context() {
+        let requests = Requests::default();
+        requests.start_turn("a", Turn::Request);
+        let chain = RelayContext { visited: vec!["a".into()], ..RelayContext::start("a", 1, "c").unwrap() };
+        let error = requests.reserve_message_with("a", "a", "b", None).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "message_bot isn't available while answering another bot's request: say what you need in your reply"
+        );
+        assert!(requests.reserve_message_with("a", "a", "b", Some(&chain)).is_ok());
+        assert_eq!(requests.0.locked().messages, 1);
+    }
+
+    #[test]
+    fn relay_loop_is_rejected_without_consuming_capacity() {
+        let requests = Requests::default();
+        requests.start_turn("a", Turn::Request);
+        requests.start_turn("a_origin", Turn::Chat(0));
+        let chain = RelayContext::start("a", 1, "b").unwrap();
+        let looped = chain.advance("b");
+        let error = requests.reserve_message_with("a", "a", "a", Some(&looped)).unwrap_err().to_string();
+        assert!(error.contains("relay loop: a already visited"), "{error}");
+        assert_eq!(requests.0.locked().messages, 0);
+    }
+
+    #[test]
+    fn relay_budget_exhaustion_is_reported_and_does_not_recurse() {
+        let requests = Requests::default();
+        requests.start_turn("a", Turn::Request);
+        let chain = RelayContext { depth: 1, ..RelayContext::start("a", 1, "b").unwrap() };
+        let error = requests.reserve_message_with("a", "a", "c", Some(&chain)).unwrap_err().to_string();
+        assert!(error.contains("relay budget is exhausted"), "{error}");
+        assert_eq!(requests.0.locked().messages, 0);
+    }
+
+    #[test]
+    fn concurrent_relay_reservations_cannot_exceed_global_capacity() {
+        let requests = Requests::default();
+        requests.start_turn("a", Turn::Request);
+        let chain = RelayContext::start("a", 5, "b").unwrap();
+        for target in ["c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"] {
+            requests.reserve_message_with("a", "a", target, Some(&chain)).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(4);
+        let admitted = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        requests.reserve_message_with("a", "a", "z", Some(&chain)).is_ok()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(admitted, 1);
+        assert_eq!(requests.0.locked().messages, MAX_PENDING_MESSAGES_PER_SENDER);
     }
 
     #[test]
