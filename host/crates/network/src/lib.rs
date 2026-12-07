@@ -23,6 +23,7 @@
 
 pub mod guard;
 pub mod hooks;
+mod mcp_proxy;
 mod node;
 mod reach;
 mod roster;
@@ -33,6 +34,12 @@ mod wire;
 mod workspace;
 
 pub use iroh::EndpointId;
+pub use mcp_proxy::{
+    MAX_CONCURRENT_MCP_OPS_PER_PEER, MAX_MCP_ARG_BYTES, MAX_MCP_DESC_BYTES, MAX_MCP_RESULT_BYTES, MAX_MCP_SCHEMA_BYTES,
+    MAX_MCP_TOOLS_PER_CONNECTOR, MAX_OFFERED_MCPS, MCP_CALL_TIMEOUT, McpProxyErrorCode, McpProxyHandler,
+    McpProxyRequest, McpProxyResponse, McpRequestContext, McpToolSummary, OfferedMcp, bound_offered_mcps,
+    cap_result_bytes, check_mcp_request, contains_sensitive_key, truncate_utf8, valid_caller_agent,
+};
 pub use node::{INVITE_FOR, ManageRequest, Node};
 pub use reach::{Reach, post_to_own_claude_session};
 pub use roster::Role;

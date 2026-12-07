@@ -242,6 +242,9 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             hub.plugins.call_mcp_tool(hub, bot_id, tool_name, &b["arguments"]).await?
         }
         "workspaceAudit" => json!({"entries": hub.workspace_audit_entries()}),
+        "remoteMcpTools" => crate::mcp::remote_proxy::api_tools(hub, &b)?,
+        "remoteMcpCall" => crate::mcp::remote_proxy::api_call(hub, &b).await?,
+        "mcpProxyAudit" => json!({"entries": hub.network.mcp_audit_entries()}),
         // A thread the user starts themselves: its first message, as a task of the bot's box, or with no `botId`
         // of the computer's box of threads without a bot, on the agent its setup names.
         "startThread" => {

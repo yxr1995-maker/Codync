@@ -1,6 +1,7 @@
 //! Who offers what: the last word from every other computer, and finding an agent by name.
 
 use super::{Inner, locked};
+use crate::mcp_proxy::{OfferedMcp, bound_offered_mcps};
 use crate::roster::Role;
 use crate::types::{Address, Peer};
 use crate::wire::Agent;
@@ -8,12 +9,13 @@ use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
 
 /// What a computer offered when it last answered, and whether the last try got through.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Seen {
     agents: Vec<Agent>,
     senders: Vec<String>,
     client: Option<String>,
     managers: Option<Vec<String>>,
+    offered_mcps: Vec<OfferedMcp>,
     answered: bool,
 }
 
@@ -24,6 +26,7 @@ pub(super) struct SeenOffer {
     pub(super) senders: Vec<String>,
     pub(super) client: Option<String>,
     pub(super) managers: Option<Vec<String>>,
+    pub(super) offered_mcps: Vec<OfferedMcp>,
 }
 
 /// The computer name an address uses for this one before it is in a network.
@@ -89,10 +92,13 @@ impl Inner {
                 senders: bounded_handles(offer.senders),
                 client: offer.client.as_deref().and_then(valid_handle),
                 managers: offer.managers.map(bounded_handles),
+                offered_mcps: bound_offered_mcps(offer.offered_mcps),
                 answered: true,
             };
             let before = seen.insert(id, now.clone());
-            before.is_none_or(|b| b.agents != now.agents || b.answered != now.answered)
+            before.is_none_or(|b| {
+                b.agents != now.agents || b.offered_mcps != now.offered_mcps || b.answered != now.answered
+            })
         } else {
             locked(&self.sent_hello_gen).remove(&id);
             let heard = seen.entry(id).or_insert(Seen {
@@ -100,6 +106,7 @@ impl Inner {
                 senders: Vec::new(),
                 client: None,
                 managers: None,
+                offered_mcps: Vec::new(),
                 answered: false,
             });
             std::mem::replace(&mut heard.answered, false)
@@ -247,6 +254,35 @@ impl Inner {
             return self.offered().iter().any(|a| a.id == agent);
         }
         locked(&self.seen).get(peer).is_some_and(|s| s.agents.iter().any(|a| a.id == agent))
+    }
+
+    pub(super) fn owns_peer_agent(&self, peer: &EndpointId, agent: &str) -> bool {
+        if *peer == self.me() {
+            return self.owns_agent_sender(agent);
+        }
+        locked(&self.seen).get(peer).is_some_and(|s| {
+            if s.client.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(agent)) {
+                return false;
+            }
+            s.agents.iter().any(|a| a.id == agent) || s.senders.iter().any(|snd| snd == agent)
+        })
+    }
+
+    pub(super) fn peer_offered_mcps(&self) -> Vec<(EndpointId, String, Vec<OfferedMcp>)> {
+        let me = self.me();
+        let roster = locked(&self.roster).clone();
+        let seen = locked(&self.seen);
+        let mut out: Vec<(EndpointId, String, Vec<OfferedMcp>)> = roster
+            .iter()
+            .flat_map(|r| r.members().iter())
+            .filter(|(id, _)| **id != me)
+            .filter_map(|(id, m)| {
+                let mcps = seen.get(id).map(|s| s.offered_mcps.clone()).unwrap_or_default();
+                if mcps.is_empty() { None } else { Some((*id, m.name.clone(), mcps)) }
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
     }
 }
 

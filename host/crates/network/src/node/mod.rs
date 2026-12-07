@@ -8,6 +8,10 @@ mod inbound;
 mod outbox;
 
 use crate::guard::Guard;
+use crate::mcp_proxy::{
+    MCP_CALL_TIMEOUT, McpProxyErrorCode, McpProxyHandler, McpProxyRequest, McpProxyResponse, McpRequestContext,
+    OfferedMcp, bound_offered_mcps, check_mcp_request,
+};
 use crate::reach::{Held, Reach};
 use crate::roster::{self, Change, Role, Roster};
 use crate::rules::{self, Rule};
@@ -59,13 +63,22 @@ struct LocalIdentity {
     client_sender: Option<String>,
     /// Explicit list of handles authorized for team-management RPCs (`set_managers`), when configured.
     managers: Option<Vec<String>>,
-    /// Monotonic generation bumped whenever offered agents, senders, client, or managers change.
+    /// Sanitized read-only MCP connectors offered to peers (`set_offered_mcps`).
+    offered_mcps: Vec<OfferedMcp>,
+    /// Monotonic generation bumped whenever offered agents, senders, client, managers, or offered MCPs change.
     epoch: u64,
 }
 
 impl Default for LocalIdentity {
     fn default() -> Self {
-        Self { agents: Vec::new(), senders: Vec::new(), client_sender: None, managers: None, epoch: 1 }
+        Self {
+            agents: Vec::new(),
+            senders: Vec::new(),
+            client_sender: None,
+            managers: None,
+            offered_mcps: Vec::new(),
+            epoch: 1,
+        }
     }
 }
 
@@ -75,6 +88,7 @@ struct LocalHello {
     senders: Vec<String>,
     client: Option<String>,
     managers: Option<Vec<String>>,
+    offered_mcps: Vec<OfferedMcp>,
 }
 
 pub struct Node {
@@ -127,6 +141,10 @@ struct Inner {
     workspace_handler: Mutex<Option<Arc<dyn WorkspaceHandler>>>,
     /// Per-peer concurrency limiters for inbound `WorkspaceOp` calls.
     workspace_semaphores: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
+    /// Host handler for authenticated `Request::McpCall` read-only MCP proxy calls.
+    mcp_handler: Mutex<Option<Arc<dyn McpProxyHandler>>>,
+    /// Per-peer concurrency limiters for inbound `Request::McpCall` calls.
+    mcp_semaphores: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
     /// The command an agent the network knocks on runs to answer.
     reply_command: Mutex<String>,
     /// What the app calls this network; invites carry it (`set_network_name`).
@@ -185,6 +203,8 @@ impl Node {
             dialing: Mutex::default(),
             workspace_handler: Mutex::default(),
             workspace_semaphores: Mutex::default(),
+            mcp_handler: Mutex::default(),
+            mcp_semaphores: Mutex::default(),
             reply_command: Mutex::new("codync-network".into()),
             network_name: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -662,6 +682,92 @@ impl Node {
         }
     }
 
+    /// Sets the sanitized read-only MCP connectors offered by this computer in `Hello`.
+    pub fn set_offered_mcps(&self, mcps: impl IntoIterator<Item = OfferedMcp>) {
+        let next = bound_offered_mcps(mcps.into_iter().collect());
+        let changed = {
+            let mut id = locked(&self.inner.identity);
+            if id.offered_mcps == next {
+                false
+            } else {
+                id.offered_mcps = next;
+                id.epoch = id.epoch.saturating_add(1);
+                true
+            }
+        };
+        if changed {
+            self.inner.changed.send_replace(());
+            if self.inner.ready.load(Ordering::Acquire) && locked(&self.inner.roster).is_some() {
+                self.inner.clone().hello_all();
+            }
+        }
+    }
+
+    /// Read-only MCP connectors currently advertised by this computer.
+    pub fn offered_mcps(&self) -> Vec<OfferedMcp> {
+        locked(&self.inner.identity).offered_mcps.clone()
+    }
+
+    /// Read-only MCP connectors last advertised by each remote member (`(peer_id, computer_name, mcps)`).
+    pub fn peer_offered_mcps(&self) -> Vec<(EndpointId, String, Vec<OfferedMcp>)> {
+        self.inner.peer_offered_mcps()
+    }
+
+    /// Registers the host handler for inbound cross-machine read-only MCP proxy RPC calls.
+    pub fn set_mcp_handler(&self, handler: Arc<dyn McpProxyHandler>) {
+        *locked(&self.inner.mcp_handler) = Some(handler);
+    }
+
+    /// Removes the inbound MCP proxy handler.
+    pub fn clear_mcp_handler(&self) {
+        *locked(&self.inner.mcp_handler) = None;
+    }
+
+    /// Sends a synchronous read-only MCP proxy request to `computer`.
+    pub async fn mcp_call(&self, computer: &str, request: McpProxyRequest) -> Result<McpProxyResponse> {
+        if let Err((code, msg)) = check_mcp_request(&request) {
+            return Ok(McpProxyResponse::err(code, msg));
+        }
+        let roster = self.inner.roster()?;
+        let target_id = roster.find(computer).ok_or_else(|| anyhow!("no computer called {computer}"))?;
+        let my_id = self.id();
+        if target_id == my_id {
+            let Some(handler) = locked(&self.inner.mcp_handler).clone() else {
+                return Ok(McpProxyResponse::err(
+                    McpProxyErrorCode::Unavailable,
+                    "MCP proxy handler is not registered on this node",
+                ));
+            };
+            let peer_name = roster.name(&my_id);
+            return Ok(handler.handle(McpRequestContext { peer: my_id, peer_name, request }).await);
+        }
+        let target_name = roster.name(&target_id);
+        if self.inner.needs_hello(target_id) {
+            match tokio::time::timeout(MCP_CALL_TIMEOUT, self.inner.hello(target_id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return Ok(McpProxyResponse::err(
+                        McpProxyErrorCode::Unavailable,
+                        format!("target host '{target_name}' is offline or unreachable: {e:#}"),
+                    ));
+                }
+                Err(_) => {
+                    self.inner.saw(target_id, None);
+                    return Ok(McpProxyResponse::err(
+                        McpProxyErrorCode::Timeout,
+                        format!("target host '{target_name}' timed out during hello"),
+                    ));
+                }
+            }
+        }
+        let wire_req = Request::McpCall(request);
+        match self.inner.call_with_timeout(target_id, &wire_req, MCP_CALL_TIMEOUT + Duration::from_secs(5)).await? {
+            Response::McpResult(resp) => Ok(resp),
+            Response::Refused { reason } => Ok(McpProxyResponse::err(McpProxyErrorCode::Forbidden, reason)),
+            _ => bail!("{target_name} gave an unexpected answer to mcp_call"),
+        }
+    }
+
     /// Stops answering and closes the endpoint (leaving a network, or quitting).
     pub async fn shutdown(&self) {
         let _ = self.router.shutdown().await;
@@ -705,6 +811,7 @@ impl Inner {
             senders: id.senders.clone(),
             client: id.client_sender.clone(),
             managers: id.managers.clone(),
+            offered_mcps: id.offered_mcps.clone(),
         }
     }
 

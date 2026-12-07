@@ -1,5 +1,6 @@
 //! What computers say to each other: one JSON request and one JSON answer per QUIC stream.
 
+use crate::mcp_proxy::{McpProxyRequest, McpProxyResponse, OfferedMcp};
 use crate::roster::Roster;
 use crate::workspace::{MAX_WORKSPACE_PAYLOAD, WorkspaceRequest, WorkspaceResponse};
 use anyhow::{Context, Result, anyhow, bail};
@@ -156,6 +157,8 @@ pub enum Request {
         client: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         managers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        offered_mcps: Vec<OfferedMcp>,
     },
     Deliver {
         envelope: Envelope,
@@ -172,6 +175,7 @@ pub enum Request {
         group_id: String,
         op: WorkspaceRequest,
     },
+    McpCall(McpProxyRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,6 +193,8 @@ pub enum Response {
         client: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         managers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        offered_mcps: Vec<OfferedMcp>,
     },
     Stored,
     Manage {
@@ -203,6 +209,7 @@ pub enum Response {
         reason: String,
     },
     Workspace(WorkspaceResponse),
+    McpResult(McpProxyResponse),
 }
 
 /// An invite: where to find the inviting computer and the one-time secret it waits for.

@@ -45,6 +45,46 @@ pub struct CatalogTool {
     pub input_schema: Option<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConnectorTool {
+    pub name: String,
+    pub description: String,
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+    pub input_schema: Option<Value>,
+}
+
+impl ConnectorTool {
+    pub(crate) fn is_strictly_read_only(&self) -> bool {
+        self.read_only_hint == Some(true) && self.destructive_hint != Some(true)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadonlyCallError {
+    NotFound(String),
+    NotReadOnly(String),
+    Timeout(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for ReadonlyCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::NotReadOnly(m) | Self::Timeout(m) | Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ReadonlyCallError {}
+
+#[derive(Clone)]
+enum SecondAction {
+    None,
+    Call { method: String, params: Value },
+    ReadOnlyCall { tool_name: String, arguments: Value },
+}
+
 #[derive(Clone)]
 pub(crate) enum ServerTarget {
     Connector(Box<Connector>),
@@ -179,7 +219,7 @@ fn no_redirect_http() -> &'static reqwest::Client {
     &CLIENT
 }
 
-async fn ensure_connectors_readable(hub: &Arc<Hub>) -> Result<()> {
+pub(crate) async fn ensure_connectors_readable(hub: &Arc<Hub>) -> Result<()> {
     if hub.store.secret_key.locked().is_none() && connectors_saved(&hub.store)? {
         vault::unlock(Arc::clone(hub)).await?;
     }
@@ -240,6 +280,45 @@ pub(crate) fn parse_catalog_tools(result: &Value) -> Result<Vec<CatalogTool>> {
     Ok(out)
 }
 
+pub(crate) fn parse_connector_tools(result: &Value) -> Result<Vec<ConnectorTool>> {
+    let items = result["tools"].as_array().ok_or_else(|| anyhow!("MCP server did not return tools"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item["name"].as_str() else { continue };
+        let description = item.get("description").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let ann = item.get("annotations");
+        let read_only_hint = ann.and_then(|a| a.get("readOnlyHint")).and_then(Value::as_bool);
+        let destructive_hint = ann.and_then(|a| a.get("destructiveHint")).and_then(Value::as_bool);
+        out.push(ConnectorTool {
+            name: name.to_owned(),
+            description,
+            read_only_hint,
+            destructive_hint,
+            input_schema: item.get("inputSchema").cloned(),
+        });
+    }
+    Ok(out)
+}
+
+fn prepare_second_rpc(tools_result: &Value, action: &SecondAction) -> Result<Option<(String, Value)>> {
+    match action {
+        SecondAction::None => Ok(None),
+        SecondAction::Call { method, params } => Ok(Some((method.clone(), params.clone()))),
+        SecondAction::ReadOnlyCall { tool_name, arguments } => {
+            let tools = parse_connector_tools(tools_result)?;
+            let Some(tool) = tools.iter().find(|t| t.name == *tool_name) else {
+                return Err(anyhow::Error::new(ReadonlyCallError::NotFound(format!("tool `{tool_name}` not found"))));
+            };
+            if !tool.is_strictly_read_only() {
+                return Err(anyhow::Error::new(ReadonlyCallError::NotReadOnly(format!(
+                    "tool `{tool_name}` is not read-only"
+                ))));
+            }
+            Ok(Some(("tools/call".to_owned(), json!({"name": tool_name, "arguments": arguments}))))
+        }
+    }
+}
+
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -269,11 +348,11 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize
     }
 }
 
-async fn stdio_session(
+async fn stdio_session_raw(
     hub: &Arc<Hub>,
     connector: &Connector,
-    second: Option<(&str, Value)>,
-) -> Result<(Vec<CatalogTool>, Option<Value>)> {
+    second: SecondAction,
+) -> Result<(Value, Option<Value>)> {
     let exe = connector.command.as_deref().ok_or_else(|| anyhow!("MCP server has no local command"))?;
     let mut command = Command::new(codync_agent::shell::program(exe));
     command.args(&connector.args);
@@ -315,20 +394,20 @@ async fn stdio_session(
         input.flush().await?;
 
         let tools_res = stdio_send_and_wait(&mut input, &mut lines, 2, "tools/list", json!({})).await?;
-        let tools = parse_catalog_tools(&tools_res)?;
-        let extra = if let Some((method, params)) = second {
-            Some(stdio_send_and_wait(&mut input, &mut lines, 3, method, params).await?)
+        let extra = if let Some((method, params)) = prepare_second_rpc(&tools_res, &second)? {
+            Some(stdio_send_and_wait(&mut input, &mut lines, 3, &method, params).await?)
         } else {
             None
         };
-        Ok((tools, extra))
+        Ok((tools_res, extra))
     };
 
-    let result =
-        tokio::time::timeout(MCP_RPC_TIMEOUT, session).await.map_err(|_| anyhow!("MCP server request timed out"))?;
+    let result = tokio::time::timeout(MCP_RPC_TIMEOUT, session)
+        .await
+        .map_err(|_| anyhow::Error::new(ReadonlyCallError::Timeout("MCP server request timed out".into())));
     let _ = child.kill().await;
     let _ = child.wait().await;
-    result
+    result?
 }
 
 async fn stdio_send_and_wait(
@@ -507,11 +586,11 @@ async fn sse_post(endpoint_url: &str, headers: &HeaderMap, id: u64, method: &str
     read_bounded_body(res).await
 }
 
-async fn remote_legacy_sse_session(
+async fn remote_legacy_sse_session_raw(
     url: &str,
     headers: &HeaderMap,
-    second: Option<(&str, Value)>,
-) -> Result<std::result::Result<(Vec<CatalogTool>, Option<Value>), u16>> {
+    second: SecondAction,
+) -> Result<std::result::Result<(Value, Option<Value>), u16>> {
     let res = no_redirect_http()
         .get(url)
         .headers(headers.clone())
@@ -600,10 +679,10 @@ async fn remote_legacy_sse_session(
     if tools_reply.get("error").is_some() {
         bail!("MCP server rejected tools/list");
     }
-    let tools = parse_catalog_tools(&tools_reply["result"])?;
+    let tools_res = tools_reply["result"].clone();
 
-    let extra = if let Some((method, params)) = second {
-        let extra_body = sse_post(&endpoint_url, headers, 3, method, params).await?;
+    let extra = if let Some((method, params)) = prepare_second_rpc(&tools_res, &second)? {
+        let extra_body = sse_post(&endpoint_url, headers, 3, &method, params).await?;
         let extra_reply = if !extra_body.iter().all(u8::is_ascii_whitespace)
             && let Ok(reply) = serde_json::from_slice::<Value>(&extra_body)
             && reply["id"] == 3
@@ -628,14 +707,14 @@ async fn remote_legacy_sse_session(
         None
     };
 
-    Ok(Ok((tools, extra)))
+    Ok(Ok((tools_res, extra)))
 }
 
-async fn remote_session(
+async fn remote_session_raw(
     hub: &Arc<Hub>,
     connector: &Connector,
-    second: Option<(&str, Value)>,
-) -> Result<(Vec<CatalogTool>, Option<Value>)> {
+    second: SecondAction,
+) -> Result<(Value, Option<Value>)> {
     for stale in [false, true] {
         let target = oauth::target(&hub.store, &connector.id, stale).await?;
         let url = target["url"].as_str().ok_or_else(|| anyhow!("MCP server target missing URL"))?;
@@ -656,7 +735,7 @@ async fn remote_session(
         });
         match post_streamable(url, &headers, &mut session, &init_req).await? {
             Err(401) if !stale && oauth_enabled => continue,
-            Err(400 | 404 | 405) => match remote_legacy_sse_session(url, &headers, second.clone()).await? {
+            Err(400 | 404 | 405) => match remote_legacy_sse_session_raw(url, &headers, second.clone()).await? {
                 Err(401) if !stale && oauth_enabled => continue,
                 Err(code) => bail!("MCP server rejected connection (HTTP {code})"),
                 Ok(res) => return Ok(res),
@@ -690,13 +769,13 @@ async fn remote_session(
         if tools_reply.get("error").is_some() {
             bail!("MCP server rejected tools/list");
         }
-        let tools = parse_catalog_tools(&tools_reply["result"])?;
-        let extra = if let Some((method, params)) = second.as_ref() {
+        let tools_res = tools_reply["result"].clone();
+        let extra = if let Some((method, params)) = prepare_second_rpc(&tools_res, &second)? {
             let reply = match post_streamable(
                 url,
                 &headers,
                 &mut session,
-                &json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": params}),
+                &json!({"jsonrpc": "2.0", "id": 3, "method": &method, "params": params}),
             )
             .await?
             {
@@ -711,9 +790,25 @@ async fn remote_session(
         } else {
             None
         };
-        return Ok((tools, extra));
+        return Ok((tools_res, extra));
     }
     bail!("MCP server authentication failed")
+}
+
+async fn connector_session_raw(
+    hub: &Arc<Hub>,
+    connector: &Connector,
+    second: SecondAction,
+) -> Result<(Value, Option<Value>)> {
+    if connector.command.is_some() {
+        stdio_session_raw(hub, connector, second).await
+    } else if connector.url.is_some() {
+        tokio::time::timeout(MCP_RPC_TIMEOUT, remote_session_raw(hub, connector, second))
+            .await
+            .map_err(|_| anyhow::Error::new(ReadonlyCallError::Timeout("MCP server request timed out".into())))?
+    } else {
+        Err(anyhow::Error::new(ReadonlyCallError::Failed("MCP server has no transport".into())))
+    }
 }
 
 async fn connector_session(
@@ -721,15 +816,37 @@ async fn connector_session(
     connector: &Connector,
     second: Option<(&str, Value)>,
 ) -> Result<(Vec<CatalogTool>, Option<Value>)> {
-    if connector.command.is_some() {
-        stdio_session(hub, connector, second).await
-    } else if connector.url.is_some() {
-        tokio::time::timeout(MCP_RPC_TIMEOUT, remote_session(hub, connector, second))
-            .await
-            .map_err(|_| anyhow!("MCP server request timed out"))?
-    } else {
-        bail!("MCP server has no transport")
+    let action = match second {
+        Some((method, params)) => SecondAction::Call { method: method.to_owned(), params },
+        None => SecondAction::None,
+    };
+    let (tools_res, extra) = connector_session_raw(hub, connector, action).await?;
+    Ok((parse_catalog_tools(&tools_res)?, extra))
+}
+
+pub(crate) async fn connector_list_tools(hub: &Arc<Hub>, connector: &Connector) -> Result<Vec<ConnectorTool>> {
+    let (tools_res, _) = connector_session_raw(hub, connector, SecondAction::None).await?;
+    parse_connector_tools(&tools_res)
+}
+
+pub(crate) async fn connector_call_readonly(
+    hub: &Arc<Hub>,
+    connector: &Connector,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<Value> {
+    if !arguments.is_object() {
+        return Err(anyhow::Error::new(ReadonlyCallError::Failed("tool arguments must be a JSON object".into())));
     }
+    let (_, extra) = connector_session_raw(
+        hub,
+        connector,
+        SecondAction::ReadOnlyCall { tool_name: tool_name.to_owned(), arguments: arguments.clone() },
+    )
+    .await?;
+    let raw = extra
+        .ok_or_else(|| anyhow::Error::new(ReadonlyCallError::Failed("MCP server returned no tool result".into())))?;
+    Ok(normalize_tool_result(&raw))
 }
 
 pub(crate) fn extract_resource_content(result: &Value, uri: &str) -> Result<(String, Vec<u8>)> {

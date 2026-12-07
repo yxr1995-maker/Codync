@@ -14,7 +14,7 @@ use std::sync::Mutex;
 /// (a routine, background work, a follow-up, a message to another bot, the bot's instructions, skills, fallbacks or
 /// memory, a dev server, the team) could act later or elsewhere without the ceiling, so it is refused, and so is any
 /// tool added after this list: a new tool is held until it is listed here.
-const UNDER_CEILING: [&str; 22] = [
+const UNDER_CEILING: [&str; 24] = [
     "send_message",
     "send_file",
     "request_decision",
@@ -37,6 +37,8 @@ const UNDER_CEILING: [&str; 22] = [
     "remote_list_dir",
     "remote_read_file",
     "remote_search_files",
+    "remote_mcp_tools",
+    "remote_mcp_call",
 ];
 
 /// Each bot's ceiling, keyed by the bot whose turn runs (a thread's own id for a thread); a bot under none has no entry.
@@ -169,6 +171,8 @@ mod tests {
         assert!(ceilings.check_tool("a", "remote_read_file").is_ok(), "remote reads are allowed under a ceiling");
         assert!(ceilings.check_tool("a", "remote_list_dir").is_ok(), "remote listing is allowed under a ceiling");
         assert!(ceilings.check_tool("a", "remote_search_files").is_ok(), "remote search is allowed under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_mcp_tools").is_ok(), "remote_mcp_tools is allowed under a ceiling");
+        assert!(ceilings.check_tool("a", "remote_mcp_call").is_ok(), "remote_mcp_call is allowed under a ceiling");
         assert!(ceilings.check_tool("a", "remote_write_file").is_err(), "remote writes are blocked under a ceiling");
         assert!(ceilings.check_tool("a", "remote_edit_file").is_err(), "remote edits are blocked under a ceiling");
         assert!(ceilings.check_tool("a", "remote_delete_file").is_err(), "remote deletes are blocked under a ceiling");

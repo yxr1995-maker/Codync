@@ -107,13 +107,17 @@ impl Inner {
                     senders: local.senders,
                     client: local.client,
                     managers: local.managers,
+                    offered_mcps: local.offered_mcps,
                 };
                 match ask_with_timeout(&conn, &probe, probe_timeout).await {
-                    Ok(Response::Hello { roster, agents, senders, client, managers }) => {
+                    Ok(Response::Hello { roster, agents, senders, client, managers, offered_mcps }) => {
                         self.touch_conn(&conn);
                         self.backoff_reset(id);
                         let _ = self.merge(&roster);
-                        self.saw(id, Some(super::directory::SeenOffer { agents, senders, client, managers }));
+                        self.saw(
+                            id,
+                            Some(super::directory::SeenOffer { agents, senders, client, managers, offered_mcps }),
+                        );
                     }
                     Ok(_) => {
                         tracing::warn!(peer = %id.fmt_short(), name = %self.peer_label(id), "stale p2p connection probe refused; evicting and redialing");

@@ -117,6 +117,12 @@ const LOCAL_ONLY: &[&str] = &[
     // read-only, and change only a bot's own Reachable by cloud assistants row (`updateBot`).
     "setNetworkRules",
     "setAccessRules",
+    // Cross-computer MCP sharing toggles and remote MCP proxy calls are computer-local only.
+    "networkMcpShareSet",
+    "networkMcpShareList",
+    "remoteMcpTools",
+    "remoteMcpCall",
+    "mcpProxyAudit",
     // Plugins are installed, enabled, disabled, reloaded, or uninstalled from this computer only; paired devices read snapshots and UI assets.
     "pluginInstall",
     "pluginEnable",
@@ -378,6 +384,20 @@ mod tests {
         assert!(permit(&screen_only, "botDiagnostics").is_err(), "screen-only device must get Forbidden");
         assert!(permit(&none, "botDiagnostics").is_err(), "scopeless device must get Forbidden");
         assert!(permit(&pairing, "botDiagnostics").is_err(), "pairing channel must get Forbidden");
+    }
+
+    #[test]
+    fn permit_network_mcp_proxy_methods_are_local_only() {
+        let control = Caller::Device { key: "k".into(), scopes: vec![Scope::Control] };
+        let both = Caller::Device { key: "k".into(), scopes: vec![Scope::Control, Scope::Screen] };
+        let pairing = Caller::Pairing { key: "k".into() };
+        for method in ["networkMcpShareSet", "networkMcpShareList", "remoteMcpTools", "remoteMcpCall", "mcpProxyAudit"]
+        {
+            assert!(permit(&Caller::Local, method).is_ok(), "{method} must be permitted locally");
+            assert!(permit(&control, method).is_err(), "{method} must be Forbidden for control device");
+            assert!(permit(&both, method).is_err(), "{method} must be Forbidden for device with all scopes");
+            assert!(permit(&pairing, method).is_err(), "{method} must be Forbidden for pairing");
+        }
     }
 
     #[test]

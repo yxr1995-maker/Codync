@@ -27,6 +27,12 @@ pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<Contr
         "networkRecover" => network::recover(hub, which, str_arg(&b, "code")?)?,
         "setNetworkRules" => network::set_rules(hub, which, &b["rules"]).await?,
         "setAccessRules" => crate::access::api::set(hub, &b["rows"]).await?,
+        "networkMcpShareSet" => {
+            let enabled = b["enabled"].as_bool().ok_or_else(|| anyhow::anyhow!("`enabled` is required"))?;
+            let refresh = b["refresh"].as_bool().unwrap_or(true);
+            network::mcp_share_set(hub, str_arg(&b, "connectorId")?, enabled, refresh).await?
+        }
+        "networkMcpShareList" => network::mcp_share_list(hub)?,
         _ => return Ok(ControlFlow::Continue(b)),
     }))
 }

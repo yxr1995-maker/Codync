@@ -18,14 +18,15 @@ impl Inner {
             senders: local.senders,
             client: local.client,
             managers: local.managers,
+            offered_mcps: local.offered_mcps,
         };
         let answer = self.call(id, &request).await;
         let offer = match answer {
-            Ok(Response::Hello { roster, agents, senders, client, managers }) => {
+            Ok(Response::Hello { roster, agents, senders, client, managers, offered_mcps }) => {
                 self.merge(&roster)?;
                 self.backoff_reset(id);
                 self.clone().flush(id);
-                super::directory::SeenOffer { agents, senders, client, managers }
+                super::directory::SeenOffer { agents, senders, client, managers, offered_mcps }
             }
             Ok(Response::Refused { reason }) => {
                 self.saw(id, None);

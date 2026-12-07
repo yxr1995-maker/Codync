@@ -279,3 +279,13 @@ pub async fn set_rules(hub: &Hub, network: Option<&str>, rules: &Value) -> Resul
     crate::access::api::applied(hub);
     Ok(status(hub))
 }
+
+/// `networkMcpShareSet`: enables or disables cross-computer read-only sharing for a local MCP connector.
+pub async fn mcp_share_set(hub: &Arc<Hub>, connector_id: &str, enabled: bool, refresh: bool) -> Result<Value> {
+    super::mcp_proxy::share_set(hub, connector_id, enabled, refresh).await
+}
+
+/// `networkMcpShareList`: lists local MCP connectors, sharing switches, and read-only tool summaries (no secrets).
+pub fn mcp_share_list(hub: &Arc<Hub>) -> Result<Value> {
+    super::mcp_proxy::share_list(hub)
+}

@@ -2,6 +2,10 @@
 
 use super::{Inner, check_name, locked, remember};
 use crate::guard::digest;
+use crate::mcp_proxy::{
+    MAX_CONCURRENT_MCP_OPS_PER_PEER, MAX_MCP_RESULT_BYTES, MCP_CALL_TIMEOUT, McpProxyErrorCode, McpProxyRequest,
+    McpProxyResponse, McpRequestContext, cap_result_bytes, check_mcp_request,
+};
 use crate::reach::Reach;
 use crate::roster::Change;
 use crate::rules::{self, Access};
@@ -91,11 +95,11 @@ impl Inner {
         // It answers, so letters that waited for it can go.
         self.clone().flush(peer);
         match request {
-            Request::Hello { roster: theirs, agents, senders, client, managers } => {
+            Request::Hello { roster: theirs, agents, senders, client, managers, offered_mcps } => {
                 if let Err(e) = self.merge(&theirs) {
                     tracing::warn!(error = format!("{e:#}"), "couldn't save the roster");
                 }
-                self.saw(peer, Some(super::directory::SeenOffer { agents, senders, client, managers }));
+                self.saw(peer, Some(super::directory::SeenOffer { agents, senders, client, managers, offered_mcps }));
                 let local = self.local_hello();
                 Response::Hello {
                     roster: self.roster().unwrap_or(roster),
@@ -103,6 +107,7 @@ impl Inner {
                     senders: local.senders,
                     client: local.client,
                     managers: local.managers,
+                    offered_mcps: local.offered_mcps,
                 }
             }
             Request::Deliver { envelope } => self.take(peer, envelope).await,
@@ -112,6 +117,10 @@ impl Inner {
             Request::WorkspaceOp { caller_agent, group_id, op } => {
                 let peer_name = roster.name(&peer);
                 self.handle_workspace_op(peer, peer_name, caller_agent, group_id, op).await
+            }
+            Request::McpCall(req) => {
+                let peer_name = roster.name(&peer);
+                self.handle_mcp_call(peer, peer_name, req).await
             }
             Request::Join { .. } => unreachable!("handled above"),
         }
@@ -156,6 +165,87 @@ impl Inner {
         match handler(req).await {
             Ok(payload) => Response::Manage { payload },
             Err(reason) => refuse(reason),
+        }
+    }
+
+    async fn handle_mcp_call(self: &Arc<Self>, peer: EndpointId, peer_name: String, req: McpProxyRequest) -> Response {
+        self.handle_mcp_call_with_timeouts(peer, peer_name, req, Duration::from_secs(5), MCP_CALL_TIMEOUT).await
+    }
+
+    async fn handle_mcp_call_with_timeouts(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        peer_name: String,
+        req: McpProxyRequest,
+        acquire_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Response {
+        if !self.ready.load(Ordering::Acquire) {
+            return Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Unavailable,
+                "this computer is still starting",
+            ));
+        }
+        if let Err((code, msg)) = check_mcp_request(&req) {
+            return Response::McpResult(McpProxyResponse::err(code, msg));
+        }
+        if !self.owns_peer_agent(&peer, &req.caller_agent) {
+            return Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Unauthorized,
+                format!("agent {} is not offered by {peer_name}", req.caller_agent),
+            ));
+        }
+        let access = if peer == self.me() {
+            Access::Allow
+        } else {
+            let default = *locked(&self.default_access);
+            rules::access(&locked(&self.rules), default, &peer_name, &req.caller_agent, "*")
+        };
+        if access != Access::Allow {
+            return Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Forbidden,
+                format!("MCP access is not allowed for {}@{peer_name}", req.caller_agent),
+            ));
+        }
+        let Some(handler) = locked(&self.mcp_handler).clone() else {
+            return Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Unavailable,
+                "MCP proxy handler is not registered on this node",
+            ));
+        };
+        let sem = {
+            let mut map = locked(&self.mcp_semaphores);
+            map.entry(peer).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_OPS_PER_PEER))).clone()
+        };
+        let Ok(Ok(permit)) = tokio::time::timeout(acquire_timeout, sem.acquire_owned()).await else {
+            return Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Unavailable,
+                "too many concurrent MCP requests from peer",
+            ));
+        };
+        let ctx = McpRequestContext { peer, peer_name, request: req };
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            handler.handle(ctx).await
+        });
+        let abort = worker.abort_handle();
+        match tokio::time::timeout(call_timeout, worker).await {
+            Ok(Ok(mut resp)) => {
+                if let Some(val) = resp.result.take() {
+                    let (capped, truncated) = cap_result_bytes(val, MAX_MCP_RESULT_BYTES);
+                    resp.result = Some(capped);
+                    resp.truncated = resp.truncated || truncated;
+                }
+                Response::McpResult(resp)
+            }
+            Ok(Err(err)) => Response::McpResult(McpProxyResponse::err(
+                McpProxyErrorCode::Internal,
+                format!("MCP worker failed: {err}"),
+            )),
+            Err(_) => {
+                abort.abort();
+                Response::McpResult(McpProxyResponse::err(McpProxyErrorCode::Timeout, "MCP tool call timed out"))
+            }
         }
     }
 
@@ -842,6 +932,170 @@ mod tests {
         .expect("permit released after worker exited");
         drop(held);
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_OPS_PER_PEER);
+
+        for node in [&desk, &laptop] {
+            node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct MockMcpHandler {
+        delay: Duration,
+        oversize: bool,
+    }
+
+    impl crate::mcp_proxy::McpProxyHandler for MockMcpHandler {
+        fn handle<'a>(
+            &'a self,
+            ctx: McpRequestContext,
+        ) -> std::pin::Pin<Box<dyn Future<Output = McpProxyResponse> + Send + 'a>> {
+            let delay = self.delay;
+            let oversize = self.oversize;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if oversize {
+                    McpProxyResponse::ok(
+                        serde_json::json!({"content": [{"type": "text", "text": "x".repeat(MAX_MCP_RESULT_BYTES + 2048)}]}),
+                        false,
+                    )
+                } else {
+                    McpProxyResponse::ok(
+                        serde_json::json!({"content": [{"type": "text", "text": format!("ok:{}", ctx.request.tool_name)}]}),
+                        false,
+                    )
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "covers access, spoofed caller, truncation, timeout, and hello offer")]
+    async fn mcp_call_enforces_access_concurrency_timeout_and_truncation() {
+        let root = std::env::temp_dir().join(format!("codync-network-mcp-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        desk.set_agents([agent("owner")]);
+        desk.set_default_access(Access::Auto);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_agents([agent("coder")]);
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        desk.peers().await.expect("desk hears laptop");
+
+        let peer_id = laptop.id();
+        let req = McpProxyRequest {
+            request_id: "req-1".into(),
+            caller_agent: "coder".into(),
+            connector_id: "conn-1".into(),
+            tool_name: "read_data".into(),
+            arguments: serde_json::json!({"q": "hi"}),
+        };
+
+        // 1. Access != Allow (Auto) is refused with Forbidden.
+        desk.set_mcp_handler(Arc::new(MockMcpHandler { delay: Duration::ZERO, oversize: false }));
+        let denied = desk
+            .inner
+            .handle_mcp_call_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                req.clone(),
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(matches!(
+            denied,
+            Response::McpResult(McpProxyResponse { ok: false, error_code: Some(McpProxyErrorCode::Forbidden), .. })
+        ));
+
+        // 2. Spoofed caller agent is refused with Unauthorized even under Allow.
+        desk.set_default_access(Access::Allow);
+        let mut spoof = req.clone();
+        spoof.caller_agent = "ghost".into();
+        let unauth = desk
+            .inner
+            .handle_mcp_call_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                spoof,
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(matches!(
+            unauth,
+            Response::McpResult(McpProxyResponse { ok: false, error_code: Some(McpProxyErrorCode::Unauthorized), .. })
+        ));
+
+        // 3. Oversized result is capped and marked truncated.
+        desk.set_mcp_handler(Arc::new(MockMcpHandler { delay: Duration::ZERO, oversize: true }));
+        let large = desk
+            .inner
+            .handle_mcp_call_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                req.clone(),
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+            )
+            .await;
+        match large {
+            Response::McpResult(resp) => {
+                assert!(resp.ok && resp.truncated);
+                let result = resp.result.expect("result");
+                assert!(serde_json::to_vec(&result).expect("ser").len() <= MAX_MCP_RESULT_BYTES);
+            }
+            _ => panic!("expected McpResult"),
+        }
+
+        // 4. Short timeout aborts cleanly and frees permit.
+        desk.set_mcp_handler(Arc::new(MockMcpHandler { delay: Duration::from_secs(5), oversize: false }));
+        let timed_out = desk
+            .inner
+            .handle_mcp_call_with_timeouts(
+                peer_id,
+                "laptop".into(),
+                req.clone(),
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(matches!(
+            timed_out,
+            Response::McpResult(McpProxyResponse { ok: false, error_code: Some(McpProxyErrorCode::Timeout), .. })
+        ));
+
+        let sem = {
+            let mut map = locked(&desk.inner.mcp_semaphores);
+            map.entry(peer_id).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_OPS_PER_PEER))).clone()
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sem.available_permits() < MAX_CONCURRENT_MCP_OPS_PER_PEER {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("permit released after timeout abort");
+
+        // 5. Offered MCPs propagate through Hello.
+        desk.set_offered_mcps([crate::mcp_proxy::OfferedMcp {
+            connector_id: "conn-1".into(),
+            name: "Docs".into(),
+            description: "Read-only docs".into(),
+            tools: vec![crate::mcp_proxy::McpToolSummary {
+                name: "read_data".into(),
+                description: "Reads".into(),
+                input_schema: None,
+                read_only: true,
+            }],
+        }]);
+        laptop.peers().await.expect("laptop hears desk");
+        let offers = laptop.peer_offered_mcps();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].2[0].connector_id, "conn-1");
+        assert_eq!(offers[0].2[0].tools[0].name, "read_data");
 
         for node in [&desk, &laptop] {
             node.shutdown().await;

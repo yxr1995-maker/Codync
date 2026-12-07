@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 mod local;
 mod push;
 mod remote;
+pub(crate) mod remote_proxy;
 pub use local::serve_local;
 pub(crate) mod tool_bridge;
 pub(crate) mod ui_resource;
@@ -283,6 +284,7 @@ pub(crate) fn chat_tools(chat: ChatOf) -> Value {
         list.push(crate::chat::skills::tool());
         list.extend(crate::dev_servers::tools());
         list.extend(crate::chat::work::tools());
+        list.extend(remote_proxy::tools());
         list.retain(|tool| crate::chat::work::thread_may(chat, tool["name"].as_str().unwrap_or_default()));
         if chat == ChatOf::Thread {
             list.push(crate::chat::work::ask_chat::tool());
@@ -500,6 +502,8 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Chat if params["name"] == crate::chat::work::ask_chat::TOOL => {
             ("chatCall", crate::chat::work::ask_chat::WAIT + Duration::from_secs(20))
         }
+        Server::Chat if params["name"] == remote_proxy::TOOLS[0] => ("remoteMcpTools", Duration::from_secs(10)),
+        Server::Chat if params["name"] == remote_proxy::TOOLS[1] => ("remoteMcpCall", Duration::from_secs(40)),
         Server::Chat => ("chatCall", Duration::from_secs(if params["name"] == "send_file" { 70 } else { 30 })),
         Server::Team => ("teamCall", Duration::from_secs(30)),
         Server::Manage => ("manageCall", crate::chat::own_action::APPROVAL_TIMEOUT + Duration::from_secs(30)),

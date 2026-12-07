@@ -10,6 +10,7 @@
 
 mod api;
 mod handles;
+pub mod mcp_proxy;
 pub(crate) mod saved;
 pub mod sessions;
 pub mod workspace_proxy;
@@ -19,11 +20,14 @@ use crate::hub::Hub;
 use anyhow::{Context, Result, anyhow, bail};
 use codync_network::{Address, Agent, AgentKind, Connector, Node, Peer, Reach};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use api::{create, emit, invite, join, leave, peers, promote, recover, remove, set_rules, status, view};
+pub use api::{
+    create, emit, invite, join, leave, mcp_share_list, mcp_share_set, peers, promote, recover, remove, set_rules,
+    status, view,
+};
 pub use handles::{MAX_LEN, handle, numbered};
 
 /// Every address name ever given to one of this computer's bots (name → bot id).
@@ -71,6 +75,10 @@ pub struct Network {
     pub(crate) changing: tokio::sync::Mutex<()>,
     /// Coding agents' sessions on this computer, with their mail.
     pub sessions: sessions::Sessions,
+    /// Bounded in-memory audit ring buffer for inbound cross-computer MCP proxy calls.
+    mcp_audit: Mutex<VecDeque<mcp_proxy::McpProxyAuditEntry>>,
+    /// In-flight background MCP tool-cache refreshes keyed by connector id.
+    mcp_refreshing: Mutex<HashSet<String>>,
 }
 
 /// Who a `message_bot` request is for.
@@ -309,6 +317,26 @@ impl Network {
         }
     }
 
+    pub(crate) fn record_mcp_audit(&self, entry: mcp_proxy::McpProxyAuditEntry) {
+        let mut guard = self.mcp_audit.locked();
+        if guard.len() >= mcp_proxy::MAX_MCP_AUDIT {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn mcp_audit_entries(&self) -> Vec<mcp_proxy::McpProxyAuditEntry> {
+        self.mcp_audit.locked().iter().cloned().collect()
+    }
+
+    pub(crate) fn begin_mcp_refresh(&self, connector_id: &str) -> bool {
+        self.mcp_refreshing.locked().insert(connector_id.to_owned())
+    }
+
+    pub(crate) fn finish_mcp_refresh(&self, connector_id: &str) {
+        self.mcp_refreshing.locked().remove(connector_id);
+    }
+
     /// An address name no bot or session was ever given, from `base`, kept for `owner` (a
     /// session's key) from now on: a bot never takes it, also after the session is renamed.
     pub fn reserve(&self, store: &crate::store::Store, base: &str, owner: &str) -> Result<String> {
@@ -427,7 +455,7 @@ fn is_cloud(computer: &str) -> bool {
 }
 
 /// `computer.network`: a computer named with its network, while this computer is in several.
-fn qualified(computer: &str, network: &str) -> String {
+pub(crate) fn qualified(computer: &str, network: &str) -> String {
     format!("{computer}.{network}")
 }
 
@@ -558,6 +586,7 @@ fn take_in(
     let slot = Slot { id, name, connector, node: Arc::new(node) };
     slot.node
         .set_workspace_handler(Arc::new(workspace_proxy::HostWorkspaceHandler::new(hub.clone(), slot.name.clone())));
+    slot.node.set_mcp_handler(Arc::new(mcp_proxy::HostMcpProxyHandler::new(Arc::downgrade(hub))));
     hub.network.slots.locked().push(slot.clone());
     tokio::spawn(watch(hub.clone(), slot.node.changes()));
     publish(hub);
@@ -583,6 +612,7 @@ pub(crate) fn register_manage_handler(hub: &Arc<Hub>, node: &Node) {
 pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node) -> Slot {
     node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
+    node.set_mcp_handler(Arc::new(mcp_proxy::HostMcpProxyHandler::new(Arc::downgrade(hub))));
     let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
     hub.network.slots.locked().push(slot.clone());
     publish(hub);
@@ -639,6 +669,7 @@ pub fn publish(hub: &Hub) {
     drop(handles);
     hub.network.share_senders();
     let sessions: Vec<_> = hub.network.sessions.all(&hub.store).into_iter().filter(|s| !s.temporary).collect();
+    let (offered_mcps, stale_mcps) = mcp_proxy::offered_mcps_for_hub(hub);
     for slot in slots {
         // A session is offered only where a rule opens it by name ([`codync_network::rules::opens`]).
         let rules = slot.node.rules();
@@ -649,7 +680,9 @@ pub fn publish(hub: &Hub) {
         });
         slot.node.set_managers(managers.clone());
         slot.node.set_agents(agents.iter().cloned().chain(opened).collect::<Vec<_>>());
+        slot.node.set_offered_mcps(offered_mcps.clone());
     }
+    mcp_proxy::schedule_stale_refreshes(hub, stale_mcps);
 }
 
 /// Every address name ever given out (name → bot id, or a session's key).
