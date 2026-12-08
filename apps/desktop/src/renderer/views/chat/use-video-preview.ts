@@ -71,7 +71,7 @@ export function useVideoPreview(file: SharedFile, entryId: string) {
     if (video) {
       video.load()
       // The element's own onError reports a failed playback; an autoplay refusal needs nothing.
-      // eslint-disable-next-line no-restricted-syntax
+      // eslint-disable-next-line no-restricted-syntax -- play().catch() suppresses browser autoplay refusal while onError handles playback errors
       void video.play().catch(() => {})
     }
   }, [file.name])

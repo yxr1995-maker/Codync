@@ -124,7 +124,7 @@ async fn approve_remote(
         );
     }
     let (reply, answer) = oneshot::channel();
-    hub.send_cmd(&approver.id, Cmd::Approve { title, detail, reply })?;
+    hub.send_cmd(&approver.id, Cmd::Approve { title, detail, reply, allow_idle: true })?;
     let why = match tokio::time::timeout_at(deadline, answer).await {
         Ok(Ok(true)) => return Ok(()),
         Ok(_) => "the target host owner didn't allow this change; nothing changed",
@@ -542,7 +542,8 @@ fn origin_label(req: &ManageRequest) -> String {
 
 async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Value> {
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
-    check_created(&hub.store)?;
+    let approver = approver_bot(hub)?;
+    check_created(&hub.store, &approver)?;
     let args = &req.payload["args"];
     let mut fields = setup_patch(args, &[])?;
     if !fields.contains_key("name") {
@@ -568,7 +569,7 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     check_remote_connectors(&hub.store, &connectors)?;
     let skills = parse_id_list(args, "skills", MAX_SKILLS)?.unwrap_or_default();
     check_remote_skills(&hub.store, &skills)?;
-    let (routines, lines) = routines(hub, "", args)?;
+    let (routines, lines) = routines(hub, "", args, &approver)?;
 
     fields.insert("mode".into(), codync_agent::modes::AUTO.into());
     fields.insert("manageTeam".into(), false.into());
@@ -589,7 +590,6 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
 
     let name = cfg.name.clone();
     let seen = writes::roster(&hub.store)?;
-    let approver = approver_bot(hub)?;
     if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) || computer_access {
         let mut detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
         if computer_access {
@@ -602,11 +602,12 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     let actor = format!("remote:{}@{}", req.from_agent, req.computer);
     let (created_id, saved) = {
         let hub = hub.clone();
+        let approver_check = approver.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut writing = hub.team_writes.lock();
             let created = hub.create_bot_if(cfg, || {
                 writing.check_roster(&writes::roster(&hub.store)?, &seen, &actor)?;
-                check_created(&hub.store)
+                check_created(&hub.store, &approver_check)
             })?;
             let id = created["id"].as_str().context("the new bot has no id")?.to_owned();
             let saved = save_routines(&hub, &id, &routines);
@@ -629,14 +630,14 @@ async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     if !args["hidden"].is_null() {
         fields.insert("hidden".into(), args["hidden"].as_bool().context("hidden must be true or false")?.into());
     }
-    let (routines, lines) = routines(hub, &id, args)?;
+    let approver = approver_bot(hub)?;
+    let (routines, lines) = routines(hub, &id, args, &approver)?;
     if fields.is_empty() && routines.is_empty() {
         bail!("nothing to change");
     }
     let model = model_after(&fields, target.model.as_deref());
     check_model_options(hub, &target.backend, target.login_profile.as_deref(), model, &fields, deadline).await?;
     let seen = writes::Seen::of(hub, &target);
-    let approver = approver_bot(hub)?;
     if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) {
         let detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
         approve_remote(hub, &approver, format!("Remote change bot {}", target.name), detail, deadline).await?;

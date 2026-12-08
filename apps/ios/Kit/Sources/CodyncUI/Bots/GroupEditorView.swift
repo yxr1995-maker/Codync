@@ -12,6 +12,8 @@ public struct GroupEditorView: View {
     @State private var members: [String]
     @State private var workspace: String?
     @State private var pickingFolder = false
+    /// The group's limits on its room turns; nil from a host without them.
+    @State private var limits: [String: Limit]?
     @State private var query = ""
     @State private var adding = false
     @State private var saving = false
@@ -24,6 +26,7 @@ public struct GroupEditorView: View {
         _about = State(initialValue: group.description)
         _members = State(initialValue: group.members)
         _workspace = State(initialValue: group.projects?.first)
+        _limits = State(initialValue: group.limits)
     }
 
     private var picked: [Bot] { members.compactMap { model.bots[$0] } }
@@ -159,6 +162,12 @@ public struct GroupEditorView: View {
                             .padding(.top, 10)
                     }
                     .animation(Motion.layout, value: members)
+                    if limits != nil {
+                        CardSection("Limits", fold: "group.limits") {
+                            ForEach(Limit.Key.group, id: \.self) { LimitRows(key: $0, limits: $limits) }
+                        }
+                        .animation(Motion.layout, value: limits)
+                    }
                     if let error {
                         Text(L10n.tr(error)).font(.footnote).foregroundStyle(Palette.danger).transition(.opacity)
                     }
@@ -220,6 +229,7 @@ public struct GroupEditorView: View {
                 var draft = GroupDraft(name: finalName, description: about, members: members, projects: workspace.map { [$0] } ?? [])
                 draft.id = groupId
                 draft.pinned = model.bots[groupId]?.pinned
+                draft.limits = limits
                 try await model.updateGroup(draft)
                 dismiss()
             } catch {

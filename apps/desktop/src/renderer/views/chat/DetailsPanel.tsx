@@ -3,10 +3,10 @@ import { hasLibrary } from '@shared/artifacts'
 import { fill } from '@shared/fill'
 import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
 import { PluginSlotFrame } from '../PluginSlotFrame'
-import { closeView, hasTerminal, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, showView, storedPanelLayout, threadTab, toggleSplit, type MultiView, type PanelView } from '@shared/panel-layout'
+import { closeView, hasTerminal, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, showView, threadTab, toggleSplit, type MultiView, type PanelView, type ThreadTab } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
 import type { WorkTask } from '@shared/work'
-import type { ReactNode } from 'react'
+import { createContext, type ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
 import { CardSection, ChoicePicker, IconButton, RowLabel, ValueRow } from '../../components/Controls'
@@ -30,6 +30,7 @@ import { PreviewPanel } from './PreviewPanel'
 import { previewWorkbench, usePreviewWorkbench, workspaceDocumentId, type PreviewTabId } from './preview-workbench'
 import { previewTabView } from './preview-tab'
 import { ThreadChat } from './ThreadChat'
+import { PLAN_VIEW } from './PlanPanel'
 import { NO_BAR_SLOTS, WindowBarSlots } from '../WindowBar'
 import { WorkTimeline } from './WorkTimeline'
 import '../bots/bots.css'
@@ -40,15 +41,19 @@ import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-
 import { GroupKanbanPanel } from './GroupKanbanPanel'
 import { hasGroupExtensionViews } from './group-kanban-view'
 
-export type DetailsTab = PanelView
+/** A tab of the panel: a view, the side chat, the plan, or one of the bot's threads. */
+export type DetailsTab = PanelView | 'chat' | 'plan' | ThreadTab
 
 /** The bot's own chat, a view only beside one of its threads. */
 const SIDE_CHAT = { id: 'chat', label: 'Side chat', icon: 'bubble.left.and.bubble.right', key: 'h' }
 
+/** Every view, and the threads' tabs (the panel itself knows which are this bot's). */
+const anyTab = (tab: string) => isThreadTab(tab) || tab === SIDE_CHAT.id || tab === PLAN_VIEW.id || PANEL_VIEWS.some((v) => v.id === tab)
+
 /** Shows `view` of the panel, in the pane that has its tab or as a new tab of the first. A preview tab is mounted in
  * this bot's session-only overlay, never in the shared preference. */
-export const showPanelView = (botId: string, view: PanelView | 'chat' | `${MultiView}:${string}`) => {
-  const base = storedPanelLayout(prefs.panelLayout.get())
+export const showPanelView = (botId: string, view: DetailsTab | `${MultiView}:${string}`) => {
+  const base = panelLayout(prefs.panelLayout.get(), anyTab)
   if (view === 'preview') {
     previewWorkbench.openPreviewTab(botId, base)
     return
@@ -61,9 +66,17 @@ export const showPanelView = (botId: string, view: PanelView | 'chat' | `${Multi
   prefs.panelLayout.set(showView(base, view))
 }
 
+/** The bot's work that has a tab of its own in the panel: a task with a thread, but `except` (the thread the panel
+ * sits beside). */
+export const panelThreads = (bot: Bot | null | undefined, except?: string) => (bot?.work ?? []).filter((t) => t.thread && t.id !== except)
+
+/** Opens one of the chat's bot's threads as a tab of the panel beside the chat (a chat's `Planning · …` notice):
+ * false when the thread isn't among the bot's work, so the panel has no tab for it. */
+export const OpenPanelThread = createContext<((taskId: string) => boolean) | null>(null)
+
 /** Splits the panel into two panes, or joins them, keeping this bot's preview tabs in its own overlay. */
 export function splitPanel(botId: string) {
-  const base = storedPanelLayout(prefs.panelLayout.get())
+  const base = panelLayout(prefs.panelLayout.get(), anyTab)
   const next = toggleSplit(previewWorkbench.layout(botId, base))
   const nextBase = nextSharedLayout(base, next)
   previewWorkbench.applyEffectiveLayout(botId, nextBase, next)
@@ -80,9 +93,9 @@ export function splitPanel(botId: string) {
  * thread has opens that thread as a tab of its pane, named by the task, beside the views; it closes like them and goes
  * when its task leaves the box. A group renders as a single scrollable flow: its avatar, goal, shared tasks, members,
  * any extension views, and group settings. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
- * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view.
+ * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view; beside a plan thread, so is its plan (`plan`).
  */
-export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat }: {
+export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat, plan }: {
   botId: string
   routineId: string | null
   editGroup: () => void
@@ -99,6 +112,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   thread?: WorkTask
   /** The bot's chat, as a view beside `thread`. */
   sideChat?: ReactNode
+  /** The plan, as a view beside a plan thread (`PlanPanel`). */
+  plan?: ReactNode
 }) {
   const tr = useTr()
   const store = useStore()
@@ -110,8 +125,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   const host = store.hostVersion?.version
   const own = PANEL_VIEWS.filter((v) => (v.id !== 'library' || hasLibrary(host)) && (v.id !== 'terminal' || hasTerminal(host)))
   // The bot's threads open as tabs too, named by their task; a thread's tab goes with its task.
-  const threads = (bot?.work ?? []).filter((t) => t.thread && t.id !== thread?.id)
-  const fixed: PaneView[] = [...own, ...(sideChat ? [SIDE_CHAT] : []), ...threads.map((t) => ({ id: threadTab(t.id), label: t.title, icon: 'arrow.triangle.branch', verbatim: true }))]
+  const threads = panelThreads(bot, thread?.id)
+  const fixed: PaneView[] = [...own, ...(sideChat ? [SIDE_CHAT] : []), ...(plan ? [PLAN_VIEW] : []), ...threads.map((t) => ({ id: threadTab(t.id), label: t.title, icon: 'arrow.triangle.branch', verbatim: true }))]
   const [stored, setStored] = usePref(prefs.panelLayout)
   const [openedPluginTab, setOpenedPluginTab] = useState<PluginGroupDetailsTabEntry | null>(null)
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<Bot | null>(null)
@@ -164,7 +179,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
         {bot && group ? (
           <>
             {docked ? null : <div className="details-actions"><IconButton title="Close details" icon="xmark" size={26} onClick={close} /></div>}
-            <div className="details-scroll" tabIndex={-1} data-autofocus>
+            <div className="details-scroll scroll-edges" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
               <div className="group-details-flow">
                 <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
@@ -272,6 +287,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                   )
                     : multi ? <MultiTab bot={bot} thread={thread?.thread} tab={pane.shown!} />
                     : pane.shown === SIDE_CHAT.id ? sideChat
+                    : pane.shown === PLAN_VIEW.id ? <div key={PLAN_VIEW.id} className="fade-in">{plan}</div>
                     : task ? /* No window's bar here: the thread's status shows in the tab. */ <WindowBarSlots.Provider key={task.id} value={NO_BAR_SLOTS}><ThreadChat bot={bot} task={task} openChat={() => openCard(task.id)} /></WindowBarSlots.Provider>
                     : pane.shown ? <div key={pane.shown} className="details-tab fade-in">{view(pane.shown, at)}</div> : null}
                 </PanelPane>

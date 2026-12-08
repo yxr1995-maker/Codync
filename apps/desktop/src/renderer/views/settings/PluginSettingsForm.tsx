@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { PluginSummary } from '@shared/models'
 import type { SettingsField } from '@shared/plugin-slots'
-import { Button, Switch } from '../../components/Controls'
+import { Button, ChoicePicker, Switch } from '../../components/Controls'
 import { HStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
@@ -120,13 +120,17 @@ function PluginSettingsField({
   }
   if (field.enum?.length) {
     const selectedIndex = field.enum.findIndex((option) => Object.is(option, value))
+    const options = [
+      ...(!field.required ? [{ id: '', label: '—' }] : []),
+      ...field.enum.map((option, idx) => ({ id: String(idx), label: String(option) })),
+    ]
     return (
-      <label className="plugin-settings-field">
+      <div className="plugin-settings-field">
         <Text size="caption" tone="secondary">{label}{field.required ? ` (${tr('Required')})` : ''}</Text>
-        <select
-          value={selectedIndex >= 0 ? String(selectedIndex) : ''}
-          onChange={(event) => {
-            const raw = event.target.value
+        <ChoicePicker
+          selection={selectedIndex >= 0 ? String(selectedIndex) : ''}
+          options={options}
+          onChange={(raw) => {
             if (raw === '') {
               onChange('')
               return
@@ -136,16 +140,9 @@ function PluginSettingsField({
               onChange(option)
             }
           }}
-        >
-          {!field.required ? <option value="">—</option> : null}
-          {field.enum.map((option, idx) => (
-            <option key={`${idx}:${String(option)}`} value={String(idx)}>
-              {String(option)}
-            </option>
-          ))}
-        </select>
+        />
         {field.description ? <Text size="caption" tone="tertiary">{field.description}</Text> : null}
-      </label>
+      </div>
     )
   }
   if (field.type === 'number' || field.type === 'integer') {

@@ -1,4 +1,4 @@
-//! The bot's ACP sessions: starting its agent, new/reopen, routine runs' sessions.
+//! The bot's ACP sessions: starting its agent, new/reopen, workflow steps' sessions.
 
 use super::fast_mode::Listing;
 use super::launch::{
@@ -8,9 +8,10 @@ use super::launch::{
 use super::{Actor, Adapter, Conn, Instructions, ServerWatch, background_work};
 use crate::agent::own_memory;
 use crate::analytics::{self, Retired};
+use crate::chat::work::SetupTimedOut;
 use crate::chat::{context, memory};
-use crate::store::run_session_key;
-use anyhow::{Context, Result, anyhow, bail};
+use crate::store::{BotConfig, EntryKind, Lane, run_session_key};
+use anyhow::{Result, anyhow, bail};
 use codync_agent::acp::{self, Incoming};
 use codync_agent::events::{Event, Update};
 use codync_agent::mcp_names::{self, Renamed};
@@ -29,13 +30,10 @@ impl Actor {
         mcp_names::avoid_clashes(agent, servers, &self.cfg.cwd, home, crate::agent::APP).await
     }
 
-    /// Which session the running turn uses: a routine run has one of its own (by its slot); everything else uses
+    /// Which session the running turn uses: a workflow step has one of its own (by its slot); everything else uses
     /// the main one.
     pub(super) fn slot(&self) -> Option<String> {
-        self.active_workflow
-            .as_deref()
-            .map(crate::workflows::session_slot)
-            .or_else(|| self.active_routine.as_deref().map(crate::routines::session_slot))
+        self.active_workflow.as_deref().map(crate::workflows::session_slot)
     }
 
     pub(super) fn session_for(&mut self, slot: Option<&str>) -> Option<String> {
@@ -52,7 +50,7 @@ impl Actor {
     pub(super) fn set_session(&mut self, slot: Option<&str>, sid: Option<&str>) {
         let Some(slot) = slot else {
             // A thread's new conversation starts empty: its header's ring goes until its agent reports again.
-            if self.session_id.as_deref() != sid && crate::store::is_thread_id(&self.cfg.id) {
+            if self.session_id.as_deref() != sid && crate::store::is_side_id(&self.cfg.id) {
                 crate::chat::work::context_use::forget(&self.hub, &self.cfg.id);
             }
             self.session_id = sid.map(str::to_owned);
@@ -70,11 +68,11 @@ impl Actor {
             self.hub.store.kv_delete(&key)
         };
         if let Err(error) = stored {
-            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't store the routine run's session");
+            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't store the workflow step's session");
         }
     }
 
-    /// Slots of the routine runs that have a session (stored or loaded).
+    /// Slots of the workflow steps that have a session (stored or loaded).
     pub(super) fn run_slots(&self) -> Vec<String> {
         let prefix = run_session_key(&self.cfg.id, "");
         let mut slots: Vec<String> = self.run_sessions.keys().cloned().collect();
@@ -93,7 +91,10 @@ impl Actor {
         if let Some(sid) = session {
             params["sessionId"] = sid.into();
         }
-        if !self.cfg.plain && self.conn.as_ref().is_some_and(|c| c.sessions.additional_directories) {
+        if !self.cfg.plain
+            && memory::on(&self.base)
+            && self.conn.as_ref().is_some_and(|c| c.sessions.additional_directories)
+        {
             params["additionalDirectories"] = json!(memory::files::folders(&self.cfg.as_owner()));
         }
         params
@@ -134,7 +135,8 @@ impl Actor {
             return Ok(json!([crate::mcp::acp_server("workflows", &exe, &["workflows", "--bot", &self.cfg.id], port)]));
         }
         let mut servers: Vec<Value> =
-            (if self.cfg.connectors.is_empty() { Vec::new() } else { crate::market::connectors(&self.hub.store)? })
+            // A plan thread gets none of the user's connectors: their tools may write elsewhere.
+            (if self.cfg.connectors.is_empty() || self.cfg.plan { Vec::new() } else { crate::market::connectors(&self.hub.store)? })
                 .iter()
                 .filter(|c| self.cfg.connectors.contains(&c.id))
                 .filter(|c| !crate::market::unavailable::left_out(&self.hub, &self.cfg.id, c))
@@ -143,23 +145,28 @@ impl Actor {
         let composio = crate::market::composio::enabled_for(&self.hub.store, &self.cfg.connectors)?;
         // A thread on the bot's own work or the user's gets neither `routines` nor `team`; a routine's run and a
         // request keep both, as that turn had them in the chat (a run saves its progress, sets follow-ups and may ask a
-        // bot; an asked bot runs its own routine, and its `message_bot` is refused with why).
-        let bots_own = !self.cfg.is_thread() || !self.task_source.own();
-        let remote_workspace =
-            self.cfg.is_room() && self.effective_remote_workspace().as_ref().is_some_and(|w| w.access.is_enabled());
-        let gets = |name: &str| match name {
-            "team" | "routines" => bots_own,
-            "manage" => self.cfg.manage_team,
-            "computer" => self.cfg.computer,
-            "composio" => composio,
-            "group-workspace" => remote_workspace,
-            "plugins" => self.hub.plugins.has_running_tools(),
-            _ => true,
-        };
+        // bot; an asked bot runs its own routine, and its `message_bot` is refused with why). The bot's chat in a group
+        // is a chat of the bot's: both (there `message_bot` is refused, `work::acting_as`).
+        let bots_own = !self.cfg.is_thread() || self.cfg.is_group_chat() || !self.task_source.own();
+        // Off beside the harness's own memory, Codync's tools would be a second memory. Read off the bot as saved, as
+        // the tools and dreaming are: a fallback agent without that switch changes nothing.
+        let memory = || memory::on(&self.base);
+        let remote_workspace = self.cfg.is_group_chat()
+            && self.effective_remote_workspace().as_ref().is_some_and(|w| w.access.is_enabled());
+        let plugins = self.hub.plugins.has_running_tools();
+        let gets = |name: &str| gets_server(name, &self.cfg, bots_own, composio, memory, remote_workspace, plugins);
         for name in crate::mcp::BUILTIN_SERVERS.into_iter().filter(|name| gets(name)) {
             // A thread's `memory` server is the thread's too: it reads and writes its bot's memory (`memory::tool_call`),
             // and what it writes is its own turn's.
-            servers.push(crate::mcp::acp_server(name, &exe, &[name, "--bot", &self.cfg.id], port));
+            let mut args = vec![name, "--bot", &self.cfg.id];
+            // A plan thread's `chat` server lists its plan tools; the lead bot's lists `open_plan`.
+            if name == "chat" && self.cfg.plan {
+                args.push("--plan");
+            }
+            if name == "chat" && self.cfg.lead && !self.cfg.is_thread() {
+                args.push("--lead");
+            }
+            servers.push(crate::mcp::acp_server(name, &exe, &args, port));
         }
         Ok(Value::Array(servers))
     }
@@ -167,7 +174,8 @@ impl Actor {
     /// The chat's project agent settings (`agent::project_settings`): its folder's links made to match before the
     /// agent starts, and the project's `.mcp.json` servers beside Codync's in every session.
     async fn add_project_servers(&self, servers: &mut Value) {
-        if !crate::agent::project_settings::applies(&self.cfg) {
+        // Nor a project's own servers.
+        if self.cfg.plan || !crate::agent::project_settings::applies(&self.cfg) {
             return;
         }
         let (hub, cfg, starting) = (self.hub.clone(), self.cfg.clone(), self.conn.is_none());
@@ -220,7 +228,7 @@ impl Actor {
         Ok(conn)
     }
 
-    /// `ensure_session` for the turn: a routine run's setup must end by its time limit, and setup cut short
+    /// `ensure_session` for the turn: a workflow step's or a routine run's setup must end by its time limit, and setup cut short
     /// mustn't leave the agent opening a session the host never learns of.
     pub(super) async fn ensure_turn_session(&mut self, slot: Option<&str>) -> Result<()> {
         let Some(deadline) = self.routine_deadline else { return self.ensure_session(slot).await };
@@ -228,10 +236,10 @@ impl Actor {
         if setup.is_err() {
             self.drop_unanswered().await;
         }
-        setup.context("routine session setup timed out")?
+        setup.map_err(|_| anyhow::Error::new(SetupTimedOut))?
     }
 
-    /// Makes sure the agent runs and `slot`'s session (main, or a routine run's) is live;
+    /// Makes sure the agent runs and `slot`'s session (main, or a workflow step's) is live;
     /// sets `turn_session`.
     async fn ensure_session(&mut self, slot: Option<&str>) -> Result<()> {
         let profile = self.cfg.login_profile.as_deref();
@@ -272,14 +280,20 @@ impl Actor {
             let profile = self.cfg.login_profile.as_deref();
             let on_profile = crate::agent::login_profiles::prepare(&self.hub, &self.cfg.backend, profile).await?;
             let (mut env, grants) = crate::agent::auth::launch_env(&self.hub.store, &self.cfg.backend, profile)?;
-            if self.cfg.backend == "codex" && !env.iter().any(|(k, _)| k == "CODEX_CONFIG") {
+            // A plan thread's own config wins over one saved for the agent: it holds the session read only.
+            if self.cfg.backend == "codex" && (self.cfg.plan || !env.iter().any(|(k, _)| k == "CODEX_CONFIG")) {
+                env.retain(|(k, _)| k != "CODEX_CONFIG");
                 env.push(("CODEX_CONFIG".into(), codex_config(&self.cfg).to_string()));
+            }
+            if self.cfg.plan && self.cfg.backend == "opencode" {
+                env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
+                env.push(("OPENCODE_CONFIG_CONTENT".into(), codync_agent::readonly::opencode_config().to_string()));
             }
             if pi {
                 let dir = crate::service::data_dir().join("pi");
                 env.extend(codync_agent::pi::env(dir, crate::agent::APP, &servers, PI_CALL_TIMEOUT).await?);
             }
-            let mut conn = start_first(candidates, &env, |candidate, env, fallback_left| {
+            let mut conn = start_first(&self.hub, candidates, &env, |candidate, env, fallback_left| {
                 // A local CLI too old for ACP just hangs; don't make the user wait long before the fallback.
                 let budget = Duration::from_secs(if fallback_left { 20 } else { 180 });
                 self.start_candidate(candidate, env, budget, &progress)
@@ -310,6 +324,8 @@ impl Actor {
             (Some(sid), Instructions::ClaudeMeta) => Some(self.snapshot(sid).await?),
             _ => None,
         };
+        // Taken on every path, so a move left over (no session to reopen, a failed reopen) never forces a later one.
+        let moved = std::mem::take(&mut self.model_moved);
         let Some(conn) = self.conn.as_ref() else { bail!("agent not running") };
         if let Some(sid) = current {
             let prompt_current =
@@ -345,15 +361,23 @@ impl Actor {
             match res {
                 Ok(res) => {
                     // A resumed session can come back on the agent's last-used model (Cursor
-                    // keeps one for all its sessions), so the bot's own is set again.
-                    let res = if res.get("configOptions").is_some() || res.get("models").is_some() {
+                    // keeps one for all its sessions), so the bot's own is set again; and after the chain moved it to
+                    // another model, that one, even when the answer lists none.
+                    let res = if res.get("configOptions").is_some() || res.get("models").is_some() || moved {
                         match select_model(&conn.acp, &res, &sid, &self.cfg).await {
                             Ok(selected) => selected,
                             Err(error) => {
                                 // The agent now holds a session the host doesn't track, and `session/resume` refuses
                                 // one it holds. Stopped, it takes the session again on the next message.
-                                if reopen == acp::Reopen::Resume {
+                                if reopen == acp::Reopen::Resume || moved {
                                     self.kill_agent().await;
+                                }
+                                if moved {
+                                    // It can't switch this session's model: a new one on it, told the conversation so
+                                    // far (the handoff `change_model` owes).
+                                    tracing::info!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't move the session to the chain's next model; starting fresh");
+                                    self.set_session(slot, None);
+                                    return Box::pin(self.ensure_session(slot)).await;
                                 }
                                 return Err(error);
                             }
@@ -449,7 +473,7 @@ impl Actor {
         Err(acp::Failure::error(acp::FailureKind::Timeout, message))
     }
 
-    /// A routine's time limit cut a session request short. An agent that can resume stops, so a session it might
+    /// A time limit cut a session request short. An agent that can resume stops, so a session it might
     /// still open goes with its process; one that can't keeps running rather than lose the sessions it has.
     async fn drop_unanswered(&mut self) {
         let Some(conn) = self.conn.as_mut() else { return };
@@ -470,6 +494,16 @@ impl Actor {
         self.set_session(None, None);
     }
 
+    /// The *New session* divider in the bot's own chat: what is above it stays in sight but no agent hears it. In the
+    /// turn the chat is on, not the later ones its queued messages hold.
+    pub(super) fn new_session_line(&self) {
+        let bot = &self.base.id;
+        let data = json!({"text": "New session", "newSession": true});
+        if self.hub.add_entry(&Lane::main(bot), EntryKind::Notice, self.hub.store.live_turn(bot), &data).is_none() {
+            tracing::warn!(bot = %bot, "couldn't add the new session divider");
+        }
+    }
+
     /// Whether the agent dropped Codync's MCP servers from its sessions (OpenCode 2.x once it has been idle a while,
     /// #508), so it must start again to get them back: loading a session again in the same process doesn't, OpenCode
     /// registers a session's servers once. Not while stopping it would end work it runs detached: the next turn looks
@@ -484,6 +518,35 @@ impl Actor {
             return false;
         }
         true
+    }
+}
+
+/// Whether a session of `cfg` gets Codync's built-in server `name`: `bots_own` for the bot's own work (routines,
+/// team), `composio` when the bot has its connector on, `memory` whether Codync's memory is on. A plan thread reads
+/// and plans: no routines, team or team management, and the computer only to look at it.
+fn gets_server(
+    name: &str,
+    cfg: &BotConfig,
+    bots_own: bool,
+    composio: bool,
+    memory: impl FnOnce() -> bool,
+    remote_workspace: bool,
+    plugins: bool,
+) -> bool {
+    match name {
+        "team" | "routines" | "manage" | "workflows" | "connectors" | "composio" | "group-workspace" | "plugins"
+            if cfg.plan =>
+        {
+            false
+        }
+        "team" | "routines" => bots_own,
+        "manage" => cfg.manage_team,
+        "computer" => cfg.computer,
+        "composio" => composio,
+        "memory" => memory(),
+        "group-workspace" => remote_workspace,
+        "plugins" => plugins,
+        _ => true,
     }
 }
 
@@ -534,19 +597,17 @@ mod tests {
             lane,
             turn_session: None,
             active_group: None,
-            active_routine: None,
             active_workflow: None,
             routine_deadline: None,
             routine_timed_out: false,
-            routine_completion: None,
             turn_deadline: None,
             turn_timed_out: false,
             last_progress: None,
             turn_silent_timed_out: false,
-            turn_text_seen: acp::refusal::PromptText::default(),
             no_text_retried: false,
             transient_start_retries: 0,
             session_fresh: false,
+            model_moved: false,
             unfiled: codex_section::Unfiled::default(),
             profile_resend: HashSet::new(),
             compacting: None,
@@ -569,7 +630,6 @@ mod tests {
             queue: VecDeque::new(),
             steers_in_flight: HashMap::new(),
             held_done: None,
-            active_request: None,
             task_source: crate::chat::work::Source::Bot,
             reply_hops: None,
             host_turn: None,
@@ -592,16 +652,22 @@ mod tests {
             asked: HashMap::new(),
             open_card: None,
             stop_requested: false,
+            plan_mode_left: false,
+            plan_mode: None,
             stopped_for_message: false,
             cancel_deadline: None,
             exit_tail: None,
             agent_error: None,
+            agent_text: String::new(),
+            refusal_mentions_limit: false,
             restart_before_turn: false,
             restart_when_free: false,
             restart_after_turn: false,
             launched_remote_workspace: None,
             fast_support: FastModeSupport::default(),
             idle_checked: Instant::now(),
+            own_turn_due: None,
+            detached_checked: Instant::now(),
             relay: fallback::Relay::default(),
             prompt_id: None,
             switch_timeout_override: None,
@@ -643,8 +709,8 @@ mod tests {
         task_thread.remote_group_workspace = Some(ws.clone());
         assert!(!has_gw(&actor_with(task_thread, hub.clone())));
 
-        // Group reply thread (`thread-room-<group>.<member>`) with Off -> NOT injected.
-        let room_id = crate::chat::group::thread::id("grp-1", "b1");
+        // Group chat (`thread-groupchat-<group>.<member>`) with Off -> NOT injected.
+        let room_id = crate::chat::group::chats::id("grp-1", "b1");
         let mut room_off = crate::chat::calls::context::tests::bot(&room_id, "Coder", "/tmp");
         room_off.connectors.clear();
         room_off.thread_of = Some("b1".into());
@@ -652,7 +718,7 @@ mod tests {
             Some(RemoteGroupWorkspace { access: RemoteWorkspaceAccess::Off, ..ws.clone() });
         assert!(!has_gw(&actor_with(room_off, hub.clone())));
 
-        // Group reply thread with ReadWrite -> injected!
+        // Group chat with ReadWrite -> injected!
         let mut room_on = crate::chat::calls::context::tests::bot(&room_id, "Coder", "/tmp");
         room_on.connectors.clear();
         room_on.thread_of = Some("b1".into());
@@ -660,5 +726,19 @@ mod tests {
         assert!(has_gw(&actor_with(room_on, hub)));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_thread_gets_the_computer_to_look_at_and_nothing_that_changes_things() {
+        let cfg: BotConfig = serde_json::from_value(json!({
+            "id": "mika", "name": "Mika", "backend": "claude", "cwd": "/tmp", "computer": true, "manageTeam": true,
+            "plan": true,
+        }))
+        .expect("valid bot");
+        let gets = |name: &str| gets_server(name, &cfg, true, true, || true, true, true);
+        assert!(gets("computer") && gets("chat") && gets("memory"));
+        for name in ["team", "routines", "manage", "workflows", "connectors", "composio", "group-workspace", "plugins"] {
+            assert!(!gets(name), "{name}");
+        }
     }
 }

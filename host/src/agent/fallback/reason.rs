@@ -1,6 +1,9 @@
 //! Which failures move a bot on to its next agent, read from what the agent answered over ACP: the JSON-RPC code,
-//! the adapter's category (`errorKind`, codex-acp's `codexErrorInfo`), and the host's own `Failure`. The agents
-//! retry what is worth retrying before they answer with an error, so Codync never asks the same agent again.
+//! the adapter's category (`errorKind`), and the host's own `Failure`. The agents
+//! retry what is worth retrying before they answer with an error, so Codync never asks the same agent again in that
+//! turn. The one exception is a failure while the computer is offline, which no category tells apart (Claude's adapter
+//! calls a refused connection `server_error`): the actor checks the network first (`network`), and then the turn
+//! waits for it on the same chain instead (`agent::bot::fallback::went_offline`).
 
 use codync_agent::acp::{Failure, FailureKind, RpcError, signed_out};
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,24 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Its rest ends by time alone: a usage limit, a rate limit, an overload. A sign-in, credits or an agent that won't
+    /// start need the user.
+    pub fn ends_by_time(self) -> bool {
+        match self {
+            Self::UsageLimit | Self::RateLimited | Self::Overloaded | Self::EmptyReply => true,
+            Self::OutOfCredits | Self::SignedOut | Self::NotStarting | Self::ModelMissing | Self::ModeMissing => false,
+        }
+    }
+
+    /// A network failure may read as it (Claude's adapter calls a refused connection an overload; an unreachable
+    /// sign-in server, signed out); the others only the agent's account explains (`went_offline`).
+    pub fn may_be_network(self) -> bool {
+        match self {
+            Self::Overloaded | Self::SignedOut | Self::NotStarting => true,
+            Self::UsageLimit | Self::OutOfCredits | Self::RateLimited | Self::ModelMissing | Self::ModeMissing | Self::EmptyReply => false,
+        }
+    }
+
     /// How the chat says it: "Claude Code reached its usage limit".
     pub fn phrase(self) -> &'static str {
         match self {
@@ -94,14 +115,24 @@ const EXTRA_USAGE_LIMIT_TEXT: [&str; 9] = [
     "weekly limit reached",
 ];
 
+/// The agent can't run until the user signs in or installs it, so retrying won't help: the same tests
+/// `analytics::turns::failure_kind` sorts into `not_installed` and `sign_in`.
+pub fn needs_setup(error: &anyhow::Error) -> bool {
+    if let Some(f) = error.downcast_ref::<Failure>() {
+        return matches!(f.kind, FailureKind::NotSetUp);
+    }
+    codync_agent::acp::needs_sign_in(error) || of(error) == Some(Reason::SignedOut)
+}
+
 /// Why an agent's error answer moves the bot on (see [`of`]).
 pub fn of_rpc(r: &RpcError) -> Option<Reason> {
     if signed_out(r) {
         return Some(Reason::SignedOut);
     }
     let usage_text = is_usage_limit_text(&r.message);
-    // Claude's adapter sends the Agent SDK's assistant error (`rate_limit`…); codex-acp its `codexErrorInfo`
-    // (`usage_limit_exceeded`…); CodeBuddy its `category` (`auth`…).
+    // Claude's adapter sends Claude Code's error category (`rate_limit`…); Codex's its turn's `codexErrorInfo`
+    // (`usage_limit_exceeded`…), and the crate reads Vibe's exhausted allowance as the same; CodeBuddy its
+    // `category` (`auth`…).
     Some(match r.kind.as_deref() {
         Some("usage_limit_exceeded") => Reason::UsageLimit,
         Some("rate_limit" | "billing_error" | "account_on_hold") if usage_text => Reason::UsageLimit,
@@ -195,6 +226,17 @@ mod tests {
     use super::*;
     use codync_agent::acp::AUTH_REQUIRED;
 
+    #[test]
+    fn only_a_failure_the_network_may_explain_is_checked_and_only_limits_end_by_time() {
+        use Reason::*;
+        let all =
+            [UsageLimit, OutOfCredits, RateLimited, Overloaded, SignedOut, NotStarting, ModelMissing, ModeMissing];
+        let network: Vec<Reason> = all.into_iter().filter(|r| r.may_be_network()).collect();
+        assert_eq!(network, [Overloaded, SignedOut, NotStarting], "an account's limit moves on even offline");
+        let by_time: Vec<Reason> = all.into_iter().filter(|r| r.ends_by_time()).collect();
+        assert_eq!(by_time, [UsageLimit, RateLimited, Overloaded]);
+    }
+
     fn rpc(code: i64, message: &str, kind: Option<&str>) -> anyhow::Error {
         RpcError { code, message: message.into(), kind: kind.map(Into::into) }.into()
     }
@@ -228,6 +270,15 @@ mod tests {
         assert_eq!(of(&no_model), Some(Reason::ModelMissing));
         let no_mode = Failure::error(FailureKind::ModeMissing, "OpenCode doesn't have bypassPermissions");
         assert_eq!(of(&no_mode), Some(Reason::ModeMissing));
+    }
+
+    #[test]
+    fn only_a_missing_install_or_sign_in_needs_setup() {
+        assert!(needs_setup(&Failure::error(FailureKind::NotSetUp, "Codex isn't set up")));
+        assert!(needs_setup(&rpc(AUTH_REQUIRED, "Authentication required", None)));
+        assert!(!needs_setup(&Failure::error(FailureKind::Exited, "agent process exited")));
+        assert!(!needs_setup(&rpc(-32603, "Internal error", Some("overloaded"))));
+        assert!(!needs_setup(&anyhow::anyhow!("anything else")));
     }
 
     #[test]
@@ -268,12 +319,11 @@ mod tests {
 
     #[test]
     fn a_quota_in_a_streamed_refusal_rests_the_agent_like_any_usage_limit() {
-        use codync_agent::acp::refusal::{PromptText, prompt_result};
-
-        let mut text = PromptText::default();
-        text.push("Usage Limit Reached");
-        text.push("\nYou have reached your current quota for this period. Your limit will reset in 1 minute.");
-        let error = prompt_result(&serde_json::json!({"stopReason": "refusal"}), &text).expect("an RpcError");
+        let text = "Usage Limit Reached\nYou have reached your current quota for this period.";
+        let refusal = serde_json::json!({"stopReason": "refusal"});
+        let error = codync_agent::acp::refusal::prompt_result(refusal.clone(), text).expect_err("an RpcError");
         assert_eq!(of(&error), Some(Reason::UsageLimit), "it goes through the same cooldown as Claude's limit");
+        let error = codync_agent::acp::refusal::prompt_result(refusal, "Too many requests").expect_err("an RpcError");
+        assert_eq!(of(&error), Some(Reason::RateLimited), "a rate limit rests it only briefly");
     }
 }

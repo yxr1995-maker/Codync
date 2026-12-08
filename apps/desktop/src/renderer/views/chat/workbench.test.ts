@@ -136,6 +136,7 @@ test('UI-1 removes preview-tabs-row and Plugin view bar while keeping PreviewPan
 test('preview is a DetailsPanel tab entry for normal chats and a mode fallback for groups and plugins', () => {
   const chatSource = readFileSync(new URL('./ChatView.tsx', import.meta.url), 'utf8')
   const detailsSource = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
+  const layoutSource = readFileSync(new URL('../../../shared/panel-layout.ts', import.meta.url), 'utf8')
   const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
   const barSource = readFileSync(new URL('./PanelBarButtons.tsx', import.meta.url), 'utf8')
 
@@ -148,7 +149,8 @@ test('preview is a DetailsPanel tab entry for normal chats and a mode fallback f
   assert.match(detailsSource, /multi === 'preview' \? \(\s*<PreviewPanel/)
   assert.match(detailsSource, /usePreviewWorkbench\(\)/)
   assert.match(detailsSource, /previewTabView\(v, preview\.documentOfTab\(botId, v\.id\)\)/)
-  assert.match(detailsSource, /storedPanelLayout/, 'preview tabs are never written to the persisted layout')
+  assert.match(detailsSource, /nextSharedLayout\(base, effective\)/, 'preview tabs are never written to the persisted layout')
+  assert.match(layoutSource, /storedPanelLayout/, 'nextSharedLayout strips preview tabs via storedPanelLayout')
   assert.match(detailsSource, /preview\.tabOfDocument\(botId, document\.id\)/, 'choosing an already open file focuses its tab')
   assert.match(detailsSource, /closeView\(showView\(layout, existing\), at, pane\.shown!\)/, 'choosing an already open file closes the empty tab')
   assert.match(barSource, /const detailsOpen = open && \(mode === null \|\| mode === 'details'\)/, 'details buttons follow the panel mode only')

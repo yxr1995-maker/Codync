@@ -59,7 +59,7 @@ pub async fn refresh_loop() {
         match fetch().await {
             Ok(v) => {
                 if let Err(error) = tokio::fs::write(cache_file(), v.to_string()).await {
-                    tracing::warn!(%error, "couldn't cache the ACP registry");
+                    tracing::warn!(error = format!("{error:#}"), "couldn't cache the ACP registry");
                 }
                 *CACHE.locked() = Some(v);
             }
@@ -373,7 +373,9 @@ fn cdn_fetch(client: &'static reqwest::Client) -> impl Fn(&str) -> BoxFuture<'st
     move |url: &str| {
         let url = url.to_owned();
         Box::pin(async move {
-            Ok(client.get(url).timeout(DOWNLOAD_TIMEOUT).send().await?.error_for_status()?.bytes().await?.to_vec())
+            async { Ok(client.get(url).timeout(DOWNLOAD_TIMEOUT).send().await?.error_for_status()?.bytes().await?.to_vec()) }
+                .await
+                .map_err(|e: reqwest::Error| e.without_url().into())
         })
     }
 }
@@ -424,6 +426,7 @@ async fn install_binary_with(
         bail!("refusing a non-HTTPS download for {id}");
     }
     progress(&format!("Downloading {}…", agent["name"].as_str().unwrap_or(id)));
+    let file_name = asset_name(url);
     let want = target["sha256"].as_str();
     let bytes = match download(url, want, fetch, backoff).await {
         Ok(bytes) => bytes,
@@ -435,12 +438,10 @@ async fn install_binary_with(
                 progress("Using the previous version…");
                 return Ok(older);
             }
-            return Err(error.context(format!("downloading {id}")));
+            return Err(error.context(format!("downloading {file_name} for {id}")));
         }
     };
     progress("Installing…");
-    let file_name =
-        url.rsplit('/').next().and_then(|f| f.split('?').next()).and_then(safe_component).unwrap_or("download");
     let (dir2, file_name, cmd) = (dir.clone(), file_name.to_owned(), cmd.to_owned());
     tokio::task::spawn_blocking(move || -> Result<()> {
         let _ = std::fs::remove_dir_all(&dir2);
@@ -461,6 +462,11 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
     let fetch = cdn_fetch((super::setup::get().http)());
     let backoff = real_backoff();
     install_binary_with(agent, target, cmd, progress, &fetch, &backoff).await
+}
+
+/// The file name at the end of `url`, without its query.
+fn asset_name(url: &str) -> &str {
+    url.rsplit('/').next().and_then(|f| f.split('?').next()).and_then(safe_component).unwrap_or("download")
 }
 
 /// The newest version beside `dir` (another folder under the same agent) that finished installing and whose
@@ -511,8 +517,8 @@ fn cmd_runs(exe: &Path) -> bool {
     }
 }
 
-/// The builds this host run has started agents from. One may still run: claude-agent-acp opens each new session with
-/// the `claude` beside it (#500), so its folder stays until the host restarts and a later update removes it.
+/// The builds this host run has started agents from. One may still run, and an adapter can open each new session with
+/// a CLI shipped beside it (#500), so its folder stays until the host restarts and a later update removes it.
 // ponytail: grows by one build per update while the host runs; count live processes per folder if disk use hurts.
 static STARTED_FROM: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
@@ -609,7 +615,7 @@ mod tests {
         assert!(root.join("1.1.0").exists());
     }
 
-    /// #500: claude-agent-acp opens each new session with the `claude` beside it. Another start that installed the
+    /// #500: an adapter (then Claude's) opened each new session with the CLI beside it. Another start that installed the
     /// next build removed the folder a running bot's agent came from, and every new session of that bot (each
     /// routine run) failed with "The Claude CLI is missing" until the host restarted.
     #[tokio::test]
@@ -769,5 +775,30 @@ mod tests {
             assert_eq!(previous_version(&root.join("1.0.0"), Path::new("claude")), None, "a symlink is skipped");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #783: an agent download that breaks off (here: a body shorter than its `Content-Length`) is shown in the chat
+    /// as "Couldn't start the agent: {e:#}". GitHub release assets redirect to a signed, temporary URL; the error
+    /// must name the asset, not that URL with its query (signature, JWT).
+    #[tokio::test]
+    async fn a_broken_download_does_not_show_the_signed_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort").await;
+        });
+        let url = format!("http://127.0.0.1:{port}/claude-agent-acp-darwin-arm64.zip?sig=SECRET&jwt=eyJTOKEN");
+        let fetch = cdn_fetch((crate::setup::get().http)());
+        let error = download(&url, None, &fetch, &no_wait())
+            .await
+            .with_context(|| format!("downloading {} for claude-acp", asset_name(&url)))
+            .expect_err("the body breaks off");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("downloading claude-agent-acp-darwin-arm64.zip for claude-acp"), "{shown}");
+        assert!(!shown.contains("SECRET") && !shown.contains("eyJTOKEN"), "the chat shows the signed URL: {shown}");
     }
 }

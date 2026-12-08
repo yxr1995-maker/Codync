@@ -1,10 +1,16 @@
-//! Room turns per group: which one is current, which one runs, and the late answers waiting for one.
+//! Room turns per group: which one is current, which one runs, and the late answers and members' own words waiting
+//! for one.
 //!
 //! A member's answer can land after the room turn that asked it stopped waiting (it ran past [`MEMBER_TIMEOUT`]).
-//! Who it @-mentions gets a *late* room turn: right away when no room turn runs, or once the running one ends. A message of the user's allows [`MAX_LATE_TURNS`] of them; Stop allows none
-//! until the user writes again.
+//! Who it @-mentions gets a *late* room turn: right away when no room turn runs, or once the running one ends. A
+//! message of the user's allows [`MAX_LATE_TURNS`] of them; Stop allows none until the user writes again.
+//!
+//! A member speaks up by itself when a report of its task or a follow-up it set comes back to the group
+//! ([`super::speak`]): its turn starts the same way, right away or after the running one. The user's next message or
+//! Stop drops one that hasn't started, handed back for its caller to place elsewhere.
 
 use super::MEMBER_TIMEOUT;
+use super::speak::Speak;
 use crate::LockExt;
 use crate::store::{Lane, now_ms};
 use std::collections::{HashMap, VecDeque};
@@ -25,6 +31,8 @@ pub(super) struct Turn {
     pub entry_id: Option<String>,
     /// Sequence floor for agent replies belonging to a dequeued or steered turn.
     pub after_seq: Option<i64>,
+    /// A member speaking up by itself started it.
+    pub speak: Option<Speak>,
 }
 
 #[derive(Clone)]
@@ -59,6 +67,8 @@ struct Room {
     epoch_tx: watch::Sender<u64>,
     user_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<u64>,
+    /// Members waiting to speak up by themselves, first come first.
+    speaking: VecDeque<Speak>,
 }
 
 impl Default for Room {
@@ -77,17 +87,18 @@ impl Default for Room {
             epoch_tx,
             user_epoch_tx,
             stop_tx,
+            speaking: VecDeque::new(),
         }
     }
 }
 
 impl Room {
-    fn begin(&mut self, late: Option<i64>, since: Option<i64>) -> Turn {
+    fn begin(&mut self, late: Option<i64>, since: Option<i64>, speak: Option<Speak>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
         self.remote = None;
         let _ = self.epoch_tx.send(self.epoch);
-        Turn { epoch: self.epoch, late, since, entry_id: None, after_seq: None }
+        Turn { epoch: self.epoch, late, since, entry_id: None, after_seq: None, speak }
     }
 
     fn begin_entry(&mut self, entry_id: String, after_seq: Option<i64>) -> Turn {
@@ -95,7 +106,7 @@ impl Room {
         self.running = Some(self.epoch);
         self.remote = None;
         let _ = self.epoch_tx.send(self.epoch);
-        Turn { epoch: self.epoch, late: None, since: None, entry_id: Some(entry_id), after_seq }
+        Turn { epoch: self.epoch, late: None, since: None, entry_id: Some(entry_id), after_seq, speak: None }
     }
 
     /// The late room turn for the pending late answers, while the allowance lasts.
@@ -109,7 +120,18 @@ impl Room {
             return None;
         }
         self.late_turns += 1;
-        Some(self.begin(Some(late), None))
+        Some(self.begin(Some(late), None, None))
+    }
+
+    /// What runs once a room turn ended: the late answers' turn, else the next member that speaks up.
+    fn next(&mut self) -> Option<Turn> {
+        self.follow_up().or_else(|| {
+            if self.tripped {
+                return None;
+            }
+            let speak = self.speaking.pop_front()?;
+            Some(self.begin(None, None, Some(speak)))
+        })
     }
 }
 
@@ -133,9 +155,10 @@ impl Default for Rooms {
 }
 
 impl Rooms {
-    /// The user wrote in `lane`: its room turn, which ends the one running there. Marked running before it is
-    /// spawned, so a late answer landing meanwhile waits for it instead of replacing it.
-    pub(super) fn start(&self, lane: &Lane) -> Turn {
+    /// The user wrote in `lane`: its room turn, which ends the one running there, and the members' words that hadn't
+    /// started, which it drops. Marked running before it is spawned, so a late answer landing meanwhile waits for it
+    /// instead of replacing it.
+    pub(super) fn start(&self, lane: &Lane) -> (Turn, Vec<Speak>) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
         room.pending = None;
@@ -143,11 +166,12 @@ impl Rooms {
         room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
-        room.begin(None, None)
+        let dropped = room.speaking.drain(..).collect();
+        (room.begin(None, None, None), dropped)
     }
 
     /// A bot posted into `lane` via `message_group` at `seq`: its room turn starts from that entry.
-    pub(super) fn start_from(&self, lane: &Lane, seq: i64) -> Turn {
+    pub(super) fn start_from(&self, lane: &Lane, seq: i64) -> (Turn, Vec<Speak>) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
         room.pending = None;
@@ -155,7 +179,24 @@ impl Rooms {
         room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
-        room.begin(None, Some(seq))
+        let dropped = room.speaking.drain(..).collect();
+        (room.begin(None, Some(seq), None), dropped)
+    }
+
+    /// A member speaks up in `lane` by itself: its room turn to run now, or `None` when one runs (it follows as that
+    /// one ends). Reports waiting for the same member there join one turn.
+    pub(super) fn speak(&self, lane: &Lane, speak: Speak) -> Option<Turn> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.entry(lane.chat.clone()).or_default();
+        if room.running.is_none() {
+            return Some(room.begin(None, None, Some(speak)));
+        }
+        let mut speak = speak;
+        for waiting in &mut room.speaking {
+            speak = waiting.join(speak)?;
+        }
+        room.speaking.push_back(speak);
+        None
     }
 
     /// A member's answer that @-mentions someone landed at `seq` after its room turn stopped waiting: the late
@@ -177,23 +218,22 @@ impl Rooms {
         self.rooms.locked().get(group_id).is_some_and(|room| room.running.is_some())
     }
 
-    /// Queues `entry_id` on `lane` if a room turn is currently running; returns `false` if the room is idle.
-    pub(super) fn enqueue_if_running(&self, lane: &Lane, entry_id: &str) -> bool {
+    /// Queues `entry_id` on `lane` if a room turn is currently running, dropping any unstarted member speaks/follow-ups;
+    /// returns `None` if the room is idle.
+    pub(super) fn enqueue_if_running(&self, lane: &Lane, entry_id: &str) -> Option<Vec<Speak>> {
         let mut rooms = self.rooms.locked();
-        let Some(room) = rooms.get_mut(&lane.chat) else {
-            return false;
-        };
+        let room = rooms.get_mut(&lane.chat)?;
         if room.running.is_none() {
-            return false;
+            return None;
         }
         if !room.queued.iter().any(|q| q.entry_id == entry_id) {
             room.queued.push_back(QueuedEntry { entry_id: entry_id.to_owned(), lane: lane.clone() });
         }
-        true
+        Some(room.speaking.drain(..).collect())
     }
 
     /// Promotes a queued entry to run immediately on `lane`, superseding the active room turn.
-    pub(super) fn steer_entry(&self, lane: &Lane, entry_id: &str, after_seq: Option<i64>) -> Option<Turn> {
+    pub(super) fn steer_entry(&self, lane: &Lane, entry_id: &str, after_seq: Option<i64>) -> Option<(Turn, Vec<Speak>)> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
         let pos = room.queued.iter().position(|q| q.entry_id == entry_id && &q.lane == lane)?;
@@ -203,7 +243,8 @@ impl Rooms {
         room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
-        Some(room.begin_entry(entry_id.to_owned(), after_seq))
+        let dropped = room.speaking.drain(..).collect();
+        Some((room.begin_entry(entry_id.to_owned(), after_seq), dropped))
     }
 
     /// Removes a queued entry before it runs.
@@ -243,7 +284,7 @@ impl Rooms {
             let _ = room.user_epoch_tx.send(next_user);
             return Some(room.begin_entry(next.entry_id, after_seq));
         }
-        room.follow_up()
+        room.next()
     }
 
     pub fn current(&self, lane: &Lane, epoch: u64) -> bool {
@@ -251,15 +292,15 @@ impl Rooms {
     }
 
     /// Stop in `group`: ends its room turn, clears a watchdog trip, and late answers start none until the user
-    /// writes again. `false` when no room turn ever ran there.
+    /// writes again; the queued user entries and members' words that hadn't started are dropped and handed back.
     #[cfg_attr(not(test), allow(dead_code, reason = "test-only convenience wrapper"))]
-    pub(super) fn stop(&self, group: &str) -> bool {
-        self.stop_and_drain(group).0
+    pub(super) fn stop(&self, group: &str) -> Option<Vec<Speak>> {
+        self.stop_and_drain(group).map(|(_, dropped)| dropped)
     }
 
-    pub(super) fn stop_and_drain(&self, group: &str) -> (bool, Vec<String>) {
+    pub(super) fn stop_and_drain(&self, group: &str) -> Option<(Vec<String>, Vec<Speak>)> {
         let mut rooms = self.rooms.locked();
-        let Some(room) = rooms.get_mut(group) else { return (false, Vec::new()) };
+        let room = rooms.get_mut(group)?;
         let drained = room.queued.drain(..).map(|q| q.entry_id).collect();
         room.epoch += 1;
         room.running = None;
@@ -272,12 +313,13 @@ impl Rooms {
         let _ = room.user_epoch_tx.send(next_user);
         let next_stop = *room.stop_tx.borrow() + 1;
         let _ = room.stop_tx.send(next_stop);
-        (true, drained)
+        let dropped = room.speaking.drain(..).collect();
+        Some((drained, dropped))
     }
 
     /// L2 `on_group_turn` Fuse: pause further automatic replies until the user writes or Stop.
-    /// Returns the cancelled epoch, or `None` when already superseded / tripped.
-    pub(super) fn trip(&self, group: &str, expected_epoch: Option<u64>) -> Option<u64> {
+    /// Returns the cancelled epoch and any waiting speaks, or `None` when already superseded / tripped.
+    pub(super) fn trip(&self, group: &str, expected_epoch: Option<u64>) -> Option<(u64, Vec<Speak>)> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(group)?;
         if room.tripped || expected_epoch.is_some_and(|epoch| room.epoch != epoch) {
@@ -295,7 +337,8 @@ impl Rooms {
         let _ = room.user_epoch_tx.send(next_user);
         let next_stop = *room.stop_tx.borrow() + 1;
         let _ = room.stop_tx.send(next_stop);
-        Some(cancelled_epoch)
+        let dropped = room.speaking.drain(..).collect();
+        Some((cancelled_epoch, dropped))
     }
 
     pub fn is_tripped(&self, group: &str) -> bool {
@@ -352,7 +395,7 @@ mod tests {
     fn late_room_turns_wait_their_turn_and_are_bounded() {
         let rooms = Rooms::default();
         let main = Lane::main("g");
-        let first = rooms.start(&main);
+        let (first, _) = rooms.start(&main);
         assert!(rooms.late(&main, 7).is_none(), "the user's turn runs from the start: a late answer waits for it");
         assert!(rooms.late(&main, 5).is_none());
         assert!(rooms.current(&main, first.epoch), "and doesn't end it");
@@ -367,29 +410,62 @@ mod tests {
         }
         assert!(rooms.late(&main, 9).is_none(), "members handing work back and forth late stop here");
 
-        let next = rooms.start(&main);
+        let (next, _) = rooms.start(&main);
         assert!(rooms.ended(&main, next.epoch).is_none());
         let late = rooms.late(&main, 12).expect("the user's next message allows more");
         assert!(rooms.ended(&main, late.epoch).is_none());
-        assert!(rooms.stop("g"));
+        assert!(rooms.stop("g").is_some());
         assert!(rooms.late(&main, 13).is_none(), "none after Stop");
-        assert!(!rooms.stop("other"), "no room turn ran there");
+        assert!(rooms.stop("other").is_none(), "no room turn ran there");
+    }
+
+    fn report(member: &str, task: &str) -> Speak {
+        let report = serde_json::from_value(
+            serde_json::json!({"task": task, "title": "T", "outcome": {"Ok": "done"}, "hops": 0}),
+        )
+        .unwrap();
+        Speak { member: member.into(), why: super::super::speak::Why::Reports(vec![report]) }
+    }
+
+    fn tasks(speak: &Speak) -> Vec<String> {
+        match &speak.why {
+            super::super::speak::Why::Reports(reports) => reports.iter().map(|r| r.task.clone()).collect(),
+            super::super::speak::Why::FollowUp(id) => vec![id.clone()],
+        }
+    }
+
+    /// A member speaking up waits for the running room turn; its reports that wait join one turn; the user's next
+    /// message drops what hadn't begun, and hands it back.
+    #[test]
+    fn members_speak_up_after_the_running_turn_and_the_users_message_drops_them() {
+        let rooms = Rooms::default();
+        let main = Lane::main("g");
+        let now = rooms.speak(&main, report("a", "t1")).expect("no turn runs: it begins");
+        assert_eq!(now.speak.as_ref().map(tasks), Some(vec!["t1".to_owned()]));
+        assert!(rooms.speak(&main, report("a", "t2")).is_none(), "one runs: it waits");
+        assert!(rooms.speak(&main, report("a", "t3")).is_none());
+        assert!(rooms.speak(&main, report("b", "t4")).is_none());
+        let next = rooms.ended(&main, now.epoch).expect("its end starts the next");
+        assert_eq!(next.speak.as_ref().map(tasks), Some(vec!["t2".to_owned(), "t3".to_owned()]), "a's join");
+        let (_, dropped) = rooms.start(&main);
+        assert_eq!(dropped.iter().map(tasks).collect::<Vec<_>>(), [["t4".to_owned()]], "the user's message drops b's");
+        assert!(!rooms.current(&main, next.epoch), "and ends the running one");
     }
 
     #[test]
     fn trip_pauses_late_until_user_or_stop() {
         let rooms = Rooms::default();
         let main = Lane::main("g");
-        let first = rooms.start(&main);
+        let (first, _) = rooms.start(&main);
         assert!(rooms.trip("g", Some(first.epoch)).is_some());
         assert!(rooms.is_tripped("g"));
         assert!(rooms.late(&main, 9).is_none(), "tripped rooms start no late turns");
         assert!(rooms.trip("g", Some(first.epoch)).is_none(), "already tripped");
-        let resumed = rooms.start(&main);
+        let (resumed, _) = rooms.start(&main);
         assert!(!rooms.is_tripped("g"));
         assert!(rooms.current(&main, resumed.epoch));
         assert!(rooms.trip("g", Some(resumed.epoch)).is_some());
-        assert!(rooms.stop("g"));
+        assert!(rooms.stop("g").is_some());
         assert!(!rooms.is_tripped("g"), "Stop clears the trip");
     }
 }

@@ -15,7 +15,7 @@ use crate::hub::Hub;
 use crate::network::Target;
 use crate::network::sessions::{Mail, Session};
 use crate::store::{BotConfig, EntryKind, Lane, Store, now_ms};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use codync_agent::acp::truncate;
 use codync_network::AgentKind;
 use codync_network::{Address, Letter, Message, Node, Sent};
@@ -1155,7 +1155,16 @@ pub(super) async fn message(
     check_request(hub, turn, message)?;
     let node = hub.network.slot(Some(&to.network))?.node;
     let from = hub.network.handle_of(&source.id).ok_or_else(|| anyhow!("this bot isn't on the network"))?;
-    let hops = super::reserve(hub, &source.id, turn)?;
+    // Chains on this computer have no hop limit, but between computers the network keeps one: refused here, before
+    // a request is opened that sending would fail.
+    let max_hops = hub.team.max_hops();
+    if super::limit::hops(hub, turn) >= max_hops {
+        bail!(
+            "this chain already had {} handoffs, the most one can have between computers: tell your user where things stand and end your turn",
+            max_hops
+        );
+    }
+    let hops = super::reserve(hub, source, turn, None)?;
     // ponytail: the slot covers sending only; the other computer bounds the work it takes on.
     let letter = Letter::new(from, to.address.clone(), message).hops(hops).meta(json!({"codync": {"ack": 1}}));
     let result = send(hub, &node, source, to, letter).await;
@@ -1269,8 +1278,8 @@ pub(super) fn to_local_session(
     message: &str,
 ) -> Result<Value> {
     check_request(hub, turn, message)?;
-    // Checked like any request (turn, hop limit); the slot goes back at once, since a session may never answer.
-    let hops = super::reserve(hub, &source.id, turn)?;
+    // Checked like any request (turn, usage brake); the slot goes back at once, since a session may never answer.
+    let hops = super::reserve(hub, source, turn, None)?;
     hub.team.release_message(&source.id);
     let id = uuid::Uuid::new_v4().to_string();
     // ponytail: kept in memory like a request to another computer; a host restart forgets it, and
@@ -1710,11 +1719,11 @@ fn apply_group_workspace_sync(
     reply_to: Option<&str>,
 ) -> Result<()> {
     anyhow::ensure!(!wake && reply_to.is_none(), "codyncGroup workspaceSync must not wake or carry reply_to");
-    let thread_id = crate::chat::group::thread::id(&meta.group_id, &target.id);
+    let thread_id = crate::chat::group::chats::id(&meta.group_id, &target.id);
     if meta.revoked {
-        crate::chat::group::thread::forget(hub, &meta.group_id, &target.id);
+        crate::chat::group::chats::forget(hub, &meta.group_id, &target.id);
     } else if desired_ws.is_some() || hub.store.bot(&thread_id)?.is_some_and(|row| !row.deleted) {
-        crate::chat::group::thread::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
+        crate::chat::group::chats::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
     } else {
         hub.set_remote_workspace(&thread_id, None);
     }
@@ -1745,7 +1754,7 @@ fn take_group(
         crate::chat::group::RemoteGroupKind::Turn => {
             anyhow::ensure!(m.wake && m.reply_to.is_none(), "codyncGroup turn must wake and carry no reply_to");
             let (thread_id, _, _) =
-                crate::chat::group::thread::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
+                crate::chat::group::chats::sync_with_workspace(hub, &meta.group_id, target, desired_ws)?;
             requested_group(hub, target, &thread_id, &meta.group_name, m, access, back)
         }
     }
@@ -2980,6 +2989,11 @@ all done",
         assert_eq!(load_request(&laptop_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
         assert_eq!(load_outbox(&desk_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
 
+        // `work::ended` emits `Cmd::TaskOver` alongside the initial `Cmd::Stop`; ensure no second `Cmd::Stop` fired.
+        while let Ok(cmd) = thread_rx.try_recv() {
+            assert!(matches!(cmd, Cmd::TaskOver), "unexpected extra command on thread-req after first stop");
+        }
+
         // Calling cancel again after terminal Cancelled receipt is ignored and emits 0 extra stops or replies.
         let after = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
         assert_eq!(after["ignored"], true);
@@ -3472,7 +3486,7 @@ mod group_tests {
             "tok".into(),
             0,
         );
-        let thread_id = crate::chat::group::thread::id("grp-sync", &bot.id);
+        let thread_id = crate::chat::group::chats::id("grp-sync", &bot.id);
 
         // Waking WorkspaceSync must be refused.
         let meta = RemoteGroupMeta {

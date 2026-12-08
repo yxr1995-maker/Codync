@@ -71,10 +71,12 @@ fun AppStore.connect() {
     connectionJob = contextScope.launch {
         previous?.cancelAndJoin()
         var backoff = 1_000L
+        var reportedRefusal: VersionRefusal? = null
         while (transportRequired) {
             var connected: EncryptedChannel? = null
             try {
-                showConnection(LinkState.Connecting)
+                // Keep showing the update notice while rechecking whether the computer (or cloud computer) finished updating.
+                if ((state.value.connection as? LinkState.Failed)?.refusal == null) showConnection(LinkState.Connecting)
                 val identity = withContext(Dispatchers.IO) { local.identity() }
                 val target = state.value.computer
                 // With no relay, a changed address can only be found on the network.
@@ -102,6 +104,7 @@ fun AppStore.connect() {
                                 reconcileMailbox(active)
                             }
                             if (link is LinkState.Ready) {
+                                reportedRefusal = null
                                 val fromHost = HostClient.hello(active, state.value.computer)
                                 val hello = active.call("hello").jsonObject
                                 // This phone's picks (color, route, push) may have changed during those calls.
@@ -125,22 +128,23 @@ fun AppStore.connect() {
                             }
                         }
                     }
-                    val end = active.state.first { it is LinkState.Failed } as LinkState.Failed
-                    val status = end.status
-                    if (status != null) throw HostError(status, end.message)
-                    throw IOException(end.message)
+                    throw (active.state.first { it is LinkState.Failed } as LinkState.Failed).error
                 }
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 if (BuildConfig.DEBUG) android.util.Log.d("CodyncSync", "Sync failed: ${error.javaClass.simpleName}")
-                showConnection(LinkState.Failed(error.message ?: "Can't reach the computer.", (error as? HostError)?.status))
-                if (error is SecurityException || error is HostError && error.status in listOf(403, 426)) return@launch
+                showConnection(LinkState.Failed.of(error))
+                if (error is VersionRefused && error.refusal != reportedRefusal) {
+                    reportedRefusal = error.refusal
+                    Analytics.capture(AnalyticsEvent.ChannelVersionRefused.of(error.refusal))
+                }
+                if (error is SecurityException || (error is HostError && error !is VersionRefused && error.isTerminal)) return@launch
             } finally {
                 connected?.close()
                 if (channel === connected) channel = null
             }
             delay(backoff)
-            backoff = minOf(backoff * 2, 20_000)
+            backoff = minOf(backoff * 2, 30_000)
         }
     }
 }
@@ -153,14 +157,14 @@ private suspend fun AppStore.adoptHello(active: EncryptedChannel, hello: JsonObj
     val mirror = requireNotNull(database)
     val hostVersion = hello.text("version")
     val versions = BuildConfig.VERSION_NAME + "/" + hostVersion.orEmpty()
-    val dropped = withContext(Dispatchers.IO) {
+    val (dropped, otherHost) = withContext(Dispatchers.IO) {
         val changed = mirror.setStamp(requireNotNull(hello.text("hostId")), conversationStamp(hello), hostVersion)
         mirror.applyIconReply(MirrorEvent.Icons(hello["icons"]?.let(::decodeCustomIcons).orEmpty(),
             hello["iconsRevision"]?.jsonPrimitive?.longOrNull ?: 0), iconEpoch)
-        changed
+        changed to mirror.tookReset()
     }
-    // Dropped chats page their earlier messages again.
-    mutableState.update { it.copy(historyEnd = if (dropped) emptyMap() else it.historyEnd) }
+    // Dropped chats page their earlier messages again; another host's older threads go.
+    mutableState.update { it.copy(historyEnd = if (dropped) emptyMap() else it.historyEnd).let { s -> if (otherHost) s.forgettingOlderThreads() else s } }
     noteHello(hello)
     // The event catch-up is ordered by revision; bot revisions can follow hundreds of historical entries. Load the
     // current roster without moving the event cursor before consuming that stream. After an app or host update
@@ -189,7 +193,8 @@ private suspend fun AppStore.consumeEvents(active: EncryptedChannel, cursor: Lon
                 }
                 next = if (batch.size < 64) source.tryReceive().getOrNull() else null
             }
-            withContext(Dispatchers.IO) { requireNotNull(database).apply(batch) }
+            val startedOver = withContext(Dispatchers.IO) { requireNotNull(database).run { apply(batch); tookReset() } }
+            if (startedOver) mutableState.update { it.forgettingOlderThreads() }
             forgetSeenThreads(batch)
             refresh()
             receiveArtifacts(batch)
@@ -252,6 +257,7 @@ private suspend fun AppStore.awaitUpdate(active: EncryptedChannel) {
 
 /** A different host version may read fine: forget that its data was unreadable and any update asked of the old one (iOS `noteHostVersion`). */
 private fun AppStore.noteHello(hello: JsonObject) {
+    val was = state.value
     mutableState.update {
         val same = it.hello?.text("version") == hello.text("version")
         // Its older threads are read again from this hello's computer.
@@ -260,6 +266,10 @@ private fun AppStore.noteHello(hello: JsonObject) {
     val pluginsRev = hello["pluginsRev"]?.jsonPrimitive?.longOrNull ?: 0L
     if (!state.value.hostPluginsLoaded || pluginsRev > state.value.hostPluginsRev) {
         contextScope.launch { syncHostPlugins() }
+    }
+    // The Threads list opened sorted by another switch than the computer's: it moves now.
+    if (was.hello == null) {
+        ThreadListMove.status(was.showsBotThreadStatus, was.cachedBotThreadStatus, showsBotThreadStatus(hello))?.let { Analytics.capture(AnalyticsEvent.ThreadListMovedOnOpen(it)) }
     }
     val offered = hello["workflows"]?.jsonPrimitive?.booleanOrNull == true
     if (!offered) {
@@ -282,7 +292,7 @@ internal fun canAddToAccount(signedIn: Boolean, state: AppState): Boolean =
 
 private fun AppStore.showConnection(link: LinkState) {
     mutableState.update { it.copy(actualConnection = link) }
-    val immediate = link is LinkState.Ready || link is LinkState.Failed && link.status in listOf(403, 426)
+    val immediate = link is LinkState.Ready || link is LinkState.Failed && link.isTerminal
     if (immediate) {
         graceJob?.cancel()
         if (link !is LinkState.Ready) invalidatePluginToken(null)

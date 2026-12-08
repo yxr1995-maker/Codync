@@ -1,9 +1,11 @@
 import { memo, type DragEvent, type ReactNode } from 'react'
+import { isWebLink } from '@shared/links'
 import type { VerifiedWorkspaceFile } from '@shared/models'
 import { parseMarkdown, type Block } from './markdown-blocks.ts'
 import { inline as parseInline, type Inline } from './markdown-inline.ts'
 import { findVerifiedFileForToken } from './drag-out.ts'
 import { FileChip } from './FileChip'
+import { openLink } from '../../store/analytics'
 import { Hairline } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
@@ -86,10 +88,13 @@ function draw(token: Inline, key: string, ctx?: MarkdownRenderContext): ReactNod
           />
         )
       }
-      return (
-        <a key={key} href={token.url} title={token.url} className="md-link" onClick={(e) => { e.preventDefault(); window.codync.app.openExternal(token.url) }}>
+      // A path or other address on the computer can't open from here: its label stays plain text.
+      return isWebLink(token.url) ? (
+        <a key={key} href={token.url} title={token.url} className="md-link" onClick={(e) => { e.preventDefault(); openLink(token.url, 'markdown') }}>
           {inner(token.inner)}
         </a>
+      ) : (
+        <span key={key}>{inner(token.inner)}</span>
       )
     }
   }

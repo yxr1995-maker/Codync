@@ -136,16 +136,19 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             work::refuse_chat_only(hub, bot, name)?;
             if work::TOOLS.contains(&name) {
                 work::call(hub, bot, name, &b["arguments"]).await?
+            } else if work::plan::tools::is_plan_tool(name) {
+                work::plan::tools::call(hub, bot, name, &b["arguments"])?
             } else if name == work::ask_chat::TOOL {
                 work::ask_chat::ask(hub, bot, &b["arguments"]).await?
             } else if crate::chat::profile::TOOLS.contains(&name) {
-                crate::chat::profile::call(hub, bot, name, &b["arguments"]).await?
+                // A group chat's call changes its bot, as one from the bot's own chat does.
+                crate::chat::profile::call(hub, &work::chat_owner(hub, bot), name, &b["arguments"]).await?
             } else if name == crate::chat::decision::TOOL {
                 crate::chat::decision::ask(hub, bot, &b["arguments"]).await?
             } else if name == crate::chat::skills::TOOL {
-                crate::chat::skills::call(hub, bot, &b["arguments"]).await?
+                crate::chat::skills::call(hub, &work::chat_owner(hub, bot), &b["arguments"]).await?
             } else if crate::chat::fallbacks::TOOLS.contains(&name) {
-                crate::chat::fallbacks::call(hub, bot, name, &b["arguments"]).await?
+                crate::chat::fallbacks::call(hub, &work::chat_owner(hub, bot), name, &b["arguments"]).await?
             } else if crate::chat::artifacts::TOOLS.contains(&name) {
                 crate::chat::artifacts::call(hub, bot, name, &b["arguments"]).await?
             } else if crate::dev_servers::TOOLS.contains(&name) {
@@ -164,7 +167,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             }
             // An outside app's token, when the session brought one (`codync-host mcp network --token`).
             let token = b["mcpToken"].as_str();
-            crate::chat::team::assistant::local_call(hub, &caller, token, str_arg(&b, "name")?, &b["arguments"]).await?
+            // Whether its client takes tasks on this call (the Tasks extension), as its MCP server says.
+            let shape = crate::chat::team::control::tasks::Shape::of(b["tasks"] == true);
+            let (name, args) = (str_arg(&b, "name")?, &b["arguments"]);
+            crate::chat::team::assistant::local_call(hub, &caller, token, name, args, shape).await?
         }
         // The turn tier: a coding agent's hook asks whether letters wait (`codync-host network hook`).
         "networkHook" => {
@@ -193,7 +199,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "groupWorkspaceTools" => {
             let bot_id = str_arg(&b, "botId")?;
             let tools = match hub.store.bot(bot_id)?.filter(|r| !r.deleted) {
-                Some(row) if row.config.is_room() => {
+                Some(row) if row.config.is_group_chat() => {
                     let ws = hub.remote_workspace_for(bot_id).or(row.config.remote_group_workspace);
                     match ws {
                         Some(ws) if ws.access.is_enabled() => crate::network::workspace_proxy::mcp_tools(ws.access),
@@ -208,7 +214,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let (bot_id, tool_name) = (str_arg(&b, "botId")?, str_arg(&b, "name")?);
             let row = hub.store.bot(bot_id)?.filter(|r| !r.deleted).context("unknown bot")?;
             anyhow::ensure!(
-                row.config.is_room(),
+                row.config.is_group_chat(),
                 "remote group workspace tools are only available to group reply threads"
             );
             let ws = hub
@@ -303,6 +309,12 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let (before, only) = (b["before"].as_i64(), b["botId"].as_str().map(str::to_owned));
             let hub = hub.clone();
             tokio::task::spawn_blocking(move || work::archive::older(&hub, only.as_deref(), before)).await??
+        }
+        // A plan thread's plan: the latest, or `version`, with every version listed.
+        "readPlan" => {
+            let (bot, task) = (str_arg(&b, "botId")?.to_owned(), str_arg(&b, "taskId")?.to_owned());
+            let (hub, version) = (hub.clone(), b["version"].as_i64());
+            tokio::task::spawn_blocking(move || work::plan::read(&hub.store, &bot, &task, version)).await??
         }
         // A thread's transcript, for its details: no chat an app holds has it.
         "threadEntries" => work::entries(hub, str_arg(&b, "botId")?, str_arg(&b, "threadId")?, 500)?,
@@ -619,7 +631,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // `taskId`: to the thread of one of the bot's own tasks, where a running turn makes it wait as here.
             if let Some(task) = b["taskId"].as_str() {
                 if reply.is_some() || !b["call"].is_null() {
-                    return Err(work::ThreadRefused::error("unsupported", "a thread takes no quotes or calls".into()));
+                    return Err(work::ThreadRefused::error("unsupported", "a thread takes no quotes or calls"));
                 }
                 let hub = hub.clone();
                 let (bot, task, text, nonce) = (bot.to_owned(), task.to_owned(), text.to_owned(), nonce.to_owned());
@@ -836,7 +848,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // `taskId`: the message waits in the thread of one of the bot's own tasks. The caller names the task,
             // never its thread.
             let thread = b["taskId"].as_str().map(|task| work::thread_of(hub, bot, task)).transpose()?;
-            if thread.is_none() && crate::store::is_thread_id(bot) {
+            if thread.is_none() && crate::store::is_side_id(bot) {
                 bail!("unknown bot");
             }
             let bot = thread.as_deref().unwrap_or(bot);
@@ -888,7 +900,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let (bot, entry_id) = (str_arg(&b, "botId")?, str_arg(&b, "entryId")?.to_owned());
             let thread = b["taskId"].as_str().map(|task| work::thread_of(hub, bot, task)).transpose()?;
             let row = hub.store.bot(bot)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
-            if thread.is_none() && (crate::store::is_thread_id(bot) || row.config.is_group()) {
+            if thread.is_none() && (crate::store::is_side_id(bot) || row.config.is_group()) {
                 bail!("only a bot's own chat or a task's thread can be rewound");
             }
             if method == "rewindPoint" {
@@ -911,10 +923,18 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             }
         }
         "newSession" => {
-            hub.send_cmd(str_arg(&b, "botId")?, Cmd::NewSession)?;
+            hub.send_cmd(str_arg(&b, "botId")?, Cmd::NewSession(crate::agent::bot::StartedBy::User))?;
             json!({})
         }
-        "memory" | "memoryFile" => crate::chat::memory::call(hub, method, &b).await?,
+        "memory"
+        | "memoryFile"
+        | "editMemoryLine"
+        | "saveMemoryFile"
+        | "renameMemoryFile"
+        | "deleteMemoryFile"
+        | "restoreMemoryFile"
+        | "memoryImportSources"
+        | "importMemory" => crate::chat::memory::call(hub, method, &b).await?,
         "library" => crate::chat::library::list(hub, str_arg(&b, "botId")?)?,
         "readArtifact" | "renameArtifact" => crate::chat::artifacts::api(hub, method, &b).await?,
         "editHandoff" | "keepConversation" => crate::chat::handoff::call(hub, method, &b)?,

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 const source = readFileSync(new URL('./BotEditorView.tsx', import.meta.url), 'utf8')
+const limits = readFileSync(new URL('./Limits.tsx', import.meta.url), 'utf8')
 const controls = readFileSync(new URL('../../components/Controls.tsx', import.meta.url), 'utf8')
 const css = readFileSync(new URL('../../components/controls.css', import.meta.url), 'utf8')
 
@@ -24,11 +25,11 @@ test('Workspace settings rows are direct CardSection children, not one horizonta
   assert.match(workspace, /\{!remote && store\.hasProjects \? \[/)
   assert.match(workspace, /\{!remote && !store\.hasProjects \? \(/)
   assert.match(workspace, /\{!remote && saved && saved\.maxThreads !== null \? \(/)
-  assert.match(workspace, /\{!remote && saved && saved\.slowNearLimit !== null \? \(/)
+  assert.match(limits, /saved\.slowNearLimit !== null/)
   assert.match(workspace, /\{!remote && !store\.hasProjects && saved\?\.gitRepo/)
 
   assert.match(workspace, /<ValueRow label="Threads at once">/)
-  assert.match(workspace, /title="Slow down near usage limit"/)
+  assert.match(limits, /spec=\{SLOW\}/)
   assert.match(workspace, /title="Worktree per thread"/)
 
   assert.match(controls, /const rows = Children\.toArray\(children\)/)

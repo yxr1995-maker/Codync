@@ -1,11 +1,12 @@
 import { useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { runningAgent } from '@shared/fallbacks'
+import { rosterTip } from '@shared/model-path'
 import { draftOf, isGroup, type Bot, type BotDraft } from '@shared/models'
 import type { NetworkView } from '@shared/network'
 import type { BotStatusGroup } from '@shared/work'
 import { IconButton, Spinner } from '../components/Controls'
-import { DesktopActionMenu } from './DesktopActionMenu'
+import { AnchoredMenu } from '../components/Menu'
 import { Dialog, DialogButton, Sheet } from '../components/Overlay'
 import { Text } from '../components/Text'
 import { parseRemoteAddress, remoteDirectory, type RemoteMemberInfo } from '../lib/remote-members'
@@ -29,9 +30,12 @@ import { StoreContext, useApp } from '../store/context'
 import { BotRow } from './BotRow'
 import { ComputerHeadingLabel, ComputerRosterSection } from './ComputerRosterSection'
 import { SectionRoster } from './SectionRoster'
+import { RosterSection } from './RosterSection'
 import { AppFloorCard, UpdateNeededCard } from './UpdateNeededCard'
 import { canOpenWorkflows } from './workflows/pins'
 import { WorkflowPins } from './workflows/WorkflowPins'
+import { computerReconnect } from '../store/computer-reconnect'
+import { useSSH } from './settings/ssh-model'
 
 /** A bot being dragged among its block's bots (its computer's, or the merged list's), and the order (`refKey`s) it has made so far. */
 interface BotDrag {
@@ -92,6 +96,12 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
   const [deletingRemote, setDeletingRemote] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [remoteMenu, setRemoteMenu] = useState<{ entry: RemoteMemberInfo; x: number; y: number } | null>(null)
+  const ssh = useSSH()
+  /** Its heading's Reconnect while it reads Offline (`computer_heading_tapped` reconnect). */
+  const headingReconnect = (store: BotStore) => {
+    const { reconnect, connecting } = computerReconnect(store, ssh.state, (id) => window.codync.ssh.connect(id))
+    return { connecting, reconnect: reconnect && (() => { analytics.track({ event: 'computer_heading_tapped', target: 'reconnect' }); reconnect() }) }
+  }
   const selected = app.selection
   const [agentLogos] = usePref(prefs.agentLogos)
   const [hovered, setHovered] = useState<string | null>(null)
@@ -237,6 +247,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
   }
 
   const row = (item: RosterItem, scope: string, siblings: RosterItem[]) => {
+    // A hidden bot's row (the Hidden section's) shows dimmed and doesn't drag.
+    const hidden = item.bot.hidden
     const key = refKey(item.ref)
     const isSelected = sameRef(item.ref, selected)
     // The held row shows as hovered, or as an empty slot while its lifted copy follows the pointer.
@@ -244,12 +256,14 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     const many = roster.sections.length > 1
     const agent = logoAgent(item, agentLogos)
     const name = agent ? `${item.bot.name}, ${item.store.backendName(agent)}` : item.bot.name
+    const heading = many ? `${item.bot.name} · ${item.store.hostName}` : item.bot.name
+    const tip = rosterTip(item.bot, heading, item.store.hello?.backends ?? [], (id) => item.store.backendName(id))
     return (
       <RosterRow
         key={key}
         hovered={hovered === key || held}
         label={many ? `${name}, on ${item.store.hostName}` : name}
-        title={many ? `${item.bot.name} · ${item.store.hostName}` : item.bot.name}
+        title={tip}
         selected={isSelected}
         dragKey={key}
         flipKey={key}
@@ -257,11 +271,22 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         onClick={() => app.select(item.ref)}
         onContext={(x, y) => onContext(item.bot, item.store, x, y)}
         lifted={held && lift !== null}
-        drag={pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
+        dimmed={hidden}
+        drag={hidden ? undefined : pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
       >
         <RosterBotRow item={item} agent={agent} />
       </RosterRow>
     )
+  }
+
+  // The bots hidden from the list, at the bottom of their block under a heading folded by default.
+  const hiddenRows = (scope: string) => {
+    const section = roster.hidden(scope)
+    if (!section.items.length) return null
+    return <RosterSection name={tr('Hidden')} count={section.items.length} dot={null} folded={!section.open}
+      toggle={() => roster.toggleHidden(scope)}>
+      {section.items.map((item) => row(item, scope, []))}
+    </RosterSection>
   }
 
   const sectionOrder = sectionDrag ? sectionDrag.ids.flatMap((id) => roster.sections.find((s) => s.computer.id === id) ?? []) : roster.sections
@@ -275,9 +300,10 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
       onContext={(name, x, y) => onSectionContext(name, store, x, y)} row={(item) => row(item, computer.id, items)} />
     // Merged, each computer keeps its pins and notice here; its bots are in the one list below.
     if (roster.merged) return <div key={computer.id}>{pins}{notice}</div>
-    if (!roster.grouped) return <div key={computer.id}>{pins}{notice}{rows}</div>
+    if (!roster.grouped) return <div key={computer.id}>{pins}{notice}{rows}{hiddenRows(computer.id)}</div>
     return (
       <ComputerRosterSection key={computer.id} store={store} dot={chatsDot(items.map((item) => item.bot))}
+        {...headingReconnect(store)}
         openExtensions={store.shownConnection.kind === 'online' && !store.mismatch ? () => openExtensions(computer.id) : undefined}
         openScreen={app.canOpenScreen(store) ? () => app.openScreen(computer.id) : undefined}
         openWorkflows={canOpenWorkflows(store) ? () => openWorkflows(computer.id) : undefined}
@@ -290,7 +316,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         {pins}
         {notice}
         {rows}
-        {!items.length && !store.mismatch ? <div className="computer-roster-empty">{store.shownConnection.kind === 'online' ? 'No bots yet' : store.connectionLabel}</div> : null}
+        {hiddenRows(computer.id)}
+        {!items.length && !roster.hidden(computer.id).items.length && !store.mismatch ? <div className="computer-roster-empty">{store.shownConnection.kind === 'online' ? 'No bots yet' : store.connectionLabel}</div> : null}
       </ComputerRosterSection>
     )
   })
@@ -431,6 +458,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
       {sections}
       {merged}
       {remoteSection}
+      {all ? hiddenRows(MERGED) : null}
       {lift ? <RosterGhost key={lift.seq} lift={lift} ghost={ghost} logos={agentLogos} /> : null}
       {remoteMenu && networkStore ? (() => {
         const entry = remoteMenu.entry
@@ -438,17 +466,16 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         const cached = networkStore.getRemoteBot(entry.computer, handle)
         const displayBot = cached ? { ...entry.bot, name: cached.name || entry.bot.name } : entry.bot
         return (
-          <div className="context-layer" onMouseDown={(e) => e.target === e.currentTarget && setRemoteMenu(null)}>
-            <DesktopActionMenu
-              items={[
-                { title: 'Edit', action: () => openRemoteEdit(entry, handle, displayBot) },
-                { title: 'Delete bot', destructive: true, action: () => openRemoteDelete(entry, handle, displayBot) },
-              ]}
-              onDismiss={() => setRemoteMenu(null)}
-              x={remoteMenu.x}
-              y={remoteMenu.y}
-            />
-          </div>
+          <AnchoredMenu
+            open
+            onClose={() => setRemoteMenu(null)}
+            point={{ x: remoteMenu.x, y: remoteMenu.y }}
+            kind="actions"
+            items={() => [
+              { title: 'Edit', action: () => openRemoteEdit(entry, handle, displayBot) },
+              { title: 'Delete bot', destructive: true, action: () => openRemoteDelete(entry, handle, displayBot) },
+            ]}
+          />
         )
       })() : null}
       <Sheet open={editingRemote !== null} onClose={() => setEditingRemote(null)} width={520} height={640}>
@@ -531,10 +558,12 @@ function RosterBotRow({ item, agent }: { item: RosterItem; agent: string | null 
 }
 
 /** One roster button: drags to reorder, and slides when the others move. */
-function RosterRow({ hovered, lifted, label, title, selected, dragKey, flipKey, onHover, onClick, onContext, drag, children }: {
+function RosterRow({ hovered, lifted, dimmed = false, label, title, selected, dragKey, flipKey, onHover, onClick, onContext, drag, children }: {
   hovered: boolean
   /** Its copy is under the pointer: the row keeps its slot empty. */
   lifted: boolean
+  /** A hidden bot's row: shown faded. */
+  dimmed?: boolean
   label: string
   title: string
   selected: boolean
@@ -552,7 +581,7 @@ function RosterRow({ hovered, lifted, label, title, selected, dragKey, flipKey, 
   return (
     <button
       ref={ref}
-      className={`roster-row ${hovered ? 'hovered' : ''} ${selected ? 'selected' : ''} ${lifted ? 'lifted' : ''}`}
+      className={`roster-row ${hovered ? 'hovered' : ''} ${selected ? 'selected' : ''} ${lifted ? 'lifted' : ''} ${dimmed ? 'dimmed' : ''}`}
       aria-label={label}
       aria-current={selected || undefined}
       data-flip={flipKey}

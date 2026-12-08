@@ -1,4 +1,4 @@
-import type { CallError, PluginHostTarget, RelayAbsence, RelayPresence } from '@shared/ipc'
+import type { CallError, PluginHostTarget, RelayAbsence, RelayPresence, VersionRefusal } from '@shared/ipc'
 import { parseAgentSetups, type AgentSetup } from '@shared/agent-setups'
 import {
   isSideAskQuote,
@@ -24,7 +24,6 @@ import type { KanbanBoard } from '@shared/group-kanban'
 import type { GroupMeta } from '@shared/group-meta'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
-import { fromOldAnswer, fromOldEvent, toHost } from '@shared/old-host'
 import { parseThreadEntry } from '@shared/threads'
 import { trNow } from '../lib/tr-now.ts'
 
@@ -38,6 +37,8 @@ export class HostError extends Error {
     /** The computer isn't connected to the relay (`RelayPresence`): asleep (the connection wakes a cloud computer) or
      * off, or a cloud computer the relay is waking. */
     readonly presence: RelayAbsence | null = null,
+    /** The computer turned the channel's handshake down for this app's version or its own (`CallError.versionRefusal`). */
+    readonly versionRefusal: VersionRefusal | null = null,
   ) {
     super(message)
   }
@@ -92,6 +93,20 @@ export class LoopbackTransport implements HostTransport {
   }
 }
 
+/** An SSH computer whose tunnel is reconnecting: there's nothing to dial, so it reads as an unreachable computer. */
+export class AwayTransport implements HostTransport {
+  readonly route = 'loopback'
+
+  call(): Promise<unknown> {
+    return Promise.reject(HostError.unreachable())
+  }
+
+  stream(_path: string, _onData: (line: string) => void, onEnd: (error: HostError | null) => void) {
+    const timer = setTimeout(() => onEnd(HostError.unreachable()))
+    return () => clearTimeout(timer)
+  }
+}
+
 /** An account computer through the relay's encrypted channel, which the main process keeps (`main/channel`). */
 export class ChannelTransport implements HostTransport {
   readonly route = 'relay'
@@ -122,7 +137,7 @@ export class ChannelTransport implements HostTransport {
   }
 }
 
-const channelError = (e: CallError) => new HostError(e.status ?? 0, e.message, e.presence ?? null)
+const channelError = (e: CallError) => new HostError(e.status ?? 0, e.message, e.presence ?? null, e.versionRefusal ?? null)
 
 export type HostEvent =
   | { type: 'icons'; iconsRevision: number; icons: import('@shared/custom-icons').CustomIcons }
@@ -181,8 +196,7 @@ export type HostEvent =
 export function parseEvent(line: string): HostEvent | null {
   let raw: Record<string, unknown>
   try {
-    // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
-    raw = fromOldEvent(JSON.parse(line) as Record<string, unknown>)
+    raw = JSON.parse(line) as Record<string, unknown>
   } catch {
     return null
   }
@@ -409,12 +423,10 @@ export class HostClient {
   }
 
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */
-  constructor(readonly transport: HostTransport, private hostVersion?: string) {}
+  constructor(readonly transport: HostTransport, readonly hostVersion?: string) {}
 
   call<T>(method: string, body: unknown = {}, timeoutMs = 20_000): Promise<T> {
-    // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
-    const [sent, sentBody] = toHost(this.hostVersion, method, body)
-    return this.transport.call(sent, sentBody, timeoutMs).then((answer) => fromOldAnswer(method, answer)) as Promise<T>
+    return this.transport.call(method, body, timeoutMs) as Promise<T>
   }
 
   /** Catch-up since `since`, then live updates. */
@@ -428,7 +440,6 @@ export class HostClient {
 
   hello() {
     return this.call<Hello>('hello').then((h) => {
-      this.hostVersion = h.version
       return { ...h, backends: h.backends ?? [], screen: normalizeScreen(h.screen) ?? undefined, workflows: h.workflows === true }
     })
   }

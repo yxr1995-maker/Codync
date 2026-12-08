@@ -215,7 +215,7 @@ fn own_agents(script: &str, bot: &str) -> Result<()> {
 
 async fn confirm(hub: &Hub, bot: &str, title: String, detail: String) -> Result<()> {
     let (reply, answer) = oneshot::channel();
-    hub.send_cmd(bot, Cmd::Approve { title, detail: clip(&detail), reply })?;
+    hub.send_cmd(bot, Cmd::Approve { title, detail: clip(&detail), reply, allow_idle: false })?;
     match tokio::time::timeout(APPROVAL_TIMEOUT, answer).await {
         Ok(Ok(true)) => Ok(()),
         Ok(_) => bail!("the user didn't allow this change; nothing changed"),

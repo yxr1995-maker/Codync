@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { Limit } from '@shared/limits'
 import { isGroup, type Bot, type RemoteWorkspaceAccess } from '@shared/models'
 import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
 import { Button, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
@@ -9,6 +10,7 @@ import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
 import { errorText, lastPathComponent } from './drafts'
 import { FolderPicker } from './FolderPicker'
+import { GroupLimitsSection } from './Limits'
 import {
   REMOTE_WORKSPACE_ACCESS_OPTIONS,
   REMOTE_WORKSPACE_WRITE_WARNING,
@@ -44,6 +46,8 @@ export function GroupEditorView({ group }: { group: Bot }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<Bot | null>(null)
+  // Only the limits changed here: the host keeps the others as they are.
+  const [limits, setLimits] = useState<Record<string, Limit> | undefined>(undefined)
 
   const pickedRows = members
     .map((id) => {
@@ -95,6 +99,7 @@ export function GroupEditorView({ group }: { group: Bot }) {
         description: about.trim(),
         members,
         pinned: current?.pinned,
+        limits,
         ...buildGroupWorkspaceDraftFields(workspace, remoteWorkspaceAccess),
       })
       .then(dismiss)
@@ -105,7 +110,7 @@ export function GroupEditorView({ group }: { group: Bot }) {
   return (
     <SheetPage>
       <ModalHeader icon="person.2" title={tr(`Group chat`)} trailing={saving ? <Spinner /> : <IconButton title="Save" icon="checkmark" disabled={!canSave} onClick={save} />} />
-      <div className="group-scroll">
+      <div className="group-scroll scroll-edges">
         <div className="group-form">
           <div className="group-identity">
             <BotOrGroupAvatar bot={shownGroup} members={picked} size={84} />
@@ -218,6 +223,7 @@ export function GroupEditorView({ group }: { group: Bot }) {
             ) : null}
             <Text as="div" size="caption" tone="tertiary" className="group-note">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
           </VStack>
+          {current ? <GroupLimitsSection limits={limits} saved={current} set={(key, limit) => setLimits((l) => ({ ...l, [key]: limit }))} /> : null}
           {error ? <Text size="footnote" tone="danger" className="fade-in">{error}</Text> : null}
           {current ? (
             <button className="press group-delete" onClick={() => setConfirmDelete(current)}>

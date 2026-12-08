@@ -113,8 +113,14 @@ pub fn handle(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
     }
 }
 
-/// The chat's recent messages, oldest first: what the side agent is shown.
-fn snapshot(store: &Store, bot_id: &str, limit: i64) -> Result<String> {
+/// The chat's last [`SNAPSHOT_LINES`] messages, oldest first: what the side agent and a plan thread opened from the
+/// chat (`chat::work::plan`) are shown.
+pub fn snapshot(store: &Store, bot_id: &str) -> Result<String> {
+    snapshot_of(store, bot_id, SNAPSHOT_LINES)
+}
+
+/// The chat's recent messages, oldest first.
+fn snapshot_of(store: &Store, bot_id: &str, limit: i64) -> Result<String> {
     let name = store.bot(bot_id)?.map_or_else(|| "Bot".to_owned(), |r| r.config.name);
     let user = EntryKind::User.as_str();
     let lines: Vec<String> = store
@@ -230,7 +236,7 @@ pub(crate) async fn ask_read_only_with(
     let result = async {
         let from_app = context_text(context);
         let snapshot =
-            if from_app.is_empty() && row.is_some() { snapshot(&hub.store, bot_id, SNAPSHOT_LINES)? } else { from_app };
+            if from_app.is_empty() && row.is_some() { snapshot(&hub.store, bot_id)? } else { from_app };
         let user_prompt = side_chat_prompt(&snapshot, &question, history);
         if native {
             let config = &row.as_ref().expect("native requires a local bot").config;
@@ -316,7 +322,7 @@ fn start_with_fallback(
         let handle = tokio::spawn(async move {
             let _guard = InflightGuard { hub_key, bot_id: cfg_task.id.clone(), run_id };
             let started = std::time::Instant::now();
-            let (text, style, outcome) = match snapshot(&hub_task.store, &cfg_task.id, SNAPSHOT_LINES) {
+            let (text, style, outcome) = match snapshot(&hub_task.store, &cfg_task.id) {
                 Err(error) => {
                     tracing::warn!(bot = %cfg_task.id, error = format!("{error:#}"), "side question snapshot failed");
                     (

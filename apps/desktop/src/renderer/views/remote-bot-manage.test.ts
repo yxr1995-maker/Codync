@@ -33,12 +33,17 @@ registerHooks({
         shortCircuit: true,
         source: `
           export const createContext = () => ({ Provider: () => null })
+          export const createElement = (type, props, ...children) => ({ type, props: { ...props, children } })
+          export const createRef = () => ({ current: null })
+          export const Activity = Symbol('Activity')
           export const useContext = () => null
           export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}]
           export const useEffect = () => {}
           export const useEffectEvent = (fn) => fn
           export const useLayoutEffect = () => {}
           export const useCallback = (fn) => fn
+          export const useDebugValue = () => {}
+          export const useImperativeHandle = () => {}
           export const useMemo = (fn) => fn()
           export const useRef = (v) => ({ current: v })
           export const useId = () => 'id'
@@ -67,14 +72,13 @@ registerHooks({
       }
     }
     if (url === 'stub:react-dom') {
-      return { format: 'module', shortCircuit: true, source: 'export const createPortal = (c) => c' }
+      return { format: 'module', shortCircuit: true, source: 'export const createPortal = (c) => c; export const flushSync = (fn) => fn();' }
     }
     if (url === 'stub:lucide') {
       return { format: 'module', shortCircuit: true, source: 'export default new Proxy({}, { get: () => [] })' }
     }
     if (url.startsWith('css-stub:')) {
       return { format: 'module', shortCircuit: true, source: 'export default {}' }
-    if (url.startsWith('css-stub:')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
     }
     if ((url.endsWith('.ts') || url.endsWith('.tsx')) && url.includes('/src/')) {
       const text = readFileSync(new URL(url), 'utf8').replaceAll('import.meta.glob', '(() => ({}))')

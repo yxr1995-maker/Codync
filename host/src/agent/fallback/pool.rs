@@ -121,7 +121,7 @@ fn rotate_after(profiles: Vec<Option<String>>, current: &Option<String>) -> Vec<
 /// Full effective steps after Step 0 (`cfg` itself): same-engine rotation profiles first, then cross-engine `fallbacks`,
 /// deduplicated by login key while preserving explicit `cfg.fallbacks` placement during auto-discovery.
 pub fn chain_after_zero(store: &Store, cfg: &BotConfig) -> Vec<Fallback> {
-    let zero = super::login::of(cfg);
+    let zero = super::key(cfg, 0);
     let explicit_fallback_logins: HashSet<String> = cfg.fallbacks.iter().map(step_login).collect();
     let explicit_pool = rotation_config(store, cfg).is_some_and(|r| r.enabled && !r.profiles.is_empty());
 
@@ -129,15 +129,16 @@ pub fn chain_after_zero(store: &Store, cfg: &BotConfig) -> Vec<Fallback> {
     let mut out = Vec::new();
 
     for step in same_engine_steps(store, cfg) {
-        let key = step_login(&step);
-        if (!explicit_pool && explicit_fallback_logins.contains(&key)) || !seen.insert(key) {
+        let login = step_login(&step);
+        let key = super::fallback_key(&step);
+        if (!explicit_pool && explicit_fallback_logins.contains(&login)) || !seen.insert(key) {
             continue;
         }
         out.push(step);
     }
 
     for step in &cfg.fallbacks {
-        if seen.insert(step_login(step)) {
+        if seen.insert(super::fallback_key(step)) {
             out.push(step.clone());
         }
     }

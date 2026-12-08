@@ -173,8 +173,8 @@ fn resolve_preview_workspace_root(hub: &Hub, bot_id: &str) -> std::result::Resul
         .bot(bot_id)?
         .filter(|r| !r.deleted)
         .ok_or_else(|| BridgeError::NotFound(format!("unknown bot `{bot_id}`")))?;
-    let project = if row.config.is_room() {
-        crate::chat::group::thread::group_of(&hub.store, &row.config).and_then(|g| g.projects.into_iter().next())
+    let project = if row.config.is_group_chat() {
+        crate::chat::group::chats::owner_group(&hub.store, &row.config).and_then(|g| g.projects.into_iter().next())
     } else {
         row.config.projects.first().cloned()
     };
@@ -182,7 +182,7 @@ fn resolve_preview_workspace_root(hub: &Hub, bot_id: &str) -> std::result::Resul
         return validate_group_workspace_dir(Path::new(&raw_project))
             .map_err(|err| BridgeError::Forbidden(format!("{err:#}")));
     }
-    if !row.config.is_group() && !row.config.is_room() {
+    if !row.config.is_group() && !row.config.is_group_chat() {
         if let Some(dir) = crate::agent::workspace::own_folder(&row.config)
             && let Ok(canonical) = std::fs::canonicalize(&dir)
         {

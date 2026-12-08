@@ -124,8 +124,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 "threadModel": true,
                 // Whether a bot with a new message moves to the top of the roster (`setAutoOrder`).
                 "autoOrder": hub.auto_order(),
-                // How many days after it last ended a thread is deleted, 0 never (`setThreadKeepDays`); a host that
-                // says it also lists older threads (`olderThreads`).
+                // How many days after it last ended a thread is deleted, 0 never, 30 until the user chooses
+                // (`setThreadKeepDays`); a host that says it also lists older threads (`olderThreads`).
                 "threadKeepDays": crate::chat::work::archive::keep_days(&hub.store),
                 // `resetCredentials` can be used here (a Codync Cloud computer's keeper holds its credentials).
                 "credentialsReset": !crate::remote::managed::is_managed(&hub.store),
@@ -150,6 +150,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             hello["teamMaxHops"] = hub.team.max_hops().into();
             hello["pluginsRev"] = hub.plugins.snapshot(&hub.store)?.rev.into();
             hello["pluginCapabilities"] = json!(hub.plugins.capability_summary());
+            // Plan threads (`chat::work::plan`): `/plan`, `readPlan`, plan rows on `work`.
+            hello["planThreads"] = true.into();
             // Bots' agents run under shims, so an update (or any restart) doesn't stop their turns.
             hello["keepsWork"] = crate::agent::shim::shim().is_some().into();
             // Whether the Threads lists show bot-started threads' status marks (`setBotThreadStatus`).
@@ -411,7 +413,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             hub.screen.set_enabled(&hub.store, b["enabled"].as_bool().unwrap_or(false)).await?;
             hub.screen.state()
         }
-        "computerTools" => crate::screen::computer_tools(hub).await,
+        "computerTools" => crate::screen::computer_tools(hub, b["botId"].as_str().unwrap_or_default()).await,
         "computerCall" => {
             let args = b.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
             crate::screen::computer(hub, str_arg(&b, "botId")?, str_arg(&b, "name")?, args).await?

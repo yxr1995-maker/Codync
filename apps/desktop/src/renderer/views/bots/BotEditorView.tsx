@@ -1,11 +1,12 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { fastModeRefusal, fastModeShown } from '@shared/fast-mode'
-import { restLine, restOf, withBackend, withThreadSettings } from '@shared/fallbacks'
+import { restLine, restOf, withBackend, withThreadBackend, withThreadSettings } from '@shared/fallbacks'
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
 import { DEFAULT_THREADS, MAX_THREADS, threadsOfStep, threadsStep, UNLIMITED_STEP } from '@shared/work'
 import { CharacterAvatar } from '../../components/Avatar'
 import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, Switch, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
+import { AnchoredPanel } from '../../components/Menu'
 import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
@@ -18,7 +19,7 @@ import { ModelPicker } from './ModelPicker'
 import { useModeMenu } from './mode-menu'
 import { loginSeats } from './seats'
 import { AgentStepBanner, FallbacksRow } from './Fallbacks'
-import { ThreadsAgentRow } from './ThreadsAgentRow'
+import { AgentStepRow } from './AgentStepRow'
 import { errorText, isValid, lastPathComponent, normalized, useFollowSaved, usePlugins, type Plugins } from './drafts'
 import { FormSheet } from '../marketplace/pieces'
 import { SkillSheet, type SkillRef } from '../marketplace/SkillSheet'
@@ -35,9 +36,10 @@ import {
   type PluginAssignment,
   type PluginTally,
 } from './bot-plugin-assignment'
-import { AnchoredPanel, AutoTextArea, AvatarPicker, Field, SwitchRow } from './parts'
+import { AutoTextArea, AvatarPicker, Field, SwitchRow } from './parts'
 import { FolderPicker } from './FolderPicker'
 import { GitStateLine } from './GitStateLine'
+import { LimitsSection } from './Limits'
 import { HomeFolderRow, ProjectsRow, WorktreeModeRow } from './ProjectsRows'
 import { ProjectSettingsRows } from './ProjectSettingsRows'
 import { withProject } from './projects'
@@ -126,14 +128,14 @@ export function BotEditorView({ draft: initial, remote = null }: { draft: BotDra
     setError(null)
     if (remote) {
       store
-        .updateRemoteBot(remote.targetHost, resolvedRemoteId || remote.botId, normalized(draft))
+        .updateRemoteBot(remote.targetHost, resolvedRemoteId || remote.botId, normalized(draft, undefined))
         .then(() => dismiss())
         .catch((e: unknown) => setError(`${tr("Couldn't save bot")}: ${errorText(e)}`))
         .finally(() => setSaving(false))
       return
     }
     store
-      .save(normalized(draft))
+      .save(normalized(draft, initial.id ? store.bots.get(initial.id) : undefined))
       .then(dismiss)
       .catch((e: unknown) => setError(errorText(e)))
       .finally(() => setSaving(false))
@@ -186,7 +188,7 @@ export function BotSettingsPanel({ botId }: { botId: string }) {
     if (!draft || !bot || JSON.stringify(draft) === JSON.stringify(draftOf(bot)) || !isValid(draft)) return
     const timer = setTimeout(() => {
       store
-        .save(normalized(draft))
+        .save(normalized(draft, bot))
         .then(() => setError(null))
         .catch((e: unknown) => setError(errorText(e)))
     }, 600)
@@ -323,14 +325,20 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
         onChange={(on) => onChange((d) => withThreadSettings(d, on, backends))}
       />
       {draft.threadAgent ? <>
-        <ThreadsAgentRow agent={draft.threadAgent} bot={saved} onChange={onChange} />
+        <AgentStepRow
+          title="Threads' agent"
+          agent={draft.threadAgent}
+          bot={saved}
+          set={(change) => onChange((d) => (d.threadAgent ? { ...d, threadAgent: { ...d.threadAgent, ...change } } : d))}
+          pick={(backend, loginProfile) => onChange((d) => withThreadBackend(d, { backend, loginProfile }))}
+        />
         <FallbacksRow threads draft={draft} bot={saved} onChange={onChange} />
       </> : null}
     </VStack>
   ) : null
 
   return (
-    <div className="bot-form">
+    <div className="bot-form scroll-edges">
       <div className="bot-form-content">
         <CardSection title="Instructions" fold="bot.instructions">{instructions}</CardSection>
         <CardSection title="Agent" fold="bot.agent">
@@ -419,15 +427,6 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
               />
             </ValueRow>
           ) : null}
-          {/* Only from a host that has the usage guard (its bots say). */}
-          {!remote && saved && saved.slowNearLimit !== null ? (
-            <SwitchRow
-              title="Slow down near usage limit"
-              detail="Over 75% of the agent's usage limit, run one thread at a time. Off: up to Threads at once."
-              on={draft.slowNearLimit ?? saved.slowNearLimit}
-              onChange={(on) => set('slowNearLimit', on)}
-            />
-          ) : null}
           {/* Only where it matters (a project folder in a git repository: a bot's own folder keeps all its work in
               one place), from a host that has it and no projects. */}
           {!remote && !store.hasProjects && saved?.gitRepo && !saved.managedWorkspace && saved.threadWorktrees !== null ? (
@@ -439,6 +438,8 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
             />
           ) : null}
         </CardSection>
+
+        {saved ? <LimitsSection draft={draft} saved={saved} set={set} /> : null}
 
         {!remote ? <>
         <CardSection title="Activity" fold="bot.activity">

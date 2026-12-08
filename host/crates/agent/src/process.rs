@@ -259,7 +259,7 @@ impl Process {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        tracing::warn!(%error, "couldn't observe agent process exit");
+                        tracing::warn!(error = format!("{error:#}"), "couldn't observe agent process exit");
                         process.kill().await;
                         let _ = ended.send(());
                         break;
@@ -445,7 +445,7 @@ impl Process {
             }
         }
         if let Err(error) = self.tree.terminate() {
-            tracing::warn!(%error, "couldn't terminate a program's descendants");
+            tracing::warn!(error = format!("{error:#}"), "couldn't terminate a program's descendants");
         }
         if let Some(pid) = self.leader_pid.take() {
             unregister_leader(pid);
@@ -454,8 +454,11 @@ impl Process {
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {}
-            Ok(Err(error)) => tracing::warn!(%error, "couldn't reap a program's process"),
-            Err(error) => tracing::warn!(%error, "a program's process did not exit before the cleanup deadline"),
+            Ok(Err(error)) => tracing::warn!(error = format!("{error:#}"), "couldn't reap a program's process"),
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "a program's process did not exit before the cleanup deadline"
+            ),
         }
     }
 }
