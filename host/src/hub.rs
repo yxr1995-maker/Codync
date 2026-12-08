@@ -650,6 +650,26 @@ impl Hub {
         self.set_entry_turn(id, None, data)
     }
 
+    /// Answers a durable decision once, broadcasting the settled card only if its pending state was won atomically.
+    pub fn answer_pending_decision(&self, id: &str, data: &Value) -> Option<Entry> {
+        let entry = {
+            let _g = self.emit_lock.locked();
+            match self.store.answer_pending_decision(id, data) {
+                Ok(Some(entry)) => {
+                    let _ = self.events.send(entry_event(&entry));
+                    Some(entry)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(error = format!("{error:#}"), entry = id, "couldn't answer durable decision");
+                    None
+                }
+            }
+        }?;
+        self.emit_bot(&entry.bot_id);
+        Some(entry)
+    }
+
     /// [`Self::set_entry`] that also moves the entry into `turn` when given.
     pub fn set_entry_turn(&self, id: &str, turn: Option<i64>, data: &Value) -> Option<Entry> {
         let old = self.store.entry(id);

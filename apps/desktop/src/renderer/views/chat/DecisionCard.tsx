@@ -5,6 +5,9 @@ import { Text } from '../../components/Text'
 import { IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { trNow } from '../../lib/tr-now.ts'
+import { useAppLanguage } from '../../lib/use-language'
+import { systemLanguage } from '@shared/l10n'
+import { decisionApprovalCopy } from './decision-approval-copy'
 import { ThreadLine } from './PermissionCard'
 import './permission-card.css'
 
@@ -28,6 +31,7 @@ export function DecisionCard({ entry, answering, respond, reply }: {
   const choices = d.choices ?? []
   const chosen = d.selected ?? null
   const suggested = d.recommended ?? null
+  const approval = d.approval
   return (
     // The task's row on the bot's Details finds its card by this.
     <div className="agent-inset">
@@ -43,6 +47,7 @@ export function DecisionCard({ entry, answering, respond, reply }: {
           ) : null}
         </HStack>
         <ThreadLine entry={entry} />
+        {approval ? <ApprovalDetails approval={approval} durable={d.durable === true} pending={pending} /> : null}
         {pending ? (
           <VStack gap={2} className="decision-options">
             {choices.map((choice, i) => (
@@ -68,6 +73,40 @@ export function DecisionCard({ entry, answering, respond, reply }: {
           </HStack>
         )}
       </VStack>
+    </div>
+  )
+}
+
+function ApprovalDetails({ approval, durable, pending }: {
+  approval: NonNullable<Entry['data']['approval']>
+  durable: boolean
+  pending: boolean
+}) {
+  const preference = useAppLanguage()
+  const system = systemLanguage()
+  const copy = (text: string) => decisionApprovalCopy(text, preference, system)
+  return (
+    <VStack gap={4} className="decision-approval-details">
+      <HStack gap={8} align="center" className="decision-approval-heading">
+        <Text as="div" size="subheadline" weight="semibold" tone="text" className="selectable decision-approval-title">{approval.title}</Text>
+        <span className={`decision-risk risk-${approval.risk}`}><Text size="caption" weight="semibold" tone="secondary">{copy(approval.risk[0].toUpperCase() + approval.risk.slice(1))}</Text></span>
+      </HStack>
+      {durable && pending ? <Text as="div" size="caption" tone="secondary" className="decision-durable-hint">{copy('Durable signoff · stays pending across restarts')}</Text> : null}
+      <ApprovalField label={copy('Action')} value={approval.action} />
+      <ApprovalField label={copy('Target')} value={approval.target} />
+      <ApprovalField label={copy('Summary')} value={approval.summary} />
+      {approval.details ? <ApprovalField label={copy('Details')} value={approval.details} /> : null}
+      {approval.rollback ? <ApprovalField label={copy('Rollback')} value={approval.rollback} /> : null}
+      {approval.evidence?.length ? <ApprovalField label={copy('Evidence')} value={approval.evidence.join(' · ')} /> : null}
+    </VStack>
+  )
+}
+
+function ApprovalField({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="decision-approval-field">
+      <Text as="div" size="caption" tone="tertiary">{trNow(label)}</Text>
+      <Text as="div" size="caption" tone="secondary" className="selectable decision-approval-value">{value}</Text>
     </div>
   )
 }

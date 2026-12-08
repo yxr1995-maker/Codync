@@ -516,6 +516,18 @@ export interface ModelFallback {
 /** A choice card's (`request_decision`) lifecycle, as the host writes it in `status`. */
 export type DecisionStatus = 'pending' | 'answered' | 'expired'
 
+/** Additional context on an approval/signoff decision card. Additive so older clients keep showing its text. */
+export interface DecisionApproval {
+  title: string
+  action: string
+  risk: 'low' | 'medium' | 'high' | 'critical'
+  target: string
+  summary: string
+  details?: string
+  rollback?: string
+  evidence?: string[]
+}
+
 export interface EntryData {
   /** Structured conversation data added to the existing team-tool notice. */
   botMessage?: BotMessage
@@ -579,6 +591,10 @@ export interface EntryData {
   choices?: string[]
   /** decision: which choice the bot suggests (`choices`' index). */
   recommended?: number | null
+  /** decision: structured signoff context; older clients continue to display `text`. */
+  approval?: DecisionApproval
+  /** decision: keep this signoff pending across host restarts. */
+  durable?: boolean
   /** decision: `false` when only an option answers it (an agent's own question); missing: own words answer it too. */
   ownWords?: boolean
   command?: string
