@@ -444,14 +444,20 @@ impl Actor {
     }
 
     /// A turbo process is a permission boundary: a turn may only reuse it while the bot's own mode and this turn's
-    /// ceiling still allow it, and it may only start a new one when the official CLI can carry the flag. Called where
-    /// a queue item sets the turn's ceiling, before its prompt can reach a process.
+    /// ceiling still allow it, and it may only start a new one when the official CLI can carry the flag. A restricted
+    /// process left by a ceiling turn is retired the same way once a turn may use Turbo again, so the process setup
+    /// starts a Turbo one instead of reusing a process the bot's mode no longer describes.
     pub(super) async fn enforce_turn_turbo_boundary(&mut self) {
-        let wanted =
-            super::modes::turbo_process_wanted(&self.cfg, &self.hub, self.conn.as_ref().is_some_and(|c| c.turbo));
-        let acp = self.conn.as_ref().filter(|c| c.turbo && !wanted).map(|c| c.acp.clone());
+        let current = self.conn.as_ref().is_some_and(|c| c.turbo);
+        let wanted = super::modes::turbo_process_wanted(&self.cfg, &self.hub, current);
+        let acp = self.conn.as_ref().filter(|c| c.turbo != wanted).map(|c| c.acp.clone());
         if let Some(acp) = acp {
-            tracing::warn!(bot = %self.cfg.id, "retiring a Turbo process before a turn that cannot use it");
+            tracing::info!(
+                bot = %self.cfg.id,
+                current,
+                wanted,
+                "retiring an agent process across a Turbo permission boundary"
+            );
             let sid = self.turn_session.clone().or_else(|| self.session_id.clone());
             if let Some(sid) = sid.as_deref() {
                 self.close_reopenable(sid).await;
@@ -1100,6 +1106,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn wait_for_prompt_count(path: &std::path::Path, count: usize, label: &str) -> Vec<serde_json::Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let log = read_log(path);
+                if log.iter().filter(|call| call["method"] == "session/prompt").count() >= count {
+                    return log;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: a new prompt never reached an ACP process"))
+    }
+
+    #[cfg(unix)]
     fn assert_boundary_log(log: &[serde_json::Value], label: &str) {
         assert!(
             log.iter().any(|c| c["method"] == "session/prompt" && c["turbo"] == false),
@@ -1145,6 +1166,114 @@ mod tests {
     #[tokio::test]
     async fn a_request_held_to_auto_retires_the_turbo_process() {
         assert_request_boundary(Access::Auto).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_turn_after_an_auto_request_restores_the_turbo_process() {
+        crate::agent::init_runtime();
+        let dir = turbo_dir("restore");
+        let cfg = turbo_cfg("turbo-restore", &dir, None);
+        let hub = hub();
+        let mut fixture =
+            super::super::test_support::turbo_test_actor(hub.clone(), cfg, &dir, Access::Allow, true).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.queue.push_back(Queued::BotRequest(crate::chat::team::BotRequest::test_request(
+            &hub,
+            "restricted prompt",
+            Access::Auto,
+        )));
+        fixture.actor.next_in_queue(&done_tx).await;
+        let log = wait_for_boundary_log(&fixture.log, "restricted request").await;
+        assert_boundary_log(&log, "restricted request");
+        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").count();
+        fixture.actor.turn = None;
+        fixture.actor.active_request = None;
+
+        fixture.actor.queue.push_back(Queued::User {
+            lane: Lane::main(&fixture.actor.cfg.id),
+            entry_id: "local".into(),
+            text: "local prompt".into(),
+        });
+        fixture.actor.next_in_queue(&done_tx).await;
+        let log = wait_for_prompt_count(&fixture.log, prompts + 1, "local turn").await;
+        assert!(
+            log.iter().any(|c| c["method"] == "session/prompt" && c["turbo"] == true),
+            "the local turn did not restore the Turbo process: {log:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_turbo_bot_degrades_for_auto_then_restores_turbo_locally() {
+        crate::agent::init_runtime();
+        let dir = turbo_dir("idle-auto-restore");
+        let cfg = turbo_cfg("turbo-idle", &dir, None);
+        let hub = hub();
+        let mut fixture =
+            super::super::test_support::idle_turbo_test_actor(hub.clone(), cfg, &dir, Access::Allow).await;
+        assert!(fixture.actor.conn.is_none(), "the fixture starts without an agent process");
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.queue.push_back(Queued::BotRequest(crate::chat::team::BotRequest::test_request(
+            &hub,
+            "restricted prompt",
+            Access::Auto,
+        )));
+        fixture.actor.next_in_queue(&done_tx).await;
+        let log = wait_for_prompt_count(&fixture.log, 1, "Auto request from idle").await;
+        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").collect::<Vec<_>>();
+        assert_eq!(prompts.len(), 1, "one restricted prompt reached the new process: {log:?}");
+        assert_eq!(prompts[0]["turbo"], false, "the Auto request must not start Turbo: {log:?}");
+        assert!(fixture.actor.conn.as_ref().is_some_and(|c| !c.turbo), "the new process is restricted");
+
+        fixture.actor.turn = None;
+        fixture.actor.active_request = None;
+        fixture.actor.queue.push_back(Queued::User {
+            lane: Lane::main(&fixture.actor.cfg.id),
+            entry_id: "local".into(),
+            text: "local prompt".into(),
+        });
+        fixture.actor.next_in_queue(&done_tx).await;
+        let log = wait_for_prompt_count(&fixture.log, 2, "local turn from idle").await;
+        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").collect::<Vec<_>>();
+        assert_eq!(prompts.len(), 2, "the local turn reached a process: {log:?}");
+        assert_eq!(prompts[0]["turbo"], false, "the Auto request stayed restricted: {log:?}");
+        assert_eq!(prompts[1]["turbo"], true, "the local turn restored Turbo: {log:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restricted_process_is_retired_before_a_turbo_turn() {
+        crate::agent::init_runtime();
+        let dir = turbo_dir("restricted-to-turbo");
+        let cfg = turbo_cfg("turbo-from-restricted", &dir, None);
+        let hub = hub();
+        let mut fixture = super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, false).await;
+        let old_pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the restricted process has a pid");
+        assert!(fixture.actor.conn.as_ref().is_some_and(|c| !c.turbo));
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        wait_for_process_exit(old_pid).await;
+        assert!(fixture.actor.conn.is_none(), "the restricted process was retired");
+        assert!(fixture.actor.restart_before_turn, "the next session setup starts the Turbo process");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turbo_process_stays_for_a_local_turn() {
+        crate::agent::init_runtime();
+        let dir = turbo_dir("local-turbo");
+        let cfg = turbo_cfg("turbo-local", &dir, None);
+        let hub = hub();
+        let mut fixture = super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, true).await;
+        let pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the Turbo process has a pid");
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        assert!(fixture.actor.conn.as_ref().is_some_and(|c| c.turbo), "the local turn keeps its Turbo process");
+        assert!(!fixture.actor.restart_before_turn, "no restart is needed for a local turn");
+        assert_eq!(fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()), Some(pid));
     }
 
     #[cfg(unix)]
