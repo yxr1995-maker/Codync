@@ -671,10 +671,30 @@ exec python3 -X utf8 -u '{}' "$@"
     /// and login-profile setup cannot change under the test.
     pub(crate) async fn turbo_test_actor(
         hub: Arc<Hub>,
-        mut cfg: BotConfig,
+        cfg: BotConfig,
         dir: &Path,
         access: Access,
         turbo: bool,
+    ) -> TurboFixture {
+        turbo_test_actor_with(hub, cfg, dir, access, Some(turbo)).await
+    }
+
+    /// Builds an Actor with no agent process yet, as an idle bot is when the next turn reaches it.
+    pub(crate) async fn idle_turbo_test_actor(
+        hub: Arc<Hub>,
+        cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+    ) -> TurboFixture {
+        turbo_test_actor_with(hub, cfg, dir, access, None).await
+    }
+
+    async fn turbo_test_actor_with(
+        hub: Arc<Hub>,
+        mut cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+        turbo: Option<bool>,
     ) -> TurboFixture {
         std::fs::create_dir_all(dir).expect("create the fixture folder");
         let log = dir.join("calls.jsonl");
@@ -683,34 +703,40 @@ exec python3 -X utf8 -u '{}' "$@"
         let running = crate::agent::login_profiles::hold(&hub.store, &cfg.backend, None).expect("hold login");
         let script_path = dir.join("turbo_acp.py");
         let script = script_path.display();
-        let command = if cfg!(windows) {
-            let command = format!("python -X utf8 -u \"{script}\"");
-            if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+        let conn = if let Some(turbo) = turbo {
+            let command = if cfg!(windows) {
+                let command = format!("python -X utf8 -u \"{script}\"");
+                if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+            } else {
+                let command = format!("python3 -X utf8 -u '{script}'");
+                if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+            };
+            let (acp, rx) = codync_agent::acp::Acp::spawn(&command, &cfg.cwd, &[]).expect("ACP fixture starts");
+            let init: Value = acp
+                .request(
+                    "initialize",
+                    json!({"protocolVersion": 1, "clientInfo": {"name": "codync-test", "version": "1"}, "clientCapabilities": {}}),
+                )
+                .await
+                .expect("initialize");
+            let conn = Conn::new(acp, rx, init, &command);
+            assert_eq!(conn.turbo, turbo, "the fixture records the actual launch flag");
+            Some(conn)
         } else {
-            let command = format!("python3 -X utf8 -u '{script}'");
-            if turbo { format!("{command} {SKIP_PERMISSIONS}") } else { command }
+            None
         };
-        let (acp, rx) = codync_agent::acp::Acp::spawn(&command, &cfg.cwd, &[]).expect("ACP fixture starts");
-        let init: Value = acp
-            .request(
-                "initialize",
-                json!({"protocolVersion": 1, "clientInfo": {"name": "codync-test", "version": "1"}, "clientCapabilities": {}}),
-            )
-            .await
-            .expect("initialize");
-        let conn = Conn::new(acp, rx, init, &command);
-        assert_eq!(conn.turbo, turbo, "the fixture records the actual launch flag");
+        let session = conn.as_ref().map(|_| "s1".to_owned());
         hub.ceilings.set(&cfg.id, access);
         cfg.connectors.clear();
         let actor = Actor {
             hub: hub.clone(),
             base: cfg.clone(),
             cfg: cfg.clone(),
-            conn: Some(conn),
-            session_id: Some("s1".into()),
+            conn,
+            session_id: session.clone(),
             run_sessions: std::collections::HashMap::new(),
             lane: Lane::main(&cfg.id),
-            turn_session: Some("s1".into()),
+            turn_session: session,
             active_group: None,
             active_workflow: None,
             routine_deadline: None,
