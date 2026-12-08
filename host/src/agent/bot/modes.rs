@@ -157,7 +157,11 @@ impl Actor {
             if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
                 return self.sync_mode_under(sid, ceiling).await;
             }
-            bail!("Turbo needs the official Antigravity CLI and permission from this computer's network rules");
+            // Only Antigravity enforces Turbo via the official CLI launch flag; other backends (such as a Codex
+            // threadAgent or fallback step inheriting mode = "turbo") fall through to cross-backend Modes::stand_in.
+            if self.cfg.backend == "antigravity" {
+                bail!("Turbo needs the official Antigravity CLI and permission from this computer's network rules");
+            }
         }
         if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
             return self.sync_mode_under(sid, ceiling).await;
@@ -353,5 +357,124 @@ mod tests {
         assert!(format!("{error:#}").contains("must be retired"));
         let log = std::fs::read_to_string(&fixture.log).expect("read ACP log");
         assert!(!log.contains("session/prompt"), "no prompt may reach the Turbo process");
+    }
+
+    fn codex_modes_json() -> Value {
+        json!({"configOptions": [{"id": "mode", "category": "mode", "type": "select", "currentValue": "agent", "options": [
+            {"value": "read-only", "name": "Read-only"},
+            {"value": "agent", "name": "Auto review"},
+            {"value": "agent-full-access", "name": "Full access"}
+        ]}]})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_antigravity_backend_with_turbo_mode_falls_back_to_stand_in_under_allow() {
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-modes-turbo-standin-{}", uuid::Uuid::new_v4()));
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = crate::chat::calls::context::tests::bot("codex-turbo-thread", "Codex Thread", &dir.to_string_lossy());
+        cfg.backend = "codex".into();
+        cfg.command = None;
+        cfg.mode = Some(codync_agent::turbo::TURBO.into());
+        hub.store.save_bot(&cfg).expect("save bot");
+
+        let mut fixture =
+            crate::agent::bot::test_support::turbo_test_actor(hub.clone(), cfg, &dir, Access::Allow, false).await;
+        fixture.actor.note_modes("s1", &codex_modes_json());
+        fixture
+            .actor
+            .sync_mode("s1")
+            .await
+            .expect("codex with inherited turbo mode stands in as agent-full-access under Allow");
+
+        let conn = fixture.actor.conn.as_ref().expect("connection present");
+        assert_eq!(conn.modes.get("s1").and_then(|m| m.current.as_deref()), Some("agent-full-access"));
+        assert!(conn.mode_set.contains("s1"));
+
+        let log = std::fs::read_to_string(&fixture.log).expect("read ACP log");
+        let switched = log
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|call| {
+                call["method"] == "session/set_config_option"
+                    && call["params"]["configId"] == "mode"
+                    && call["params"]["value"] == "agent-full-access"
+                    && call["turbo"] == false
+            });
+        assert!(switched, "expected session/set_config_option to switch to agent-full-access: {log}");
+
+        let history = hub.store.history("codex-turbo-thread", i64::MAX, 10).expect("read history");
+        let has_notice = history.iter().any(|entry| {
+            entry.data["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("doesn't have turbo, the mode this bot works in; it runs this bot as Full access instead."))
+        });
+        assert!(has_notice, "expected stand-in notice in history: {history:?}");
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_antigravity_backend_with_turbo_mode_respects_network_ceiling() {
+        crate::agent::init_runtime();
+        for (access, expected) in [(Access::Ask, "read-only"), (Access::Auto, "agent")] {
+            let dir = std::env::temp_dir().join(format!("codync-modes-turbo-ceiling-{}", uuid::Uuid::new_v4()));
+            let hub = crate::chat::calls::context::tests::hub();
+            let mut cfg = crate::chat::calls::context::tests::bot(
+                "codex-turbo-ceiling",
+                "Codex Ceiling",
+                &dir.to_string_lossy(),
+            );
+            cfg.backend = "codex".into();
+            cfg.command = None;
+            cfg.mode = Some(codync_agent::turbo::TURBO.into());
+            hub.store.save_bot(&cfg).expect("save bot");
+
+            let mut fixture =
+                crate::agent::bot::test_support::turbo_test_actor(hub.clone(), cfg, &dir, access, false).await;
+            fixture.actor.note_modes("s1", &codex_modes_json());
+            fixture.actor.sync_mode("s1").await.expect("ceiling mode sync succeeds");
+
+            let conn = fixture.actor.conn.as_ref().expect("connection present");
+            assert_eq!(
+                conn.modes.get("s1").and_then(|m| m.current.as_deref()),
+                Some(expected),
+                "access {access:?} must hold codex to {expected}"
+            );
+
+            drop(fixture);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_without_turbo_process_still_rejects_under_allow() {
+        crate::agent::init_runtime();
+        for command in [None, Some("custom-agy".to_owned())] {
+            let dir = std::env::temp_dir().join(format!("codync-modes-agy-reject-{}", uuid::Uuid::new_v4()));
+            let hub = crate::chat::calls::context::tests::hub();
+            let mut cfg = crate::agent::bot::test_support::turbo_cfg_for_modes();
+            cfg.command = command;
+
+            let mut fixture =
+                crate::agent::bot::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, false).await;
+            let error = fixture
+                .actor
+                .sync_mode("s1")
+                .await
+                .expect_err("antigravity without an official turbo process must still reject under Allow");
+            assert!(
+                format!("{error:#}").contains("Turbo needs the official Antigravity CLI"),
+                "unexpected error: {error:#}"
+            );
+
+            drop(fixture);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
