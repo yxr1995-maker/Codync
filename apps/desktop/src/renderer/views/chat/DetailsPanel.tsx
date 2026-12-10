@@ -421,26 +421,26 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
           <Text size="caption" tone="tertiary">{tr('Conflict reloaded')}</Text>
         </div>
       ) : null}
-      <ValueRow label="Who answers">
-        {meta ? (
+      {meta ? (
+        <ValueRow label="Who answers">
           <ChoicePicker
             fits
             selection={policy}
             options={policyOptions}
             onChange={(replyPolicy) => update({ ...meta, replyPolicy: replyPolicy as GroupMeta['replyPolicy'] })}
           />
-        ) : null}
-      </ValueRow>
-      <ValueRow label="Group concurrency limit" detail={overCap ? 'Limited by this computer' : null}>
-        {meta ? (
+        </ValueRow>
+      ) : null}
+      {meta ? (
+        <ValueRow label="Group concurrency limit" detail={overCap ? 'Limited by this computer' : null}>
           <ChoicePicker
             fits
             selection={concurrencyChoiceForMeta(meta)}
             options={concurrencyOptions}
             onChange={(choice: ConcurrencyChoice) => update(withGroupConcurrencyChoice(meta, choice))}
           />
-        ) : null}
-      </ValueRow>
+        </ValueRow>
+      ) : null}
       {policy === 'admin' && meta ? (
         <ValueRow label="Admin">
           <ChoicePicker

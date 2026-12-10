@@ -80,6 +80,16 @@ test('Block C has exactly one native row for the limit and no new boxed chrome',
   assert.doesNotMatch(details, /accent-fill|box-shadow:\s*inset|margin[^;]*:-|padding:\s*(?:6|10|14|18)px|gap:\s*(?:6|10|14|18)px/)
 })
 
+test('Who answers and Group concurrency limit only render when meta is loaded and stay separate direct children', () => {
+  const membersSection = details.slice(details.indexOf('<CardSection title="Members">'), details.indexOf('{policy === \'admin\' && meta ?'))
+  assert.match(membersSection, /\{meta \? \(\s*<ValueRow label="Who answers">[\s\S]*?<\/ValueRow>\s*\) : null\}/)
+  assert.match(membersSection, /\{meta \? \(\s*<ValueRow label="Group concurrency limit"[\s\S]*?<\/ValueRow>\s*\) : null\}/)
+  assert.match(membersSection, /<\/ValueRow>\s*\) : null\}\s*\{meta \? \(\s*<ValueRow label="Group concurrency limit"/)
+  assert.doesNotMatch(membersSection, /\{meta \? \(\s*<>/)
+  assert.equal((membersSection.match(/<ValueRow label="Who answers">/g) ?? []).length, 1)
+  assert.equal((membersSection.match(/<ValueRow label="Group concurrency limit"/g) ?? []).length, 1)
+})
+
 test('ten language catalogs carry real translations of every new key', () => {
   const catalogs = languages.map((language) => {
     const raw = readFileSync(new URL(`../../../../../ios/Kit/Sources/CodyncKit/Resources/Languages/${language}.json`, import.meta.url), 'utf8')
