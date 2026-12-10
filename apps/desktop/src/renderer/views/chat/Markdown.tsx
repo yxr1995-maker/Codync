@@ -2,10 +2,10 @@ import { memo, type DragEvent, type ReactNode } from 'react'
 import { isWebLink } from '@shared/links'
 import type { VerifiedWorkspaceFile } from '@shared/models'
 import { parseMarkdown, type Block } from './markdown-blocks.ts'
-import { inline as parseInline, type Inline } from './markdown-inline.ts'
+import { boldMarkerBesideCode, parseInline, type Inline } from './markdown-inline.ts'
 import { findVerifiedFileForToken } from './drag-out.ts'
 import { FileChip } from './FileChip'
-import { openLink } from '../../store/analytics'
+import { openLink, reportMarkdownMarker } from '../../store/analytics'
 import { Hairline } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
@@ -18,65 +18,66 @@ export interface MarkdownRenderContext {
   onDragVerifiedFile?: (file: VerifiedWorkspaceFile, event: DragEvent<HTMLButtonElement>) => void
 }
 
-/** Inline Markdown: `code` (tinted or verified `<FileChip>`), **bold**, *italic*, ~~strike~~, [links](url). */
+/** Inline Markdown (`markdown-inline.ts`): `code` (tinted or verified `<FileChip>`), **bold**, *italic*, ~~strike~~,
+ * [links](url) when they open on the web or in mail. */
 export function inline(text: string, key = 'i', ctx?: MarkdownRenderContext): ReactNode[] {
-  return parseInline(text).map((token, i) => draw(token, `${key}${i}`, ctx))
+  const pieces = parseInline(text)
+  if (boldMarkerBesideCode(pieces)) reportMarkdownMarker()
+  return pieces.map((piece, i) => draw(piece, `${key}${i}`, ctx))
 }
 
-function draw(token: Inline, key: string, ctx?: MarkdownRenderContext): ReactNode {
-  const inner = (tokens: Inline[]) => tokens.map((t, i) => draw(t, `${key}-${i}`, ctx))
-  switch (token.kind) {
-    case 'text':
-      return token.text
-    case 'code': {
-      const hit = findVerifiedFileForToken(token.text, ctx?.verifiedFiles)
-      if (hit) {
-        return (
-          <FileChip
-            key={key}
-            file={hit}
-            draggable={Boolean(ctx?.onDragVerifiedFile)}
-            onOpen={() => ctx?.onOpenVerifiedFile?.(hit)}
-            onDragStart={ctx?.onDragVerifiedFile ? (_f, event) => ctx.onDragVerifiedFile?.(hit, event) : undefined}
-          />
-        )
-      }
+function draw(piece: Inline, key: string, ctx?: MarkdownRenderContext): ReactNode {
+  if (typeof piece === 'string') return piece
+  if (piece.kind === 'code') {
+    const hit = findVerifiedFileForToken(piece.text, ctx?.verifiedFiles)
+    if (hit) {
       return (
-        <code key={key} className="md-code-span">
-          {token.text}
-        </code>
+        <FileChip
+          key={key}
+          file={hit}
+          draggable={Boolean(ctx?.onDragVerifiedFile)}
+          onOpen={() => ctx?.onOpenVerifiedFile?.(hit)}
+          onDragStart={ctx?.onDragVerifiedFile ? (_f, event) => ctx.onDragVerifiedFile?.(hit, event) : undefined}
+        />
       )
     }
+    return (
+      <code key={key} className="md-code-span">
+        {piece.text}
+      </code>
+    )
+  }
+  const children = piece.children.map((child, i) => draw(child, `${key}-${i}`, ctx))
+  switch (piece.kind) {
     case 'strong':
       return (
         <strong key={key} className="md-strong">
-          {inner(token.inner)}
+          {children}
         </strong>
       )
     case 'em':
-      return (
-        <em key={key}>{inner(token.inner)}</em>
-      )
+      return <em key={key}>{children}</em>
     case 'strike':
-      return <s key={key}>{inner(token.inner)}</s>
+      return <s key={key}>{children}</s>
     case 'link': {
-      if (token.url.startsWith('codync-preview:') && ctx?.onOpenPreview) {
+      const url = piece.url
+      if (url.startsWith('codync-preview:') && ctx?.onOpenPreview) {
         return (
           <a
             key={key}
-            href={token.url}
-            title={token.url}
+            href={url}
+            title={url}
             className="md-link"
             onClick={(e) => {
               e.preventDefault()
-              ctx.onOpenPreview?.(token.url)
+              ctx.onOpenPreview?.(url)
             }}
           >
-            {inner(token.inner)}
+            {children}
           </a>
         )
       }
-      const hit = findVerifiedFileForToken(token.url, ctx?.verifiedFiles)
+      const hit = findVerifiedFileForToken(url, ctx?.verifiedFiles)
       if (hit && ctx?.onOpenVerifiedFile) {
         return (
           <FileChip
@@ -89,12 +90,12 @@ function draw(token: Inline, key: string, ctx?: MarkdownRenderContext): ReactNod
         )
       }
       // A path or other address on the computer can't open from here: its label stays plain text.
-      return isWebLink(token.url) ? (
-        <a key={key} href={token.url} title={token.url} className="md-link" onClick={(e) => { e.preventDefault(); openLink(token.url, 'markdown') }}>
-          {inner(token.inner)}
+      return isWebLink(url) ? (
+        <a key={key} href={url} title={url} className="md-link" onClick={(e) => { e.preventDefault(); openLink(url, 'markdown') }}>
+          {children}
         </a>
       ) : (
-        <span key={key}>{inner(token.inner)}</span>
+        <span key={key}>{children}</span>
       )
     }
   }

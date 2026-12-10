@@ -35,6 +35,7 @@ mod lifecycle;
 mod modes;
 mod opencode_logins;
 mod queue;
+mod recall;
 mod rewind;
 mod session;
 mod sign_in;
@@ -61,6 +62,8 @@ pub(crate) use launch::{
 };
 #[cfg(test)]
 pub(crate) use launch::start_agent;
+pub(crate) use recall::sweep_loop as recall_sweep_loop;
+pub use recall::{RecallAsk, RecallRefused, Recalled};
 pub use rewind::{Rewound, point as rewind_point};
 
 use crate::agent::shim::{Kept, Unkept};
@@ -203,6 +206,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         lane,
         turn_session: None,
         active_group: None,
+        active_request: None,
         active_workflow: None,
         routine_deadline: None,
         routine_timed_out: false,
@@ -262,6 +266,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         plan_mode: None,
         stopped_for_message: false,
         cancel_deadline: None,
+        heard: Instant::now(),
         exit_tail: None,
         agent_error: None,
         agent_text: String::new(),
@@ -393,6 +398,16 @@ pub(crate) enum SegKind {
     Thought,
 }
 
+impl SegKind {
+    /// Its name in analytics (`stop_forced`'s `streaming`).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thought => "thought",
+        }
+    }
+}
+
 enum Seg {
     None,
     Open { kind: SegKind, entry_id: String, buf: String, flushed: Instant, dirty: bool },
@@ -414,6 +429,7 @@ pub(in crate::agent::bot) struct Actor {
     /// The session the current turn prompts.
     turn_session: Option<String>,
     active_group: Option<GroupTurn>,
+    active_request: Option<crate::chat::team::BotRequest>,
     active_workflow: Option<String>,
     /// The running workflow step's time limit; a thread's routine run's, for its session's setup.
     routine_deadline: Option<Instant>,
@@ -528,6 +544,8 @@ pub(in crate::agent::bot) struct Actor {
     stopped_for_message: bool,
     /// A cancelled turn still running past this stops its agent process.
     cancel_deadline: Option<Instant>,
+    /// When the agent last sent an update, or the turn began.
+    heard: Instant,
     /// Last stderr lines of an agent process that just exited.
     exit_tail: Option<String>,
     /// The error the agent said its turn ended in while answering it as a success (pi, `codync_agent::pi::turn_result`).
@@ -738,6 +756,7 @@ exec python3 -X utf8 -u '{}' "$@"
             lane: Lane::main(&cfg.id),
             turn_session: session,
             active_group: None,
+            active_request: None,
             active_workflow: None,
             routine_deadline: None,
             routine_timed_out: false,
@@ -797,6 +816,7 @@ exec python3 -X utf8 -u '{}' "$@"
             plan_mode: None,
             stopped_for_message: false,
             cancel_deadline: None,
+            heard: std::time::Instant::now(),
             exit_tail: None,
             agent_error: None,
             agent_text: String::new(),
@@ -846,6 +866,11 @@ impl Actor {
             !self.tools.is_empty(),
             final_text(self).as_deref(),
         )
+    }
+
+    /// The connected adapter's `agentInfo.name`, as analytics events name it.
+    fn adapter_name(&self) -> Option<&str> {
+        self.conn.as_ref().and_then(|c| c.sessions.name.as_deref())
     }
 
     /// The running turn is over, with every steer answered (`turn_ended`): it finishes or goes on with the next agent.
@@ -993,6 +1018,7 @@ impl Actor {
                     // The agent ignored the cancel: stop its process so the bot is free again.
                     if self.turn.is_some() && self.cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         self.cancel_deadline = None;
+                        self.report_stop_forced();
                         self.kill_agent().await;
                     }
                     self.tend_own_turn();
@@ -1009,6 +1035,7 @@ impl Actor {
         self.leave_running().await;
         self.files.cancel();
         self.hub.end_turn(&self.cfg.id);
+        self.complete_request(Err(anyhow!("recipient shut down")), true);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
         self.expire_perms();

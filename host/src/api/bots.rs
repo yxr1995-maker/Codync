@@ -615,6 +615,22 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let bot = str_arg(&b, "botId")?;
             let text = b["text"].as_str().unwrap_or_default().trim();
             let uploads = attachment_ids(&b);
+            let nonce = b["clientNonce"].as_str().unwrap_or_default();
+            // `taskId`: to the thread of one of the bot's own tasks, where a running turn makes it wait as here.
+            if let Some(task) = b["taskId"].as_str() {
+                if b["replyTo"].as_str().is_some_and(|id| !id.is_empty()) || !b["call"].is_null() {
+                    return Err(work::ThreadRefused::error("unsupported", "a thread takes no quotes or calls"));
+                }
+                if text.is_empty() && uploads.is_empty() {
+                    bail!("empty message");
+                }
+                let hub = hub.clone();
+                let (bot, task, text, nonce) = (bot.to_owned(), task.to_owned(), text.to_owned(), nonce.to_owned());
+                let uploads: Vec<String> = uploads.into_iter().map(str::to_owned).collect();
+                let sent =
+                    tokio::task::spawn_blocking(move || work::message(&hub, &bot, &task, &text, &uploads, &nonce));
+                return Ok(ControlFlow::Break(sent.await??));
+            }
             // `replyTo`: a message of this chat, or a side question's conclusion sent with `sideConclusion`.
             let reply = match b["replyTo"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => Some(if let Some(conclusion) = b["sideConclusion"].as_str() {
@@ -626,19 +642,6 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             };
             if text.is_empty() && uploads.is_empty() && reply.is_none() {
                 bail!("empty message");
-            }
-            let nonce = b["clientNonce"].as_str().unwrap_or_default();
-            // `taskId`: to the thread of one of the bot's own tasks, where a running turn makes it wait as here.
-            if let Some(task) = b["taskId"].as_str() {
-                if reply.is_some() || !b["call"].is_null() {
-                    return Err(work::ThreadRefused::error("unsupported", "a thread takes no quotes or calls"));
-                }
-                let hub = hub.clone();
-                let (bot, task, text, nonce) = (bot.to_owned(), task.to_owned(), text.to_owned(), nonce.to_owned());
-                let uploads: Vec<String> = uploads.into_iter().map(str::to_owned).collect();
-                let sent =
-                    tokio::task::spawn_blocking(move || work::message(&hub, &bot, &task, &text, &uploads, &nonce));
-                return Ok(ControlFlow::Break(sent.await??));
             }
             if !nonce.is_empty()
                 && let Some(e) = hub.store.find_by_nonce(bot, nonce)
@@ -862,6 +865,39 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let cmd = if method == "steer" { Cmd::Steer { entry_id } } else { Cmd::Unqueue { entry_id } };
             hub.send_cmd(bot, cmd)?;
             json!({})
+        }
+        // Edit on a queued message: it comes back for the message box, unless the agent has it (`refused`). The bot's
+        // actor decides, so a message its turn takes meanwhile is never both sent and recalled.
+        "recallQueued" => {
+            let (bot, entry_id) = (str_arg(&b, "botId")?, str_arg(&b, "entryId")?.to_owned());
+            let thread = b["taskId"].as_str().map(|task| work::thread_of(hub, bot, task)).transpose()?;
+            if thread.is_none() && crate::store::is_side_id(bot) {
+                bail!("unknown bot");
+            }
+            let ask = crate::agent::bot::RecallAsk {
+                via: serde_json::from_value(b["via"].clone()).unwrap_or_default(),
+                draft_merged: b["draftMerged"] == true,
+            };
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let sent = hub.send_cmd(thread.as_deref().unwrap_or(bot), Cmd::Recall { entry_id, ask, reply });
+            let answer = match sent {
+                Ok(()) => answer.await.map_err(|_| anyhow!("the bot stopped before it answered")),
+                Err(error) => Err(error),
+            };
+            match answer {
+                Ok(Ok(recalled)) => serde_json::to_value(recalled)?,
+                Ok(Err(refused)) => json!({"refused": refused}),
+                Err(error) => {
+                    crate::analytics::queued_message_recalled(
+                        hub,
+                        crate::analytics::Recall::Failed,
+                        0,
+                        thread.is_some(),
+                        ask,
+                    );
+                    return Err(error);
+                }
+            }
         }
         // Back to the agent heading the chain: the bot's chat's own agent, or with `taskId` that task's thread's head.
         "switchBack" => {

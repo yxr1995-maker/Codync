@@ -107,6 +107,7 @@ const LOCAL_ONLY: &[&str] = &[
     "networkJoin",
     "networkLeave",
     "networkInvite",
+    "networkInviteCloud",
     "networkPeers",
     "networkRemove",
     "networkPromote",

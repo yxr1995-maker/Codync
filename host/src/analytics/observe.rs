@@ -83,7 +83,7 @@ fn redact_map_values(value: &Value) -> Value {
 }
 
 /// Methods that stand for one event with one fixed property.
-const FIXED: [(&str, Event, &str, &str); 15] = [
+const FIXED: [(&str, Event, &str, &str); 16] = [
     ("editHandoff", Event::HandoffAnswered, "action", "edit"),
     ("keepConversation", Event::HandoffAnswered, "action", "keep"),
     ("credentialSaveLogin", Event::CredentialSaved, "kind", "login"),
@@ -95,6 +95,7 @@ const FIXED: [(&str, Event, &str, &str); 15] = [
     ("resetCredentials", Event::CredentialsReset, "outcome", "done"),
     // Never the computer's name, the invite or the recovery code.
     ("networkInvite", Event::NetworkChanged, "action", "invite"),
+    ("networkInviteCloud", Event::NetworkChanged, "action", "invite_cloud"),
     ("networkPromote", Event::NetworkChanged, "action", "promote"),
     ("networkRemove", Event::NetworkChanged, "action", "remove"),
     ("networkRecover", Event::NetworkChanged, "action", "recover"),

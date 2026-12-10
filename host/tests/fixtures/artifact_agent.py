@@ -31,7 +31,7 @@ def prompt(message):
         def call(name, arguments):
             return request('tools/call', {'name':name, 'arguments':arguments})
         results = []
-        if 'make-artifact' in text:
+        if 'make-interactive-artifact' in text:
             (cwd / 'report.html').write_text(
                 '<h1>Weekly report</h1>'
                 '<button id="toggle" type="button" aria-pressed="false">Toggle</button>'
@@ -45,6 +45,10 @@ def prompt(message):
                 '});'
                 '</script>'
             )
+            results.append(call('publish_artifact', {'path':'report.html', 'title':'Weekly report'}))
+            results.append(call('publish_artifact', {'path':'report.html'}))
+        elif 'make-artifact' in text:
+            (cwd / 'report.html').write_text('<h1>Weekly report</h1>')
             results.append(call('publish_artifact', {'path':'report.html', 'title':'Weekly report'}))
             results.append(call('publish_artifact', {'path':'report.html'}))
         elif 'quiet-new' in text:

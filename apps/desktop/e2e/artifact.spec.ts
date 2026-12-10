@@ -17,7 +17,7 @@ test('artifact keyboard navigation preserves renaming, menus and the message box
       name, backend: 'custom', command: fixtureCommand(agent), connectors: [], skills: [], notify: false,
     })
     botId = bot.id
-    await api(page, 'send', { botId, text: 'make-artifact' })
+    await api(page, 'send', { botId, text: 'make-interactive-artifact' })
     await page.locator('.roster-row', { hasText: name }).click()
     const card = page.locator('.artifact-card').last()
     await expect(card).toBeVisible()

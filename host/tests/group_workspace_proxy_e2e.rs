@@ -170,6 +170,9 @@ async fn setup_two_hosts() -> (Host, Host, String, String, String, PathBuf) {
 
     let owner_bot = desk.bot("Owner").await;
     let coder_bot = laptop.bot("Coder").await;
+    let allow = json!({"rules": [{"fromComputer": "*", "fromAgent": "*", "toAgent": "*", "access": "allow"}]});
+    desk.call("setNetworkRules", allow.clone()).await;
+    laptop.call("setNetworkRules", allow).await;
 
     // Pair and discover peers before creating the group so createBot pushes WorkspaceSync over QUIC.
     wait_peer_agent(&desk, "laptop", "coder").await;
@@ -197,7 +200,7 @@ async fn setup_two_hosts() -> (Host, Host, String, String, String, PathBuf) {
 #[tokio::test]
 async fn cross_machine_group_workspace_proxy_e2e_enforces_guards_tiers_and_audit() {
     let (desk, laptop, owner_bot, coder_bot, group_id, ws) = setup_two_hosts().await;
-    let room_thread = format!("thread-room-{group_id}.{coder_bot}");
+    let room_thread = format!("groupchat-{group_id}.{coder_bot}");
 
     // 1. Automatic WorkspaceSync via createBot exposes all 7 tools ONLY on room_thread (zero SQLite hacks).
     let tools = wait_room_tools(&laptop, &room_thread, 7).await;
@@ -789,7 +792,7 @@ async fn forged_codync_group_sender_is_rejected_over_real_quic() {
 
     // 3. Target host must NOT have any unauthorized room_thread, workspace binding, or DM/turn entries.
     for gid in [forged_sync_gid, forged_turn_gid] {
-        let forged_thread = format!("thread-room-{gid}.{owner_bot}");
+        let forged_thread = format!("groupchat-{gid}.{owner_bot}");
         assert_eq!(desk.call("groupWorkspaceTools", json!({"botId": forged_thread})).await["tools"], json!([]));
         let err = desk
             .refused("groupWorkspaceCall", json!({"botId": forged_thread, "name": "remote_list_dir", "arguments": {}}))

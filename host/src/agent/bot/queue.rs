@@ -1,5 +1,6 @@
 //! Commands from clients and the queue of turns waiting for the bot.
 
+use super::decisions::Picked;
 use super::{Actor, CANCEL_GRACE, Cmd, Done, HostTurn, Inflight, NoticeStyle, Queued, RESUME_PROMPT, StartedBy};
 use crate::agent::fallback::carry::Change;
 use crate::agent::own_memory;
@@ -60,6 +61,9 @@ impl Actor {
             Cmd::Steer { entry_id } => self.steer(entry_id).await,
             Cmd::Steered { entry_id, outcome } => self.steer_answered(&entry_id, &outcome, done_tx).await,
             Cmd::Unqueue { entry_id } => self.unqueue(&entry_id),
+            Cmd::Recall { entry_id, ask, reply } => {
+                let _ = reply.send(self.recall(&entry_id, ask));
+            }
             Cmd::Group(turn) => {
                 // The room asks again: this turn answers for any still waiting there.
                 self.queue.retain(|q| !matches!(q, Queued::Group(g) if g.lane == turn.lane));
@@ -74,6 +78,11 @@ impl Actor {
                 if self.active_group.as_ref().is_some_and(|g| g.lane.chat == chat) {
                     self.cancel_turn().await;
                 }
+            }
+            // Remote group turns run directly on the member's group chat actor (`groupchat-<group>.<member>`),
+            // outside the bot's box, reusing the group chat's session and remote workspace binding.
+            Cmd::BotRequest(request) if self.cfg.is_group_chat() => {
+                self.enqueue(Queued::BotRequest(request), done_tx).await;
             }
             // A thread or a group has no box: dropped, the request is cancelled before it ran.
             Cmd::BotRequest(request) if self.cfg.is_thread() || self.cfg.is_group() => {
@@ -99,11 +108,16 @@ impl Actor {
                     // `request_decision`'s card is open: a press on it is the asker's next message.
                     self.expire_abandoned_decisions();
                     let answer = if self.open_card.as_ref().is_some_and(|card| card.id == entry_id) {
-                        self.answer_open_card(&entry_id, &choice, by.as_ref())
+                        self.answer_open_card(&entry_id, &choice, by.as_ref().map_or(Picked::User, Picked::App))
                     } else {
                         self.decided(&entry_id, &choice, None, by.as_ref())
                     };
                     let _ = reply.send(answer);
+                }
+            }
+            Cmd::AnswerForUser { answer, message, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.answer_for_user(&answer, &message));
                 }
             }
             Cmd::React { emoji, to, reply } => {
@@ -315,6 +329,7 @@ impl Actor {
                 Queued::TaskReport(_) | Queued::TaskAnswer { .. } => self.queue.push_back(queued),
                 // Its notice keeps the outcome; a host restart doesn't bring back what the user stopped.
                 Queued::BotReply(reply) => crate::chat::team::relayed(&self.hub, std::slice::from_ref(&reply), &[]),
+                Queued::BotRequest(request) => request.cancel(),
                 Queued::User { entry_id, .. } => {
                     if let Some(mut e) = self.hub.store.entry(&entry_id) {
                         e.data["status"] = "cancelled".into();
@@ -348,6 +363,21 @@ impl Actor {
     }
 
     async fn cancel_request(&mut self, request_id: &str) {
+        if self.cfg.is_group_chat() {
+            if self.active_request.as_ref().is_some_and(|r| r.request_id() == request_id) {
+                self.cancel_turn().await;
+                return;
+            }
+            if let Some(pos) = self
+                .queue
+                .iter()
+                .position(|q| matches!(q, Queued::BotRequest(r) if r.request_id() == request_id))
+                && let Some(Queued::BotRequest(request)) = self.queue.remove(pos)
+            {
+                request.cancel();
+            }
+            return;
+        }
         if let Err(error) = work::stop_request(&self.hub, &self.cfg.id, request_id) {
             tracing::warn!(
                 bot = %self.cfg.id,
@@ -596,6 +626,26 @@ impl Actor {
                     }
                     continue;
                 }
+                Some(Queued::BotRequest(_)) => {
+                    let Some(Queued::BotRequest(mut request)) = self.queue.pop_front() else {
+                        unreachable!("front is a bot request")
+                    };
+                    if self.cfg.is_group_chat() {
+                        self.cfg.remote_group_workspace = self.hub.remote_workspace_for(&self.cfg.id);
+                        if self.conn.is_some() && self.launched_remote_workspace != self.cfg.remote_group_workspace {
+                            self.restart_before_turn = true;
+                        }
+                    }
+                    let prompt = request.prompt.clone();
+                    self.hub.ceilings.set(&self.cfg.id, request.access());
+                    request.mark_started();
+                    self.active_request = Some(request);
+                    let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await;
+                    if let Err(e) = result {
+                        self.start_error(e, done_tx).await;
+                    }
+                    continue;
+                }
                 Some(Queued::Compact { .. }) => {
                     let Some(Queued::Compact { idle }) = self.queue.pop_front() else {
                         unreachable!("front is a compaction")
@@ -634,6 +684,7 @@ impl Actor {
         if self.turn.is_some() {
             self.report_turn(false, Some(e), "start_failed");
         }
+        self.complete_request(Err(crate::chat::team::no_reply::not_started(format_args!("{e:#}"))), false);
         self.complete_group(Err(anyhow!("couldn't start: {e:#}")));
         if !self.invite_sign_in(e) {
             // `{:#}` keeps the reason ("starting `npx …`: EACCES"), not just "agent process exited".
@@ -707,6 +758,12 @@ impl Actor {
         }
     }
 
+    pub(super) fn complete_request(&mut self, result: Result<String>, cancelled: bool) {
+        if let Some(request) = self.active_request.take() {
+            request.complete(result, cancelled);
+        }
+    }
+
     pub(super) fn complete_group(&mut self, result: Result<Option<String>>) {
         if let Some(turn) = self.active_group.take() {
             self.hub.work.answered(&self.cfg.id);
@@ -744,7 +801,8 @@ impl Actor {
     /// under a network rule's ceiling isn't: the ceiling doesn't outlive the host, and the turn that resumed it would
     /// work on the sender's text as the bot is set. Nor is a workflow step: its run doesn't outlive the host.
     pub(super) fn resumes(&self) -> bool {
-        !self.hub.ceilings.holds(&self.cfg.id)
+        self.active_request.is_none()
+            && !self.hub.ceilings.holds(&self.cfg.id)
             && self.active_group.is_none()
             && self.host_turn.is_none_or(HostTurn::resumed)
             && self.active_workflow.is_none()
@@ -1194,6 +1252,7 @@ for line in sys.stdin:
             lane: Lane::main(&cfg.id),
             turn_session: Some(sid),
             active_group: None,
+            active_request: None,
             active_workflow: None,
             routine_deadline: None,
             routine_timed_out: false,
@@ -1253,6 +1312,7 @@ for line in sys.stdin:
             plan_mode: None,
             stopped_for_message: false,
             cancel_deadline: None,
+            heard: Instant::now(),
             exit_tail: None,
             agent_error: None,
             agent_text: String::new(),

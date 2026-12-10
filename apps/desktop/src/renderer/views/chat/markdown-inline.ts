@@ -1,45 +1,69 @@
-// Inline Markdown as a tree of tokens: `code` (tinted), **bold**, *italic*, ~~strike~~, [links](url).
-// Pure data, no React, so a unit test can check the shapes; Markdown.tsx draws them.
-
+/** A piece of a Markdown line: plain text, a code span, or a styled run of pieces (`Markdown.tsx` draws them). */
 export type Inline =
-  | { kind: 'text'; text: string }
+  | string
   | { kind: 'code'; text: string }
-  | { kind: 'strong'; inner: Inline[] }
-  | { kind: 'em'; inner: Inline[] }
-  | { kind: 'strike'; inner: Inline[] }
-  | { kind: 'link'; url: string; inner: Inline[] }
+  | { kind: 'strong' | 'em' | 'strike'; children: Inline[] }
+  | { kind: 'link'; url: string; children: Inline[] }
 
-// One pass of the inline rules, tried in this order at each position:
-//   link | code | bold (** or __) | strike | italic
-// Code spans come before every emphasis rule, so nothing inside them is styled (`**not bold**` in a code span
-// stays literal). A bold run holds anything up to its closing `**` — a single `*`, and the start of an italic
-// run inside it — and the closing `**` must not be the first two of a `***`, so `**bold *x***` closes after the
-// italic. Its inside is parsed again, so `**`code` text**` renders the code span. An unclosed `**abc` matches
-// nothing and stays text.
-const pattern = /\[([^\]]+)\]\(([^)\s]+)\)|(`[^`\n]+`)|\*\*(.+?)\*\*(?!\*)|__(.+?)__(?!_)|~~(.+?)~~|\*([^*\n]+)\*|(?<![\w])_([^_\n]+)_(?![\w])/s
+/** Private-use characters around a code span's index while the emphasis around it is read: no Markdown marker, and not
+ * a word character. */
+const CODE_OPEN = ''
+const CODE_CLOSE = ''
+const CODE_SLOT = new RegExp(`${CODE_OPEN}(\\d+)${CODE_CLOSE}`)
 
-/** `text` as a tree of tokens. */
-export function inline(text: string): Inline[] {
+/** Inline Markdown: `code`, **bold**, *italic*, ~~strike~~, [links](url). Code spans come first (nothing inside them is
+ * styled), each held as one placeholder while the emphasis around it is read, so `**`.env` keys**` is bold with its
+ * code inside: read apart, the two `**` never pair up and show as they are. */
+export function parseInline(text: string): Inline[] {
+  const codes: string[] = []
+  const held = text.replace(/`([^`\n]+)`/g, (_, code: string) => `${CODE_OPEN}${codes.push(code) - 1}${CODE_CLOSE}`)
+  return emphasis(held, codes)
+}
+
+/** Whether a `**` shows as it is right beside a code span (`markdown_marker_shown`): what bold opening or closing on a
+ * code span left before 2.58.3 (`**`.env` keys**`). */
+export function boldMarkerBesideCode(pieces: Inline[]): boolean {
+  return pieces.some((p, i) => {
+    if (typeof p === 'string') return false
+    if (p.kind !== 'code') return boldMarkerBesideCode(p.children)
+    const before = pieces[i - 1]
+    const after = pieces[i + 1]
+    return (typeof before === 'string' && before.endsWith('**')) || (typeof after === 'string' && after.startsWith('**'))
+  })
+}
+
+/** The text of `pieces` as plain text, the way a reader would copy it. */
+export function plain(pieces: Inline[]): string {
+  return pieces.map((p) => (typeof p === 'string' ? p : p.kind === 'code' ? p.text : plain(p.children))).join('')
+}
+
+/** Plain text with its code spans put back. */
+function withCode(text: string, codes: string[]): Inline[] {
+  return text
+    .split(CODE_SLOT)
+    .map((part, i): Inline => (i % 2 ? { kind: 'code', text: codes[Number(part)] ?? '' } : part))
+    .filter((part) => part !== '')
+}
+
+/** Links (a code span in the address leaves the link text), **bold** / __bold__ (a bold run may hold a single `*`
+ * or nested italic, and its closing `**` must not be the first two of a `***`), ~~strike~~, *italic* (no space just
+ * inside its stars, so `*.js and *.ts` stay as they are), _italic_ between words. */
+const pattern = /\[([^\]]+)\]\(([^)\s\uE000\uE001]+)\)|\*\*(.+?)\*\*(?!\*)|__(.+?)__(?!_)|~~(.+?)~~|\*(?!\s)([^*\n]+)(?<!\s)\*|(?<![\w])_([^_\n]+)_(?![\w])/s
+function emphasis(text: string, codes: string[]): Inline[] {
   const out: Inline[] = []
   let rest = text
   while (rest) {
     const m = pattern.exec(rest)
     if (!m) {
-      out.push({ kind: 'text', text: rest })
+      out.push(...withCode(rest, codes))
       break
     }
-    if (m.index > 0) out.push({ kind: 'text', text: rest.slice(0, m.index) })
-    if (m[1] !== undefined) out.push({ kind: 'link', url: m[2]!, inner: inline(m[1]) })
-    else if (m[3] !== undefined) out.push({ kind: 'code', text: m[3].slice(1, -1) })
-    else if (m[4] !== undefined || m[5] !== undefined) out.push({ kind: 'strong', inner: inline(m[4] ?? m[5]!) })
-    else if (m[6] !== undefined) out.push({ kind: 'strike', inner: inline(m[6]) })
-    else out.push({ kind: 'em', inner: inline(m[7] ?? m[8]!) })
+    if (m.index > 0) out.push(...withCode(rest.slice(0, m.index), codes))
+    if (m[1] !== undefined) out.push({ kind: 'link', url: m[2]!, children: emphasis(m[1], codes) })
+    else if (m[3] !== undefined || m[4] !== undefined) out.push({ kind: 'strong', children: emphasis(m[3] ?? m[4]!, codes) })
+    else if (m[5] !== undefined) out.push({ kind: 'strike', children: emphasis(m[5], codes) })
+    else out.push({ kind: 'em', children: emphasis(m[6] ?? m[7]!, codes) })
     rest = rest.slice(m.index + m[0].length)
   }
   return out
-}
-
-/** The text of `tokens` as plain text, the way a reader would copy it. */
-export function plain(tokens: Inline[]): string {
-  return tokens.map((t) => (t.kind === 'text' || t.kind === 'code' ? t.text : plain(t.inner))).join('')
 }

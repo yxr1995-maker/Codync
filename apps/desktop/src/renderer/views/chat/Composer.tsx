@@ -65,6 +65,8 @@ export interface ThreadBox {
   stop?: () => void
   /** What the thread runs on, as chips in the box's row (the bot's chat shows its own). */
   controls?: ReactNode
+  /** ↑ in the empty box: the thread's last queued message comes back to it; false when none waits. */
+  recallLast?: () => boolean
 }
 
 /**
@@ -75,12 +77,14 @@ export interface ThreadBox {
  * the same box, writing there: text, dictation and files where the thread takes them, without what only the chat takes
  * (replies, calls).
  */
-export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest = 0, onPluginSlash, onOpenGalleryItem }: {
+export function Composer({ botId, reply = null, about = null, thread = null, cancelReply, recallLast, onCall, onInterrupt, onSideAsk, focusRequest = 0, onPluginSlash, onOpenGalleryItem }: {
   botId: string
   reply?: ReplyQuote | null
   about?: Artifact | null
   thread?: ThreadBox | null
   cancelReply?: () => void
+  /** ↑ in the empty box: the chat's last queued message comes back to it; false when none waits. */
+  recallLast?: () => boolean
   /** Opens the floating side question; `question` asks it at once (`/side …`), `quote` is the message it quotes. */
   onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void
   /** Starts a voice call; while the box is empty it takes the send button's place. */
@@ -97,11 +101,11 @@ export function Composer({ botId, reply = null, about = null, thread = null, can
   const store = useStore()
   // Remount transient editor state (selection, attachments, IME) when its destination changes.
   return <DestinationComposer key={JSON.stringify([store.contextId, store.computer.id, botId, about?.id, thread?.draftKey])}
-    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} onPluginSlash={onPluginSlash} onOpenGalleryItem={onOpenGalleryItem} />
+    botId={botId} reply={reply} about={about} thread={thread} cancelReply={cancelReply} recallLast={thread?.recallLast ?? recallLast} onCall={onCall} onInterrupt={onInterrupt} onSideAsk={onSideAsk} focusRequest={focusRequest} onPluginSlash={onPluginSlash} onOpenGalleryItem={onOpenGalleryItem} />
 }
 
-function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash, onOpenGalleryItem }: {
-  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void; onOpenGalleryItem?: (item: GalleryItem) => void
+function DestinationComposer({ botId, reply, about, thread, cancelReply, recallLast, onCall, onInterrupt, onSideAsk, focusRequest, onPluginSlash, onOpenGalleryItem }: {
+  botId: string; reply: ReplyQuote | null; about: Artifact | null; thread: ThreadBox | null; cancelReply?: () => void; recallLast?: () => boolean; onCall?: (() => void) | null; onInterrupt?: (() => void) | null; onSideAsk?: (question?: string, quote?: ReplyQuote | null) => void; focusRequest: number; onPluginSlash?: (invocation: { pluginId: string; command: string; args: string; botId: string; slotTarget?: string }) => void; onOpenGalleryItem?: (item: GalleryItem) => void
 }) {
   const store = useStore()
   const tr = useTr()
@@ -340,6 +344,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       attach.clear()
       field.current?.focus()
     }
+    const allPasted = [...store.takeRecalledPasted(draftKey), ...pasted.current]
     if (!thread) {
       const targeting = bot && isGroup(bot) ? extractMentions(draft, members) : undefined
       const lines = reviewNotes.map((note) => note.markdown)
@@ -351,7 +356,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
       )
       store.send(message, botId, {
         files: [...files, ...(noteFiles.ok ? noteFiles.files.map((file) => ({ id: crypto.randomUUID(), name: file.name, data: file.data })) : [])],
-        pasted: pasted.current,
+        pasted: allPasted,
         replyTo: reply ?? (about && artifactQuote(about)),
         ...(targeting?.mentions.length ? targeting : {}),
       })
@@ -390,6 +395,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
               </HStack>
             ) : null}
           </ComposerReveal>
+          <RecallFlash draftKey={draftKey} />
           <ComposerReviewNotes botId={botId} notes={reviewNotes} />
           <ComposerFiles files={files} remove={attach.remove} />
           <div className="composer-box">
@@ -413,6 +419,14 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
               onSend={submit}
               onKey={(e, inInputMethod, at) => {
                 if (commandMenu.onKey(e, inInputMethod, at) || mentionMenu.onKey(e, inInputMethod, at)) return true
+                // ↑ in the empty box, or in one the last ↑ filled and nothing changed since: the last queued message
+                // comes back to edit (again: the one before it).
+                const last = store.lastRecall
+                const again = last?.via === 'key' && last.draftKey === draftKey && last.text === draft
+                if (e.key === 'ArrowUp' && !inInputMethod && (empty || again) && recallLast?.()) {
+                  e.preventDefault()
+                  return true
+                }
                 if (e.key !== 'Escape' || !reply) return false
                 e.preventDefault()
                 cancelReply?.()
@@ -548,4 +562,13 @@ export function ComposerReveal({ open, children }: { open: boolean; children: Re
   return <div className={`composer-reveal ${shown ? 'shown' : ''}`} inert={!open}>
     <div>{mounted ? (open ? children : last.current) : null}</div>
   </div>
+}
+
+/** The box's outline flashes once when a queued message just came back to it (`recallQueued`). */
+function RecallFlash({ draftKey }: { draftKey: string }) {
+  const store = useStore()
+  const recall = store.lastRecall
+  // Only a fresh one: a box that mounts later doesn't flash for an old recall.
+  if (recall?.draftKey !== draftKey || Date.now() - recall.at > 1000) return null
+  return <span key={recall.at} className="composer-recall-flash" aria-hidden />
 }

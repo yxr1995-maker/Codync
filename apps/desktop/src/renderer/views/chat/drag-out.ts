@@ -3,7 +3,7 @@ import type { DragFileSource, PreparedDragFile } from '../../../shared/ipc.ts'
 import type { SharedFile, VerifiedWorkspaceFile } from '../../../shared/models.ts'
 import { GalleryCacheLru } from './gallery-items.ts'
 import { parseMarkdown } from './markdown-blocks.ts'
-import { inline as parseInline, type Inline } from './markdown-inline.ts'
+import { parseInline, type Inline } from './markdown-inline.ts'
 
 const ANNOTATION_FILE_ID_RE = /^[A-Za-z0-9._:/-]{1,256}$/
 export const DRAG_CACHE_MAX_ITEMS = 8
@@ -72,15 +72,16 @@ function collectInlineMatches(
   matched: Set<string>,
 ): void {
   for (const token of tokens) {
+    if (typeof token === 'string') continue
     if (token.kind === 'code') {
       const hit = findVerifiedFileForToken(token.text, verifiedFiles)
       if (hit) matched.add(hit.relativePath)
     } else if (token.kind === 'link') {
       const hit = findVerifiedFileForToken(token.url, verifiedFiles)
       if (hit) matched.add(hit.relativePath)
-      collectInlineMatches(token.inner, verifiedFiles, matched)
-    } else if (token.kind !== 'text') {
-      collectInlineMatches(token.inner, verifiedFiles, matched)
+      collectInlineMatches(token.children, verifiedFiles, matched)
+    } else {
+      collectInlineMatches(token.children, verifiedFiles, matched)
     }
   }
 }
