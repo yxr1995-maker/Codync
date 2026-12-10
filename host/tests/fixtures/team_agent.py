@@ -117,9 +117,15 @@ def prompt(request):
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
-    if "ROOM_DECISION" in text and "[Group chat" in text:
-        response = mcp_call("chat", "request_decision", {"question": "Which way?", "options": ["Left", "Right"]})
-        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Refused: " + response["content"][0]["text"]}})
+    if ("ROOM_DECISION" in text or "ROOM_SIGNOFF" in text) and "[Group chat" in text:
+        if "ROOM_SIGNOFF" in text:
+            arguments = {"question": "Release approval?", "options": ["Allow", "Reject"], "durable": True,
+                "approval": {"title": "Release 2.57", "action": "Publish release", "risk": "high", "target": "production",
+                    "summary": "Deploy the candidate", "rollback": "Restore previous release", "evidence": ["Checks passed"]}}
+        else:
+            arguments = {"question": "Which way?", "options": ["Left", "Right"]}
+        response = mcp_call("chat", "request_decision", arguments)
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ("Refused: " if response.get("isError") else "Asked: ") + response["content"][0]["text"]}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
     if REPLIES_END in text:

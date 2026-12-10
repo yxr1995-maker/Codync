@@ -49,8 +49,10 @@ impl Badge {
 const UNREAD_MESSAGE: &str =
     "(kind = 'agent' AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.call') IS NULL
     AND json_extract(data, '$.reactions') IS NULL)";
-/// A permission card still waiting on the user.
-const WAITING_CARD: &str = "(kind = 'permission' AND json_extract(data, '$.status') = 'pending')";
+/// A permission, decision, or connection card still waiting on the user.
+const WAITING_CARD: &str = "((kind = 'permission' AND json_extract(data, '$.status') = 'pending')
+    OR (json_extract(data, '$.decision') = 1 AND json_extract(data, '$.status') = 'pending')
+    OR json_extract(data, '$.connectionRequest.status') = 'pending')";
 /// Newer than the bot's `read_rev` (`?2`).
 const UNSEEN: &str = "COALESCE(json_extract(data, '$.contentRev'), rev) > ?2";
 
@@ -262,6 +264,28 @@ mod tests {
         assert!(!s.bot("b1").unwrap().unwrap().deleted, "the bot stays live");
         assert_eq!(s.kv_get("fallback.on.b1").as_deref(), Some("codex"), "and keeps what it had");
         assert_eq!(s.current_rev(), rev, "no rev was taken");
+    }
+
+    #[test]
+    fn waiting_badge_counts_all_pending_cards_without_negative_unseen() {
+        let store = temp_store();
+        let lane = Lane::main("cards");
+        store.insert_entry(&lane, EntryKind::Permission, 1, &serde_json::json!({"status":"pending"})).unwrap();
+        store
+            .insert_entry(&lane, EntryKind::Notice, 1, &serde_json::json!({"decision":true,"status":"pending"}))
+            .unwrap();
+        store
+            .insert_entry(&lane, EntryKind::Notice, 1, &serde_json::json!({"connectionRequest":{"status":"pending"}}))
+            .unwrap();
+        store.insert_entry(&lane, EntryKind::Agent, 1, &serde_json::json!({"text":"finished","final":true})).unwrap();
+        let badge = store.badge("cards", 0);
+        assert_eq!(badge, Badge { unread: 4, waiting: 3 });
+        assert_eq!(badge.unseen(), 1);
+        assert!(badge.unseen() >= 0);
+        for entry in store.history("cards", i64::MAX, 10).unwrap() {
+            store.update_entry(&entry.id, &serde_json::json!({"status":"answered"})).unwrap();
+        }
+        assert_eq!(store.badge("cards", 0), Badge::default());
     }
 
     #[test]

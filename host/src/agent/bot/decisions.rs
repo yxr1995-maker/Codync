@@ -212,6 +212,9 @@ impl Actor {
     ) -> Result<Value> {
         self.expire_abandoned_decisions();
         let mut card = decision::pending_card(&self.hub.store, id)?;
+        if !self.asked.contains_key(id) && decision::is_durable(&card) {
+            return decision::respond_durable(&self.hub, &card, wanted, by.cloned());
+        }
         // A thread's card is in its bot's chat, numbered with that chat's turns.
         let this_turn = self.cfg.cards_in_chat() || self.turn == Some(card.turn);
         if !self.asked.contains_key(id) || self.stop_requested || !this_turn {
