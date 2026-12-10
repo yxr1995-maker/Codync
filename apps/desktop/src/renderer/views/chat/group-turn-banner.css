@@ -27,18 +27,6 @@
   flex: 1;
 }
 
-.group-turn-banner-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-}
-
-.group-turn-banner.paused .group-turn-banner-dot {
-  background: var(--secondary);
-}
-
 .group-turn-banner-actions {
   display: flex;
   align-items: center;
@@ -59,7 +47,7 @@
 
 .group-turn-banner-action:hover:not(:disabled) {
   color: var(--text);
-  background: var(--bubble-agent);
+  background: var(--field);
 }
 
 .group-turn-banner-action:active:not(:disabled) {
@@ -71,6 +59,6 @@
 }
 
 .group-turn-banner-action:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
   cursor: default;
 }

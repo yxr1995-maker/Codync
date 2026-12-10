@@ -6,6 +6,7 @@ import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { ComposerReveal } from './Composer'
 import { extractMentions } from './mentions'
+import { WorkDot } from './WorkMark'
 import './group-turn-banner.css'
 
 /**
@@ -59,7 +60,7 @@ export function GroupTurnBanner({ botId, onFocusComposer }: { botId: string; onF
         <div className="group-turn-banner-slot">
           <div className={`group-turn-banner${paused ? ' paused' : ''}`} role="status" aria-live="polite">
             <div className="group-turn-banner-status">
-              <span className="group-turn-banner-dot" aria-hidden="true" />
+              <WorkDot mark={paused ? 'waiting' : 'live'} />
               <Text size="callout" tone="text" truncate>
                 {paused ? tr('Chatter paused · Background tasks continue') : tr('Group chat in progress')}
               </Text>
