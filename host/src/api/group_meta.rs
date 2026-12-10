@@ -1,9 +1,12 @@
 //! Per-group reply routing (`group_meta:<groupId>`), persisted in the existing `kv` table beside the
-//! group board: who answers a message in the room. One JSON value per group, stamped with a
-//! `revision` the caller may guard its save with (compare-and-set, conflict answered with the
-//! current record). A missing record is the default: `auto`, no admin, revision 1. No schema change.
+//! group board: who answers a message in the room and optional per-group concurrency limit. One JSON
+//! value per group, stamped with a `revision` the caller may guard its save with (compare-and-set,
+//! conflict answered with the current record). A missing record is the default: `auto`, no admin,
+//! revision 1. Read-only `hostMaxConcurrency` and `effectiveConcurrency` hints are attached on read/save
+//! responses without being persisted. No schema change.
 
 use crate::api::{revision_arg, validated_group_id};
+use crate::chat::group::concurrency_public::{effective_concurrency_for, host_concurrency_cap};
 use crate::hub::Hub;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -39,11 +42,14 @@ pub struct GroupMeta {
     /// The member the `admin` policy asks first; empty while none is chosen.
     #[serde(default)]
     pub admin_id: String,
+    /// Optional per-group concurrency limit (`None` lets the host choose from hardware + pressure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u8>,
 }
 
 impl Default for GroupMeta {
     fn default() -> Self {
-        Self { revision: default_revision(), reply_policy: ReplyPolicy::Auto, admin_id: String::new() }
+        Self { revision: default_revision(), reply_policy: ReplyPolicy::Auto, admin_id: String::new(), max_concurrency: None }
     }
 }
 
@@ -64,6 +70,13 @@ pub(crate) fn stored(hub: &Hub, group_id: &str) -> GroupMeta {
     hub.store.kv_read(&key(group_id)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
+fn with_concurrency_hints(meta: &GroupMeta) -> Result<Value> {
+    let mut value = serde_json::to_value(meta)?;
+    value["hostMaxConcurrency"] = json!(host_concurrency_cap());
+    value["effectiveConcurrency"] = json!(effective_concurrency_for(meta.max_concurrency));
+    Ok(value)
+}
+
 /// Writes `meta` under the next revision. With `expected`, the write only happens over that
 /// revision; any other answer carries the current record for the caller to reload.
 fn save(hub: &Hub, group_id: &str, meta: GroupMeta, expected: Option<u64>) -> Result<Value> {
@@ -73,7 +86,7 @@ fn save(hub: &Hub, group_id: &str, meta: GroupMeta, expected: Option<u64>) -> Re
             None => GroupMeta::default(),
         };
         if expected.is_some_and(|revision| revision != current.revision) {
-            return Ok(json!({ "conflict": true, "current": current }));
+            return Ok(json!({ "conflict": true, "current": with_concurrency_hints(&current)? }));
         }
         let next = GroupMeta { revision: current.revision + 1, ..meta };
         let text = serde_json::to_string(&next)?;
@@ -81,7 +94,7 @@ fn save(hub: &Hub, group_id: &str, meta: GroupMeta, expected: Option<u64>) -> Re
             return Err(anyhow!("reply policy exceeds the size limit"));
         }
         crate::api::group_kanban::kv_write_tx(tx, &key(group_id), &text)?;
-        Ok(json!({ "meta": next }))
+        Ok(json!({ "meta": with_concurrency_hints(&next)? }))
     })
 }
 
@@ -89,7 +102,8 @@ pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
     match method {
         "groupMetaGet" => {
             let group_id = validated_group_id(hub, body)?;
-            Ok(Some(json!({ "meta": record(hub, &group_id)? })))
+            let meta = record(hub, &group_id)?;
+            Ok(Some(json!({ "meta": with_concurrency_hints(&meta)? })))
         }
         "groupMetaSave" => {
             let group_id = validated_group_id(hub, body)?;
@@ -110,7 +124,17 @@ pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
                     return Err(anyhow!("admin is not a member of this group"));
                 }
             }
-            let meta = GroupMeta { revision: default_revision(), reply_policy, admin_id };
+            let max_concurrency = match body.get("maxConcurrency") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| anyhow!("invalid `maxConcurrency`"))?,
+                ),
+            };
+            let meta = GroupMeta { revision: default_revision(), reply_policy, admin_id, max_concurrency };
             Ok(Some(save(hub, &group_id, meta, revision_arg(body)?)?))
         }
         _ => Ok(None),
@@ -158,19 +182,32 @@ mod tests {
     fn a_missing_record_is_auto_with_revision_one() {
         let hub = fixture();
         let meta = get(&hub);
-        assert_eq!(meta["meta"], json!({"revision": 1, "replyPolicy": "auto", "adminId": ""}));
+        assert_eq!(meta["meta"]["revision"], 1);
+        assert_eq!(meta["meta"]["replyPolicy"], "auto");
+        assert_eq!(meta["meta"]["adminId"], "");
+        assert!(meta["meta"].get("maxConcurrency").is_none());
+        assert!(meta["meta"]["hostMaxConcurrency"].as_u64().unwrap() >= 1);
+        assert!(meta["meta"]["effectiveConcurrency"].as_u64().unwrap() >= 1);
         assert_eq!(stored(&hub, "g1"), GroupMeta::default());
+        assert!(hub.store.kv_read(&key("g1")).unwrap().is_none(), "read-only get writes nothing");
     }
 
     #[test]
     fn a_policy_and_its_admin_round_trip() {
         let hub = fixture();
-        save(&hub, json!({"groupId": "g1", "replyPolicy": "admin", "adminId": "a1@laptop"}));
+        save(&hub, json!({"groupId": "g1", "replyPolicy": "admin", "adminId": "a1@laptop", "maxConcurrency": 2}));
         let meta = get(&hub);
         assert_eq!(meta["meta"]["replyPolicy"], "admin");
         assert_eq!(meta["meta"]["adminId"], "a1@laptop");
+        assert_eq!(meta["meta"]["maxConcurrency"], 2);
         assert_eq!(meta["meta"]["revision"], 2);
+        assert!(meta["meta"]["hostMaxConcurrency"].as_u64().unwrap() >= 1);
+        assert!(meta["meta"]["effectiveConcurrency"].as_u64().unwrap() >= 1);
         assert_eq!(stored(&hub, "g1").reply_policy, ReplyPolicy::Admin);
+        assert_eq!(stored(&hub, "g1").max_concurrency, Some(2));
+        let persisted = hub.store.kv_read(&key("g1")).unwrap().unwrap();
+        assert!(!persisted.contains("hostMaxConcurrency"));
+        assert!(!persisted.contains("effectiveConcurrency"));
     }
 
     #[test]
@@ -200,6 +237,8 @@ mod tests {
             json!({"groupId": "g1", "replyPolicy": "everyone"}),
             json!({"groupId": "g1", "replyPolicy": "admin", "adminId": "outsider"}),
             json!({"groupId": "g1", "replyPolicy": "admin", "adminId": 7}),
+            json!({"groupId": "g1", "maxConcurrency": 0}),
+            json!({"groupId": "g1", "maxConcurrency": "two"}),
             json!({"groupId": "missing", "replyPolicy": "auto"}),
             json!({"groupId": "../g1", "replyPolicy": "auto"}),
         ] {

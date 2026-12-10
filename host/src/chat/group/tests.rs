@@ -185,6 +185,7 @@ impl Room {
             )
             .unwrap();
         let group = group["id"].as_str().unwrap().to_owned();
+        hub.store.kv_set(&format!("group_meta:{group}"), &json!({"maxConcurrency": 1}).to_string()).unwrap();
         Self { hub, dir, group }
     }
 
