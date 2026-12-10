@@ -3201,5 +3201,10 @@
   "Back in the message box to edit": "已放回輸入框，可以編輯",
   "Y edits": "Y 編輯",
   "E edits": "E 編輯",
-  "Update Codync on {host}: editing a queued message needs {version} or newer.": "請更新 {host} 上的 Codync：編輯排隊中的訊息需要 {version} 以上。"
+  "Update Codync on {host}: editing a queued message needs {version} or newer.": "請更新 {host} 上的 Codync：編輯排隊中的訊息需要 {version} 以上。",
+  "Group chat in progress": "群聊進行中",
+  "Pause chatter": "暫停續聊",
+  "Steer now": "立即插話",
+  "Chatter paused · Background tasks continue": "已暫停續聊 · 後台任務繼續",
+  "Resume chat": "恢復群聊"
 }

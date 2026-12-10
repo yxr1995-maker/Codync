@@ -3201,5 +3201,10 @@
   "Back in the message box to edit": "De retour dans la zone de message pour le modifier",
   "Y edits": "Y modifie",
   "E edits": "E modifie",
-  "Update Codync on {host}: editing a queued message needs {version} or newer.": "Mettez à jour Codync sur {host} : modifier un message en attente nécessite {version} ou une version ultérieure."
+  "Update Codync on {host}: editing a queued message needs {version} or newer.": "Mettez à jour Codync sur {host} : modifier un message en attente nécessite {version} ou une version ultérieure.",
+  "Group chat in progress": "Discussion de groupe en cours",
+  "Pause chatter": "Mettre en pause",
+  "Steer now": "Intervenir maintenant",
+  "Chatter paused · Background tasks continue": "Discussion en pause · Les tâches en arrière-plan continuent",
+  "Resume chat": "Reprendre"
 }

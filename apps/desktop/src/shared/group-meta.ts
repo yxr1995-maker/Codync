@@ -8,6 +8,8 @@ export interface GroupMeta {
   adminId: string
   /** `null` or absent means the host chooses from its own hardware limit. */
   maxConcurrency?: number | null
+  /** Pauses automatic group chatter ("停聊推进") while background work continues. */
+  chatPaused?: boolean
   /** Read-only hint from the host: static safe ceiling for this computer. */
   hostMaxConcurrency?: number
   /** Read-only hint from the host: concurrency after live memory backpressure. */
@@ -15,6 +17,10 @@ export interface GroupMeta {
 }
 
 export const emptyGroupMeta = (): GroupMeta => ({ revision: 1, replyPolicy: 'auto', adminId: '' })
+
+export function isChatPaused(meta?: Pick<GroupMeta, 'chatPaused'> | null): boolean {
+  return meta?.chatPaused === true
+}
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -34,6 +40,7 @@ export function parseGroupMeta(value: unknown): GroupMeta {
   const maxConcurrency = positiveInt(raw.maxConcurrency)
   const hostMaxConcurrency = positiveInt(raw.hostMaxConcurrency)
   const effectiveConcurrency = positiveInt(raw.effectiveConcurrency)
+  const chatPaused = typeof raw.chatPaused === 'boolean' ? raw.chatPaused : undefined
   return {
     revision,
     replyPolicy: (REPLY_POLICIES as readonly string[]).includes(asString(raw.replyPolicy))
@@ -41,6 +48,7 @@ export function parseGroupMeta(value: unknown): GroupMeta {
       : 'auto',
     adminId: asString(raw.adminId),
     ...(maxConcurrency === null ? (raw.maxConcurrency === null ? { maxConcurrency: null } : {}) : { maxConcurrency }),
+    ...(chatPaused === undefined ? {} : { chatPaused }),
     ...(hostMaxConcurrency === null ? {} : { hostMaxConcurrency }),
     ...(effectiveConcurrency === null ? {} : { effectiveConcurrency }),
   }
@@ -53,5 +61,6 @@ export function groupMetaForSave(meta: GroupMeta): GroupMeta {
     replyPolicy: meta.replyPolicy,
     adminId: meta.adminId,
     maxConcurrency: positiveInt(meta.maxConcurrency) ?? null,
+    ...(typeof meta.chatPaused === 'boolean' ? { chatPaused: meta.chatPaused } : {}),
   }
 }

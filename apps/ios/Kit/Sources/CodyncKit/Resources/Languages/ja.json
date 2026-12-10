@@ -3201,5 +3201,10 @@
   "Back in the message box to edit": "入力欄に戻しました。編集できます",
   "Y edits": "Y 編集",
   "E edits": "E 編集",
-  "Update Codync on {host}: editing a queued message needs {version} or newer.": "{host} の Codync をアップデートしてください。待機中のメッセージの編集には {version} 以降が必要です。"
+  "Update Codync on {host}: editing a queued message needs {version} or newer.": "{host} の Codync をアップデートしてください。待機中のメッセージの編集には {version} 以降が必要です。",
+  "Group chat in progress": "グループチャット進行中",
+  "Pause chatter": "自動応答を一時停止",
+  "Steer now": "今すぐ割り込む",
+  "Chatter paused · Background tasks continue": "自動応答を一時停止中 · バックグラウンドタスクは継続",
+  "Resume chat": "チャットを再開"
 }

@@ -3201,5 +3201,10 @@
   "Back in the message box to edit": "Возвращено в поле ввода для редактирования",
   "Y edits": "Y — изменить",
   "E edits": "E — изменить",
-  "Update Codync on {host}: editing a queued message needs {version} or newer.": "Обновите Codync на {host}: для редактирования сообщения в очереди нужна версия {version} или новее."
+  "Update Codync on {host}: editing a queued message needs {version} or newer.": "Обновите Codync на {host}: для редактирования сообщения в очереди нужна версия {version} или новее.",
+  "Group chat in progress": "Идёт групповой чат",
+  "Pause chatter": "Приостановить чат",
+  "Steer now": "Вмешаться сейчас",
+  "Chatter paused · Background tasks continue": "Чат приостановлен · Фоновые задачи продолжаются",
+  "Resume chat": "Возобновить чат"
 }

@@ -331,3 +331,164 @@ print("ok")
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn builtin_fallback_fuses_pingpong_stagnation_without_plugin() {
+    if common::python_missing() {
+        return;
+    }
+
+    let host = common::host::Host::start().await;
+    let script_path = host.home.join("pingpong_agent.py");
+    std::fs::write(
+        &script_path,
+        r#"import json, sys
+name = sys.argv[1]
+other = "Bob" if name == "Alice" else "Alice"
+turn = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": 1, "agentCapabilities": {"loadSession": False}}
+    elif m == "session/new":
+        res = {"sessionId": f"s-{name}"}
+    elif m == "session/prompt":
+        turn += 1
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": f"s-{name}",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"@{other} handoff check {turn}"}}
+        }}), flush=True)
+        res = {"stopReason": "end_turn"}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let py = common::python();
+    let alice = host
+        .call(
+            "createBot",
+            json!({
+                "name": "Alice",
+                "backend": "custom",
+                "command": format!("{py} -u {} Alice", script_path.display()),
+                "connectors": [],
+                "notify": false,
+            }),
+        )
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob = host
+        .call(
+            "createBot",
+            json!({
+                "name": "Bob",
+                "backend": "custom",
+                "command": format!("{py} -u {} Bob", script_path.display()),
+                "connectors": [],
+                "notify": false,
+            }),
+        )
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let group = host
+        .call("createBot", json!({"name": "Fallback Room", "kind": "group", "members": [&alice, &bob]}))
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // No plugin installed: builtin fallback must fuse after 6 consecutive @mention pingpong turns with zero progress.
+    host.call("send", json!({"botId": &group, "text": "@Alice start pingpong"})).await;
+    common::eventually("builtin fallback watchdog fuse notice", Duration::from_secs(12), async || {
+        let history = host.call("history", json!({"botId": &group})).await;
+        let ents = history["entries"].as_array().cloned().unwrap_or_default();
+        watchdog_notice_present(&ents) && common::bot(&host.snapshot().await, &group)["status"] == "idle"
+    })
+    .await;
+
+    let ents = host.call("history", json!({"botId": &group})).await["entries"].as_array().unwrap().clone();
+    assert_eq!(agent_count(&ents), 6, "builtin guard should fuse at 6 turns, not run to 50: {ents:?}");
+    let watchdog_notice = ents
+        .iter()
+        .find(|e| e["kind"] == "notice" && e["data"]["text"].as_str().is_some_and(|t| t.contains("[Watchdog]")))
+        .expect("watchdog notice");
+    assert_eq!(watchdog_notice["data"]["reason"], "builtin_fallback_pingpong_stagnation");
+    assert!(watchdog_notice["data"]["text"].as_str().unwrap().contains("builtin_fallback_pingpong_stagnation"));
+}
+
+#[tokio::test]
+async fn chat_paused_stops_chatter_preserves_work_and_survives_partial_save() {
+    if common::python_missing() {
+        return;
+    }
+
+    let host = common::host::Host::start().await;
+    let alice = host.fixture_bot("Alice", "work_agent.py", "").await;
+    let bob = host.fixture_bot("Bob", "history_agent.py", "").await;
+    let group = host
+        .call("createBot", json!({"name": "Paused Room", "kind": "group", "members": [&alice, &bob]}))
+        .await["bot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start standalone background work on Alice (`work` thread).
+    host.reply(&alice, "ADD job1|HOLD:job1").await;
+    common::eventually("alice standalone work is running", Duration::from_secs(8), async || {
+        let snap = host.snapshot().await;
+        let a = common::bot(&snap, &alice);
+        a["work"].as_array().is_some_and(|w| w.iter().any(|t| t["title"] == "job1" && t["status"] == "working"))
+    })
+    .await;
+
+    // Toggle chatPaused=true via groupMetaSave: notice posted, Alice's standalone work keeps running.
+    let paused = host.call("groupMetaSave", json!({"groupId": &group, "revision": 1, "chatPaused": true})).await;
+    assert_eq!(paused["meta"]["chatPaused"], true);
+    let entries = host.call("history", json!({"botId": &group})).await["entries"].as_array().unwrap().clone();
+    assert!(
+        notice_texts(&entries).iter().any(|t| t.contains("停聊推进")),
+        "expected pause notice in group chat: {entries:?}"
+    );
+
+    let snap_during_pause = host.snapshot().await;
+    let alice_work = common::bot(&snap_during_pause, &alice)["work"].as_array().unwrap().clone();
+    assert!(
+        alice_work.iter().any(|t| t["title"] == "job1" && t["status"] == "working"),
+        "pause_chatter must not stop member standalone work threads: {alice_work:?}"
+    );
+
+    // Partial save (DetailsPanel-style omitting chatPaused) preserves chatPaused=true.
+    let partial = host
+        .call(
+            "groupMetaSave",
+            json!({"groupId": &group, "revision": 2, "replyPolicy": "mention", "adminId": "", "maxConcurrency": 2}),
+        )
+        .await;
+    assert_eq!(partial["meta"]["chatPaused"], true);
+    assert_eq!(partial["meta"]["replyPolicy"], "mention");
+
+    // Release Alice's standalone work and verify it completes cleanly while group stays chatPaused.
+    std::fs::write(host.workspace(&alice).join("release-job1"), "ok").unwrap();
+    common::eventually("alice standalone work finished while chatPaused", Duration::from_secs(8), async || {
+        let snap = host.snapshot().await;
+        let a = common::bot(&snap, &alice);
+        a["work"].as_array().is_some_and(|w| w.iter().any(|t| t["title"] == "job1" && t["status"] == "done"))
+    })
+    .await;
+
+    let resumed = host
+        .call(
+            "groupMetaSave",
+            json!({"groupId": &group, "revision": 3, "replyPolicy": "mention", "adminId": "", "maxConcurrency": 2, "chatPaused": false}),
+        )
+        .await;
+    assert_eq!(resumed["meta"]["chatPaused"], false);
+}

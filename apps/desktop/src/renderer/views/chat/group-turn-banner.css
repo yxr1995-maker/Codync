@@ -1,0 +1,76 @@
+/* GroupTurnBanner: live group chatter indicator with 1-click pause/resume and steer actions above the composer. */
+.group-turn-banner-slot {
+  width: 100%;
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 0 16px 8px;
+}
+
+.group-turn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  box-sizing: border-box;
+  padding: 4px 8px 4px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+
+.group-turn-banner-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.group-turn-banner-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.group-turn-banner.paused .group-turn-banner-dot {
+  background: var(--secondary);
+}
+
+.group-turn-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.group-turn-banner-action {
+  font-size: var(--text-callout);
+  font-weight: 500;
+  color: var(--secondary);
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  background: transparent;
+  transition: background-color var(--hover), color var(--hover), transform var(--press);
+}
+
+.group-turn-banner-action:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bubble-agent);
+}
+
+.group-turn-banner-action:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.group-turn-banner-action.primary {
+  color: var(--accent);
+}
+
+.group-turn-banner-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
