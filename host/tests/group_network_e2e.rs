@@ -221,8 +221,12 @@ async fn stop_aborts_remote_group_wait_and_ignores_late_reply() {
         .to_owned();
 
     laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk BLOCK wait"})).await;
-    let working = laptop.wait_bot(&group, |b| b["status"] == "working").await;
-    assert!(working["activity"].as_str().unwrap_or_default().contains("Reviewer on desk"), "{working}");
+    laptop
+        .wait_bot(&group, |bot| {
+            bot["status"] == "working"
+                && bot["activity"].as_str().is_some_and(|activity| activity.contains("Reviewer on desk"))
+        })
+        .await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if common::folder(&desk.home, "Reviewer").join("prompts.jsonl").exists() {
@@ -442,8 +446,12 @@ async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
 
     // Epoch 1: wait on reviewer@desk while it blocks mid-turn (PING would otherwise trigger a round-2 @b handoff).
     laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk BLOCK PING first turn"})).await;
-    let working = laptop.wait_bot(&group, |b| b["status"] == "working").await;
-    assert!(working["activity"].as_str().unwrap_or_default().contains("Reviewer on desk"), "{working}");
+    laptop
+        .wait_bot(&group, |bot| {
+            bot["status"] == "working"
+                && bot["activity"].as_str().is_some_and(|activity| activity.contains("Reviewer on desk"))
+        })
+        .await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if common::folder(&desk.home, "Reviewer").join("prompts.jsonl").exists() {

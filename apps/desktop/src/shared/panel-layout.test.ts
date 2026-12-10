@@ -68,6 +68,13 @@ test('a stored layout drops every session-only preview tab, including legacy val
   ], 'restarting never rebuilds a preview tab from localStorage')
 })
 
+test('a plan thread keeps its own plan and side chat through shared layout commits', () => {
+  const layout: PanelLayout = [{ tabs: ['plan', 'chat'], shown: 'plan' }]
+  assert.deepEqual(storedPanelLayout(layout), layout)
+  assert.deepEqual(nextSharedLayout(layout, showView(layout, 'chat')), [{ tabs: ['plan', 'chat'], shown: 'chat' }])
+  assert.deepEqual(nextSharedLayout(layout, showView(layout, 'preview')), layout)
+})
+
 test('a session preview keeps the shared tab shown while other views can still replace it', () => {
   const base: PanelLayout = [{ tabs: ['details', 'memory'], shown: 'memory' }]
   const preview = 'preview:abc'

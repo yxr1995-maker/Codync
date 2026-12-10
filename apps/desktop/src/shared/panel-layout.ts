@@ -111,7 +111,7 @@ export function panelLayout(raw: unknown, keeps: (tab: string) => boolean): Pane
  * Preview tabs are session-only, so a layout stored by an older build drops them on read. */
 export const anyStoredPanelTab = (tab: string): boolean => {
   const view = multiView(tab)
-  return PANEL_VIEWS.some((v) => v.id === tab) || isThreadTab(tab) || isPlanTab(tab) || (view !== null && view !== 'preview')
+  return tab === 'chat' || tab === 'plan' || PANEL_VIEWS.some((v) => v.id === tab) || isThreadTab(tab) || isPlanTab(tab) || (view !== null && view !== 'preview')
 }
 
 /** A layout safe to persist: `preview:<id>` tabs belong to one bot's session memory, never to the shared preference. */
