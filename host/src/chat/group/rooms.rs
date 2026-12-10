@@ -305,9 +305,11 @@ impl Rooms {
             .is_some_and(|room| room.epoch == epoch && room.inflight.insert(format!("{group}\0{member}")))
     }
 
-    /// Releases a member's slot, even after its turn was cancelled or timed out.
-    pub(super) fn end_member(&self, group: &str, member: &str) {
-        if let Some(room) = self.rooms.locked().get_mut(group) {
+    /// Releases a member's slot for `epoch`, even after its turn was cancelled or timed out.
+    pub(super) fn end_member(&self, group: &str, epoch: u64, member: &str) {
+        if let Some(room) = self.rooms.locked().get_mut(group)
+            && room.epoch == epoch
+        {
             room.inflight.remove(&format!("{group}\0{member}"));
         }
     }
