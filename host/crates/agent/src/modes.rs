@@ -213,14 +213,14 @@ const READ_ONLY_RANK: u8 = 0;
 const ASK_RANK: u8 = 1;
 /// The rank of an Auto mode (see [`rank`]).
 const AUTO_RANK: u8 = 3;
-/// The rank of a mode that never asks: bypass, full access, YOLO, [`APPROVE`] (see [`rank`]).
+/// The rank of a mode that never asks: bypass, full access, YOLO, [`APPROVE`], Turbo (see [`rank`]).
 const FREE_RANK: u8 = 4;
 /// A mode [`rank`] can't place: the most permissive, so it never stands in for another.
 const UNKNOWN: u8 = 5;
 
 /// How freely a mode lets the agent act, from its id or name, least first: read-only and plan (0), ask, manual and
 /// `default` (Claude's Manual) (1), auto-edit (2), Auto ([`AUTO_RANK`], only the agent's own: another agent's `auto` may approve
-/// everything), bypass, full access and [`APPROVE`] ([`FREE_RANK`]). `None` for words it doesn't know.
+/// everything), bypass, full access, [`APPROVE`], and Turbo ([`FREE_RANK`]). `None` for words it doesn't know.
 fn rank(word: &str) -> Option<u8> {
     let word: String = word.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
     match word.as_str() {
@@ -228,7 +228,9 @@ fn rank(word: &str) -> Option<u8> {
         // `default` is Claude's Manual (and Gemini's ask-first default): it asks before every edit.
         "ask" | "manual" | "dontask" | "default" => Some(ASK_RANK),
         "autoedit" | "acceptedits" => Some(2),
-        "bypass" | "bypasspermissions" | "fullaccess" | "agentfullaccess" | "yolo" | "approveall" => Some(FREE_RANK),
+        "bypass" | "bypasspermissions" | "fullaccess" | "agentfullaccess" | "yolo" | "approveall" | "turbo" => {
+            Some(FREE_RANK)
+        }
         _ => None,
     }
 }
@@ -245,7 +247,7 @@ pub fn carries_over(id: &str) -> bool {
 }
 
 /// Whether a bot in `mode` (its id, as `BotConfig::mode` names it) works without being asked anything: Claude's
-/// Bypass permissions, Codex's Full access, Gemini's YOLO, or [`APPROVE`]. Every other
+/// Bypass permissions, Codex's Full access, Gemini's YOLO, Antigravity's Turbo, or [`APPROVE`]. Every other
 /// mode, Auto and the auto-edit ones included, and none, may still ask.
 pub fn asks_nothing(mode: Option<&str>) -> bool {
     mode.and_then(rank) == Some(FREE_RANK)
@@ -346,6 +348,7 @@ mod tests {
         assert_eq!(to(&codex, Some("plan")).as_deref(), Some("as read-only"), "Plan never becomes Auto review");
         assert_eq!(to(&codex, Some("default")).as_deref(), Some("as read-only"), "nor Claude's Manual");
         assert_eq!(to(&codex, Some("bypassPermissions")).as_deref(), Some("as agent-full-access"), "the same level");
+        assert_eq!(to(&codex, Some(crate::turbo::TURBO)).as_deref(), Some("as agent-full-access"), "turbo stands in");
         assert_eq!(to(&codex, Some("build")).as_deref(), Some("missing"), "how free it is can't be told");
         let on_claude = Modes::from_session(&claude(), "claude").unwrap();
         assert_eq!(to(&on_claude, Some("read-only")).as_deref(), Some("as plan"));
@@ -376,9 +379,11 @@ mod tests {
         assert_eq!(stand_in(&codex, "plan").as_deref(), Some("read-only"));
         assert_eq!(stand_in(&codex, "acceptEdits").as_deref(), Some("read-only"), "Auto review is freer");
         assert_eq!(stand_in(&codex, "bypassPermissions").as_deref(), Some("agent-full-access"));
+        assert_eq!(stand_in(&codex, crate::turbo::TURBO).as_deref(), Some("agent-full-access"));
         let claude = Modes::from_session(&claude(), "claude").unwrap();
         assert_eq!(stand_in(&claude, "read-only").as_deref(), Some("plan"));
         assert_eq!(stand_in(&claude, "agent-full-access").as_deref(), Some("auto"));
+        assert_eq!(stand_in(&claude, crate::turbo::TURBO).as_deref(), Some("auto"));
         assert_eq!(stand_in(&codex, AUTO).as_deref(), Some("agent"), "the bot's Auto takes the step's Auto review");
         // A bot mode that can't be ranked never lets a fallback pick one, not even full access.
         assert_eq!(stand_in(&codex, "build"), None);
@@ -394,6 +399,7 @@ mod tests {
         // Goose's `auto` approves every tool call: unknown, like its other modes, so nothing stands in.
         let goose = Modes::from_session(&goose(), "goose").unwrap();
         assert_eq!(stand_in(&goose, "bypassPermissions"), None);
+        assert_eq!(stand_in(&goose, crate::turbo::TURBO), None);
     }
 
     #[test]
@@ -411,6 +417,8 @@ mod tests {
         let codex = Modes::from_session(&codex(), "codex").unwrap();
         assert_eq!(under(&codex, Some("agent-full-access"), Ceiling::Ask).as_deref(), Some("read-only"));
         assert_eq!(under(&codex, Some("agent-full-access"), Ceiling::Auto).as_deref(), Some("agent"));
+        assert_eq!(under(&codex, Some(crate::turbo::TURBO), Ceiling::Ask).as_deref(), Some("read-only"));
+        assert_eq!(under(&codex, Some(crate::turbo::TURBO), Ceiling::Auto).as_deref(), Some("agent"));
         assert_eq!(under(&codex, None, Ceiling::Auto).as_deref(), Some("agent"));
         // A plan thread: only the agent's read-only or plan mode, whatever the bot wants.
         assert_eq!(under(&claude, Some(AUTO), Ceiling::ReadOnly).as_deref(), Some("plan"));
@@ -484,7 +492,7 @@ mod tests {
 
     #[test]
     fn only_the_modes_that_never_ask_ask_nothing() {
-        for free in ["bypassPermissions", "agent-full-access", "yolo", APPROVE] {
+        for free in ["bypassPermissions", "agent-full-access", "yolo", APPROVE, crate::turbo::TURBO] {
             assert!(asks_nothing(Some(free)), "{free}");
         }
         for careful in

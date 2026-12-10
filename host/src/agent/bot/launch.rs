@@ -304,6 +304,7 @@ impl Conn {
             rx,
             init,
             command: command.to_owned(),
+            turbo: command.split_whitespace().any(|part| part == codync_agent::turbo::SKIP_PERMISSIONS),
             servers: if sessions.drops_servers() { ServerWatch::Unseen } else { ServerWatch::Off },
             sessions,
             loaded: HashMap::new(),

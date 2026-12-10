@@ -10,11 +10,29 @@
 
 use super::Actor;
 use super::fast_mode::Listing;
+use crate::hub::Hub;
+use crate::store::BotConfig;
 use anyhow::{Result, anyhow, bail};
 use codync_agent::acp;
 use codync_agent::modes::{Ceiling, Mode, Modes, Switch, switch};
 use serde_json::{Value, json};
 use std::time::Duration;
+
+pub(super) fn turbo_process_allowed(cfg: &BotConfig, hub: &Hub) -> bool {
+    cfg.backend == "antigravity"
+        && !cfg.plan
+        && codync_agent::turbo::is_mode(cfg.mode.as_deref())
+        && cfg.command.as_deref().is_none_or(|command| command.trim().is_empty())
+        && hub.ceilings.access(&cfg.id) == codync_network::Access::Allow
+}
+
+pub(super) fn turbo_process_wanted(cfg: &BotConfig, hub: &Hub, current: bool) -> bool {
+    turbo_process_allowed(cfg, hub) && (current || codync_agent::backends::antigravity::cli().is_ok())
+}
+
+pub(super) fn crosses_turbo(before: Option<&str>, after: Option<&str>) -> bool {
+    codync_agent::turbo::is_mode(before) != codync_agent::turbo::is_mode(after)
+}
 
 /// How long a running turn's switch to a mode the user just picked may hold the actor (`Actor::mode_changed`).
 const MID_TURN_SWITCH: Duration = Duration::from_secs(10);
@@ -36,6 +54,9 @@ impl Actor {
             if let Some(known) = conn.modes.get(sid) {
                 modes.opening.clone_from(&known.opening);
                 modes.lowered_from.clone_from(&known.lowered_from);
+            }
+            if conn.turbo && turbo_process_allowed(&self.cfg, &self.hub) {
+                modes.current = Some(codync_agent::turbo::TURBO.into());
             }
             conn.modes.insert(sid.to_owned(), modes);
         }
@@ -110,6 +131,22 @@ impl Actor {
             self.plan_mode_left = false;
             return self.sync_plan_mode(sid).await;
         }
+        if codync_agent::turbo::is_mode(self.cfg.mode.as_deref()) {
+            if self.conn.as_ref().is_some_and(|c| c.turbo) && !turbo_process_allowed(&self.cfg, &self.hub) {
+                bail!("Turbo is not allowed for this turn; the running process must be retired first");
+            }
+            if self.conn.as_ref().is_some_and(|c| c.turbo) {
+                self.note_current_mode(sid, Some(codync_agent::turbo::TURBO));
+                self.mode_synced(sid);
+                return Ok(());
+            }
+            if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
+                return self.sync_mode_under(sid, ceiling).await;
+            }
+            if self.cfg.backend == "antigravity" {
+                bail!("Turbo needs the official Antigravity CLI and permission from this computer's network rules");
+            }
+        }
         if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
             return self.sync_mode_under(sid, ceiling).await;
         }
@@ -176,6 +213,9 @@ impl Actor {
             }
             None => ("session/set_mode", json!({"sessionId": sid, "modeId": mode.id})),
         };
+        if codync_agent::turbo::is_mode(Some(&mode.id)) {
+            bail!("turbo is a launch flag, not an ACP session mode");
+        }
         let answer = self.session_request(method, params).await?;
         self.note_current_mode(sid, Some(&mode.id));
         self.note_options(sid, &answer, Listing::Update);
@@ -197,7 +237,7 @@ impl Actor {
     /// card); one without a mode careful enough for Ask either (or that lists none, so how freely it works can't be
     /// told) doesn't take the turn: its current mode may approve tools by itself (Goose's `auto`).
     async fn sync_mode_under(&mut self, sid: &str, ceiling: Ceiling) -> Result<()> {
-        let wanted = self.cfg.mode.clone();
+        let wanted = if codync_agent::turbo::is_mode(self.cfg.mode.as_deref()) { None } else { self.cfg.mode.clone() };
         let Some(conn) = self.conn.as_mut() else { return Ok(()) };
         conn.mode_set.remove(sid);
         let listed = conn.modes.get(sid);
@@ -267,5 +307,150 @@ mod tests {
         assert_eq!(ceiling(Access::Auto), Some(Ceiling::Auto));
         assert_eq!(ceiling(Access::Allow), None);
         assert_eq!(ceiling(Access::Deny), None);
+    }
+
+    #[test]
+    fn turbo_switch_is_a_process_boundary_but_native_modes_are_not() {
+        assert!(crosses_turbo(None, Some(codync_agent::turbo::TURBO)));
+        assert!(crosses_turbo(Some("acceptEdits"), Some(codync_agent::turbo::TURBO)));
+        assert!(crosses_turbo(Some(codync_agent::turbo::TURBO), Some("default")));
+        assert!(!crosses_turbo(Some("default"), Some("accept-edits")));
+        assert!(!crosses_turbo(Some(codync_agent::turbo::TURBO), Some(codync_agent::turbo::TURBO)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turbo_process_under_a_tighter_ceiling_fails_closed() {
+        crate::agent::init_runtime();
+        let mut fixture = crate::agent::bot::test_support::turbo_test_actor(
+            crate::chat::calls::context::tests::hub(),
+            crate::agent::bot::test_support::turbo_cfg_for_modes(),
+            &std::env::temp_dir().join(format!("codync-turbo-fail-closed-{}", uuid::Uuid::new_v4())),
+            Access::Ask,
+            true,
+        )
+        .await;
+        let error =
+            fixture.actor.sync_mode("s1").await.expect_err("a live Turbo process must not be trusted under Ask");
+        assert!(format!("{error:#}").contains("must be retired"));
+        let log = std::fs::read_to_string(&fixture.log).expect("read ACP log");
+        assert!(!log.contains("session/prompt"), "no prompt may reach the Turbo process");
+    }
+
+    fn codex_modes_json() -> Value {
+        json!({"configOptions": [{"id": "mode", "category": "mode", "type": "select", "currentValue": "agent", "options": [
+            {"value": "read-only", "name": "Read-only"},
+            {"value": "agent", "name": "Auto review"},
+            {"value": "agent-full-access", "name": "Full access"}
+        ]}]})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_antigravity_backend_with_turbo_mode_falls_back_to_stand_in_under_allow() {
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-modes-turbo-standin-{}", uuid::Uuid::new_v4()));
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg =
+            crate::chat::calls::context::tests::bot("codex-turbo-thread", "Codex Thread", &dir.to_string_lossy());
+        cfg.backend = "codex".into();
+        cfg.command = None;
+        cfg.mode = Some(codync_agent::turbo::TURBO.into());
+        hub.store.save_bot(&cfg).expect("save bot");
+
+        let mut fixture =
+            crate::agent::bot::test_support::turbo_test_actor(hub.clone(), cfg, &dir, Access::Allow, false).await;
+        fixture.actor.note_modes("s1", &codex_modes_json());
+        fixture
+            .actor
+            .sync_mode("s1")
+            .await
+            .expect("codex with inherited turbo mode stands in as agent-full-access under Allow");
+
+        let conn = fixture.actor.conn.as_ref().expect("connection present");
+        assert_eq!(conn.modes.get("s1").and_then(|m| m.current.as_deref()), Some("agent-full-access"));
+        assert!(conn.mode_set.contains("s1"));
+
+        let log = std::fs::read_to_string(&fixture.log).expect("read ACP log");
+        let switched = log
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|call| {
+                call["method"] == "session/set_config_option"
+                    && call["params"]["configId"] == "mode"
+                    && call["params"]["value"] == "agent-full-access"
+                    && call["turbo"] == false
+            });
+        assert!(switched, "expected session/set_config_option to switch to agent-full-access: {log}");
+
+        let history = hub.store.history("codex-turbo-thread", i64::MAX, 10).expect("read history");
+        let has_notice = history.iter().any(|entry| {
+            entry.data["text"].as_str().is_some_and(|t| {
+                t.contains("doesn't have turbo, the mode this bot works in; it runs this bot as Full access instead.")
+            })
+        });
+        assert!(has_notice, "expected stand-in notice in history: {history:?}");
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_antigravity_backend_with_turbo_mode_respects_network_ceiling() {
+        crate::agent::init_runtime();
+        for (access, expected) in [(Access::Ask, "read-only"), (Access::Auto, "agent")] {
+            let dir = std::env::temp_dir().join(format!("codync-modes-turbo-ceiling-{}", uuid::Uuid::new_v4()));
+            let hub = crate::chat::calls::context::tests::hub();
+            let mut cfg =
+                crate::chat::calls::context::tests::bot("codex-turbo-ceiling", "Codex Ceiling", &dir.to_string_lossy());
+            cfg.backend = "codex".into();
+            cfg.command = None;
+            cfg.mode = Some(codync_agent::turbo::TURBO.into());
+            hub.store.save_bot(&cfg).expect("save bot");
+
+            let mut fixture =
+                crate::agent::bot::test_support::turbo_test_actor(hub.clone(), cfg, &dir, access, false).await;
+            fixture.actor.note_modes("s1", &codex_modes_json());
+            fixture.actor.sync_mode("s1").await.expect("ceiling mode sync succeeds");
+
+            let conn = fixture.actor.conn.as_ref().expect("connection present");
+            assert_eq!(
+                conn.modes.get("s1").and_then(|m| m.current.as_deref()),
+                Some(expected),
+                "access {access:?} must hold codex to {expected}"
+            );
+
+            drop(fixture);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_without_turbo_process_still_rejects_under_allow() {
+        crate::agent::init_runtime();
+        for command in [None, Some("custom-agy".to_owned())] {
+            let dir = std::env::temp_dir().join(format!("codync-modes-agy-reject-{}", uuid::Uuid::new_v4()));
+            let hub = crate::chat::calls::context::tests::hub();
+            let mut cfg = crate::agent::bot::test_support::turbo_cfg_for_modes();
+            cfg.command = command;
+
+            let mut fixture =
+                crate::agent::bot::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, false).await;
+            let error = fixture
+                .actor
+                .sync_mode("s1")
+                .await
+                .expect_err("antigravity without an official turbo process must still reject under Allow");
+            assert!(
+                format!("{error:#}").contains("Turbo needs the official Antigravity CLI"),
+                "unexpected error: {error:#}"
+            );
+
+            drop(fixture);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

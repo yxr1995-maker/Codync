@@ -200,7 +200,13 @@ impl Actor {
         budget: Duration,
         progress: impl Fn(&str),
     ) -> Result<Conn> {
-        let (cmd, server) = resolve_candidate(&self.cfg, candidate, &env, progress).await?;
+        let (mut cmd, server) = resolve_candidate(&self.cfg, candidate, &env, progress).await?;
+        if server == codync_agent::backends::Server::Cli && super::modes::turbo_process_allowed(&self.cfg, &self.hub) {
+            if !cmd.args.is_empty() {
+                cmd.args.push(' ');
+            }
+            cmd.args.push_str(codync_agent::turbo::SKIP_PERMISSIONS);
+        }
         let mut command = [cmd.acp()];
         // A user-scope `codync` network server the agent loads knows it serves a bot.
         env.push((crate::mcp::BOT_ENV.into(), self.cfg.id.clone()));
@@ -545,6 +551,82 @@ fn drop_replay(conn: &mut Conn) -> Vec<Update> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turbo_launch_keeps_agy_custom_and_registry_candidates_separate() {
+        use codync_agent::registry::Cmd;
+        use codync_network::Access;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-turbo-candidates-{}", uuid::Uuid::new_v4()));
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = super::super::test_support::turbo_cfg_for_modes();
+        let mut fixture = super::super::test_support::idle_turbo_test_actor(hub, cfg, &dir, Access::Allow).await;
+        let env = vec![
+            ("GEMINI_HOME".into(), dir.join("login").to_string_lossy().into_owned()),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()),
+        ];
+        let cli =
+            || Candidate::Ready(Cmd { program: dir.join("agy").to_string_lossy().into_owned(), args: String::new() });
+        for (access, turbo) in [(Access::Allow, true), (Access::Ask, false), (Access::Auto, false)] {
+            fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, access);
+            let conn = fixture
+                .actor
+                .start_candidate(cli(), env.clone(), Duration::from_secs(10), |_| {})
+                .await
+                .expect("agy starts");
+            assert_eq!(conn.turbo, turbo);
+            assert_eq!(conn.command.matches(" acp").count(), 1);
+            assert_eq!(conn.command.matches("--gemini-dir").count(), 1);
+            conn.acp.kill().await;
+        }
+        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Allow);
+        fixture.actor.cfg.command = Some(dir.join("agy").to_string_lossy().into_owned());
+        let custom = fixture
+            .actor
+            .start_candidate(cli(), env.clone(), Duration::from_secs(10), |_| {})
+            .await
+            .expect("custom starts");
+        assert!(!custom.turbo);
+        assert!(!custom.command.contains("--gemini-dir"));
+        custom.acp.kill().await;
+        fixture.actor.cfg.command = None;
+
+        let agent_id = format!("turbo-registry-{}", uuid::Uuid::new_v4().simple());
+        let build_root = crate::service::data_dir().join("agents").join(&agent_id);
+        let installed = build_root.join("1.0.0");
+        std::fs::create_dir_all(&installed).expect("registry fixture folder");
+        std::fs::copy(dir.join("agy"), installed.join("par-server")).expect("copy registry fixture");
+        std::fs::write(installed.join(".installed"), "").expect("installed marker");
+        let mut binary = serde_json::Map::new();
+        binary.insert(
+            codync_agent::registry::platform().expect("platform").into(),
+            json!({
+                "cmd": "par-server", "archive": "https://example.invalid/a.tgz",
+            }),
+        );
+        let build = Candidate::Build(json!({
+            "id": agent_id, "name": "Turbo Registry Test", "version": "1.0.0",
+            "distribution": {"binary": binary},
+        }));
+        let unready = dir.join("unready-agy");
+        std::fs::write(&unready, "#!/bin/sh\nread request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"not-ready\"}}}'\n").expect("unready agy");
+        std::fs::set_permissions(&unready, std::fs::Permissions::from_mode(0o755)).expect("chmod unready agy");
+        let candidates =
+            vec![Candidate::Ready(Cmd { program: unready.to_string_lossy().into_owned(), args: String::new() }), build];
+        let conn = start_first(&fixture.actor.hub, &fixture.actor.cfg, candidates, &env, |candidate, env, _| {
+            fixture.actor.start_candidate(candidate, env, Duration::from_secs(10), |_| {})
+        })
+        .await
+        .expect("an unready Turbo CLI falls back to the registry");
+        assert!(!conn.turbo);
+        assert!(!conn.command.contains("--gemini-dir"));
+        assert!(conn.command.contains("par-server"));
+        conn.acp.kill().await;
+        let _ = std::fs::remove_dir_all(build_root);
+    }
 
     #[test]
     fn a_plan_thread_gets_the_computer_to_look_at_and_nothing_that_changes_things() {

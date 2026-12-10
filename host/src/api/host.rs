@@ -258,7 +258,23 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "agentModels" => {
             use crate::agent::auth::ModelListWanted;
             let wanted = if b["refresh"] == true { ModelListWanted::New } else { ModelListWanted::Kept };
-            crate::agent::auth::shared_models(hub, str_arg(&b, "backend")?, login_profile_arg(&b)?, wanted).await?
+            let backend = str_arg(&b, "backend")?;
+            let bot = b["botId"].as_str().and_then(|id| hub.store.bot(id).ok().flatten()).filter(|row| !row.deleted);
+            let allow_turbo = bot.is_some_and(|row| {
+                backend == "antigravity"
+                    && !row.config.plan
+                    && row.config.command.as_deref().is_none_or(|c| c.trim().is_empty())
+                    && backends::antigravity::cli().is_ok()
+                    && hub.ceilings.access(&row.config.id) == codync_network::Access::Allow
+            });
+            crate::agent::auth::shared_models(hub, backend, login_profile_arg(&b)?, wanted).await.map(
+                |mut catalog| {
+                    if allow_turbo {
+                        codync_agent::turbo::append_to(&mut catalog);
+                    }
+                    catalog
+                },
+            )?
         }
         // A login profile's own sign-in state: `{signedIn, loginProfile}`, and the agent list it changed.
         "agentAuth" if b["loginProfile"].is_string() => {
