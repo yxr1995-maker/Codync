@@ -104,7 +104,9 @@ impl App {
         listed.map_or(id, |m| m.name.as_str())
     }
 
-    pub(super) fn cycle_mode(&self, f: &mut Form, scope: Scope, d: isize) {
+    pub(super) fn cycle_mode(&mut self, f: &mut Form, scope: Scope, d: isize) {
+        let (backend, login_profile) = f.agent_of(scope);
+        self.want_scoped_modes(&f.bot_id, backend, login_profile);
         let (choices, selected) = self.mode_choices(f, scope);
         if let Some(mode) = &choices[cycle(selected, d, choices.len())].mode {
             f.runs_mut(scope).mode = Some(mode.clone());
