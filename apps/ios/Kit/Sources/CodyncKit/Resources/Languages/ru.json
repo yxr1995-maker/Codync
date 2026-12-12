@@ -2975,5 +2975,6 @@
   "From conversation {name}": "Из беседы {name}",
   "Messaged": "Написано",
   "Message from": "Сообщение от",
-  "{count} messages with": "Сообщений: {count} —"
+  "{count} messages with": "Сообщений: {count} —",
+  "Turbo": "Turbo"
 }

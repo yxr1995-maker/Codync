@@ -9,20 +9,37 @@ import SwiftUI
 /// with host-provided Turbo stays in this catalog and does not overwrite the shared model list (`BotStore.models`);
 /// an older host's shared reply can still be kept there.
 @Observable @MainActor final class AgentModelCatalog {
+    private struct Scope: Equatable {
+        let computerId: String
+        let backend: String
+        let loginProfile: String?
+        let botId: String?
+    }
+
     private(set) var loading = false
     private(set) var failure: String?
     var retry = 0
     private var login: AgentLogin?
+    private var scope: Scope?
+    private var scopedScope: Scope?
     private var scoped: AgentModels?
     @ObservationIgnored private weak var store: BotStore?
     @ObservationIgnored private var asked = 0
+    @ObservationIgnored private var requestGeneration = 0
 
-    var catalog: AgentModels? {
-        if let scoped { return scoped }
-        return login.flatMap { store?.models(for: $0) }
+    private var sharedCatalog: AgentModels? {
+        login.flatMap { store?.models(for: $0) }
     }
-    /// Where the permission control reads its modes: a bot-scoped answer when one was asked for, else the agent's list.
-    var modeCatalog: AgentModels? { scoped ?? catalog }
+
+    private var matchedScoped: AgentModels? {
+        guard let scope, scopedScope == scope else { return nil }
+        return scoped
+    }
+
+    /// Models and per-model options always prefer the live shared catalog so background host updates show immediately.
+    var catalog: AgentModels? { sharedCatalog ?? matchedScoped }
+    /// Where the permission control reads its modes: a bot-scoped answer matching the active scope, else the shared list.
+    var modeCatalog: AgentModels? { matchedScoped ?? sharedCatalog }
 
     /// What a view's `.task(id:)` loads the list on.
     func key(_ store: BotStore, backend: String, loginProfile: String?, botId: String? = nil) -> String {
@@ -34,9 +51,16 @@ import SwiftUI
     /// this catalog's permission choices: the shared list keeps the last unscoped answer.
     func load(_ store: BotStore, backend: String, loginProfile: String?, botId: String? = nil, refresh: Bool = false, animation: Animation?) async {
         let login = AgentLogin(backend: backend, loginProfile: loginProfile)
+        let nextScope = Scope(computerId: store.computer.id, backend: backend, loginProfile: loginProfile, botId: botId)
+        requestGeneration += 1
+        let generation = requestGeneration
         self.store = store
         self.login = login
-        scoped = nil
+        if scope != nextScope {
+            scope = nextScope
+            scopedScope = nil
+            scoped = nil
+        }
         failure = nil
         loading = false
         // A custom command lists no models, only its permission modes (Ask me, Approve automatically): nothing to
@@ -51,22 +75,26 @@ import SwiftUI
         do {
             let response = try await client.agentModels(backend, loginProfile: loginProfile, refresh: refresh, botId: botId)
             try Task.checkCancellation()
+            guard requestGeneration == generation, scope == nextScope else { return }
             withAnimation(animation) {
-                if let botId {
+                if botId != nil {
+                    scopedScope = nextScope
                     scoped = response
                     // An older host ignores `botId` and sends the shared list: keep that list usable here.
                     if response.modes?.contains(where: { $0.id == AgentMode.turbo }) != true {
                         store.keepModels(response, for: login)
                     }
                 } else {
+                    scopedScope = nil
+                    scoped = nil
                     store.keepModels(response, for: login)
                 }
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, requestGeneration == generation, scope == nextScope else { return }
             // An older host has no list for a custom command; its control then shows the mode it's in.
             if backend != "custom" { failure = "Couldn't load models: \(error.localizedDescription)" }
         }
-        loading = false
+        if requestGeneration == generation { loading = false }
     }
 }

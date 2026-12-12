@@ -3,11 +3,19 @@ import { useStore } from '../../store/context'
 import type { AgentModels } from '@shared/agent-models'
 import { errorText } from './drafts'
 import { trNow } from '../../lib/tr-now.ts'
-import { agentModelsRequest, normalizeLoginProfile } from './agent-models-query.ts'
+import {
+  agentModelsRequest,
+  agentModelsScopeKey,
+  normalizeLoginProfile,
+  resolveAgentModelsCatalogs,
+  shouldKeepSharedModels,
+  type ScopedAgentModels,
+} from './agent-models-query.ts'
 
 /** What the agent behind `backend` offers, loaded from the selected computer. */
 export interface AgentModelsState {
   catalog: AgentModels | null
+  modeCatalog: AgentModels | null
   loading: boolean
   failure: string | null
   reload: () => void
@@ -44,15 +52,20 @@ export function useAgentModels(backend: string, loginProfile?: string | null, bo
   const asked = useRef(0)
   const custom = backend === 'custom'
   const profile = normalizeLoginProfile(loginProfile)
-  const [local, setLocal] = useState<AgentModels | null>(null)
-  const catalog = botId ? local : store.modelsFor(backend, profile)
+  const scopeKey = agentModelsScopeKey(store.computer.id, backend, profile, botId)
+  const [scoped, setScoped] = useState<ScopedAgentModels | null>(null)
+  const shared = store.modelsFor(backend, profile)
+  const { catalog, modeCatalog } = resolveAgentModelsCatalogs(shared, scoped, scopeKey, botId)
 
   useEffect(() => {
     setFailure(null)
     setLoading(false)
+    setScoped((prev) => (prev && prev.key === scopeKey ? prev : null))
     const client = store.client
     if (!online || !client) {
-      if (!custom) setFailure(trNow('Connect to this computer to load its models. You can still enter a model ID.'))
+      if (!custom && !store.modelsFor(backend, profile)) {
+        setFailure(trNow('Connect to this computer to load its models. You can still enter a model ID.'))
+      }
       return
     }
     const refresh = retry !== asked.current
@@ -63,9 +76,14 @@ export function useAgentModels(backend: string, loginProfile?: string | null, bo
       .call<AgentModels>('agentModels', agentModelsRequest(backend, profile, refresh, botId), 300_000)
       .then((res) => {
         if (cancelled) return
-        // A bot-specific catalog (Turbo) must not leak into the shared per-agent cache.
-        if (botId) setLocal(res)
-        else store.keepModels(backend, profile, res)
+        if (botId) {
+          setScoped({ key: scopeKey, catalog: res })
+          // A bot-specific catalog (Turbo) must not leak into the shared per-agent cache.
+          if (shouldKeepSharedModels(res)) store.keepModels(backend, profile, res)
+        } else {
+          setScoped(null)
+          store.keepModels(backend, profile, res)
+        }
       })
       // A host before Codync's modes for a custom command has no list for it: its picker stays as it was, no failure.
       .catch((e: unknown) => !cancelled && !custom && setFailure(`Couldn't load models: ${errorText(e)}`))
@@ -73,7 +91,7 @@ export function useAgentModels(backend: string, loginProfile?: string | null, bo
     return () => {
       cancelled = true
     }
-  }, [store, store.computer.id, store.client, backend, profile, botId, online, retry, custom])
+  }, [store, store.computer.id, store.client, backend, profile, botId, scopeKey, online, retry, custom])
 
-  return { catalog, loading, failure, reload: () => setRetry((r) => r + 1) }
+  return { catalog, modeCatalog, loading, failure, reload: () => setRetry((r) => r + 1) }
 }

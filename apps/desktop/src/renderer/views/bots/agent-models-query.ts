@@ -1,9 +1,51 @@
 /**
- * Pure request helpers for `useAgentModels`, kept separate from React/store imports
+ * Pure request and catalog resolution helpers for `useAgentModels`, kept separate from React/store imports
  * so Node unit tests can exercise them directly. `profile` is already normalized: `null` is the default login.
  */
+import { TURBO_MODE } from '../../../shared/agent-mode.ts'
+import type { AgentModels } from '../../../shared/agent-models.ts'
+
+export interface ScopedAgentModels {
+  key: string
+  catalog: AgentModels
+}
+
 export function normalizeLoginProfile(loginProfile?: string | null): string | null {
   return loginProfile || null
+}
+
+/** Collision-free identity key for the active bot-scoped `agentModels` request. */
+export function agentModelsScopeKey(
+  computerId: string,
+  backend: string,
+  profile: string | null,
+  botId?: string | null,
+): string {
+  return JSON.stringify([computerId, backend, profile, botId ?? null])
+}
+
+/**
+ * Resolve the display catalog (models, fast mode, etc.) and the permission-mode catalog for a hook call.
+ * - `catalog` prefers the live shared cache so model updates from host events show through even when a scoped call exists.
+ * - `modeCatalog` prefers the bot-scoped response matching `scopeKey` so bot-only modes (Turbo) reach the permission menu
+ *   without polluting the shared cache.
+ */
+export function resolveAgentModelsCatalogs(
+  shared: AgentModels | null,
+  scoped: ScopedAgentModels | null,
+  scopeKey: string,
+  botId?: string | null,
+): { catalog: AgentModels | null; modeCatalog: AgentModels | null } {
+  const matched = botId && scoped && scoped.key === scopeKey ? scoped.catalog : null
+  return {
+    catalog: shared ?? matched,
+    modeCatalog: matched ?? shared,
+  }
+}
+
+/** Older hosts ignore `botId` and return the shared list (no Turbo): keep those in the shared cache too. */
+export function shouldKeepSharedModels(response: AgentModels): boolean {
+  return !response.modes?.some((m) => m.id === TURBO_MODE)
 }
 
 /** `refresh` asks the computer to read the list from the agent again instead of answering with the one it kept.

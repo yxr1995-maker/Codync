@@ -21,7 +21,7 @@ struct AgentStepRow: View {
                              fastMode: fastMode, bot: bot,
                              agents: model.loginSeats(model.hello?.backends ?? [], on: agent.login),
                              onAgentChange: onAgentChange,
-                             restLine: bot?.rest(of: agent.login).map { L10n.tr($0.line) }, mode: mode, botId: bot?.id,
+                             restLine: bot?.rest(of: agent.login).map { L10n.tr($0.line) }, mode: mode, botId: mode == nil ? nil : bot?.id,
                              compaction: compaction)
         }
     }

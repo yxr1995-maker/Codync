@@ -4,7 +4,7 @@ use super::background_work::Left;
 use super::fallback::History;
 use super::held::Held;
 use super::{Actor, Conn, Done, HostTurn, Instructions, NoticeStyle, Queued, Reacted, Seg, SegKind};
-use crate::analytics::{self, TurnEnd, TurnOutcome, TurnSource};
+use crate::analytics::{self, TurboTurn, TurnEnd, TurnOutcome, TurnSource};
 use crate::chat::context::{self, Missing, Snapshot};
 use crate::chat::memory;
 use crate::chat::work::{self, Failure, Outcome, Source};
@@ -710,6 +710,17 @@ impl Actor {
         let (context_bytes, reminders) = (self.turn_context_bytes, self.turn_reminders);
         let refusal_mentions_limit = self.refusal_mentions_limit;
         let adapter = self.adapter_name();
+        let turbo = if self.conn.as_ref().is_some_and(|c| c.turbo) {
+            TurboTurn::Active
+        } else if self.cfg.backend == "antigravity"
+            && !self.cfg.plan
+            && codync_agent::turbo::is_mode(self.cfg.mode.as_deref())
+            && self.cfg.command.as_deref().is_none_or(|c| c.trim().is_empty())
+        {
+            TurboTurn::Requested
+        } else {
+            TurboTurn::Off
+        };
         let end = TurnEnd {
             outcome,
             stop_reason,
@@ -721,6 +732,7 @@ impl Actor {
             reminders,
             refusal_mentions_limit,
             adapter,
+            turbo,
         };
         analytics::turn_finished(&self.hub, &self.cfg, end);
     }

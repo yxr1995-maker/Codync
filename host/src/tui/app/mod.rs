@@ -102,6 +102,8 @@ struct PendingSend {
 
 /// Whose model list it is: the agent and its login profile (`None`: the default login).
 pub type ModelKey = (String, Option<String>);
+/// Whose scoped permission modes it is: the bot or thread id, the agent, and its login profile.
+pub type ScopedModeKey = (String, String, Option<String>);
 
 pub struct App {
     pub client: Client,
@@ -212,6 +214,9 @@ pub struct App {
     pub fast_mode: HashSet<ModelKey>,
     /// The modes each agent's (and login profile's) model list came with.
     pub modes: HashMap<ModelKey, Vec<codync_agent::modes::Mode>>,
+    /// Per-bot / per-thread permission modes (`botId`-scoped `agentModels`), kept apart from shared `modes`
+    /// (`None` while loading).
+    pub scoped_modes: HashMap<ScopedModeKey, Option<Vec<codync_agent::modes::Mode>>>,
     /// A setup terminal holding the screen.
     pub shell: Option<Shell>,
     /// Chats marked read since their bot's unread count last changed, and threads since their dot last changed.
@@ -332,6 +337,7 @@ impl App {
             models: HashMap::new(),
             fast_mode: HashSet::new(),
             modes: HashMap::new(),
+            scoped_modes: HashMap::new(),
             shell: None,
             reading: HashMap::new(),
             history_busy: HashSet::new(),

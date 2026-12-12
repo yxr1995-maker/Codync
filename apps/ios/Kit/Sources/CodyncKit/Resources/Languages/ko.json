@@ -2975,5 +2975,6 @@
   "From conversation {name}": "{name} 대화에서",
   "Messaged": "메시지 보냄",
   "Message from": "보낸 사람",
-  "{count} messages with": "메시지 {count}개:"
+  "{count} messages with": "메시지 {count}개:",
+  "Turbo": "Turbo"
 }

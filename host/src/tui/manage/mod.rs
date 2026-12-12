@@ -155,6 +155,7 @@ pub enum Reply {
     },
     SignIn,
     Models(super::app::ModelKey),
+    ScopedModes(super::app::ScopedModeKey),
     Downloaded,
     /// Something changed: every open sheet loads again.
     Changed,
@@ -485,6 +486,44 @@ impl App {
     /// Whether that model list came with Fast mode.
     pub(in crate::tui) fn has_fast_mode(&self, backend: &str, login_profile: Option<&str>) -> bool {
         self.fast_mode.contains(&Self::model_key(backend, login_profile))
+    }
+
+    /// The key a bot- or thread-scoped permission list is kept under.
+    pub(in crate::tui) fn scoped_mode_key(
+        bot_id: &str,
+        backend: &str,
+        login_profile: Option<&str>,
+    ) -> super::app::ScopedModeKey {
+        (bot_id.to_owned(), backend.to_owned(), login_profile.filter(|s| !s.is_empty()).map(str::to_owned))
+    }
+
+    /// Loads `bot_id`'s permission modes for `backend` (on `login_profile`, if any), kept apart from shared lists.
+    pub(in crate::tui) fn want_scoped_modes(&mut self, bot_id: &str, backend: &str, login_profile: Option<&str>) {
+        let key = Self::scoped_mode_key(bot_id, backend, login_profile);
+        if !bot_id.is_empty() && !backend.is_empty() && !self.scoped_modes.contains_key(&key) {
+            self.scoped_modes.insert(key.clone(), None);
+            self.sheet(
+                "agentModels",
+                json!({"backend": backend, "loginProfile": key.2, "botId": bot_id}),
+                Reply::ScopedModes(key),
+            );
+        }
+    }
+
+    /// Re-fetches `bot_id`'s permission modes when opening its settings or thread sheet so eligibility is fresh.
+    pub(in crate::tui) fn refresh_scoped_modes(&mut self, bot_id: &str, backend: &str, login_profile: Option<&str>) {
+        let key = Self::scoped_mode_key(bot_id, backend, login_profile);
+        self.scoped_modes.remove(&key);
+        self.want_scoped_modes(bot_id, backend, login_profile);
+    }
+
+    /// Drops cached scoped permission modes for `bot_id` and its threads when its state or eligibility changes.
+    pub(in crate::tui) fn invalidate_scoped_modes_for(&mut self, bot_id: &str) {
+        let mut ids: Vec<String> = vec![bot_id.to_owned()];
+        if let Some(bot) = self.bots.get(bot_id) {
+            ids.extend(bot.work.iter().filter_map(|t| t.thread.clone()));
+        }
+        self.scoped_modes.retain(|(id, ..), _| !ids.iter().any(|target| target == id));
     }
 
     /// Loads the models `backend` (on `login_profile`, if any) offers, once per run.

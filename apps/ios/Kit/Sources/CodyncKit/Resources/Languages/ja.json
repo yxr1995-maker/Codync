@@ -2975,5 +2975,6 @@
   "From conversation {name}": "会話「{name}」から",
   "Messaged": "メッセージ送信済み",
   "Message from": "メッセージの送信元",
-  "{count} messages with": "{count} 件のメッセージ："
+  "{count} messages with": "{count} 件のメッセージ：",
+  "Turbo": "Turbo"
 }

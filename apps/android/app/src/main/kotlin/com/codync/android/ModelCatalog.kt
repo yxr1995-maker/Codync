@@ -25,13 +25,32 @@ internal typealias ModelLoad = suspend (String, String?, Boolean, String?) -> Ag
  * [AppState.modelLists]; an older host's shared reply can still be kept there.
  */
 internal class ModelCatalog(private val kept: State<AgentModels?>) {
+    private data class Scope(val computerId: String?, val backend: String, val loginProfile: String?, val botId: String?)
+
     /** The last unscoped answer here, for a loader that doesn't keep its lists in the store. */
     private var answer by mutableStateOf<AgentModels?>(null)
     /** The last bot-scoped answer, only for the permission control that asked for it. */
     private var scoped by mutableStateOf<AgentModels?>(null)
-    val catalog: AgentModels? get() = kept.value ?: scoped ?: answer
-    /** Where the permission control reads its modes: a bot-scoped answer when one was asked for, else the agent's list. */
-    val modeCatalog: AgentModels? get() = scoped ?: catalog
+    private var scope by mutableStateOf<Scope?>(null)
+    private var answerScope by mutableStateOf<Scope?>(null)
+    private var scopedScope by mutableStateOf<Scope?>(null)
+    private var requestGeneration = 0
+
+    private val matchedScoped: AgentModels?
+        get() = scoped?.takeIf { scope != null && scopedScope == scope }
+    private val matchedAnswer: AgentModels?
+        get() = answer?.takeIf {
+            val current = scope
+            val recorded = answerScope
+            current != null && recorded != null &&
+                recorded.computerId == current.computerId &&
+                recorded.backend == current.backend &&
+                recorded.loginProfile == current.loginProfile
+        }
+
+    val catalog: AgentModels? get() = kept.value ?: matchedAnswer ?: matchedScoped
+    /** Where the permission control reads its modes: a bot-scoped answer matching the active scope, else the agent's list. */
+    val modeCatalog: AgentModels? get() = matchedScoped ?: catalog
     var loading by mutableStateOf(false)
         private set
     var failure by mutableStateOf<String?>(null)
@@ -45,19 +64,26 @@ internal class ModelCatalog(private val kept: State<AgentModels?>) {
     private var last: (suspend (Boolean) -> Unit)? = null
 
     /** [asks]: the refreshes asked for so far; one more than last time reads the agent again. */
-    suspend fun load(load: ModelLoad, backend: String, loginProfile: String?, botId: String? = null, online: Boolean = true, asks: Int = 0) {
+    suspend fun load(load: ModelLoad, backend: String, loginProfile: String?, botId: String? = null, online: Boolean = true, asks: Int = 0, computerId: String? = null) {
         val refresh = asks != asked
         asked = asks
-        last = { read(load, backend, loginProfile, botId, online, it) }
-        read(load, backend, loginProfile, botId, online, refresh)
+        last = { read(load, backend, loginProfile, botId, online, it, computerId) }
+        read(load, backend, loginProfile, botId, online, refresh, computerId)
     }
 
     /** Has the computer read the list from the agent again, returning once it has (pull to refresh). */
     suspend fun refresh() { last?.invoke(true) }
 
-    private suspend fun read(load: ModelLoad, backend: String, loginProfile: String?, botId: String?, online: Boolean, refresh: Boolean) {
+    private suspend fun read(load: ModelLoad, backend: String, loginProfile: String?, botId: String?, online: Boolean, refresh: Boolean, computerId: String?) {
+        val nextScope = Scope(computerId, backend, loginProfile, botId)
+        requestGeneration += 1
+        val generation = requestGeneration
+        if (scope != nextScope) {
+            scope = nextScope
+            scoped = null
+            scopedScope = null
+        }
         failure = null; loading = false
-        scoped = null
         // A custom command lists no models, only its permission choices: a host too old to answer says nothing.
         val custom = backend == "custom"
         if (!online) {
@@ -67,11 +93,17 @@ internal class ModelCatalog(private val kept: State<AgentModels?>) {
         loading = true
         try {
             val models = load(backend, loginProfile, refresh, botId)
-            if (botId == null) answer = models else scoped = models
+            if (generation == requestGeneration && scope == nextScope) {
+                if (botId == null) {
+                    scoped = null; scopedScope = null; answerScope = nextScope; answer = models
+                } else {
+                    scopedScope = nextScope; scoped = models
+                }
+            }
         }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { if (!custom) failure = "Couldn't load models: ${error.message ?: "Try again."}" }
-        finally { loading = false }
+        catch (error: Exception) { if (generation == requestGeneration && scope == nextScope && !custom) failure = "Couldn't load models: ${error.message ?: "Try again."}" }
+        finally { if (generation == requestGeneration) loading = false }
     }
 }
 
@@ -84,6 +116,6 @@ internal class ModelCatalog(private val kept: State<AgentModels?>) {
     val kept = rememberUpdatedState(state.modelLists[modelListKey(backend, loginProfile)])
     // The list belongs to the computer, the agent and its login profile; a bot's own permission modes are not shared.
     val models = remember(state.computer.id, backend, loginProfile, botId) { ModelCatalog(kept) }
-    LaunchedEffect(state.computer.id, backend, loginProfile, botId, online, models.retry) { models.load(load, backend, loginProfile, botId, online, models.retry) }
+    LaunchedEffect(state.computer.id, backend, loginProfile, botId, online, models.retry) { models.load(load, backend, loginProfile, botId, online, models.retry, state.computer.id) }
     return models
 }

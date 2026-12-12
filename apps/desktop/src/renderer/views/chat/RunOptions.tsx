@@ -112,7 +112,8 @@ function ThreadModelPicker({ botId, task, model, agent }: { botId: string; task:
     // leaves the thread on an earlier pick's agent.
     void store.setThreadModel(botId, task.id, next.model, store.switchesThreadAgents ? next.login : undefined).then((ok) => { if (!ok) setSent(null) })
   }
-  const models = useAgentModels(pick.login.backend, pick.login.loginProfile ?? null)
+  const scopedBotId = store.changesThreadOptions && !isPlan(task) && task.permissions ? (task.thread ?? botId) : null
+  const models = useAgentModels(pick.login.backend, pick.login.loginProfile ?? null, scopedBotId)
   // Another login of its agent keeps the model; another agent starts on its default one.
   const choose = (backend: string, loginProfile: string | null) =>
     save({ login: { backend, loginProfile }, model: backend === pick.login.backend ? pick.model : DEFAULT_MODEL })

@@ -35,6 +35,8 @@ struct ModelPanel: View {
     /// Fast mode, the summarizing and the permissions are shown as they are, not chosen here (the bot's own settings
     /// while a fallback runs): where they change.
     var locked: String?
+    /// Explicit bot/thread id for scoped permission modes when different from `bot?.id` (e.g. an active thread's `task.thread`).
+    var scopeBotId: String? = nil
     @Environment(BotStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismissModal) private var dismiss
@@ -264,7 +266,7 @@ struct ModelPanel: View {
     /// shows its own settings as they are (`locked`), so neither asks for bot-specific modes.
     private var scopedBotId: String? {
         guard mode != nil, !readOnly, locked == nil else { return nil }
-        return bot?.id
+        return scopeBotId ?? bot?.id
     }
 
     private func load(refresh: Bool) async {

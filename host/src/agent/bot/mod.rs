@@ -61,7 +61,7 @@ pub(crate) use inflight::{forget_running_turn, resumable};
 pub(crate) use launch::{
     Background, launch_commands, resolve_candidate, select_model, start_agent, start_first, system_prompt,
 };
-pub(crate) use modes::mode_request;
+pub(crate) use modes::{antigravity_cli_usable, mode_request};
 pub(crate) use recall::sweep_loop as recall_sweep_loop;
 pub use recall::{RecallAsk, RecallRefused, Recalled};
 pub use rewind::{Rewound, point as rewind_point};
@@ -665,7 +665,7 @@ async fn recv_incoming(conn: &mut Option<Conn>) -> Option<Incoming> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_support {
     use super::{Actor, Conn, Lane, Seg};
     use crate::hub::Hub;
@@ -683,14 +683,14 @@ pub(crate) mod test_support {
     pub(crate) struct TurboFixture {
         pub(in crate::agent::bot) actor: Actor,
         pub log: PathBuf,
-        _search_path: Option<TestSearchPath>,
+        search_path: Option<TestSearchPath>,
         _running: Option<crate::agent::login_profiles::Running>,
     }
 
     impl TurboFixture {
         /// The search-path override is global, so a test that starts a second fixture must release the first one's.
         pub(crate) fn release_search_path(&mut self) {
-            self._search_path.take();
+            self.search_path.take();
         }
     }
 
@@ -752,7 +752,8 @@ for line in sys.stdin:
             sid = SID,
         );
         std::fs::write(&script, body).expect("write the ACP fixture");
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
             std::fs::write(
                 &agy,
                 format!(
@@ -761,7 +762,9 @@ for line in sys.stdin:
                 ),
             )
             .expect("write the agy stub");
-        } else {
+        }
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::write(
                 &agy,
@@ -797,7 +800,7 @@ for line in sys.stdin:
             format!("python3 -X utf8 -u '{}'", dir.join("turbo_acp.py").display())
         };
         let command = if turbo == Some(true) { format!("{command} {SKIP_PERMISSIONS}") } else { command };
-        let conn = if turbo.is_some() {
+        let conn = if let Some(expected_turbo) = turbo {
             let (acp, rx) = codync_agent::acp::Acp::spawn(&command, &cfg.cwd, &[]).expect("ACP fixture starts");
             let init: Value = acp
                 .request(
@@ -807,7 +810,7 @@ for line in sys.stdin:
                 .await
                 .expect("initialize");
             let conn = Conn::new(acp, rx, init, &command);
-            assert_eq!(conn.turbo, turbo.expect("checked"), "the fixture records the actual launch flag");
+            assert_eq!(conn.turbo, expected_turbo, "the fixture records the actual launch flag");
             Some(conn)
         } else {
             None
@@ -896,6 +899,6 @@ for line in sys.stdin:
             prompt_id: None,
             rewinding: None,
         };
-        TurboFixture { actor, log, _search_path: Some(search_path), _running: running }
+        TurboFixture { actor, log, search_path: Some(search_path), _running: running }
     }
 }

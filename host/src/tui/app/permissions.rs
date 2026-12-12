@@ -49,17 +49,23 @@ impl App {
     /// What the form offers for `scope`'s agent, and which one its setting shows as.
     pub fn mode_choices(&self, f: &Form, scope: Scope) -> (Vec<ModeChoice>, usize) {
         let (backend, login_profile) = f.agent_of(scope);
-        self.choices_on(backend, login_profile, f.runs(scope).mode.as_deref())
+        self.choices_for(Some(&f.bot_id), backend, login_profile, f.runs(scope).mode.as_deref())
     }
 
-    /// What agent `backend` on `login_profile` offers, and which one `mode` shows as.
-    pub(in crate::tui) fn choices_on(
+    /// What agent `backend` on `login_profile` offers for `bot_id` (when scoped), and which one `mode` shows as.
+    pub(in crate::tui) fn choices_for(
         &self,
+        bot_id: Option<&str>,
         backend: &str,
         login_profile: Option<&str>,
         mode: Option<&str>,
     ) -> (Vec<ModeChoice>, usize) {
-        let Some(modes) = self.modes.get(&Self::model_key(backend, login_profile)) else {
+        let modes = bot_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.scoped_modes.get(&Self::scoped_mode_key(id, backend, login_profile)))
+            .and_then(Option::as_ref)
+            .or_else(|| self.modes.get(&Self::model_key(backend, login_profile)));
+        let Some(modes) = modes else {
             return (vec![ModeChoice::unlisted(mode, true)], 0);
         };
         let mut choices: Vec<ModeChoice> = modes.iter().map(ModeChoice::of).collect();
@@ -77,8 +83,8 @@ impl App {
     }
 
     /// What a thread's permissions show as, named as the agent it runs on lists its mode (a thread's page header).
-    pub fn permissions_shown(&self, p: &super::Permissions) -> String {
-        let (mut choices, selected) = self.choices_on(&p.agent, p.login_profile.as_deref(), p.mode.as_deref());
+    pub fn permissions_shown_for(&self, bot_id: Option<&str>, p: &super::Permissions) -> String {
+        let (mut choices, selected) = self.choices_for(bot_id, &p.agent, p.login_profile.as_deref(), p.mode.as_deref());
         choices.swap_remove(selected).label
     }
 
@@ -169,5 +175,35 @@ mod tests {
         // Codync's own on an agent with modes: by its name, not its id.
         let f = form(&mut app, &json!({"id": "b", "backend": "codex", "mode": APPROVE}));
         assert_eq!(app.mode_choice(&f, Scope::Chat).label, "Approve automatically");
+
+        // A bot-scoped reply adds Turbo only for that bot without polluting the shared cache.
+        let mut f_eligible = form(&mut app, &json!({"id": "b", "backend": "antigravity", "mode": "auto"}));
+        let shared_agy = json!({"modes": [{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}]});
+        app.on_sheet_reply(
+            crate::tui::manage::Reply::Models(("antigravity".into(), None)),
+            Ok(json!({"models": [{"id": "m1", "name": "M1"}], "modes": shared_agy["modes"], "fastMode": true})),
+        );
+        let scoped_agy = json!({"models": [{"id": "scoped", "name": "Scoped"}],
+            "modes": [{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}, {"id": TURBO, "name": "Turbo"}]});
+        app.on_sheet_reply(
+            crate::tui::manage::Reply::ScopedModes(("b".into(), "antigravity".into(), None)),
+            Ok(scoped_agy),
+        );
+        assert!(app.has_fast_mode("antigravity", None));
+        assert_eq!(app.models_for("antigravity", None).and_then(Option::as_ref).map(|m| m[0].id.as_str()), Some("m1"));
+        assert!(!app.modes[&("antigravity".into(), None)].iter().any(|m| m.id == TURBO));
+
+        assert_eq!(labels(&app, &f_eligible), ["Default", "Auto", "Turbo"]);
+        app.cycle_mode(&mut f_eligible, Scope::Chat, 1);
+        assert_eq!(f_eligible.chat.mode.as_deref(), Some(TURBO));
+
+        app.bots.insert(
+            "other".into(),
+            super::super::Bot::parse(&json!({"id": "other", "backend": "antigravity", "mode": "auto"})).expect("other"),
+        );
+        app.selected = Some("other".into());
+        app.edit_bot();
+        let Some(Overlay::Form(f_other)) = app.overlays.pop() else { panic!("other form") };
+        assert_eq!(labels(&app, &f_other), ["Default", "Auto"]);
     }
 }

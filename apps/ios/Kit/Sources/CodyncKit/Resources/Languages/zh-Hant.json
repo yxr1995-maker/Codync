@@ -2975,5 +2975,6 @@
   "From conversation {name}": "來自對話 {name}",
   "Messaged": "已傳訊息",
   "Message from": "訊息來自",
-  "{count} messages with": "{count} 則訊息往來："
+  "{count} messages with": "{count} 則訊息往來：",
+  "Turbo": "Turbo"
 }

@@ -725,7 +725,7 @@ impl Actor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod turbo_tests {
     use super::*;
     use crate::agent::bot::test_support::{SID, TurboFixture, turbo_cfg, turbo_test_actor};
@@ -849,7 +849,7 @@ mod turbo_tests {
         owner.actor.hub.store.kv_set(&key, &Value::Array(tasks).to_string()).expect("save task");
         let mut thread_cfg =
             turbo_cfg(id, std::path::Path::new(&owner.actor.cfg.cwd), Some(&owner.actor.cfg.id), false);
-        thread_cfg.cwd = owner.actor.cfg.cwd.clone();
+        thread_cfg.cwd.clone_from(&owner.actor.cfg.cwd);
         owner.actor.hub.store.save_bot(&thread_cfg).expect("save thread bot");
         owner.actor.cfg = thread_cfg;
         owner.actor.base = owner.actor.cfg.clone();
@@ -875,13 +875,11 @@ mod turbo_tests {
         assert_restricted(&log, "a restricted request");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_request_held_to_ask_retires_turbo_before_its_prompt() {
         assert_request_boundary(Access::Ask).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_request_held_to_auto_retires_turbo_before_its_prompt() {
         assert_request_boundary(Access::Auto).await;
@@ -901,13 +899,11 @@ mod turbo_tests {
         assert_restricted(&log, "a restricted bot reply");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_held_to_ask_retires_turbo_before_its_prompt() {
         assert_reply_boundary(Access::Ask).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_held_to_auto_retires_turbo_before_its_prompt() {
         assert_reply_boundary(Access::Auto).await;
@@ -928,13 +924,11 @@ mod turbo_tests {
         assert_restricted(&log, "a restricted group request");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_group_request_held_to_ask_retires_turbo_before_its_prompt() {
         assert_group_boundary(Access::Ask).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_group_request_held_to_auto_retires_turbo_before_its_prompt() {
         assert_group_boundary(Access::Auto).await;
@@ -958,13 +952,11 @@ mod turbo_tests {
         assert_restricted(&log, "a restricted thread turn");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_thread_held_to_ask_retires_turbo_before_its_prompt() {
         assert_thread_boundary(Level::Ask).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_thread_held_to_auto_retires_turbo_before_its_prompt() {
         assert_thread_boundary(Level::Auto).await;
@@ -987,13 +979,11 @@ mod turbo_tests {
         assert_restricted(&log, "a plan thread can't inherit Turbo");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_plan_thread_never_inherits_the_owners_turbo_process() {
         assert_plan_fixture_is_restricted().await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_custom_command_never_restarts_a_restricted_process_for_turbo() {
         crate::agent::init_runtime();
@@ -1009,7 +999,6 @@ mod turbo_tests {
         assert!(!fixture.actor.restart_before_turn, "no restart is owed across a flag that can't be used");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_local_turbo_turn_replaces_a_restricted_process_and_keeps_the_session() {
         crate::agent::init_runtime();
@@ -1030,7 +1019,6 @@ mod turbo_tests {
         drop(next);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn native_mode_changes_keep_the_same_process() {
         crate::agent::init_runtime();
@@ -1050,7 +1038,6 @@ mod turbo_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn crossing_into_and_out_of_turbo_retires_the_process_and_preserves_the_session() {
         crate::agent::init_runtime();
@@ -1077,7 +1064,6 @@ mod turbo_tests {
         assert_eq!(fixture.actor.session_id.as_deref(), Some(SID), "the session survives the way back");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn no_stale_turbo_process_survives_a_restricted_turn() {
         crate::agent::init_runtime();

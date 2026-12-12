@@ -202,7 +202,11 @@ pub(crate) async fn start_first<F: Future<Output = Result<Conn>>>(
                 if let Some(old) = superseded {
                     old.acp.kill().await;
                 }
-                crate::analytics::agent_server_started(hub, &cfg.backend, trail.started(server));
+                let report = trail.started(server);
+                if cfg.backend == "antigravity" {
+                    backends::antigravity::note_launch(cfg.login_profile.as_deref(), report.as_ref());
+                }
+                crate::analytics::agent_server_started(hub, &cfg.backend, report);
                 return Ok(conn);
             }
             Err(e) => {

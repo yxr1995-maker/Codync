@@ -2975,5 +2975,6 @@
   "From conversation {name}": "Dalla conversazione {name}",
   "Messaged": "Messaggio a",
   "Message from": "Messaggio da",
-  "{count} messages with": "{count} messaggi con"
+  "{count} messages with": "{count} messaggi con",
+  "Turbo": "Turbo"
 }

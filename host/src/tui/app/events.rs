@@ -87,8 +87,14 @@ impl App {
                 }
             }
             Some("screen") => self.screen = v["screen"].clone(),
-            Some("network") => self.network_changed(&v["network"]),
-            Some("agentSetups") => self.setups_changed(&v["setups"], true),
+            Some("network") => {
+                self.scoped_modes.clear();
+                self.network_changed(&v["network"]);
+            }
+            Some("agentSetups") => {
+                self.scoped_modes.clear();
+                self.setups_changed(&v["setups"], true);
+            }
             Some("cloud") => self.cloud = v["cloud"].clone(),
             Some("name") => {
                 if let Some(name) = v["name"].as_str() {
@@ -150,6 +156,7 @@ impl App {
     fn upsert_bot(&mut self, v: &Value) {
         let Some(id) = v["id"].as_str() else { return };
         if v["deleted"].as_bool().unwrap_or(false) {
+            self.invalidate_scoped_modes_for(id);
             if let Some(gone) = self.bots.remove(id) {
                 self.threads_ended(&gone.work, &[]);
             }
@@ -183,6 +190,7 @@ impl App {
             }
         }
         let old = self.bots.insert(new.id.clone(), new.clone());
+        self.invalidate_scoped_modes_for(&new.id);
         let Some(old) = old else { return };
         self.threads_ended(&old.work, &new.work);
         self.follow_threads(&new.id);

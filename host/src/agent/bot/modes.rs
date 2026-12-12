@@ -15,6 +15,7 @@ use crate::hub::Hub;
 use crate::store::BotConfig;
 use anyhow::{Result, anyhow, bail};
 use codync_agent::acp;
+use codync_agent::backends::{Server, antigravity};
 use codync_agent::modes::{Ceiling, Mode, Modes, Switch, switch};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -29,11 +30,35 @@ pub(super) fn turbo_process_allowed(cfg: &BotConfig, hub: &Hub) -> bool {
         && hub.ceilings.allows_automatic_approval(&cfg.id)
 }
 
+/// Whether the official `agy` CLI can serve `login_profile`, without spawning a process to check auth.
+/// Rejects when `agy` is missing/too old, a file-backed profile holds only the registry build's token, or the
+/// last observed launch for that login fell back to the registry build (until a CLI token appears or sign-in refreshes).
+pub(crate) fn antigravity_cli_usable(store: &crate::store::Store, login_profile: Option<&str>) -> bool {
+    if antigravity::cli().is_err() {
+        return false;
+    }
+    let profile = login_profile.filter(|s| !s.is_empty());
+    let Ok(env) = crate::agent::login_profiles::account_env(store, "antigravity", profile) else {
+        return false;
+    };
+    if antigravity::registry_only_profile(&env) {
+        return false;
+    }
+    if let Some((Server::Registry, fallback)) = antigravity::observed_server(profile) {
+        let upgraded =
+            fallback == Some(antigravity::Fallback::SignedInWithRegistry) && antigravity::cli_signed_in_profile(&env);
+        if !upgraded {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a running or new process should carry Turbo's launch flag. A process that already has it keeps it while
 /// the mode and ceiling still allow it; one without it only asks for a restart when the official CLI can actually
-/// provide it, so a registry fallback under an Allow turn doesn't restart on every turn.
+/// serve its login, so a registry fallback under an Allow turn doesn't restart on every turn.
 pub(super) fn turbo_process_wanted(cfg: &BotConfig, hub: &Hub, current: bool) -> bool {
-    turbo_process_allowed(cfg, hub) && (current || codync_agent::backends::antigravity::cli().is_ok())
+    turbo_process_allowed(cfg, hub) && (current || antigravity_cli_usable(&hub.store, cfg.login_profile.as_deref()))
 }
 
 /// Whether a mode change crosses Turbo's launch boundary, which needs a new process but keeps the session.
@@ -139,6 +164,7 @@ impl Actor {
         // permission boundary that must not be reused: fail closed.
         if codync_agent::turbo::is_mode(self.cfg.mode.as_deref()) && !self.cfg.plan {
             if self.conn.as_ref().is_some_and(|c| c.turbo) && !turbo_process_allowed(&self.cfg, &self.hub) {
+                crate::analytics::turbo_launch(&self.hub, crate::analytics::TurboLaunch::Refused("ceiling_boundary"));
                 bail!("Turbo is not allowed for this turn; the running process must be retired first");
             }
             if self.conn.as_ref().is_some_and(|c| c.turbo) {
@@ -152,6 +178,7 @@ impl Actor {
             }
             // Only Antigravity enforces Turbo via the official CLI flag; another agent inherits its stand-in.
             if self.cfg.backend == "antigravity" {
+                crate::analytics::turbo_launch(&self.hub, crate::analytics::TurboLaunch::Refused("cli_unavailable"));
                 bail!("Turbo needs the official Antigravity CLI and permission from this computer's network rules");
             }
         }

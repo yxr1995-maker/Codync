@@ -106,6 +106,9 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             } else {
                 p.insert("agent".into(), b["backend"].clone());
                 p.insert("model".into(), b["model"].clone());
+                if codync_agent::turbo::is_mode(b["mode"].as_str()) {
+                    p.insert("turbo".into(), true.into());
+                }
             }
             Event::BotCreated
         }
@@ -159,6 +162,9 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("follow".into(), (b["follow"] == true).into());
             if let Some(mode) = b["mode"].as_str() {
                 p.insert("mode".into(), mode.into());
+                if codync_agent::turbo::is_mode(Some(mode)) {
+                    p.insert("turbo".into(), true.into());
+                }
             }
             if let Some(fast) = b["fastMode"].as_bool() {
                 p.insert("fastMode".into(), fast.into());
@@ -375,6 +381,20 @@ pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Opti
                     if !fields.iter().any(|f| f == "worktreeMode") {
                         fields.push("worktreeMode".into());
                         fields.sort();
+                    }
+                }
+                if fields.iter().any(|f| f == "mode") {
+                    let before = codync_agent::turbo::is_mode(row.config.mode.as_deref());
+                    let after = codync_agent::turbo::is_mode(b["mode"].as_str());
+                    if before != after {
+                        p.insert("turbo".into(), after.into());
+                    }
+                }
+                if fields.iter().any(|f| f == "threadMode") {
+                    let before = codync_agent::turbo::is_mode(row.config.thread_mode.as_deref());
+                    let after = codync_agent::turbo::is_mode(b["threadMode"].as_str());
+                    if before != after {
+                        p.insert("threadTurbo".into(), after.into());
                     }
                 }
                 // Which kind of threshold the user picked, never its size.

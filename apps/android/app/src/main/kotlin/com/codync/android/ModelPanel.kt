@@ -72,7 +72,7 @@ private const val NEWEST = 6
     mode: String? = null, setMode: ((String) -> Unit)? = null, compaction: CompactionControl? = null,
     status: (@Composable () -> Unit)? = null,
     seatNote: (Login) -> String? = { null }, readOnly: Boolean = false, locked: String? = null,
-    /** The saved bot whose permissions this panel changes; null for a thread, a fallback's own settings or a draft. */
+    /** The saved bot or thread bot whose permissions this panel changes; null for a plan thread, a fallback's own settings or a draft. */
     botId: String? = null, modifier: Modifier = Modifier) {
     // A plan thread reads permissions as Read only and a fallback only shows its settings: neither asks for bot-only modes.
     val scopedBotId = botId?.takeIf { setMode != null && !readOnly && locked == null }
