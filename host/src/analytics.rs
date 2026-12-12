@@ -355,6 +355,19 @@ impl Analytics {
         *self.enabled.locked() = on;
         Ok(())
     }
+
+    /// Drains queued analytics events in tests without spawning the flush worker.
+    #[cfg(test)]
+    pub(crate) fn take_events(&self) -> Vec<Value> {
+        let mut rx = self.rx.locked().take().expect("analytics queue unread");
+        let mut events = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Event(event) = msg {
+                events.push(event);
+            }
+        }
+        events
+    }
 }
 
 /// Saves the owner's choice; a host that isn't running reads it when it starts (`Analytics::load`).

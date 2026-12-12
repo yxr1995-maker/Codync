@@ -157,7 +157,7 @@ impl Rooms {
         room.next()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn start_test_epoch(&self, lane: &Lane) -> u64 {
         self.start(lane, false).0.expect("a new group room turn").epoch
     }

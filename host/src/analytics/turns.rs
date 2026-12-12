@@ -784,7 +784,6 @@ mod tests {
 
     #[test]
     fn turbo_launch_and_turn_finished_distinguish_requested_from_active() {
-        use crate::LockExt as _;
         use crate::chat::calls::context::tests::{bot, hub};
 
         let hub = hub();
@@ -820,11 +819,7 @@ mod tests {
         );
         turn_finished(&hub, &cfg, TurnEnd { turbo: TurboTurn::Off, ..base });
 
-        let mut rx = hub.analytics.rx.locked().take().expect("queue unread");
-        let mut events = Vec::new();
-        while let Ok(super::super::Msg::Event(event)) = rx.try_recv() {
-            events.push(event);
-        }
+        let events = hub.analytics.take_events();
         assert_eq!(events.len(), 6);
         assert_eq!(events[0]["event"], "turbo_launch");
         assert_eq!(events[0]["properties"]["outcome"], "started");

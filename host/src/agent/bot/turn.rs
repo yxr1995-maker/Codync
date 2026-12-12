@@ -222,6 +222,7 @@ impl Actor {
         self.hub.set_runtime(&self.id(), |r| r.session.clone_from(&session));
         if let Some(sid) = session {
             self.sync_mode(&sid).await?;
+            self.turn_turbo = self.conn.as_ref().is_some_and(|c| c.turbo);
             self.sync_fast_mode(&sid).await;
         }
         if hidden && self.session_fresh {
@@ -416,6 +417,7 @@ impl Actor {
     /// Clears what the last turn left for the one beginning: everything its end reads that no prompt sets.
     pub(super) fn reset_turn_state(&mut self) {
         self.prompt_id = None;
+        self.turn_turbo = false;
         self.turn_memory_revision.clear();
         self.told = None;
         self.turn_reminders = 0;
@@ -710,7 +712,7 @@ impl Actor {
         let (context_bytes, reminders) = (self.turn_context_bytes, self.turn_reminders);
         let refusal_mentions_limit = self.refusal_mentions_limit;
         let adapter = self.adapter_name();
-        let turbo = if self.conn.as_ref().is_some_and(|c| c.turbo) {
+        let turbo = if self.turn_turbo {
             TurboTurn::Active
         } else if self.cfg.backend == "antigravity"
             && !self.cfg.plan

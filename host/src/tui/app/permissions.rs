@@ -206,4 +206,86 @@ mod tests {
         let Some(Overlay::Form(f_other)) = app.overlays.pop() else { panic!("other form") };
         assert_eq!(labels(&app, &f_other), ["Default", "Auto"]);
     }
+
+    #[tokio::test]
+    async fn routine_bot_activity_keeps_turbo_while_eligibility_and_network_changes_refresh() {
+        use super::super::{Field, Msg, Scope, next_request, recording_host};
+        use crate::tui::manage::Reply;
+        use crate::tui::net::Client;
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let (base, mut requests) = recording_host().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Client::new(&base, Some("token")), tx, String::new());
+        let bot_v1 = json!({
+            "id": "b", "name": "B", "backend": "antigravity", "mode": "auto",
+            "status": "idle", "activity": "", "unread": 0
+        });
+        app.on_msg(Msg::Event(json!({"type": "bot", "bot": bot_v1})));
+        app.selected = Some("b".into());
+        app.edit_bot();
+
+        let shared_agy = json!({"models": [{"id": "m1", "name": "M1"}],
+            "modes": [{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}]});
+        let scoped_agy = json!({"models": [{"id": "m1", "name": "M1"}],
+            "modes": [{"id": "default", "name": "Default"}, {"id": "auto", "name": "Auto"}, {"id": TURBO, "name": "Turbo"}]});
+        app.on_sheet_reply(Reply::Models(("antigravity".into(), None)), Ok(shared_agy));
+        app.on_sheet_reply(Reply::ScopedModes(("b".into(), "antigravity".into(), None)), Ok(scoped_agy.clone()));
+
+        // Drain initial requests emitted when edit_bot opened.
+        while requests.try_recv().is_ok() {}
+
+        // Normal status/activity/unread bot updates must not drop scoped Turbo.
+        let bot_busy = json!({
+            "id": "b", "name": "B", "backend": "antigravity", "mode": "auto",
+            "status": "working", "activity": "Thinking…", "unread": 2
+        });
+        app.on_msg(Msg::Event(json!({"type": "bot", "bot": bot_busy})));
+        assert!(app.scoped_modes.contains_key(&("b".into(), "antigravity".into(), None)));
+        let Some(Overlay::Form(mut form_box)) = app.overlays.pop() else { panic!("open form") };
+        assert_eq!(labels(&app, &form_box), ["Default", "Auto", "Turbo"]);
+        app.cycle_mode(&mut form_box, Scope::Chat, 1);
+        assert_eq!(form_box.chat.mode.as_deref(), Some(TURBO));
+        app.overlays.push(Overlay::Form(form_box));
+
+        // Network changes clear stale cache AND re-request scoped modes for the open form.
+        app.on_msg(Msg::Event(json!({"type": "network", "network": {}})));
+        let mut saw_scoped = false;
+        for _ in 0..4 {
+            let req = next_request(&mut requests).await;
+            if req.contains("/api/agentModels") && req.contains("\"botId\":\"b\"") {
+                saw_scoped = true;
+                break;
+            }
+        }
+        assert!(saw_scoped, "network change must re-fetch scoped modes for open form");
+
+        // Eligibility change (login profile change) invalidates and re-requests scoped modes.
+        app.on_sheet_reply(Reply::ScopedModes(("b".into(), "antigravity".into(), None)), Ok(scoped_agy));
+        while requests.try_recv().is_ok() {}
+        let bot_login = json!({
+            "id": "b", "name": "B", "backend": "antigravity", "loginProfile": "prof-2", "mode": "auto"
+        });
+        app.on_msg(Msg::Event(json!({"type": "bot", "bot": bot_login})));
+        let mut saw_refetch = false;
+        for _ in 0..4 {
+            let req = next_request(&mut requests).await;
+            if req.contains("/api/agentModels") && req.contains("\"botId\":\"b\"") {
+                saw_refetch = true;
+                break;
+            }
+        }
+        assert!(saw_refetch, "eligibility change must invalidate and re-fetch open form scoped modes");
+
+        // Pressing Right on Field::Permissions when scoped_modes entry is absent recovers by requesting it.
+        app.scoped_modes.clear();
+        while requests.try_recv().is_ok() {}
+        if let Some(Overlay::Form(f)) = app.overlays.last_mut() {
+            f.field =
+                super::super::FIELDS.iter().position(|x| *x == Field::Permissions(Scope::Chat)).expect("permissions");
+        }
+        app.on_key(KeyEvent::from(KeyCode::Right));
+        let req = next_request(&mut requests).await;
+        assert!(req.contains("/api/agentModels") && req.contains("\"botId\":\"b\""));
+    }
 }

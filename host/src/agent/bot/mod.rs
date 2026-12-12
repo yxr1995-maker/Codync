@@ -190,6 +190,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         detached_checked: Instant::now(),
         relay: fallback::Relay::default(),
         prompt_id: None,
+        turn_turbo: false,
         rewinding: None,
     };
     let task = tokio::spawn(actor.run(rx, interrupted, kept));
@@ -478,6 +479,9 @@ struct Actor {
     relay: fallback::Relay,
     /// The running turn's `session/prompt`, which a later host can wait on in its place (`adopt`).
     prompt_id: Option<i64>,
+    /// Whether the running turn's chosen process carried Antigravity's Turbo launch flag, kept even if that process
+    /// exits or is force-stopped before `report_turn`.
+    turn_turbo: bool,
     /// A rewind waiting for the running turn to end (`rewind`).
     rewinding: Option<rewind::Pending>,
 }
@@ -897,6 +901,7 @@ for line in sys.stdin:
             detached_checked: std::time::Instant::now(),
             relay: super::fallback::Relay::default(),
             prompt_id: None,
+            turn_turbo: false,
             rewinding: None,
         };
         TurboFixture { actor, log, search_path: Some(search_path), _running: running }

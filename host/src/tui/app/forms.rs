@@ -306,7 +306,11 @@ impl App {
                         let step = |n: u8| (if d < 0 { n.saturating_sub(1) } else { n + 1 }).clamp(1, top);
                         f.max_threads = f.max_threads.map(|n| Threads::of_step(step(n.step())));
                     }
-                    Field::Permissions(scope) => self.cycle_mode(&mut f, scope, d),
+                    Field::Permissions(scope) => {
+                        let (backend, login_profile) = f.agent_of(scope);
+                        self.want_scoped_modes(&f.bot_id, backend, login_profile);
+                        self.cycle_mode(&mut f, scope, d);
+                    }
                     Field::Compaction(scope) => f.cycle_compaction(scope, d),
                     Field::Notify => f.notify = !f.notify,
                     Field::Computer => f.computer = !f.computer,

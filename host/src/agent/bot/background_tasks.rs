@@ -142,6 +142,7 @@ impl Actor {
         self.turn_entries.clear();
         self.turn_call = None;
         self.reset_turn_state();
+        self.turn_turbo = self.conn.as_ref().is_some_and(|c| c.turbo);
         let (lane, session) = (self.lane.clone(), self.turn_session.clone());
         self.hub.set_runtime(&self.cfg.id, |r| {
             r.status = BotStatus::Working;

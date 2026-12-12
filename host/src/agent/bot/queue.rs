@@ -1085,4 +1085,81 @@ mod turbo_tests {
         assert!(!restricted_pids.contains(&u64::from(old)), "the old Turbo process still took a prompt");
         assert!(fixture.actor.conn.as_ref().is_none_or(|c| !c.turbo), "a stale Turbo process is still held");
     }
+
+    fn drain_turn_finished(hub: &crate::hub::Hub) -> Vec<Value> {
+        hub.analytics.take_events().into_iter().filter(|event| event["event"] == "turn_finished").collect()
+    }
+
+    #[tokio::test]
+    async fn a_crashed_turbo_turn_still_reports_turbo_active() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("crashed-turbo-analytics");
+        let cfg = turbo_cfg("turbo-crash", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turbo turn that crashes", false, &done_tx)
+            .await
+            .expect("turbo turn starts");
+        assert!(fixture.actor.turn_turbo);
+
+        fixture.actor.on_incoming(Some(codync_agent::acp::Incoming::Closed { stderr_tail: "boom".into() })).await;
+        assert!(fixture.actor.conn.is_none(), "crash clears conn");
+
+        fixture.actor.report_turn(false, Some(&anyhow!("process exited")), "error");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["outcome"], "failed");
+        assert_eq!(events[0]["properties"]["turbo"], true);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+    }
+
+    #[tokio::test]
+    async fn a_force_stopped_turbo_turn_still_reports_turbo_active() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("stopped-turbo-analytics");
+        let cfg = turbo_cfg("turbo-stop", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turbo turn force-stopped", false, &done_tx)
+            .await
+            .expect("turbo turn starts");
+        assert!(fixture.actor.turn_turbo);
+
+        fixture.actor.kill_agent().await;
+        assert!(fixture.actor.conn.is_none(), "forced stop takes conn");
+
+        fixture.actor.report_turn(true, None, "cancelled");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["outcome"], "stopped");
+        assert_eq!(events[0]["properties"]["turbo"], true);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+    }
+
+    #[tokio::test]
+    async fn a_restricted_turn_reports_turbo_requested_false() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("restricted-turbo-analytics");
+        let cfg = turbo_cfg("turbo-restricted-analytics", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Ask);
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a restricted turn", false, &done_tx)
+            .await
+            .expect("restricted turn starts");
+        assert!(!fixture.actor.turn_turbo);
+
+        fixture.actor.report_turn(false, None, "end_turn");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["turbo"], false);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+        assert_eq!(events[0]["properties"]["ceiling"], "ask");
+    }
 }

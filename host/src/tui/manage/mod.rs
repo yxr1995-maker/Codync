@@ -526,6 +526,35 @@ impl App {
         self.scoped_modes.retain(|(id, ..), _| !ids.iter().any(|target| target == id));
     }
 
+    /// Re-requests scoped permission modes for any open bot settings form or thread sheet affected by an
+    /// invalidation (`bot_id == None` refreshes all open forms/sheets, e.g., after a network or setup change).
+    pub(in crate::tui) fn refresh_open_scoped_modes(&mut self, bot_id: Option<&str>) {
+        let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
+        for overlay in &self.overlays {
+            match overlay {
+                super::app::Overlay::Form(f) if bot_id.is_none_or(|id| id == f.bot_id) => {
+                    targets.push((f.bot_id.clone(), f.backend.clone(), f.login_profile.clone()));
+                    if let Some(agent) = &f.thread_agent {
+                        targets.push((f.bot_id.clone(), agent.backend.clone(), agent.login_profile.clone()));
+                    }
+                }
+                super::app::Overlay::Thread(sheet) if bot_id.is_none_or(|id| id == sheet.bot) => {
+                    if let Some(task) =
+                        self.bots.get(&sheet.bot).and_then(|b| b.work.iter().find(|t| t.id == sheet.task))
+                        && let Some(p) = self.thread_options_of(task)
+                    {
+                        let scope_id = task.thread.as_deref().unwrap_or(&sheet.bot).to_owned();
+                        targets.push((scope_id, p.agent.clone(), p.login_profile.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (scope_id, backend, login_profile) in targets {
+            self.want_scoped_modes(&scope_id, &backend, login_profile.as_deref());
+        }
+    }
+
     /// Loads the models `backend` (on `login_profile`, if any) offers, once per run.
     pub(super) fn want_models(&mut self, backend: &str, login_profile: Option<&str>) {
         let key = Self::model_key(backend, login_profile);

@@ -107,6 +107,7 @@ impl Actor {
         self.turn = Some(turn);
         self.turn_session = Some(kept.session.clone());
         self.reset_turn_state();
+        self.turn_turbo = self.conn.as_ref().is_some_and(|c| c.turbo);
         self.hidden_turn();
         self.tools.clone_from(&kept.tools);
         self.plan_entry.clone_from(&kept.plan_entry);
