@@ -350,6 +350,13 @@ mod tests {
             assert!(permit(&Caller::Local, m).is_ok(), "{m}");
             assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(), "{m}");
         }
+        for m in crate::api::distill::METHODS {
+            assert!(permit(&Caller::Local, m).is_ok(), "{m}");
+            assert!(permit(&control, m).is_ok(), "{m}");
+            assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(), "{m}");
+            assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![] }, m).is_err(), "{m}");
+            assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m}");
+        }
         assert!(permit(&both, "screenOffer").is_ok());
         assert!(permit(&both, "screenPrepare").is_ok());
         assert!(permit(&control, "screenPrepare").is_err());

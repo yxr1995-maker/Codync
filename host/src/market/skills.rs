@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
-use std::io::{Cursor, Read as _};
+use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +18,20 @@ static SKILLS_LOCK: Mutex<()> = Mutex::new(());
 
 /// `Skill::source` of a skill written in Codync rather than downloaded.
 const CUSTOM: &str = "custom";
+
+fn parse_front_matter_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        if let Ok(parsed) = serde_json::from_str::<String>(trimmed) {
+            return parsed;
+        }
+        return trimmed[1..trimmed.len() - 1].to_owned();
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
+}
 
 /// `name` and `description` from a SKILL.md front matter, including a folded `description: >` block.
 pub(crate) fn front_matter(md: &str) -> (Option<String>, Option<String>) {
@@ -32,16 +46,20 @@ pub(crate) fn front_matter(md: &str) -> (Option<String>, Option<String>) {
         let Some((key, v)) = line.split_once(':').filter(|(k, _)| matches!(*k, "name" | "description")) else {
             continue;
         };
-        let mut v = v.trim().trim_matches('"').to_owned();
+        let raw = v.trim();
+        let is_quoted = (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+            || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2);
         // A YAML block (`>`, `|-`, …): the indented lines under it.
-        if matches!(v.as_str(), ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+        let val = if !is_quoted && matches!(raw, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
             let mut parts = vec![];
             while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t']) || l.trim().is_empty()) {
                 parts.push(next.trim());
             }
-            v = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
-        }
-        if key == "name" { name = Some(v) } else { description = Some(v) }
+            parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+        } else {
+            parse_front_matter_scalar(raw)
+        };
+        if key == "name" { name = Some(val) } else { description = Some(val) }
     }
     (name, description)
 }
@@ -343,7 +361,179 @@ pub fn update_custom_skill(
 
 /// A name or description for the front matter, which takes one line each.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_front_matter_value(text: &str) -> String {
+    let single = one_line(text);
+    let mut cleaned = single.as_str();
+    while let Some(rest) = cleaned.strip_prefix("---") {
+        cleaned = rest.trim_start();
+    }
+    cleaned.to_owned()
+}
+
+fn needs_yaml_quoting(value: &str) -> bool {
+    value.is_empty()
+        || value != value.trim()
+        || value.starts_with(['-', '>', '|', '#', '&', '*', '!', '\'', '"', '[', '{', '%', '@', '`', ',', '?'])
+        || value.contains([':', '"', '\'', '#', '\\', '\n', '\r'])
+        || value.contains("---")
+}
+
+fn format_front_matter_scalar(value: &str) -> String {
+    if !needs_yaml_quoting(value) {
+        return value.to_owned();
+    }
+    match serde_json::to_string(value) {
+        Ok(quoted) => quoted,
+        Err(_) => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
+    }
+}
+
+pub(crate) fn validate_skill_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= MAX_NAME_CHARS
+            && !id.starts_with(['.', '-'])
+            && id != "."
+            && id != ".."
+            && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')),
+        "invalid skill id"
+    );
+    Ok(())
+}
+
+fn atomic_write_skill_md(skill_dir: &Path, name: &str, description: &str, body: &str) -> Result<()> {
+    let dir_name = skill_dir.file_name().and_then(|n| n.to_str()).context("invalid skill directory name")?;
+    validate_skill_id(dir_name)?;
+    let root = skills_dir();
+    std::fs::create_dir_all(&root)?;
+    let canonical_root = std::fs::canonicalize(&root)?;
+    if let Ok(meta) = std::fs::symlink_metadata(skill_dir) {
+        ensure!(!meta.file_type().is_symlink(), "refusing symlinked skill directory");
+    }
+    std::fs::create_dir_all(skill_dir)?;
+    let canonical_dir = std::fs::canonicalize(skill_dir)?;
+    ensure!(
+        canonical_dir.starts_with(&canonical_root) && canonical_dir != canonical_root,
+        "skill path escapes skills root"
+    );
+    let target = canonical_dir.join("SKILL.md");
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        ensure!(!meta.file_type().is_symlink(), "refusing symlinked SKILL.md");
+    }
+    let clean_name = sanitize_front_matter_value(name);
+    ensure!(!clean_name.is_empty(), "`name` must be nonempty");
+    let clean_desc = sanitize_front_matter_value(description);
+    let yaml_name = format_front_matter_scalar(&clean_name);
+    let yaml_desc = format_front_matter_scalar(&clean_desc);
+    let content = format!("---\nname: {yaml_name}\ndescription: {yaml_desc}\n---\n\n{}\n", body.trim());
+    let tmp = canonical_dir.join(format!(".SKILL.md.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+pub(crate) fn apply_distilled_skill_create(
+    store: &crate::store::Store,
+    suggested_slug: Option<&str>,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<Skill> {
+    let clean_name = sanitize_front_matter_value(name);
+    ensure!(
+        !clean_name.is_empty() && clean_name.chars().count() <= MAX_NAME_CHARS,
+        "`name` must be nonempty and at most {MAX_NAME_CHARS} characters"
+    );
+    let clean_desc = sanitize_front_matter_value(description);
+    ensure!(
+        clean_desc.chars().count() <= MAX_DESCRIPTION_CHARS,
+        "`description` must be at most {MAX_DESCRIPTION_CHARS} characters"
+    );
+    let trimmed_body = body.trim();
+    ensure!(
+        !trimmed_body.is_empty() && trimmed_body.chars().count() <= 64 * 1024,
+        "`instructions` must be nonempty and at most 65536 characters"
+    );
+    if let Some(slug_hint) = suggested_slug {
+        validate_skill_id(slug_hint)?;
+    }
+    update_skills(store, |all| {
+        let folders = std::fs::read_dir(skills_dir()).into_iter().flatten().flatten();
+        let taken: Vec<String> =
+            all.iter().map(|s| s.id.clone()).chain(folders.filter_map(|f| f.file_name().into_string().ok())).collect();
+        let id = unique_id(suggested_slug.unwrap_or(&clean_name), &taken);
+        validate_skill_id(&id)?;
+        let s = Skill { id, name: clean_name, description: clean_desc, source: CUSTOM.into(), written_by: None };
+        atomic_write_skill_md(&s.dir(), &s.name, &s.description, trimmed_body)?;
+        all.push(s.clone());
+        Ok(s)
+    })
+}
+
+pub(crate) fn apply_distilled_skill_update(
+    store: &crate::store::Store,
+    target_skill_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    updated_body: &str,
+) -> Result<Skill> {
+    validate_skill_id(target_skill_id)?;
+    let trimmed_body = updated_body.trim();
+    ensure!(
+        !trimmed_body.is_empty() && trimmed_body.chars().count() <= 64 * 1024,
+        "`instructions` must be nonempty and at most 65536 characters"
+    );
+    let next_name = name
+        .map(|raw| {
+            let clean = sanitize_front_matter_value(raw);
+            ensure!(
+                !clean.is_empty() && clean.chars().count() <= MAX_NAME_CHARS,
+                "`name` must be nonempty and at most {MAX_NAME_CHARS} characters"
+            );
+            Ok(clean)
+        })
+        .transpose()?;
+    let next_desc = description
+        .map(|raw| {
+            let clean = sanitize_front_matter_value(raw);
+            ensure!(
+                clean.chars().count() <= MAX_DESCRIPTION_CHARS,
+                "`description` must be at most {MAX_DESCRIPTION_CHARS} characters"
+            );
+            Ok(clean)
+        })
+        .transpose()?;
+    update_skills(store, |all| {
+        let s = all
+            .iter_mut()
+            .find(|s| s.id == target_skill_id)
+            .ok_or_else(|| anyhow!("skill not found: {target_skill_id}"))?;
+        if let Some(name) = next_name {
+            s.name = name;
+        }
+        if let Some(description) = next_desc {
+            s.description = description;
+        }
+        atomic_write_skill_md(&s.dir(), &s.name, &s.description, trimmed_body)?;
+        Ok(s.clone())
+    })
 }
 
 fn write_skill_md(s: &Skill, body: &str) -> Result<()> {
@@ -1320,6 +1510,19 @@ mod tests {
         assert_eq!(front_matter("# no front matter"), (None, None));
         let folded = "---\nname: guide\ndescription: >\n  Walks you\n  through it.\nlicense: MIT\n---\n";
         assert_eq!(front_matter(folded), (Some("guide".into()), Some("Walks you through it.".into())));
+    }
+
+    #[test]
+    fn front_matter_round_trips_special_yaml_chars_and_blocks_injection() {
+        let raw_name = "Deploy: \"Prod\" #1\n---\ninjected: evil";
+        let raw_desc = "Run checks:\r\n> keep \"quotes\" # tag\nname: hijacked";
+        let clean_name = format_front_matter_scalar(&sanitize_front_matter_value(raw_name));
+        let clean_desc = format_front_matter_scalar(&sanitize_front_matter_value(raw_desc));
+        let md = format!("---\nname: {clean_name}\ndescription: {clean_desc}\n---\n\nBody\n");
+        let (parsed_name, parsed_desc) = front_matter(&md);
+        assert_eq!(parsed_name.as_deref(), Some("Deploy: \"Prod\" #1 --- injected: evil"));
+        assert_eq!(parsed_desc.as_deref(), Some("Run checks: > keep \"quotes\" # tag name: hijacked"));
+        assert_eq!(front_matter("---\nname: guide\ndescription: \">\"\n---\n").1.as_deref(), Some(">"));
     }
 
     #[test]

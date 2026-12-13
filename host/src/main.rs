@@ -10,6 +10,7 @@ mod chat;
 mod cloud_cli;
 mod compat;
 mod dev_servers;
+mod distill;
 mod environment;
 mod git;
 mod hub;

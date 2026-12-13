@@ -44,15 +44,18 @@ pub(crate) use asked::slash_words;
 pub use asked::{Askable, SkillsAsked, Words, asked_skills, expand_command, slash_command};
 pub(crate) use command_line::split_command;
 pub use connector_update::update_connector;
-pub(crate) use custom::{ensure_public_host, validate_url};
 pub use custom::{add_custom_connector, request_custom_connector};
+pub(crate) use custom::{ensure_public_host, validate_url};
 pub use install::{InstallRefused, import_connectors, install_connector, list_connectors, remove_connector};
 pub use registry::{browse_connectors, connector_info, refresh_first_page};
 pub use skills::{
     ImportSkillsResult, add_custom_skill, browse_skills, import_skills, install_skill, list_skills, remove_skill,
     skill_details, skills_brief, turn_on_installed_once, update_custom_skill,
 };
-pub(crate) use skills::{body as skill_body, front_matter, import_plugin_skills_from_dir, restore_plugin_skill};
+pub(crate) use skills::{
+    apply_distilled_skill_create, apply_distilled_skill_update, body as skill_body, front_matter,
+    import_plugin_skills_from_dir, restore_plugin_skill, validate_skill_id,
+};
 
 pub use updates::{automatic_loop, refresh_connector};
 

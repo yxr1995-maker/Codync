@@ -833,6 +833,9 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
     let agent = thread.as_ref().map(|thread| thread.config.backend.as_str());
     analytics::capture(hub, Event::WorkFinished, finished_properties(task, agent));
     deliver(hub, bot, task);
+    if task.status == Status::Done && task.kind == Kind::Work {
+        crate::distill::on_task_finished(hub, bot, &task.id);
+    }
     // Started from a group with no report for its bot to tell the room: the room still sees it end.
     if let (Some(group), Some(line), None) =
         (task.chat.group(), crate::chat::group::work::line_of(task.status), &task.report)
