@@ -228,6 +228,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
               onImportSkillPack={() => setImportingSkillPack(true)}
               onInstallSkill={(s) => void installSkill(s)}
               onViewSkill={setViewingSkill}
+              onSkillApproved={() => void plugins.refresh()}
             />
           )}
         </MarketPanel>

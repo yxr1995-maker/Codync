@@ -24,8 +24,28 @@ import type { KanbanBoard } from '@shared/group-kanban'
 import type { GroupMeta } from '@shared/group-meta'
 import { parseCallCue, type CallCue } from '@shared/calls'
 import type { NetworkView } from '@shared/network'
+import { parseConcurrencyStatus, type ConcurrencyStatus } from '@shared/concurrency'
+import {
+  buildApproveWorkflowDraftPayload,
+  parseDistillEvent,
+  type DistillEvent,
+  type DistillGetResponse,
+  type DistillListResponse,
+  type SkillProposal,
+  type WorkflowDraft,
+} from '@shared/distill'
+import { isUnknownMethodError } from '@shared/host-error'
+import type {
+  LoginProfileSyncStatus,
+  PushOAuthLoginProfileResult,
+  SetOAuthLoginProfileOwnershipResult,
+  SyncLoginProfilesEnvResult,
+} from '@shared/profile-sync'
+import type { WorkflowSummary } from '../views/workflows/workflow'
 import { parseThreadEntry } from '@shared/threads'
 import { trNow } from '../lib/tr-now.ts'
+
+export { isUnknownMethodError }
 
 /** How a client reaches a host API: loopback (the computer's own host or an SSH tunnel) or the relay (a cloud computer). */
 export type HostRoute = 'loopback' | 'direct' | 'relay'
@@ -190,6 +210,8 @@ export type HostEvent =
   | { type: 'skipped' }
   /** A workflow change. It carries no `rev` and never means the event stream is unreadable. */
   | { type: 'workflow'; change: 'graph' | 'enabled' | 'run' | 'step' | 'deleted'; workflowId: string; runId: string | null; stepId?: string; enabled?: boolean }
+  /** A distill skill proposal or workflow draft changed (`host/src/distill/mod.rs`). */
+  | DistillEvent
   /** An event this app version couldn't read (host newer/older than the app). */
   | { type: 'undecodable'; kind: string }
 
@@ -314,6 +336,8 @@ export function parseEvent(line: string): HostEvent | null {
         enabled: typeof raw.enabled === 'boolean' ? raw.enabled : undefined,
       }
     }
+    case 'distill':
+      return parseDistillEvent(raw)
     default:
       return null
   }
@@ -420,6 +444,93 @@ export class HostClient {
     origin: { computerId?: string; botId: string; resourceUri: string }
   }): Promise<unknown> {
     return this.call('callMcpToolFromUi', body, 60_000)
+  }
+
+  /** Read-only global auto-concurrency governor snapshot (`host/src/concurrency/governor.rs`). */
+  async concurrencyStatus(): Promise<ConcurrencyStatus | null> {
+    return parseConcurrencyStatus(await this.call<unknown>('concurrencyStatus', {}))
+  }
+
+  /** Lists distilled skill proposals and workflow drafts (`kind: 'all'`, omit `status` when querying both). */
+  distillList(body?: { kind?: 'all' | 'skill' | 'workflow'; status?: string; botId?: string }): Promise<DistillListResponse> {
+    return this.call('distillList', body ?? { kind: 'all' })
+  }
+
+  distillGet(id: string, kind?: 'skill' | 'workflow'): Promise<DistillGetResponse> {
+    return this.call('distillGet', kind ? { id, kind } : { id })
+  }
+
+  distillTrajectory(body: Record<string, unknown>): Promise<unknown> {
+    return this.call('distillTrajectory', body, 60_000)
+  }
+
+  distillApproveSkillProposal(body: {
+    id: string
+    name?: string
+    description?: string
+    instructions?: string
+    enableForBots?: string[]
+  }): Promise<{ proposal: SkillProposal; skill: { id: string; name: string } }> {
+    return this.call('distillApproveSkillProposal', body, 60_000)
+  }
+
+  distillDismissSkillProposal(body: {
+    id: string
+    reason?: string
+    delete?: boolean
+  }): Promise<{ deleted: boolean; proposal?: SkillProposal; id?: string }> {
+    return this.call('distillDismissSkillProposal', body)
+  }
+
+  distillApproveWorkflowDraft(body: {
+    id: string
+    title?: string
+    enable?: boolean
+  }): Promise<{ draft: WorkflowDraft; workflow: WorkflowSummary }> {
+    return this.call('distillApproveWorkflowDraft', buildApproveWorkflowDraftPayload(body), 60_000)
+  }
+
+  distillDismissWorkflowDraft(body: {
+    id: string
+    reason?: string
+    delete?: boolean
+  }): Promise<{ deleted: boolean; draft?: WorkflowDraft; id?: string }> {
+    return this.call('distillDismissWorkflowDraft', body)
+  }
+
+  /** Secret-free cross-machine login profile sync status & OAuth ownership (`host/src/agent/profile_sync.rs`). */
+  loginProfileSyncStatus(profileId?: string): Promise<LoginProfileSyncStatus> {
+    return this.call('loginProfileSyncStatus', profileId ? { profileId } : {})
+  }
+
+  /** Synchronizes API Key (`apiKey`) login profiles over E2E-encrypted Codync Network channels. */
+  syncLoginProfilesEnv(body: {
+    computerId?: string
+    profileIds?: string[]
+    autoSyncEnv?: boolean
+  }): Promise<SyncLoginProfilesEnvResult> {
+    return this.call('syncLoginProfilesEnv', body, 60_000)
+  }
+
+  /** One-shot transfer of an OAuth (`account`) profile to a single peer slot and local delegation lock. */
+  pushOAuthLoginProfile(body: {
+    profileId: string
+    computerId: string
+    targetSlotId?: string
+    overwrite?: boolean
+  }): Promise<PushOAuthLoginProfileResult> {
+    return this.call('pushOAuthLoginProfile', body, 60_000)
+  }
+
+  /** Reclaims or releases exclusive OAuth login profile slot ownership. */
+  setOAuthLoginProfileOwnership(body: {
+    profileId: string
+    action: 'reclaim' | 'release'
+    computerId?: string
+    force?: boolean
+    clearRemote?: boolean
+  }): Promise<SetOAuthLoginProfileOwnershipResult> {
+    return this.call('setOAuthLoginProfileOwnership', body, 60_000)
   }
 
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */

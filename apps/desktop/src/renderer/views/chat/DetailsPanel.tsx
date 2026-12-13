@@ -17,8 +17,12 @@ import { Icon } from '../../components/Icon'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
-import { concurrencyChoiceForMeta, groupConcurrencyOptions, groupConcurrencyOverCap, hostConcurrencyCap, withGroupConcurrencyChoice, type ConcurrencyChoice } from './group-concurrency'
+import { ConcurrencyStatusValueRow, useConcurrencyStatus } from '../ConcurrencyStatusRow'
 import { BotSettingsPanel } from '../bots/BotEditorView'
+import { GroupLimitsSection } from '../bots/Limits'
+import { buildGroupWorkspaceDraftFields, initialGroupWorkspace } from '../bots/group-workspace'
+import { GROUP, shown, type Limit } from '@shared/limits'
+import { errorText } from '../../lib/error-text'
 import { MemoryCard } from '../bots/MemoryView'
 import { RoutinesView } from '../routines/RoutinesView'
 import { LibraryView } from '../library/LibraryView'
@@ -213,6 +217,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                 {hasGroupExtensionViews(groupPluginTabs) ? (
                   <GroupExtensionViews tabs={groupPluginTabs} onOpen={setOpenedPluginTab} />
                 ) : null}
+                <GroupSidebarLimitsSection key={`limits-${botId}`} group={bot} />
                 <GroupSettingsSection
                   group={bot}
                   editGroup={editGroup}
@@ -356,6 +361,7 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
   const pending = useRef<GroupMeta | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const members = useMemo(() => store.members(group), [store, group])
+  const concurrency = useConcurrencyStatus(store, store.connection.kind === 'online')
 
   useEffect(() => {
     let active = true
@@ -408,8 +414,6 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
     { id: 'admin', label: 'Admin moderates' },
     { id: 'mention', label: 'Mentions only' },
   ]
-  const concurrencyOptions = groupConcurrencyOptions(hostConcurrencyCap(meta), tr)
-  const overCap = groupConcurrencyOverCap(meta)
   const adminOptions: { id: string; label: string }[] = [
     { id: '', label: 'Unassigned' },
     ...members.map((member) => ({ id: member.id, label: member.name })),
@@ -431,16 +435,7 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
           />
         </ValueRow>
       ) : null}
-      {meta ? (
-        <ValueRow label="Group concurrency limit" detail={overCap ? 'Limited by this computer' : null}>
-          <ChoicePicker
-            fits
-            selection={concurrencyChoiceForMeta(meta)}
-            options={concurrencyOptions}
-            onChange={(choice: ConcurrencyChoice) => update(withGroupConcurrencyChoice(meta, choice))}
-          />
-        </ValueRow>
-      ) : null}
+      {concurrency ? <ConcurrencyStatusValueRow store={store} status={concurrency} /> : null}
       {policy === 'admin' && meta ? (
         <ValueRow label="Admin">
           <ChoicePicker
@@ -505,6 +500,62 @@ function GroupExtensionViews({ tabs, onOpen }: {
         </button>
       ))}
     </CardSection>
+  )
+}
+
+function GroupSidebarLimitsSection({ group }: { group: Bot }) {
+  const store = useStore()
+  const tr = useTr()
+  const [pendingLimits, setPendingLimits] = useState<Record<string, Limit> | undefined>(undefined)
+  const [error, setError] = useState<string | null>(null)
+  const saveChain = useRef(Promise.resolve())
+  const latestGen = useRef<Record<string, number>>({})
+  const specs = shown(GROUP, group.limits)
+  if (specs.length === 0) return null
+
+  const updateLimit = (key: string, limit: Limit) => {
+    const gen = (latestGen.current[key] ?? 0) + 1
+    latestGen.current[key] = gen
+    setError(null)
+    setPendingLimits((prev) => ({ ...prev, [key]: limit }))
+    saveChain.current = saveChain.current.then(async () => {
+      const latest = store.bots.get(group.id) ?? group
+      const ws = initialGroupWorkspace(latest)
+      try {
+        await store.updateGroup({
+          id: latest.id,
+          kind: 'group',
+          name: latest.name,
+          description: latest.description,
+          members: latest.members,
+          pinned: latest.pinned,
+          limits: { [key]: limit },
+          ...buildGroupWorkspaceDraftFields(ws.workspace, ws.access),
+        })
+      } catch (e) {
+        setError(errorText(e))
+      } finally {
+        if (latestGen.current[key] === gen) {
+          setPendingLimits((prev) => {
+            if (!prev) return prev
+            const rest = { ...prev }
+            delete rest[key]
+            return Object.keys(rest).length ? rest : undefined
+          })
+        }
+      }
+    })
+  }
+
+  return (
+    <div className="group-limits-section">
+      <GroupLimitsSection limits={pendingLimits} saved={group} set={updateLimit} />
+      {error ? (
+        <Text size="footnote" tone="danger" className="group-limits-error">
+          {tr(error)}
+        </Text>
+      ) : null}
+    </div>
   )
 }
 

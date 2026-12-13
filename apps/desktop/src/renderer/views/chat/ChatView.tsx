@@ -991,7 +991,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         {templateDraft ? <BotTemplateView draft={templateDraft} /> : null}
       </Sheet>
       <Sheet open={editingGroup} onClose={() => setEditingGroup(false)} width={420} height={560}>
-        {bot ? <GroupEditorView group={bot} /> : null}
+        {bot ? <GroupEditorView key={bot.id} group={bot} /> : null}
       </Sheet>
       <FormSheet open={!!member} onClose={() => setEditingMember(null)} width={520} height={680} fixed>
         {member ? <BotEditorView key={member.id} draft={draftOf(member)} /> : null}

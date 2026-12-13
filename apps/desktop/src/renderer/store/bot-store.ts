@@ -23,8 +23,16 @@ import { localEntryId } from '@shared/threads'
 import { pendingCards, type ThreadModel, type ThreadSetup } from '@shared/work'
 import { normalizePlanText, type PlanText } from '@shared/plans'
 import type { Login } from '@shared/fallbacks'
-import type { HostClient } from '../client/host-client'
+import { isUnknownMethodError, type HostClient } from '../client/host-client'
 import type { NetworkView } from '@shared/network'
+import type { ConcurrencyStatus } from '@shared/concurrency'
+import type { SkillProposal, WorkflowDraft } from '@shared/distill'
+import type {
+  LoginProfileSyncStatus,
+  PushOAuthLoginProfileResult,
+  SetOAuthLoginProfileOwnershipResult,
+  SyncLoginProfilesEnvResult,
+} from '@shared/profile-sync'
 import { readSharedFile } from '../../shared/files.ts'
 import { parseRemoteAddress } from '../lib/remote-members.ts'
 import { errorText } from '../lib/error-text'
@@ -1296,6 +1304,142 @@ export class BotStore extends BotSync {
   setSelection(id: string | null) {
     this.selection = id
     this.changed()
+  }
+
+  /** Refreshes the read-only global auto-concurrency snapshot; hides gracefully on older hosts. */
+  async refreshConcurrencyStatus(force = false): Promise<ConcurrencyStatus | null> {
+    if (this.retired || (!force && this.concurrencyUnsupported)) return null
+    const client = this.live
+    if (!client) return this.concurrencyStatus
+    try {
+      const status = await client.concurrencyStatus()
+      if (this.retired) return null
+      this.concurrencyUnsupported = false
+      this.concurrencyStatus = status
+      this.changed()
+      return status
+    } catch (error) {
+      if (this.retired) return null
+      if (isUnknownMethodError(error)) {
+        this.concurrencyUnsupported = true
+        this.concurrencyStatus = null
+        this.changed()
+        return null
+      }
+      return null
+    }
+  }
+
+  /** Refreshes distilled skill proposals and workflow drafts; degrades silently on older hosts. */
+  async refreshDistill(force = false): Promise<void> {
+    await this.loadDistillLists(force)
+  }
+
+  async getDistillRecord(id: string, kind?: 'skill' | 'workflow') {
+    return (await this.ready()).distillGet(id, kind)
+  }
+
+  async distillTrajectory(body: Record<string, unknown>) {
+    const res = await (await this.ready()).distillTrajectory(body)
+    await this.loadDistillLists(true)
+    return res
+  }
+
+  private replaceSkillProposal(proposal: SkillProposal) {
+    const exists = this.distillSkillProposals.some((item) => item.id === proposal.id)
+    this.distillSkillProposals = exists
+      ? this.distillSkillProposals.map((item) => (item.id === proposal.id ? proposal : item))
+      : [...this.distillSkillProposals, proposal]
+  }
+
+  private replaceWorkflowDraft(draft: WorkflowDraft) {
+    const exists = this.distillWorkflowDrafts.some((item) => item.id === draft.id)
+    this.distillWorkflowDrafts = exists
+      ? this.distillWorkflowDrafts.map((item) => (item.id === draft.id ? draft : item))
+      : [...this.distillWorkflowDrafts, draft]
+  }
+
+  async approveSkillProposal(body: {
+    id: string
+    name?: string
+    description?: string
+    instructions?: string
+    enableForBots?: string[]
+  }) {
+    const res = await (await this.ready()).distillApproveSkillProposal(body)
+    this.replaceSkillProposal(res.proposal)
+    this.changed()
+    void this.loadDistillLists(true)
+    return res
+  }
+
+  async dismissSkillProposal(id: string, reason?: string) {
+    const res = await (await this.ready()).distillDismissSkillProposal({ id, reason })
+    if (res.deleted) {
+      this.distillSkillProposals = this.distillSkillProposals.filter((item) => item.id !== id)
+    } else if (res.proposal) {
+      this.replaceSkillProposal(res.proposal)
+    }
+    this.changed()
+    return res
+  }
+
+  /** Approves a distilled workflow draft, saving it disabled by default unless `enable: true` is passed. */
+  async approveWorkflowDraft(body: { id: string; title?: string; enable?: boolean }) {
+    const res = await (await this.ready()).distillApproveWorkflowDraft({ ...body, enable: body.enable ?? false })
+    this.replaceWorkflowDraft(res.draft)
+    this.upsertWorkflow(res.workflow)
+    this.changed()
+    void this.loadDistillLists(true)
+    return res
+  }
+
+  async dismissWorkflowDraft(id: string, reason?: string) {
+    const res = await (await this.ready()).distillDismissWorkflowDraft({ id, reason })
+    if (res.deleted) {
+      this.distillWorkflowDrafts = this.distillWorkflowDrafts.filter((item) => item.id !== id)
+    } else if (res.draft) {
+      this.replaceWorkflowDraft(res.draft)
+    }
+    this.changed()
+    return res
+  }
+
+  async loginProfileSyncStatus(profileId?: string): Promise<LoginProfileSyncStatus> {
+    return (await this.ready()).loginProfileSyncStatus(profileId)
+  }
+
+  async syncLoginProfilesEnv(body: {
+    computerId?: string
+    profileIds?: string[]
+    autoSyncEnv?: boolean
+  }): Promise<SyncLoginProfilesEnvResult> {
+    const res = await (await this.ready()).syncLoginProfilesEnv(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
+  }
+
+  async pushOAuthLoginProfile(body: {
+    profileId: string
+    computerId: string
+    targetSlotId?: string
+    overwrite?: boolean
+  }): Promise<PushOAuthLoginProfileResult> {
+    const res = await (await this.ready()).pushOAuthLoginProfile(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
+  }
+
+  async setOAuthLoginProfileOwnership(body: {
+    profileId: string
+    action: 'reclaim' | 'release'
+    computerId?: string
+    force?: boolean
+    clearRemote?: boolean
+  }): Promise<SetOAuthLoginProfileOwnershipResult> {
+    const res = await (await this.ready()).setOAuthLoginProfileOwnership(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
   }
 }
 

@@ -12,6 +12,7 @@ import { ThinkingOrb } from '../../components/ThinkingOrb'
 import type { ConnectorCatalog } from './connector-catalog'
 import { EXTENSION_SECTIONS, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
 import { ItemGrid, LoadMoreRow, MarketRow, ServiceLogo, SkeletonGrid, SkillGlyph, TileIcon } from './pieces'
+import { SkillProposalsSection } from './SkillProposalsSection'
 
 /** One tab of Extensions: the line saying where its items come from, the tab, and an error under it. */
 export function MarketPanel({ section, hostName, error, children }: { section: ExtensionSection; hostName: string; error: string | null; children: ReactNode }) {
@@ -103,7 +104,7 @@ export function ConnectorsPanel({ catalog, query, isAdded, onAddConnector, onOpe
   )
 }
 
-export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWriteSkill, onImportSkillPack, onInstallSkill, onViewSkill }: {
+export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWriteSkill, onImportSkillPack, onInstallSkill, onViewSkill, onSkillApproved }: {
   skills: MarketSkill[]
   loading: boolean
   query: string
@@ -113,10 +114,12 @@ export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWrit
   onImportSkillPack: () => void
   onInstallSkill: (skill: MarketSkill) => void
   onViewSkill: (skill: MarketSkill) => void
+  onSkillApproved: () => void
 }) {
   const tr = useTr()
   return (
     <>
+      <SkillProposalsSection onApproved={onSkillApproved} />
       <MarketRow
         title={tr('Your own skill')}
         subtitle={tr('Write instructions a bot can follow')}

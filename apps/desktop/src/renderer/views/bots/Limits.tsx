@@ -1,5 +1,5 @@
 import type { Bot, BotDraft } from '@shared/models'
-import { GROUP, NEAR_USAGE, PAUSE, SLOW, WITHOUT_YOU, shown, type Limit, type LimitSpec } from '@shared/limits'
+import { GROUP, NEAR_USAGE, PAUSE, WITHOUT_YOU, shown, type Limit, type LimitSpec } from '@shared/limits'
 import { fill } from '@shared/fill'
 import { CardSection, Reveal, Stepper, ValueRow } from '../../components/Controls'
 import { VStack } from '../../components/Stack'
@@ -18,21 +18,12 @@ const limitOf = (draft: { limits?: Record<string, Limit> }, saved: Bot, key: str
 export function LimitsSection({ draft, saved, set }: { draft: BotDraft; saved: Bot; set: Set }) {
   const near = shown(NEAR_USAGE, saved.limits)
   const without = shown(WITHOUT_YOU, saved.limits)
-  const usage = saved.slowNearLimit !== null || saved.pauseNearLimit !== null || near.length > 0
+  const usage = saved.pauseNearLimit !== null || near.length > 0
   if (!usage && without.length === 0) return null
   const setLimit = (key: string, limit: Limit) => set('limits', { ...draft.limits, [key]: limit })
   return (
     <CardSection title="Limits" fold="bot.limits">
       {usage ? <GroupLabel title="Near usage limit" /> : null}
-      {saved.slowNearLimit !== null ? (
-        <Brake
-          spec={SLOW}
-          on={draft.slowNearLimit ?? saved.slowNearLimit}
-          at={draft.slowNearLimitPercent ?? saved.slowNearLimitPercent}
-          setOn={(on) => set('slowNearLimit', on)}
-          setAt={(at) => set('slowNearLimitPercent', at)}
-        />
-      ) : null}
       {saved.pauseNearLimit !== null ? (
         <Brake
           spec={PAUSE}

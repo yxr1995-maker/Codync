@@ -24,12 +24,14 @@ test('Workspace settings rows are direct CardSection children, not one horizonta
 
   assert.match(workspace, /\{!remote && store\.hasProjects \? \[/)
   assert.match(workspace, /\{!remote && !store\.hasProjects \? \(/)
-  assert.match(workspace, /\{!remote && saved && saved\.maxThreads !== null \? \(/)
-  assert.match(limits, /saved\.slowNearLimit !== null/)
+  assert.doesNotMatch(workspace, /saved\.maxThreads !== null/)
+  assert.doesNotMatch(limits, /saved\.slowNearLimit !== null/)
+  assert.match(limits, /saved\.pauseNearLimit !== null/)
   assert.match(workspace, /\{!remote && !store\.hasProjects && saved\?\.gitRepo/)
 
-  assert.match(workspace, /<ValueRow label="Threads at once">/)
-  assert.match(limits, /spec=\{SLOW\}/)
+  assert.doesNotMatch(workspace, /<ValueRow label="Threads at once">/)
+  assert.doesNotMatch(limits, /spec=\{SLOW\}/)
+  assert.match(limits, /spec=\{PAUSE\}/)
   assert.match(workspace, /title="Worktree per thread"/)
 
   assert.match(controls, /const rows = Children\.toArray\(children\)/)

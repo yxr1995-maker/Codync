@@ -2,9 +2,8 @@ import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { fastModeRefusal, fastModeShown } from '@shared/fast-mode'
 import { restLine, restOf, withBackend, withThreadBackend, withThreadSettings } from '@shared/fallbacks'
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
-import { DEFAULT_THREADS, MAX_THREADS, threadsOfStep, threadsStep, UNLIMITED_STEP } from '@shared/work'
 import { CharacterAvatar } from '../../components/Avatar'
-import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Stepper, Switch, ValueRow } from '../../components/Controls'
+import { Button, CardSection, DropdownMenu, IconButton, Pill, Spinner, Switch, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { AnchoredPanel } from '../../components/Menu'
 import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
@@ -413,19 +412,6 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
               {/* Of the saved folder, from a host that says (one with worktrees). */}
               {saved && saved.threadWorktrees !== null ? <GitStateLine bot={saved} /> : null}
             </VStack>
-          ) : null}
-          {/* Only from a host that has the box (its bots say). */}
-          {!remote && saved && saved.maxThreads !== null ? (
-            <ValueRow label="Threads at once">
-              <Stepper
-                label="Threads at once"
-                value={threadsStep(draft.maxThreads === undefined ? DEFAULT_THREADS : draft.maxThreads)}
-                min={1}
-                max={store.unlimitedThreads ? UNLIMITED_STEP : MAX_THREADS}
-                format={(step) => (threadsOfStep(step) === null ? tr('Unlimited') : String(step))}
-                onChange={(step) => set('maxThreads', threadsOfStep(step))}
-              />
-            </ValueRow>
           ) : null}
           {/* Only where it matters (a project folder in a git repository: a bot's own folder keeps all its work in
               one place), from a host that has it and no projects. */}

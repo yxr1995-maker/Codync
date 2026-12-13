@@ -71,23 +71,21 @@ test('parsing keeps host hints but a save sends only writable fields', () => {
   })
 })
 
-test('Block C has exactly one native row for the limit and no new boxed chrome', () => {
-  assert.match(details, /<ValueRow label="Who answers">[\s\S]*?<ValueRow label="Group concurrency limit" detail=\{/)
-  assert.match(details, /selection=\{concurrencyChoiceForMeta\(meta\)\}/)
-  assert.match(details, /options=\{concurrencyOptions\}/)
-  assert.match(details, /client\.groupMetaSave\(botId, groupMetaForSave\(next\)\)/)
-  assert.equal((details.match(/<ValueRow label="Group concurrency limit"/g) ?? []).length, 1)
+test('DetailsPanel removes manual Group concurrency limit picker and shows read-only Auto concurrency status', () => {
+  assert.doesNotMatch(details, /<ValueRow label="Group concurrency limit"/)
+  assert.match(details, /<ValueRow label="Who answers">/)
+  assert.match(details, /useConcurrencyStatus\(store,\s*store\.connection\.kind === 'online'\)/)
+  assert.match(details, /\{concurrency \? <ConcurrencyStatusValueRow store=\{store\} status=\{concurrency\} \/> : null\}/)
   assert.doesNotMatch(details, /accent-fill|box-shadow:\s*inset|margin[^;]*:-|padding:\s*(?:6|10|14|18)px|gap:\s*(?:6|10|14|18)px/)
 })
 
-test('Who answers and Group concurrency limit only render when meta is loaded and stay separate direct children', () => {
+test('Who answers and read-only auto concurrency status stay separate direct children of Members', () => {
   const membersSection = details.slice(details.indexOf('<CardSection title="Members">'), details.indexOf('{policy === \'admin\' && meta ?'))
   assert.match(membersSection, /\{meta \? \(\s*<ValueRow label="Who answers">[\s\S]*?<\/ValueRow>\s*\) : null\}/)
-  assert.match(membersSection, /\{meta \? \(\s*<ValueRow label="Group concurrency limit"[\s\S]*?<\/ValueRow>\s*\) : null\}/)
-  assert.match(membersSection, /<\/ValueRow>\s*\) : null\}\s*\{meta \? \(\s*<ValueRow label="Group concurrency limit"/)
+  assert.match(membersSection, /<\/ValueRow>\s*\) : null\}\s*\{concurrency \? <ConcurrencyStatusValueRow store=\{store\} status=\{concurrency\} \/> : null\}/)
   assert.doesNotMatch(membersSection, /\{meta \? \(\s*<>/)
   assert.equal((membersSection.match(/<ValueRow label="Who answers">/g) ?? []).length, 1)
-  assert.equal((membersSection.match(/<ValueRow label="Group concurrency limit"/g) ?? []).length, 1)
+  assert.equal((membersSection.match(/<ConcurrencyStatusValueRow /g) ?? []).length, 1)
 })
 
 test('ten language catalogs carry real translations of every new key', () => {

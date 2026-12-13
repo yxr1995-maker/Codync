@@ -413,6 +413,18 @@
 .group-details-flow .value-row .choice-picker.fits {
   max-width: 148px;
 }
+.group-details-flow .card-row > .vstack .value-row {
+  min-height: 0;
+  padding: 4px 0 0;
+}
+.group-limits-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.group-limits-error {
+  padding: 0 16px;
+}
 .group-plugin-sheet-body {
   display: flex;
   flex-direction: column;

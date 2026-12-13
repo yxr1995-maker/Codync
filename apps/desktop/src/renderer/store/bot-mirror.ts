@@ -16,6 +16,8 @@ import {
   withoutRemoved,
 } from '@shared/models'
 import type { NetworkView, RecoveryCode } from '@shared/network'
+import type { ConcurrencyStatus } from '@shared/concurrency'
+import type { SkillProposal, WorkflowDraft } from '@shared/distill'
 import { changedToNotice, type AgentSetup } from '@shared/agent-setups'
 import { HostError, type HostClient, type HostRoute, type HostTransport } from '../client/host-client'
 import type { CloudPlacement } from '../lib/cloud-computer'
@@ -146,6 +148,12 @@ export class BotMirror extends Observable {
   pluginsRev = 0
   pluginsLoaded = false
   pluginError: string | null = null
+  concurrencyStatus: ConcurrencyStatus | null = null
+  concurrencyUnsupported = false
+  distillSkillProposals: SkillProposal[] = []
+  distillWorkflowDrafts: WorkflowDraft[] = []
+  distillUnsupported = false
+  distillLoaded = false
   /** A kit view selected a bot on this store (new bot or group, editor); the account picks it up. */
   selection: string | null = null
   /** Permission cards whose answer is on its way, with the chosen option. */
@@ -573,6 +581,18 @@ export class BotMirror extends Observable {
     this.pluginsRev = 0
     this.pluginsLoaded = false
     this.pluginError = null
+  }
+
+  protected resetDistillMirror() {
+    this.distillSkillProposals = []
+    this.distillWorkflowDrafts = []
+    this.distillUnsupported = false
+    this.distillLoaded = false
+  }
+
+  protected resetConcurrencyMirror() {
+    this.concurrencyStatus = null
+    this.concurrencyUnsupported = false
   }
 
   /** Where the installs stand now; answers whether one of them just finished, so the agent list is read again. */

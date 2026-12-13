@@ -1,7 +1,7 @@
 import { isChat, unseen, type AccessRequest, type CloudStatus, type Entry, type Hello, type PairingRequest, type PluginSummary } from '@shared/models'
 import { isOutsideLoadedWindow, snapshotFloors } from '@shared/mirror-window'
 import { clearsOnOpen } from '@shared/dot'
-import { HostClient, HostError, type HostEvent } from '../client/host-client'
+import { HostClient, HostError, isUnknownMethodError, type HostEvent } from '../client/host-client'
 import { emitPluginWorkspaceChanged } from '../views/plugin-sandbox'
 import { fetchWorkflow, fetchWorkflowRun, fetchWorkflowStep, listWorkflows, workflowRuns } from '../views/workflows/api'
 import { undoOnFailure } from '../lib/undo-on-failure'
@@ -73,6 +73,7 @@ export class BotSync extends BotMirror {
   private floors = new Map<string, number>()
   private readingViews = new Map<string, string>()
   private pluginSyncSeq = 0
+  private distillSyncSeq = 0
 
   // MARK: lifecycle
 
@@ -345,6 +346,9 @@ export class BotSync extends BotMirror {
         if (event.pluginsRev !== undefined && (!this.pluginsLoaded || event.pluginsRev !== this.pluginsRev)) {
           void this.syncPlugins()
         }
+        this.concurrencyUnsupported = false
+        this.distillUnsupported = false
+        void this.loadDistillLists()
         if (event.rev < this.rev) this.rev = 0
         this.floors = snapshotFloors(this.entries, this.rev === 0 ? 0 : this.requestedSince)
         break
@@ -452,9 +456,16 @@ export class BotSync extends BotMirror {
         this.restartEvents()
         if (this.hello?.workflows === true) void this.loadWorkflowSummaries()
         void this.syncPlugins(true)
+        void this.loadDistillLists(true)
         break
       case 'workflow':
         this.ingestWorkflow(event)
+        break
+      case 'distill':
+        void this.loadDistillLists(true)
+        if (event.change === 'workflowDraftMaterialized' || event.change === 'workflowDraftActivated') {
+          void this.loadWorkflowSummaries()
+        }
         break
       case 'undecodable':
         // Never skip past data we couldn't read: rewind once and fetch everything again.
@@ -487,6 +498,8 @@ export class BotSync extends BotMirror {
     this.screen = null
     this.refetched = null
     this.resetPluginMirror()
+    this.resetDistillMirror()
+    this.resetConcurrencyMirror()
     pluginBridgeApi()?.invalidateSession(this.computer.id)
     this.olderThreads.forget()
     this.saveCache()
@@ -499,6 +512,33 @@ export class BotSync extends BotMirror {
     this.historyComplete = new Set()
     this.resetWorkflowMirror()
     void this.syncPlugins(true)
+    void this.loadDistillLists(true)
+  }
+
+  protected async loadDistillLists(force = false) {
+    const client = this.live
+    if (this.retired || !client || (this.distillUnsupported && !force)) return
+    const seq = ++this.distillSyncSeq
+    try {
+      const res = await client.distillList({ kind: 'all' })
+      if (this.retired || seq !== this.distillSyncSeq) return
+      this.distillSkillProposals = res.skillProposals ?? []
+      this.distillWorkflowDrafts = res.workflowDrafts ?? []
+      this.distillUnsupported = false
+      this.distillLoaded = true
+      this.changed()
+    } catch (error) {
+      if (this.retired || seq !== this.distillSyncSeq) return
+      if (isUnknownMethodError(error)) {
+        this.distillSkillProposals = []
+        this.distillWorkflowDrafts = []
+        this.distillUnsupported = true
+        this.distillLoaded = true
+        this.changed()
+      } else {
+        console.warn('distillList failed', error)
+      }
+    }
   }
 
   async syncPlugins(force = false) {
