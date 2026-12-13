@@ -76,7 +76,9 @@ pub fn same_engine_steps(store: &Store, cfg: &BotConfig) -> Vec<Fallback> {
         for entry in &explicit.profiles {
             let candidate = if entry.is_empty() {
                 Some(None)
-            } else if login_profiles::find(store, entry).is_ok_and(|p| p.account.agent == target_agent) {
+            } else if login_profiles::find(store, entry).is_ok_and(|p| {
+                p.account.agent == target_agent && !crate::agent::profile_sync::is_delegated(store, entry)
+            }) {
                 Some(Some(entry.clone()))
             } else {
                 None

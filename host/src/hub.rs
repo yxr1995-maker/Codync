@@ -206,6 +206,8 @@ pub struct Hub {
     pub project_settings: crate::agent::project_settings::Cache,
     /// Ephemeral confirmation tokens and write locks for MCP App UI RPCs (`api::mcp_ui`).
     pub(crate) mcp_ui: crate::api::mcp_ui::McpUiState,
+    /// Login profile cross-machine sync & OAuth exclusive-ownership coordinator.
+    pub(crate) profile_sync: crate::agent::profile_sync::Coordinator,
     /// This hub, for work a `&self` method hands to another thread.
     me: std::sync::Weak<Self>,
 }
@@ -255,6 +257,7 @@ impl Hub {
             me: me.clone(),
             project_settings: crate::agent::project_settings::Cache::default(),
             mcp_ui: crate::api::mcp_ui::McpUiState::default(),
+            profile_sync: crate::agent::profile_sync::Coordinator::default(),
             analytics: crate::analytics::Analytics::load(&store),
             routines: crate::routines::Routines::default(),
             workflows: crate::workflows::Workflows::default(),

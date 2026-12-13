@@ -173,6 +173,11 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "addLoginProfile" => {
             let kind = crate::agent::login_profiles::Kind::parse(&b["kind"])?;
             let profile = crate::agent::login_profiles::add(&hub.store, str_arg(&b, "backend")?, kind).await?;
+            if kind == crate::agent::login_profiles::Kind::ApiKey
+                && let Some(id) = profile["id"].as_str()
+            {
+                crate::agent::profile_sync::on_local_profile_mutated(hub, id);
+            }
             json!({"loginProfile": profile, "backends": agents(hub)})
         }
         // The user's name for a login profile, or with no `loginProfile` for the agent's default one; empty clears it.
@@ -180,6 +185,9 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let name = b["name"].as_str().unwrap_or_default();
             let profile = b["loginProfile"].as_str();
             crate::agent::login_profiles::rename(&hub.store, str_arg(&b, "backend")?, profile, name)?;
+            if let Some(id) = profile {
+                crate::agent::profile_sync::on_local_profile_mutated(hub, id);
+            }
             usage::login_profiles_changed(hub);
             json!({"backends": agents(hub)})
         }
@@ -194,6 +202,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             };
             let id = str_arg(&b, "loginProfile")?;
             let mut status = crate::market::agent_sign_in::set_keys(hub, id, typed, &import).await?;
+            crate::agent::profile_sync::on_local_profile_mutated(hub, id);
             status["backends"] = agents(hub).into();
             status
         }
@@ -422,7 +431,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
 }
 
 /// The agents this computer can run, each with its login profiles.
-fn agents(hub: &Hub) -> Vec<Value> {
+pub(super) fn agents(hub: &Hub) -> Vec<Value> {
     let mut agents = backends::list();
     crate::agent::login_profiles::annotate(&hub.store, &mut agents);
     agents

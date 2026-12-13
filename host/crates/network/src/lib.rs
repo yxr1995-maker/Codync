@@ -33,7 +33,7 @@ mod wire;
 mod workspace;
 
 pub use iroh::EndpointId;
-pub use node::{INVITE_FOR, ManageRequest, Node};
+pub use node::{INVITE_FOR, ManageRequest, Node, ProfileSyncRequest};
 pub use reach::{Reach, post_to_own_claude_session};
 pub use roster::Role;
 pub use rules::{Access, Rule};
@@ -42,7 +42,9 @@ pub use types::{
     PeerAddrHint, Sent, is_routable_ip, is_tailscale_cgnat, parse_advertise_addrs, parse_peer_addrs,
     prioritize_direct_addrs,
 };
-pub use wire::{Agent, AgentKind, InviteInfo, MAX_ADDRESS, MAX_BODY, ManageCaller, read_invite};
+pub use wire::{
+    Agent, AgentKind, InviteInfo, MAX_ADDRESS, MAX_BODY, MAX_PROFILE_SYNC_PAYLOAD, ManageCaller, read_invite,
+};
 pub use workspace::{
     MAX_CONCURRENT_OPS_PER_PEER, MAX_WORKSPACE_PAYLOAD, WORKSPACE_OP_TIMEOUT, WorkspaceDirEntry, WorkspaceEntryKind,
     WorkspaceErrorCode, WorkspaceHandler, WorkspacePayload, WorkspaceRequest, WorkspaceRequestContext,

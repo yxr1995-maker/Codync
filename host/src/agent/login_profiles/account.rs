@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Where every account's slot is.
-fn slots() -> PathBuf {
+pub(crate) fn slots() -> PathBuf {
     crate::service::data_dir().join("login-profiles")
 }
 
@@ -46,8 +46,13 @@ pub(super) fn env(account: &Account) -> Result<Vec<(String, String)>> {
 
 /// Gives `account`'s slot the user's own setup (skills, rules, MCP servers, sessions).
 pub(super) async fn share(account: &Account) -> Result<()> {
+    share_in(&slots(), account).await
+}
+
+/// Same as [`share`], targeting an explicit `slots_root`.
+pub(crate) async fn share_in(slots_root: &std::path::Path, account: &Account) -> Result<()> {
     let Some(agent) = accounts_of(&account.agent) else { return Ok(()) };
-    let dir = account.slot(&slots())?;
+    let dir = account.slot(slots_root)?;
     let home = dirs::home_dir().context("no home folder")?;
     tokio::task::spawn_blocking(move || agent.share(&home, &dir)).await?.context("setting up the account's folder")
 }

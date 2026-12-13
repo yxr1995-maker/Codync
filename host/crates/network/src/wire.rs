@@ -20,6 +20,8 @@ const MAX_META: usize = 16 * 1024;
 pub const MAX_ADDRESS: usize = 256;
 /// The longest letter id (`random_hex(12)` makes 24).
 pub(crate) const MAX_ID: usize = 64;
+/// Maximum serialized payload size for a single login profile sync RPC (1 MiB, inside `MAX_FRAME`).
+pub const MAX_PROFILE_SYNC_PAYLOAD: usize = 1024 * 1024;
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const TICKET_PREFIX: &str = "codync-network:";
 
@@ -172,6 +174,10 @@ pub enum Request {
         group_id: String,
         op: WorkspaceRequest,
     },
+    /// Synchronous login profile sync / one-shot OAuth push RPC.
+    ProfileSync {
+        payload: Value,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +198,9 @@ pub enum Response {
     },
     Stored,
     Manage {
+        payload: Value,
+    },
+    ProfileSync {
         payload: Value,
     },
     Refused {
@@ -326,6 +335,14 @@ pub fn check_workspace_op(caller_agent: &str, group_id: &str, op: &WorkspaceRequ
         }
         _ => Ok(()),
     }
+}
+
+pub fn check_profile_sync_payload(payload: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(payload)?;
+    if bytes.len() > MAX_PROFILE_SYNC_PAYLOAD {
+        bail!("profile sync payload exceeds {MAX_PROFILE_SYNC_PAYLOAD} bytes");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

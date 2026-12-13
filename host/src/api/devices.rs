@@ -357,6 +357,21 @@ mod tests {
             assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![] }, m).is_err(), "{m}");
             assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m}");
         }
+        for m in
+            ["loginProfileSyncStatus", "syncLoginProfilesEnv", "pushOAuthLoginProfile", "setOAuthLoginProfileOwnership"]
+        {
+            assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
+            assert!(permit(&control, m).is_ok(), "{m} allowed for Control");
+            assert!(
+                permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(),
+                "{m} denied for Screen"
+            );
+            assert!(
+                permit(&Caller::Device { key: "k".into(), scopes: vec![] }, m).is_err(),
+                "{m} denied without Control"
+            );
+            assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m} denied for Pairing");
+        }
         assert!(permit(&both, "screenOffer").is_ok());
         assert!(permit(&both, "screenPrepare").is_ok());
         assert!(permit(&control, "screenPrepare").is_err());

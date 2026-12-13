@@ -17,6 +17,7 @@ mod mcp;
 pub(crate) mod mcp_ui;
 mod network;
 mod plugins;
+mod profile_sync;
 mod remote;
 mod workflows;
 mod workspace;
@@ -56,6 +57,9 @@ pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
         plugins::ui_error_status(ui_err)
     } else if let Some(mcp_ui_err) = e.downcast_ref::<mcp_ui::McpUiError>() {
         mcp_ui::error_status(mcp_ui_err)
+    } else if let Some(sync_err) = e.downcast_ref::<crate::agent::profile_sync::ProfileSyncError>() {
+        let status = if sync_err.conflict { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        (status, sync_err.to_string())
     } else if e.is::<Forbidden>() {
         (StatusCode::FORBIDDEN, e.to_string())
     } else if e.is::<crate::remote::cloud::Conflict>() {
@@ -126,7 +130,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         || (method == "computerCall" && b["name"] == "type_login")
         || method.starts_with("voice")
         || matches!(method, "setVoiceKey" | "setVoiceServer")
-        || matches!(method, "agentAuth" | "agentAuthenticate" | "setAgentEnv" | "setLoginProfileKeys")
+        || matches!(
+            method,
+            "agentAuth" | "agentAuthenticate" | "setAgentEnv" | "setLoginProfileKeys" | "syncLoginProfilesEnv"
+        )
     {
         market::vault::unlock(hub.clone()).await?;
     }
@@ -140,6 +147,9 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         return Ok(result);
     }
     if let Some(result) = group_meta::call(hub, method, &b)? {
+        return Ok(result);
+    }
+    if let Some(result) = profile_sync::call(hub, caller, method, &b).await? {
         return Ok(result);
     }
     // Each method group answers its own methods and hands the body back otherwise.

@@ -113,6 +113,7 @@ impl Inner {
                 let peer_name = roster.name(&peer);
                 self.handle_workspace_op(peer, peer_name, caller_agent, group_id, op).await
             }
+            Request::ProfileSync { payload } => self.handle_profile_sync(peer, &roster, payload).await,
             Request::Join { .. } => unreachable!("handled above"),
         }
     }
@@ -155,6 +156,35 @@ impl Inner {
         let req = super::ManageRequest { peer, computer: peer_name, caller, from_agent, can_manage, access, payload };
         match handler(req).await {
             Ok(payload) => Response::Manage { payload },
+            Err(reason) => refuse(reason),
+        }
+    }
+
+    async fn handle_profile_sync(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        roster: &crate::roster::Roster,
+        payload: serde_json::Value,
+    ) -> Response {
+        if let Err(e) = wire::check_profile_sync_payload(&payload) {
+            return refuse(format!("{e:#}"));
+        }
+        let peer_name = roster.name(&peer);
+        let access = if peer == self.me() {
+            Access::Allow
+        } else {
+            let default = *locked(&self.default_access);
+            rules::access(&locked(&self.rules), default, &peer_name, "codync-desktop", "*")
+        };
+        if access == Access::Deny {
+            return refuse(format!("this computer doesn't accept profile sync requests from {peer_name}"));
+        }
+        let Some(handler) = locked(&self.profile_sync_handler).clone() else {
+            return refuse("this computer does not support login profile sync");
+        };
+        let req = super::ProfileSyncRequest { peer, computer: peer_name, payload };
+        match handler(req).await {
+            Ok(payload) => Response::ProfileSync { payload },
             Err(reason) => refuse(reason),
         }
     }

@@ -429,6 +429,67 @@ impl Network {
             }
         }
     }
+
+    /// Every paired remote computer known across all joined networks.
+    pub fn profile_sync_peers(&self) -> Vec<(Slot, Peer)> {
+        self.slots()
+            .into_iter()
+            .flat_map(|slot| slot.node.directory().into_iter().filter(|p| !p.me).map(move |peer| (slot.clone(), peer)))
+            .collect()
+    }
+
+    /// Resolves a paired peer for login profile sync / OAuth push (`"<computer>"`, `"<computer>.<network>"`,
+    /// or `"<endpointId>"`). Rejects unknown, local, ambiguous, or offline targets.
+    pub fn resolve_profile_sync_peer(&self, target: &str) -> Result<(Slot, Peer)> {
+        let raw = target.trim();
+        if raw.is_empty() || raw.contains(['@', '/']) || raw.chars().any(char::is_whitespace) {
+            bail!("invalid target computer: '{target}'");
+        }
+        let (computer, network) = split_computer(raw);
+        if computer.is_empty() || (network.is_none() && is_cloud(computer)) {
+            bail!("invalid target computer: '{target}'");
+        }
+        let slots = match network {
+            Some(n) => vec![self.slot(Some(n))?],
+            None => self.slots(),
+        };
+        if slots.is_empty() {
+            bail!("unknown target computer '{target}': this computer isn't in a network");
+        }
+        if slots.iter().any(|s| {
+            s.node.name().is_some_and(|me| me.eq_ignore_ascii_case(computer))
+                || s.node.id().to_string().eq_ignore_ascii_case(raw)
+        }) || (network.is_none()
+            && (computer.eq_ignore_ascii_case("local") || computer.eq_ignore_ascii_case("localhost")))
+        {
+            bail!("'{target}' is this computer; specify a remote peer");
+        }
+        let mut matches: Vec<(Slot, Peer)> = Vec::new();
+        for slot in &slots {
+            for peer in slot.node.directory().into_iter().filter(|p| !p.me) {
+                let id_str = peer.id.to_string();
+                let matches_peer = peer.name.eq_ignore_ascii_case(computer)
+                    || (network.is_none()
+                        && (id_str.eq_ignore_ascii_case(raw) || (raw.len() >= 6 && id_str.starts_with(raw))));
+                if matches_peer {
+                    matches.push((slot.clone(), peer));
+                }
+            }
+        }
+        match matches.as_slice() {
+            [] => bail!("unknown target computer '{target}': not paired in this network"),
+            [(slot, peer)] => {
+                if !peer.online {
+                    bail!("target computer '{}' is offline", peer.name);
+                }
+                Ok((slot.clone(), peer.clone()))
+            }
+            many => {
+                let names: Vec<String> = many.iter().map(|(s, p)| qualified(&p.name, &s.name)).collect();
+                bail!("more than one network has {computer}: {}; use '<computer>.<network>'", list(&names))
+            }
+        }
+    }
 }
 
 /// What follows the `@` of a cloud assistant's address. Never a computer's: one called `cloud` is `x@cloud.<network>`.
@@ -567,6 +628,7 @@ pub(crate) fn take_in(
     node.set_network_name(Some(saved.name.clone()));
     node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
+    register_profile_sync_handler(hub, &node);
     let (id, name, connector) = (saved.id.clone(), saved.name.clone(), saved.connector.clone());
     let slot = Slot { id, name, connector, node: Arc::new(node) };
     slot.node
@@ -596,10 +658,24 @@ pub(crate) fn register_manage_handler(hub: &Arc<Hub>, node: &Node) {
 pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node) -> Slot {
     node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
+    register_profile_sync_handler(hub, &node);
     let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
     hub.network.register_slot(slot.clone(), &hub.team);
     publish(hub);
     slot
+}
+
+pub(crate) fn register_profile_sync_handler(hub: &Arc<Hub>, node: &Node) {
+    let weak = Arc::downgrade(hub);
+    node.set_profile_sync_handler(move |req| {
+        let weak = weak.clone();
+        async move {
+            let Some(hub) = weak.upgrade() else {
+                return Err("host is shutting down".to_owned());
+            };
+            crate::agent::profile_sync::handle_incoming(&hub, req).await.map_err(|e| format!("{e:#}"))
+        }
+    });
 }
 
 /// Tells this computer's apps and paired phones what the networks look like now, after every
@@ -607,6 +683,7 @@ pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node)
 async fn watch(hub: Arc<Hub>, mut changes: tokio::sync::watch::Receiver<()>) {
     while changes.changed().await.is_ok() {
         emit(&hub);
+        crate::agent::profile_sync::on_network_changed(hub.clone());
     }
 }
 

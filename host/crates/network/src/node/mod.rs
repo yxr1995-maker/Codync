@@ -51,6 +51,19 @@ type ManageHandler = Arc<
     dyn Fn(ManageRequest) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>> + Send + Sync,
 >;
 
+/// Incoming cross-computer login profile sync / one-shot OAuth push RPC request.
+pub struct ProfileSyncRequest {
+    pub peer: EndpointId,
+    pub computer: String,
+    pub payload: Value,
+}
+
+type ProfileSyncHandler = Arc<
+    dyn Fn(ProfileSyncRequest) -> Pin<Box<dyn Future<Output = std::result::Result<Value, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct LocalIdentity {
     agents: Vec<(Agent, Reach)>,
     /// Names the app also sends as without offering them (`set_senders`).
@@ -111,6 +124,8 @@ struct Inner {
     inbox: mpsc::Sender<Message>,
     /// Optional host handler for incoming `Request::Manage` RPCs.
     manage_handler: Mutex<Option<ManageHandler>>,
+    /// Optional host handler for incoming `Request::ProfileSync` RPCs.
+    profile_sync_handler: Mutex<Option<ProfileSyncHandler>>,
     /// Addressing overrides (`CODYNC_NETWORK_PEER_ADDRS` / `CODYNC_NETWORK_ADVERTISE_ADDRS` / saved config).
     options: NodeOptions,
     /// The open connection to each other computer, whichever side opened it ([`conns`]).
@@ -177,6 +192,7 @@ impl Node {
             outbox: Mutex::default(),
             inbox: tx,
             manage_handler: Mutex::default(),
+            profile_sync_handler: Mutex::default(),
             options,
             conns: Mutex::default(),
             conn_activity: Mutex::default(),
@@ -620,6 +636,40 @@ impl Node {
     /// Removes the inbound workspace handler.
     pub fn clear_workspace_handler(&self) {
         *locked(&self.inner.workspace_handler) = None;
+    }
+
+    /// Registers a handler for incoming cross-computer `Request::ProfileSync` RPCs.
+    pub fn set_profile_sync_handler<F, Fut>(&self, handler: F)
+    where
+        F: Fn(ProfileSyncRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Value, String>> + Send + 'static,
+    {
+        *locked(&self.inner.profile_sync_handler) = Some(Arc::new(move |req| Box::pin(handler(req))));
+    }
+
+    /// Sends a synchronous login profile sync RPC to `computer`, failing immediately without queueing
+    /// if `computer` is unknown, removed, or offline.
+    pub async fn profile_sync_call(&self, computer: &str, payload: Value, timeout: Duration) -> Result<Value> {
+        wire::check_profile_sync_payload(&payload)?;
+        let roster = self.inner.roster()?;
+        let id = roster.find(computer).ok_or_else(|| anyhow!("unknown target host '{computer}'"))?;
+        let peer_name = roster.name(&id);
+        if id == self.id() {
+            bail!("'{peer_name}' is this computer");
+        }
+        if self.inner.is_known_offline(id) {
+            bail!("target host '{peer_name}' is offline");
+        }
+        let request = Request::ProfileSync { payload };
+        match self.inner.call_with_timeout(id, &request, timeout).await {
+            Ok(Response::ProfileSync { payload }) => Ok(payload),
+            Ok(Response::Refused { reason } | Response::Later { reason }) => bail!("{reason}"),
+            Ok(_) => bail!("{peer_name} gave an unexpected answer"),
+            Err(e) => {
+                self.inner.saw(id, None);
+                bail!("target host '{peer_name}' is offline or unreachable: {e:#}");
+            }
+        }
     }
 
     /// Sends a synchronous workspace operation to `computer` on behalf of `caller_agent` in `group_id`.

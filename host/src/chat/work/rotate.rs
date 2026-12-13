@@ -66,7 +66,8 @@ fn saved(store: &Store, backend: &str, profile: &str) -> bool {
         return true;
     }
     let agent = codync_agent::backends::agent_id(backend);
-    crate::agent::login_profiles::find(store, profile).is_ok_and(|saved| saved.account.agent == agent)
+    crate::agent::login_profiles::find(store, profile)
+        .is_ok_and(|saved| saved.account.agent == agent && !crate::agent::profile_sync::is_delegated(store, profile))
 }
 
 /// The first profile of `bot` this thread may use. `None` leaves the bot's own setup alone.
@@ -182,5 +183,31 @@ mod tests {
         rest::record(&hub.store, &one_login, crate::agent::fallback::Reason::UsageLimit, now_ms(), None);
         let picked = pick(&hub, &cfg, "t1", Instant::now());
         assert_eq!(picked.as_deref(), Some(two.as_str()), "resting profile is skipped");
+    }
+
+    #[tokio::test]
+    async fn pick_skips_delegated_oauth_profiles() {
+        let hub = hub();
+        crate::agent::login_profiles::tests::insert(&hub.store, &[("deadbeef-01", "codex"), ("deadbeef-02", "codex")]);
+        crate::agent::profile_sync::set_oauth_ownership(&hub, "deadbeef-01", "release", Some("oracle"), false, false)
+            .await
+            .expect("release oauth profile");
+        hub.store
+            .kv_set(
+                "rotate.b",
+                &json!({"enabled": true, "profiles": ["deadbeef-01", "deadbeef-02"], "cooldownMs": 60000}).to_string(),
+            )
+            .unwrap();
+        let cfg = bot("b", "Bot", "/tmp");
+        let cfg = BotConfig { backend: "codex".into(), ..cfg };
+        let now = Instant::now();
+
+        assert_eq!(pick(&hub, &cfg, "t1", now).as_deref(), Some("deadbeef-02"));
+        assert_eq!(pick(&hub, &cfg, "t2", now), None, "delegated OAuth profile must never be leased");
+
+        crate::agent::profile_sync::set_oauth_ownership(&hub, "deadbeef-01", "reclaim", None, true, false)
+            .await
+            .expect("reclaim oauth profile");
+        assert_eq!(pick(&hub, &cfg, "t3", now).as_deref(), Some("deadbeef-01"));
     }
 }
