@@ -1,7 +1,30 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useDark } from '../../lib/theme'
+import {
+  injectStrictCspAndMonitor,
+  OUTER_SHELL_CSP,
+  resolveSandboxHostUrl,
+  SANDBOX_HOST_PATH,
+  SANDBOX_THEME_TOKENS,
+  sanitizeSandboxThemeTokens,
+  serializeForInlineScript,
+  STRICT_INNER_CSP,
+  type SandboxLeaveReason,
+  type SandboxThemeOptions,
+} from './sandboxed-html-state'
 import './sandboxed-html-frame.css'
 
-export type SandboxLeaveReason = 'navigation' | 'securitypolicyviolation'
+export {
+  injectStrictCspAndMonitor,
+  OUTER_SHELL_CSP,
+  resolveSandboxHostUrl,
+  SANDBOX_HOST_PATH,
+  sanitizeSandboxThemeTokens,
+  serializeForInlineScript,
+  STRICT_INNER_CSP,
+  type SandboxLeaveReason,
+  type SandboxThemeOptions,
+}
 
 export interface SandboxedHtmlFrameProps {
   html: string
@@ -11,44 +34,15 @@ export interface SandboxedHtmlFrameProps {
   onLeave?: (reason: SandboxLeaveReason, detail?: string) => void
 }
 
-export const STRICT_INNER_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; frame-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'"
-
-export const OUTER_SHELL_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'"
-
-export const SANDBOX_HOST_PATH = './sandboxed-html-host.html'
-
-export function resolveSandboxHostUrl(baseHref?: string): string {
-  const ref = baseHref ?? (typeof window !== 'undefined' ? window.location.href : undefined)
-  if (!ref) return SANDBOX_HOST_PATH
-  try {
-    return new URL('sandboxed-html-host.html', ref).href
-  } catch {
-    return SANDBOX_HOST_PATH
+function readHostSandboxThemeTokens(): Record<string, string> {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return {}
+  const style = getComputedStyle(document.documentElement)
+  const raw: Record<string, string> = {}
+  for (const name of SANDBOX_THEME_TOKENS) {
+    const val = style.getPropertyValue(name).trim()
+    if (val) raw[name] = val
   }
-}
-
-export function serializeForInlineScript(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029')
-}
-
-export function injectStrictCspAndMonitor(rawHtml: string, channelId: string): string {
-  const monitorScript = `<script>(function(){document.addEventListener('securitypolicyviolation',function(e){try{window.parent.postMessage({channelId:${serializeForInlineScript(channelId)},type:'csp',violatedDirective:e.violatedDirective||''},'*')}catch(_err){}},true);})();<\/script>`
-  const headInjection = `<meta http-equiv="Content-Security-Policy" content="${STRICT_INNER_CSP}">${monitorScript}`
-
-  if (/<head[\s>]/i.test(rawHtml)) {
-    return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${headInjection}`)
-  }
-  if (/<html[\s>]/i.test(rawHtml)) {
-    return rawHtml.replace(/<html([^>]*)>/i, `<html$1><head>${headInjection}</head>`)
-  }
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`
+  return sanitizeSandboxThemeTokens(raw)
 }
 
 /**
@@ -66,13 +60,17 @@ export function SandboxedHtmlFrame({
   height,
   onLeave,
 }: SandboxedHtmlFrameProps) {
+  const dark = useDark()
   const channelId = useId()
   const outerIframeRef = useRef<HTMLIFrameElement>(null)
   const outerLoadsRef = useRef(0)
   const outerReadyRef = useRef(false)
   const [blocked, setBlocked] = useState<{ reason: SandboxLeaveReason; detail?: string } | null>(null)
 
-  const innerHtml = useMemo(() => injectStrictCspAndMonitor(html, channelId), [html, channelId])
+  const innerHtml = useMemo(
+    () => injectStrictCspAndMonitor(html, channelId, { mode: dark ? 'dark' : 'light', tokens: readHostSandboxThemeTokens() }),
+    [html, channelId, dark],
+  )
   const hostUrl = useMemo(() => resolveSandboxHostUrl(), [])
 
   const postRender = useCallback(() => {

@@ -1,5 +1,6 @@
 import { isPreviewableName, type AttachmentPreviewTarget, type PreviewContent, type PreviewSheet } from '../../../shared/preview.ts'
 import type { Entry } from '../../../shared/models.ts'
+import { attachmentPreviewKind } from './attachment-preview.ts'
 
 /** Identifies the attachment a read belongs to, so a read of the previous one is never drawn under the new title. */
 export function attachmentKeyOf(attachment: AttachmentPreviewTarget | null): string {
@@ -65,16 +66,22 @@ export function isUnknownMethodError(reason: unknown): boolean {
  * What the preview shows when its computer's host has no workspace view (an older host, or a bot on another
  * computer): every file this chat can already open — what the user attached, and what the bot shared — newest first.
  */
-export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentPreviewTarget[] {
+export function chatPreviewTargets(
+  entries: Entry[],
+  botId: string,
+  options?: { includeImages?: boolean },
+): AttachmentPreviewTarget[] {
+  const includeImages = Boolean(options?.includeImages)
+  const canTarget = (name: string) => isPreviewableName(name) || (includeImages && attachmentPreviewKind(name) === 'image')
   const targets: AttachmentPreviewTarget[] = []
   for (const entry of entries) {
     if (entry.kind === 'user') {
       for (const file of entry.data.attachments ?? []) {
-        if (isPreviewableName(file.name)) targets.push({ botId, uploadId: file.id, name: file.name })
+        if (canTarget(file.name)) targets.push({ botId, uploadId: file.id, name: file.name })
       }
     } else if (entry.kind === 'agent') {
       for (const file of entry.data.files ?? []) {
-        if (!isPreviewableName(file.name)) continue
+        if (!canTarget(file.name)) continue
         targets.push({ botId, uploadId: file.id, name: file.name, shared: { entryId: entry.id, size: file.size, sha256: file.sha256 } })
       }
     }
@@ -82,6 +89,22 @@ export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentP
   // Newest first, and one row per name: a bot that shares the same file in two messages is still one file to open.
   const seen = new Set<string>()
   return targets.reverse().filter((target) => !seen.has(target.name) && seen.add(target.name))
+}
+
+/**
+ * Matches a `codync-preview:` relative path back to a chat attachment or shared file (including images).
+ * Only a bare filename may fall back to a same-named attachment, so a workspace path cannot be hijacked
+ * by an unrelated uploaded file with the same leaf name.
+ */
+export function findChatPreviewAttachment(
+  entries: Entry[],
+  botId: string,
+  relativePath: string,
+): AttachmentPreviewTarget | undefined {
+  const fileName = relativePath.split(/[\\/]/).at(-1) ?? relativePath
+  const targets = chatPreviewTargets(entries, botId, { includeImages: true })
+  return targets.find((item) => item.name === relativePath)
+    ?? (relativePath === fileName ? targets.find((item) => item.name === fileName) : undefined)
 }
 
 export type EmptyPreviewBodyState = 'picker' | 'loading' | 'empty' | 'none'

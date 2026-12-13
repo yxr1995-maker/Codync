@@ -3,13 +3,18 @@ import { test } from 'node:test'
 import {
   addAnnotation,
   anchorHref,
+  annotationLocation,
+  annotationMarkdown,
   buildAnnotationReflow,
+  decodeWireAnchor,
   draftWithAnnotations,
+  encodeAnchorForWire,
   parsePreviewAnchor,
   rectPtToPercent,
   rectPxToPt,
   unionPtRects,
   type PreviewAnnotation,
+  type PreviewVisualAnchor,
 } from './preview-annotations.ts'
 
 const lineNote = {
@@ -124,4 +129,76 @@ test('page pt-rect anchors and memory PNG screenshots round-trip into chat reflo
 
 test('parsePreviewAnchor returns null instead of throwing on malformed percent-encoding', () => {
   assert.equal(parsePreviewAnchor('codync-preview:%E7%A7...?line=1'), null)
+})
+
+test('visual and chart anchors round-trip through href, markdown, and wire KV encoding', () => {
+  const kinds: PreviewVisualAnchor[] = [
+    { visual: 'compare', target: 'cell:0:1', label: 'Postgres · Latency', excerpt: 'Latency (Postgres): 2 ms' },
+    { visual: 'diagram', target: 'node:step-2', label: 'Validate Token', excerpt: 'Validate Token — Checks JWT exp' },
+    { visual: 'metrics', target: 'stat:0', label: 'Build Pass Rate', excerpt: 'Build Pass Rate: 99.4%' },
+    { visual: 'pick', target: 'option:canary', label: 'Canary 10%', excerpt: 'Canary 10% — Safe rollout' },
+    { visual: 'chart', target: 'chart', label: 'revenue-dashboard.html', excerpt: 'revenue-dashboard.html' },
+    { visual: 'image', target: 'image', label: 'arch.png', excerpt: 'arch.png' },
+  ]
+
+  for (const anchor of kinds) {
+    const note: PreviewAnnotation = {
+      id: `v-${anchor.visual}`,
+      fileId: `bot-1:${anchor.visual}`,
+      fileName: 'Architecture Overview',
+      relativePath: `bot-1:${anchor.visual}`,
+      anchor,
+      body: 'Update threshold here.',
+    }
+    assert.equal(annotationLocation(note), anchor.label)
+    const md = annotationMarkdown(note, 0)
+    assert.match(md, /codync-preview:/)
+    assert.match(md, /Update threshold here\./)
+    if (anchor.excerpt === anchor.label) {
+      assert.doesNotMatch(md, new RegExp(`「${anchor.label}」`))
+    }
+
+    const parsed = parsePreviewAnchor(anchorHref(note))
+    assert.deepEqual(parsed, {
+      relativePath: note.relativePath,
+      visual: anchor.visual,
+      target: anchor.target,
+      label: anchor.label,
+    })
+
+    // Simulate host validate_annotation_anchor whitelist: quote, header, excerpt only.
+    const wire = encodeAnchorForWire(anchor)
+    const hostFiltered = {
+      quote: wire.quote,
+      header: wire.header,
+      excerpt: wire.excerpt,
+    }
+    assert.deepEqual(decodeWireAnchor(hostFiltered), anchor)
+  }
+})
+
+test('decodeWireAnchor prioritizes page, line, and sheet anchors over quote values starting with visual:', () => {
+  assert.deepEqual(
+    decodeWireAnchor({ page: 4, quote: 'visual: foo', excerpt: 'visual: foo' }),
+    { page: 4, excerpt: 'visual: foo' },
+  )
+  assert.deepEqual(
+    decodeWireAnchor({ page: 2, quote: 'visual:compare:col:0', header: 'Compare', excerpt: 'visual:compare:col:0' }),
+    { page: 2, excerpt: 'visual:compare:col:0' },
+  )
+  assert.deepEqual(
+    decodeWireAnchor({ line: 9, quote: 'visual:diagram:node:a', excerpt: 'visual:diagram:node:a' }),
+    { line: 9, excerpt: 'visual:diagram:node:a' },
+  )
+  assert.deepEqual(
+    decodeWireAnchor({
+      sheet: 'Summary',
+      row: 2,
+      column: 3,
+      header: 'Notes',
+      value: 'visual: foo',
+      quote: 'visual:metrics:stat:0',
+    }),
+    { sheet: 'Summary', row: 2, column: 3, header: 'Notes', value: 'visual: foo' },
+  )
 })

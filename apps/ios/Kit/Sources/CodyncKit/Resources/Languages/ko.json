@@ -3293,5 +3293,19 @@
   "Manual trigger": "수동 트리거",
   "Trigger: {trigger}": "트리거: {trigger}",
   "Notify output": "알림 출력",
-  "Output: {target}": "출력: {target}"
+  "Output: {target}": "출력: {target}",
+  "Open documents": "열린 문서",
+  "Workspace files": "작업 공간 파일",
+  "Chat gallery": "채팅 갤러리",
+  "Visual card": "시각 카드",
+  "Image": "이미지",
+  "Attachment": "첨부 파일",
+  "Shared file": "공유 파일",
+  "Annotate chart": "차트 주석 달기",
+  "Annotate image": "이미지 주석 달기",
+  "Click an element to annotate": "요소를 클릭하여 주석 달기",
+  "Compare": "비교",
+  "Diagram": "다이어그램",
+  "Metrics": "지표",
+  "Pick": "선택"
 }

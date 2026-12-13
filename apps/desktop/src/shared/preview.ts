@@ -26,6 +26,7 @@ export type PreviewContent =
   | { relativePath: string; kind: 'sheet'; sheets: PreviewSheet[] }
   | { relativePath: string; kind: 'pdf'; encoding: 'base64'; data: string }
   | { relativePath: string; kind: 'docx'; encoding: 'base64'; data: string; comments?: PreviewDocxComment[] }
+  | { relativePath: string; kind: 'image'; encoding: 'base64'; data: string; mimeType: string }
 
 /** An anchor carried from a chat message into this preview. */
 export type PreviewFocus =
@@ -37,6 +38,12 @@ export type PreviewFocus =
       selectionRectsPt?: Array<{ x: number; y: number; width: number; height: number }>
       pageWidthPt?: number
       pageHeightPt?: number
+    }
+  | {
+      relativePath: string
+      visual: 'compare' | 'diagram' | 'metrics' | 'pick' | 'chart' | 'image'
+      target: string
+      label?: string
     }
 
 /** A chat attachment opened directly in the right-hand preview, without a file-list detour. */

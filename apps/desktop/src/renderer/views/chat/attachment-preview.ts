@@ -5,11 +5,28 @@ import { buildMiniSheetPreview, buildTextSnippet, estimatePdfPageCount, extractD
 export const ATTACHMENT_PDF_LIMIT = 16 * 1024 * 1024
 export const ATTACHMENT_TEXT_LIMIT = 16 * 1024 * 1024
 export const ATTACHMENT_SHEET_LIMIT = 16 * 1024 * 1024
+export const ATTACHMENT_IMAGE_LIMIT = 16 * 1024 * 1024
 export const ATTACHMENT_UNCOMPRESSED_LIMIT = 32 * 1024 * 1024
 export const SHEET_MAX_ROWS = 500
 export const SHEET_MAX_COLUMNS = 64
 
-export type AttachmentKind = 'pdf' | 'document' | 'sheet' | 'docx' | 'html'
+export type AttachmentKind = 'pdf' | 'document' | 'sheet' | 'docx' | 'html' | 'image'
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  avif: 'image/avif',
+}
+
+export function imageMimeType(name: string): string {
+  return IMAGE_MIME_BY_EXT[extensionOf(name)] ?? 'application/octet-stream'
+}
 
 function extensionOf(name: string): string {
   return name.split('.').pop()?.toLowerCase() ?? ''
@@ -21,6 +38,7 @@ export function attachmentPreviewKind(name: string): AttachmentKind | null {
   if (extension === 'pdf') return 'pdf'
   if (extension === 'docx') return 'docx'
   if (extension === 'html' || extension === 'htm') return 'html'
+  if (Object.hasOwn(IMAGE_MIME_BY_EXT, extension)) return 'image'
   if (['md', 'markdown', 'txt'].includes(extension)) return 'document'
   if (['csv', 'tsv', 'xlsx', 'xls'].includes(extension)) return 'sheet'
   return null
@@ -72,6 +90,16 @@ export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array
   if (kind === 'document' || kind === 'html') {
     if (bytes.length > ATTACHMENT_TEXT_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
     return { relativePath: name, kind, content: new TextDecoder().decode(bytes) }
+  }
+  if (kind === 'image') {
+    if (bytes.length > ATTACHMENT_IMAGE_LIMIT) throw new Error('This image is larger than the 16 MB preview limit.')
+    return {
+      relativePath: name,
+      kind: 'image',
+      encoding: 'base64',
+      data: encodeBase64Bytes(bytes),
+      mimeType: imageMimeType(name),
+    }
   }
   if (bytes.length > ATTACHMENT_SHEET_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
   if (kind === 'docx') {
@@ -390,7 +418,7 @@ export async function extractDocxSnippet(bytes: Uint8Array, maxParagraphs = 5): 
 /** Builds a lightweight bubble card preview snippet from raw attachment or shared-file bytes. */
 export async function buildFileCardSnippetFromBytes(fileName: string, bytes: Uint8Array): Promise<FileCardSnippet | null> {
   const kind = attachmentPreviewKind(fileName)
-  if (!kind) return null
+  if (!kind || kind === 'image') return null
   const badge = fileFormatBadge(fileName)
   const ext = extensionOf(fileName)
   if (kind === 'pdf') {

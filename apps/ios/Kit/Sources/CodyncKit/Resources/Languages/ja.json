@@ -3293,5 +3293,19 @@
   "Manual trigger": "手動トリガー",
   "Trigger: {trigger}": "トリガー: {trigger}",
   "Notify output": "通知出力",
-  "Output: {target}": "出力: {target}"
+  "Output: {target}": "出力: {target}",
+  "Open documents": "開いているドキュメント",
+  "Workspace files": "ワークスペースのファイル",
+  "Chat gallery": "チャットギャラリー",
+  "Visual card": "ビジュアルカード",
+  "Image": "画像",
+  "Attachment": "添付ファイル",
+  "Shared file": "共有ファイル",
+  "Annotate chart": "グラフに注釈を付ける",
+  "Annotate image": "画像に注釈を付ける",
+  "Click an element to annotate": "要素をクリックして注釈を追加",
+  "Compare": "比較",
+  "Diagram": "図表",
+  "Metrics": "指標",
+  "Pick": "選択"
 }

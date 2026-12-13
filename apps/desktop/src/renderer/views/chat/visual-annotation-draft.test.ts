@@ -18,9 +18,27 @@ test('visual annotation draft uses a safe supported anchor and no raw markup', (
   assert.match(note.fileId, /^[A-Za-z0-9._:/-]{1,256}$/)
   assert.equal(note.relativePath, note.fileId)
   assert.equal(note.fileName, 'Flow')
-  assert.deepEqual(note.anchor, { line: 1, excerpt: 'Diagram note' })
+  assert.deepEqual(note.anchor, {
+    visual: 'diagram',
+    target: 'card',
+    label: 'Flow',
+    excerpt: 'Diagram note',
+  })
   assert.equal(note.body, '')
   assert.doesNotMatch(JSON.stringify(note), /<svg|dangerouslySetInnerHTML|html/)
+
+  const trickyCard: VisualDiagramCard = {
+    version: 1,
+    type: 'diagram',
+    title: `v1..v2-${'图'.repeat(280)}`,
+    nodes: [{ id: 'a', label: 'A' }],
+    edges: [],
+  }
+  const tricky = visualAnnotationDraft(trickyCard, 'bot-1')
+  assert.match(tricky.fileId, /^[A-Za-z0-9._:/-]{1,256}$/)
+  assert.equal(tricky.fileId.includes('..'), false)
+  assert.equal(tricky.relativePath.includes('..'), false)
+  assert.ok([...tricky.fileName].length <= 256)
 })
 
 test('visual cards expose annotate through the existing chat stage', () => {

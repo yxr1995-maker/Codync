@@ -11,6 +11,23 @@ pub const MAX_CARD_JSON_BYTES: usize = 24 * 1024;
 /// Maximum number of visual cards extracted from one message.
 pub const MAX_CARDS_PER_MESSAGE: usize = 4;
 
+/// Concise system-prompt instructions for automatic inline visual cards and live HTML canvases.
+pub const BRIEF: &str = "Visuals: when visual structure clarifies your answer, automatically embed a fenced \
+```codync-visual``` JSON card—no user command needed (`\"version\": 1`, <= 24 KiB each, max 4 cards/message; \
+plain-text fallbacks are generated automatically): \
+- `compare` (multi-option tradeoffs, 2-4 columns, 1-12 rows): `columns:[{label,sub?,url?}]`, \
+`rows:[{label,values,best?,amounts?}]`, optional `winner`, `verdict`, `note`. \
+- `diagram` (flows/architecture/state, 1-20 nodes, <=32 edges): `nodes:[{id,label,detail?}]`, \
+`edges:[{from,to,label?}]`, optional `note`. \
+- `metrics` (KPIs/status overview): optional `status:{label,tone:\"neutral|good|warn|bad\"}`, plus \
+`stats:[{label,value,sub?}]` (1-6) and/or `items:[{label,value,copy?,strong?}]` (1-16), optional `note`. \
+- `pick` (structured choices for the user to click & reply, 1-12 options): \
+`options:[{id,label,sub?,badge?,value?}]`, optional `question`, `multiple`, `allowCustom`, `note`. \
+Every card requires `version: 1`, `type`, and `title` (`url` accepts only `https://`, `http://`, or `codync-preview:`). \
+For multi-chart dashboards, reports over one screen, or custom interactive prototypes, write a self-contained \
+single-file HTML page and deliver it via `publish_artifact` instead. \
+Don't overuse visual cards for simple Q&A, short prose, or one-line replies.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BubbleVisualCard {

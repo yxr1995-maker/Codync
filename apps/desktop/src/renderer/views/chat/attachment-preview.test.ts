@@ -183,6 +183,29 @@ test('the previewable list admits Word documents and nothing else new', () => {
   assert.equal(isDocxName('a.docx.bak'), false)
 })
 
+test('attachmentPreviewFromBytes decodes image attachments with mimeType and enforces 16 MB limit', async () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+  const png = await attachmentPreviewFromBytes('chart.png', pngBytes)
+  assert.equal(png.kind, 'image')
+  if (png.kind === 'image') {
+    assert.equal(png.mimeType, 'image/png')
+    assert.equal(Buffer.from(png.data, 'base64').toString('hex'), '89504e47')
+  }
+
+  const svg = await attachmentPreviewFromBytes('flow.svg', bytes('<svg/>'))
+  assert.equal(svg.kind, 'image')
+  if (svg.kind === 'image') {
+    assert.equal(svg.mimeType, 'image/svg+xml')
+  }
+
+  assert.equal(isPreviewableName('photo.png'), false)
+  assert.equal(await buildFileCardSnippetFromBytes('photo.png', pngBytes), null)
+  await assert.rejects(
+    attachmentPreviewFromBytes('huge.png', new Uint8Array(ATTACHMENT_PDF_LIMIT + 1)),
+    /16 MB preview limit/,
+  )
+})
+
 
 test('buildFileCardSnippetFromBytes builds mini sheet and docx snippets cleanly', async () => {
   const csvSnippet = await buildFileCardSnippetFromBytes('metrics.csv', bytes('Region,Revenue\nEast,168000\nWest,92000\nNorth,44000'))

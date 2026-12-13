@@ -280,10 +280,12 @@
   display: grid;
   gap: 6px;
 }
-.message.agent .message-body:has(.artifact-card) {
+.message.agent .message-body:has(.artifact-card),
+.message.agent .message-body:has(.visual-card-stack) {
   width: 100%;
 }
-.file-message:has(> .artifact-card) {
+.file-message:has(> .artifact-card),
+.file-message:has(> .visual-card-stack) {
   width: 100%;
   max-width: min(100%, var(--column));
 }

@@ -1,17 +1,27 @@
 import { type AttachmentPreviewTarget, type PreviewFocus } from '../../../shared/preview.ts'
 import { isPreviewTab, showView, type PanelLayout } from '../../../shared/panel-layout.ts'
+import type { BubbleVisualCard } from '../../../shared/visuals.ts'
 import { Observable, useModel } from '../../lib/observable.ts'
 import type { WorkbenchMode } from './workbench.ts'
 
+/** A native inline visual card opened inside the preview workbench for zoomed inspection & annotation. */
+export interface VisualPreviewTarget {
+  botId: string
+  entryId: string
+  index: number
+  card: BubbleVisualCard
+}
+
 /** One document shown as a tab in a conversation's preview workbench. */
 export interface PreviewDocument {
-  /** Stable file identity: the same path in the same workspace, or the same attachment, is the same document. */
+  /** Stable file identity: the same path in the same workspace, the same attachment, or the same visual card. */
   id: string
-  /** Where the document lives: a workspace relative path or a chat attachment. */
-  source: 'workspace' | 'attachment'
-  /** A workspace document's relative path; an attachment's file name. */
+  /** Where the document lives: a workspace relative path, a chat attachment, or an inline visual card. */
+  source: 'workspace' | 'attachment' | 'visual'
+  /** A workspace document's relative path, an attachment's file name, or a visual card's title. */
   path: string
   attachment?: AttachmentPreviewTarget
+  visual?: VisualPreviewTarget
   focus?: PreviewFocus | null
 }
 
@@ -34,6 +44,11 @@ export function workspaceDocumentId(botId: string, relativePath: string): string
 /** An attachment's tab id: a shared file and an upload are distinct, and a re-sent file with the same name stays one tab. */
 export function attachmentDocumentId(botId: string, attachment: AttachmentPreviewTarget): string {
   return ['attachment', botId, attachment.shared?.entryId ?? '', attachment.uploadId, attachment.name].join(':')
+}
+
+/** A visual card's tab id inside the preview workbench. */
+export function visualDocumentId(botId: string, entryId: string, index: number): string {
+  return `visual:${botId}:${entryId}:${index}`
 }
 
 /**

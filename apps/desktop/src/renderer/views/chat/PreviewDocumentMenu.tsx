@@ -1,24 +1,39 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import type { Entry } from '@shared/models'
+import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { IconButton } from '../../components/Controls'
 import { AnchoredMenu, type MenuItem } from '../../components/Menu'
 import { useStore } from '../../store/context'
 import { useTr } from '../../lib/use-language'
-import { artifactPreviewTabIcon } from './workbench'
-import { sanitizePreviewError } from './file-preview-snippet'
-import { isUnknownMethodError } from './preview-panel'
 import type { PreviewFile } from '@shared/preview'
 import type { PaneView } from './PanelPane'
+import type { GalleryItem } from './gallery-items'
+import { sanitizePreviewError } from './file-preview-snippet'
+import { isUnknownMethodError } from './preview-panel'
+import { buildPreviewDocumentMenuItems, collectPreviewGalleryItems } from './preview-document-menu'
 import type { PreviewDocument } from './preview-workbench'
 
-/** The preview's existing + opens documents and permanent views in one native menu. */
-export function PreviewDocumentMenu({ botId, documents, activeId, views, openDocument, activateDocument, openView }: {
+/** The preview's existing + opens documents, workspace files, chat gallery items, and permanent views in one native menu. */
+export function PreviewDocumentMenu({
+  botId,
+  documents,
+  activeId,
+  views,
+  entries,
+  openDocument,
+  activateDocument,
+  openView,
+  onOpenGalleryItem,
+}: {
   botId: string
   documents: readonly PreviewDocument[]
   activeId: string | null
   views: readonly PaneView[]
+  entries?: readonly Entry[]
   openDocument: (path: string) => void
   activateDocument: (id: string) => void
   openView: (id: string) => void
+  onOpenGalleryItem?: (item: GalleryItem) => void
 }) {
   const store = useStore()
   const tr = useTr()
@@ -29,6 +44,17 @@ export function PreviewDocumentMenu({ botId, documents, activeId, views, openDoc
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const request = useRef(0)
+
+  const chatEntries = entries ?? store.allEntries(botId)
+  const gallerySignature = chatEntries.map((entry) => `${entry.id}:${entry.updatedAt ?? entry.createdAt}`).join('|')
+  const galleryItems = useMemo(
+    () =>
+      collectPreviewGalleryItems(chatEntries, botId, (fileName) =>
+        canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName }),
+      ),
+    [botId, chatEntries, gallerySignature, store.computer.id, store.plugins],
+  )
+
   const show = () => {
     setOpen(true)
     setLoading(true)
@@ -48,42 +74,35 @@ export function PreviewDocumentMenu({ botId, documents, activeId, views, openDoc
       if (nonce === request.current) setLoading(false)
     })
   }
-  const items = (): MenuItem[] => [
-    ...documents.map((document) => ({
-      title: document.path.split(/[\\/]/).at(-1) ?? document.path,
-      detail: document.path.includes('/') || document.path.includes('\\') ? document.path : undefined,
-      icon: artifactPreviewTabIcon(document.path),
-      verbatim: true,
-      selected: activeId === document.id,
-      action: () => activateDocument(document.id),
-    })),
-    ...files.filter((file) => !documents.some((document) => document.source === 'workspace' && document.path === file.relativePath)).map((file) => ({
-      title: file.name,
-      detail: file.relativePath,
-      icon: artifactPreviewTabIcon(file.name),
-      verbatim: true,
-      action: () => openDocument(file.relativePath),
-    })),
-    ...(!files.length && (error || !documents.length) ? [{
-      title: loading ? tr('Loading…') : (error ? sanitizePreviewError(error) : tr('No previewable files in this workspace')),
-      verbatim: true,
-      disabled: true,
-      action: () => {},
-    }] : []),
-    ...(truncated && files.length ? [{
-      title: tr('Showing first {count} previewable files.').replace('{count}', String(files.length)),
-      verbatim: true,
-      disabled: true,
-      action: () => {},
-    }] : []),
-    ...views.map((view, index) => ({
-      title: view.label,
-      icon: view.icon,
-      verbatim: view.verbatim,
-      divider: index === 0,
-      action: () => openView(view.id),
-    })),
-  ]
+
+  const items = (): MenuItem[] => {
+    const built = buildPreviewDocumentMenuItems({
+      documents,
+      activeId,
+      files,
+      galleryItems,
+      views,
+      loading,
+      error: error ? sanitizePreviewError(error) : '',
+      truncated,
+      activateDocument,
+      openDocument,
+      openGalleryItem: onOpenGalleryItem,
+      openView,
+    })
+    return built.map((item) => {
+      if (item.title === 'Showing first {count} previewable files.' && item.detail) {
+        return {
+          ...item,
+          title: tr('Showing first {count} previewable files.').replace('{count}', item.detail),
+          detail: undefined,
+          verbatim: true,
+        }
+      }
+      return item
+    })
+  }
+
   return (
     <>
       <IconButton title="Open a document or view" icon="plus" size={26} buttonRef={anchor} menuOpen={open} onClick={() => open ? setOpen(false) : show()} />

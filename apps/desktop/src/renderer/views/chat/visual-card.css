@@ -16,6 +16,7 @@
   border-radius: var(--radius-l);
   background: var(--panel);
   border: 1px solid var(--border);
+  box-shadow: var(--shadow-s);
   color: var(--text);
   min-width: 0;
   max-width: 100%;
@@ -24,6 +25,7 @@
 .visual-card.zoomed {
   border: none;
   background: transparent;
+  box-shadow: none;
   padding: 0;
 }
 
@@ -54,6 +56,10 @@
 .visual-card-expand {
   flex: none;
   color: var(--secondary);
+}
+
+.visual-card-expand:hover:not(:disabled) {
+  color: var(--text);
 }
 
 .visual-card-verdict {
@@ -136,6 +142,11 @@
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
+}
+
+.visual-compare-table th.winner,
+.visual-compare-table td.winner {
+  background: color-mix(in srgb, var(--chart-2) 6%, transparent);
 }
 
 .visual-compare-row-label {
@@ -224,6 +235,15 @@
 
 .visual-diagram-node {
   cursor: pointer;
+}
+
+.visual-diagram-node:focus {
+  outline: none;
+}
+
+.visual-diagram-node:focus-visible .visual-diagram-node-rect {
+  stroke: var(--chart-1);
+  stroke-width: 2;
 }
 
 .visual-diagram-node-rect {
@@ -425,8 +445,9 @@
   color: var(--text);
 }
 
-.visual-pick-custom:focus {
-  border-color: var(--outline);
+.visual-pick-custom:focus,
+.visual-pick-custom:focus-visible {
+  border-color: var(--chart-1);
 }
 
 .visual-pick-actions {
@@ -476,4 +497,90 @@
   flex: 1;
   overflow-y: auto;
   padding: 16px;
+}
+
+/* Preview workbench element-level annotation cues */
+.visual-card.annotatable [data-visual-target] {
+  transition: background-color var(--hover), box-shadow var(--hover), border-color var(--hover);
+}
+
+.visual-compare-table th.annotatable,
+.visual-compare-table td.annotatable,
+.visual-stat-tile.annotatable,
+.visual-item-row.annotatable {
+  cursor: pointer;
+}
+
+.visual-compare-table th.annotatable:hover,
+.visual-compare-table td.annotatable:hover,
+.visual-stat-tile.annotatable:hover,
+.visual-item-row.annotatable:hover {
+  background: color-mix(in srgb, var(--chart-1) 8%, transparent);
+}
+
+.visual-compare-table th.annotated,
+.visual-compare-table td.annotated,
+.visual-stat-tile.annotated,
+.visual-item-row.annotated,
+.visual-pick-option.annotated {
+  box-shadow: inset 0 0 0 1.5px var(--comment-marker, var(--attention));
+}
+
+.visual-compare-table th.active-target,
+.visual-compare-table td.active-target,
+.visual-stat-tile.active-target,
+.visual-item-row.active-target,
+.visual-pick-option.active-target {
+  box-shadow: inset 0 0 0 2px var(--chart-1);
+  background: color-mix(in srgb, var(--chart-1) 12%, transparent);
+}
+
+.visual-diagram-node.annotated .visual-diagram-node-rect {
+  stroke: var(--comment-marker, var(--attention));
+  stroke-width: 2;
+}
+
+.visual-diagram-node.active-target .visual-diagram-node-rect {
+  stroke: var(--chart-1);
+  stroke-width: 2.5;
+}
+
+.visual-diagram-annot-dot {
+  fill: var(--comment-marker, var(--attention));
+}
+
+.visual-target-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--comment-marker, var(--attention));
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  flex: none;
+}
+
+.visual-pick-option-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.visual-pick-option-row > .visual-pick-option {
+  flex: 1;
+  min-width: 0;
+}
+
+.visual-pick-annotate-btn {
+  flex: none;
+  color: var(--secondary);
+}
+
+.visual-pick-annotate-btn:hover {
+  color: var(--text);
 }

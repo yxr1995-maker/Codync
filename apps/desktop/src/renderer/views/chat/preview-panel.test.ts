@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
 import type { Entry } from '@shared/models'
-import { attachmentKeyOf, chatPreviewTargets, emptyPreviewBodyState, initialPreviewFilesLoading, isUnknownMethodError, previewLinks, shownPreview, shownSheet } from './preview-panel.ts'
+import { parsePreviewAnchor } from '../../../shared/preview-annotations.ts'
+import { attachmentPreviewKind } from './attachment-preview.ts'
+import { attachmentKeyOf, chatPreviewTargets, emptyPreviewBodyState, findChatPreviewAttachment, initialPreviewFilesLoading, isUnknownMethodError, previewLinks, shownPreview, shownSheet } from './preview-panel.ts'
 
 const target = (uploadId: string, name: string, entryId?: string): AttachmentPreviewTarget => ({
   botId: 'b1',
@@ -94,6 +96,32 @@ test('the chat list is every file the chat can open, newest first, one row per n
     { botId: 'b1', uploadId: 'f2', name: 'table.xls', shared: { entryId: 'g2', size: 3, sha256: 'cd' } },
     { botId: 'b1', uploadId: 'a1', name: 'lease.pdf' },
   ])
+})
+
+test('image annotation links route back to user image attachments and shared image files without hijacking workspace paths', () => {
+  const entries = [
+    entryOf('user', 'u1', { attachments: [{ id: 'a1', name: 'lease.pdf', size: 4 }, { id: 'a2', name: 'photo.png', size: 9 }] }),
+    entryOf('agent', 'g1', { files: [{ id: 'f1', name: 'chart.webp', size: 12, sha256: '11' }] }),
+  ]
+
+  const withImages = chatPreviewTargets(entries, 'b1', { includeImages: true })
+  assert.deepEqual(withImages.map((item) => item.name), ['chart.webp', 'photo.png', 'lease.pdf'])
+
+  const parsedUserImage = parsePreviewAnchor('codync-preview:photo.png?visual=image&target=image')
+  assert.ok(parsedUserImage)
+  const hitUserImage = findChatPreviewAttachment(entries, 'b1', parsedUserImage.relativePath)
+  assert.deepEqual(hitUserImage, { botId: 'b1', uploadId: 'a2', name: 'photo.png' })
+  assert.equal(attachmentPreviewKind(hitUserImage.name), 'image')
+
+  const parsedSharedImage = parsePreviewAnchor('codync-preview:chart.webp?visual=image&target=image')
+  assert.ok(parsedSharedImage)
+  const hitSharedImage = findChatPreviewAttachment(entries, 'b1', parsedSharedImage.relativePath)
+  assert.deepEqual(hitSharedImage, { botId: 'b1', uploadId: 'f1', name: 'chart.webp', shared: { entryId: 'g1', size: 12, sha256: '11' } })
+  assert.equal(attachmentPreviewKind(hitSharedImage.name), 'image')
+
+  const nestedWorkspaceImage = parsePreviewAnchor('codync-preview:docs/photo.png?visual=image&target=image')
+  assert.ok(nestedWorkspaceImage)
+  assert.equal(findChatPreviewAttachment(entries, 'b1', nestedWorkspaceImage.relativePath), undefined)
 })
 
 test('emptyPreviewBodyState suppresses empty workspace copy whenever an error is shown', () => {

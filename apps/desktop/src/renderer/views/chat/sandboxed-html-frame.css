@@ -1,7 +1,7 @@
 .sandboxed-frame-shell {
   width: 100%;
   min-height: 160px;
-  border-radius: 10px;
+  border-radius: var(--radius-s);
   overflow: hidden;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -21,7 +21,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 14px 16px;
-  border-radius: 10px;
+  border-radius: var(--radius-s);
   border: 1px solid var(--danger, #e02e2a);
   background: var(--group);
   color: var(--text);

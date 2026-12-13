@@ -368,6 +368,8 @@ fn render_bot(store: &Store, cfg: &BotConfig, conversations: &str) -> String {
     lines.push(String::new());
     lines.push(format!("Messages: {}", crate::chat::outbox::instructions(false)));
     lines.push(String::new());
+    lines.push(crate::chat::visuals::BRIEF.to_owned());
+    lines.push(String::new());
     lines.push(conversations.to_owned());
     lines.push(String::new());
     lines.push(OTHER_COMPUTERS.to_owned());
@@ -412,6 +414,10 @@ fn render_thread(store: &Store, cfg: &BotConfig, source: &Source) -> String {
         cfg.cwd,
         thread_origin(cfg)
     ));
+    if matches!(source, Source::User | Source::Routine { .. }) {
+        lines.push(String::new());
+        lines.push(crate::chat::visuals::BRIEF.to_owned());
+    }
     if plan.is_none() {
         lines.push(String::new());
         lines.push(crate::dev_servers::BRIEF.to_owned());
@@ -946,5 +952,57 @@ mod tests {
         };
         let unbound_rendered = render(&store, &unbound_room);
         assert!(unbound_rendered.contains("Workspace: your own folder is /tmp"), "{unbound_rendered}");
+    }
+
+    #[test]
+    fn instructions_include_concise_auto_visuals_contract() {
+        let store = store();
+        let bot = cfg("Analyst", "");
+        let thread = thread_of(&bot);
+        assert!(crate::chat::visuals::BRIEF.len() <= 1400, "BRIEF too long: {}", crate::chat::visuals::BRIEF.len());
+
+        let own = render(&store, &bot);
+        let group = render_bot(&store, &bot, GROUP);
+        let user_thread = render_thread(&store, &thread, &Source::User);
+        let routine_thread = render_thread(&store, &thread, &Source::Routine { id: "r1".into(), run: "run-1".into() });
+        let request_thread = render_thread(&store, &thread, &Source::Request { id: None });
+
+        for rendered in [&own, &group, &user_thread, &routine_thread] {
+            for token in [
+                crate::chat::visuals::BRIEF,
+                "codync-visual",
+                "compare",
+                "diagram",
+                "metrics",
+                "pick",
+                "publish_artifact",
+                "24 KiB",
+                "4",
+            ] {
+                assert!(rendered.contains(token), "missing {token} in: {rendered}");
+            }
+        }
+        assert!(!request_thread.contains(crate::chat::visuals::BRIEF), "{request_thread}");
+
+        let sample = concat!(
+            "```codync-visual\n",
+            r#"{"version":1,"type":"compare","title":"Engines","verdict":"A is faster","winner":0,"columns":[{"label":"A","sub":"v2","url":"https://example.com/a"},{"label":"B"}],"rows":[{"label":"Latency","values":["2ms","8ms"],"best":0,"amounts":[2,8]}],"note":"local"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"diagram","title":"Flow","nodes":[{"id":"a","label":"Start","detail":"Init"},{"id":"b","label":"End"}],"edges":[{"from":"a","to":"b","label":"next"}],"note":"dag"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"metrics","title":"Health","status":{"label":"OK","tone":"good"},"stats":[{"label":"Pass","value":"100%","sub":"10/10"}],"items":[{"label":"Commit","value":"abc123","copy":true,"strong":true}],"note":"ci"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"pick","title":"Target","question":"Where?","multiple":false,"allowCustom":true,"options":[{"id":"s","label":"Staging","badge":"Safe","sub":"Preview","value":"staging"}],"note":"choose"}"#,
+            "\n```"
+        );
+        let extracted = crate::chat::visuals::extract_visuals(sample);
+        assert_eq!(extracted.visuals.len(), 4);
+        assert!(matches!(extracted.visuals[0], crate::chat::visuals::BubbleVisualCard::Compare(_)));
+        assert!(matches!(extracted.visuals[1], crate::chat::visuals::BubbleVisualCard::Diagram(_)));
+        assert!(matches!(extracted.visuals[2], crate::chat::visuals::BubbleVisualCard::Metrics(_)));
+        assert!(matches!(extracted.visuals[3], crate::chat::visuals::BubbleVisualCard::Pick(_)));
     }
 }

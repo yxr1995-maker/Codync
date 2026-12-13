@@ -33,9 +33,10 @@ export function artifactPreviewTabLabel(
 }
 
 /** Icon shown on the temporary Artifact Tab matching its file kind. */
-export function artifactPreviewTabIcon(filename: string): 'tablecells' | 'globe' | 'doc.text' {
+export function artifactPreviewTabIcon(filename: string): 'tablecells' | 'globe' | 'photo' | 'doc.text' {
   if (/\.(xlsx|xls|csv|tsv)$/i.test(filename)) return 'tablecells'
   if (/\.(html|htm)$/i.test(filename)) return 'globe'
+  if (/\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(filename)) return 'photo'
   return 'doc.text'
 }
 

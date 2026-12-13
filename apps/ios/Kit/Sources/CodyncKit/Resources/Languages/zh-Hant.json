@@ -3293,5 +3293,19 @@
   "Manual trigger": "手動觸發器",
   "Trigger: {trigger}": "觸發器：{trigger}",
   "Notify output": "通知輸出",
-  "Output: {target}": "輸出：{target}"
+  "Output: {target}": "輸出：{target}",
+  "Open documents": "已開啟文件",
+  "Workspace files": "工作區檔案",
+  "Chat gallery": "聊天畫廊",
+  "Visual card": "視覺卡片",
+  "Image": "圖片",
+  "Attachment": "附件",
+  "Shared file": "共享檔案",
+  "Annotate chart": "批註圖表",
+  "Annotate image": "批註圖片",
+  "Click an element to annotate": "點擊元素可新增批註",
+  "Compare": "對比",
+  "Diagram": "流程圖",
+  "Metrics": "指標",
+  "Pick": "選擇"
 }

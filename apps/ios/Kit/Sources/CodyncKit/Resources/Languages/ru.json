@@ -3293,5 +3293,19 @@
   "Manual trigger": "Ручной запуск",
   "Trigger: {trigger}": "Триггер: {trigger}",
   "Notify output": "Вывод уведомления",
-  "Output: {target}": "Вывод: {target}"
+  "Output: {target}": "Вывод: {target}",
+  "Open documents": "Открытые документы",
+  "Workspace files": "Файлы рабочей области",
+  "Chat gallery": "Галерея чата",
+  "Visual card": "Визуальная карточка",
+  "Image": "Изображение",
+  "Attachment": "Вложение",
+  "Shared file": "Общий файл",
+  "Annotate chart": "Аннотировать график",
+  "Annotate image": "Аннотировать изображение",
+  "Click an element to annotate": "Нажмите на элемент, чтобы добавить аннотацию",
+  "Compare": "Сравнение",
+  "Diagram": "Схема",
+  "Metrics": "Метрики",
+  "Pick": "Выбор"
 }

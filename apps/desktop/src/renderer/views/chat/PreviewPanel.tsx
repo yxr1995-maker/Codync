@@ -2,20 +2,42 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { decodeBase64Bytes, isDocxName, isTextTab, parseDelimited, type AttachmentPreviewTarget, type PreviewContent, type PreviewFile, type PreviewFocus, type PreviewSheet } from '@shared/preview'
 import {
   annotationLocation,
+  decodeWireAnchor,
+  encodeAnchorForWire,
   type PreviewAnnotation,
   type PreviewAnnotationScreenshot,
   type PreviewPageAnchor,
+  type PreviewVisualAnchor,
 } from '@shared/preview-annotations'
 import { type SharedFile } from '@shared/models'
+import { canOpenAttachmentPreview } from '@shared/plugin-slots'
+import { Button } from '../../components/Controls'
+import { Text } from '../../components/Text'
+import { useCopied } from '../../lib/use-copied'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { addPendingReviewNotes } from './review-note-drafts'
 import { DocxPreviewStage } from './DocxPreviewStage'
 import { PdfPreviewCanvas } from './PdfPreviewCanvas'
-import { PreviewToolbar, type PreviewZoomMode } from './PreviewToolbar'
+import { PreviewToolbar, type PreviewZoomMode, usePreviewAnnotateShortcut } from './PreviewToolbar'
 import { SandboxedHtmlFrame } from './SandboxedHtmlFrame'
-import { attachmentPreviewFromBytes, loadAttachmentPreview } from './attachment-preview'
+import { VisualCard } from './VisualCard'
+import { attachmentPreviewFromBytes, attachmentPreviewKind, loadAttachmentPreview } from './attachment-preview'
 import { canonicalAnnotationFileId } from './drag-out.ts'
+import type { GalleryItem } from './gallery-items'
+import { collectPreviewGalleryItems, galleryItemDetail, isGalleryItemAlreadyListed } from './preview-document-menu'
+import type { VisualPreviewTarget } from './preview-workbench'
+import {
+  countVisualTargetAnnotations,
+  htmlChartAnchor,
+  imagePreviewAnchor,
+  sanitizeAnnotationFileName,
+  sanitizeAnnotationRelativePath,
+  visualCardFileId,
+  visualCardTypeLabelKey,
+  visualCardWholeAnchor,
+} from './visual-preview-adapter'
+import { visualToPlainText, type PickSendFn } from './visual-cards'
 import {
   cellRef,
   classifySheetCell,
@@ -42,7 +64,14 @@ interface PreviewPanelProps {
   initialPath?: string | null
   focus?: PreviewFocus | null
   attachment?: AttachmentPreviewTarget | null
+  visual?: VisualPreviewTarget | null
   onSelectFile?: (path: string) => void
+  onSelectGalleryItem?: (item: GalleryItem) => void
+  onOpenPreview?: (target: string) => void
+  onDraft?: (text: string) => void
+  onSend?: PickSendFn
+  pickSent?: boolean
+  onMarkPickSent?: () => void
   onClose?: () => void
 }
 
@@ -56,7 +85,7 @@ interface PendingAnnotation {
 }
 
 function toWireAnchor(anchor: PreviewAnnotation['anchor']): Record<string, unknown> {
-  return { ...anchor }
+  return encodeAnchorForWire(anchor)
 }
 
 function parsePersistedAnnotation(raw: Record<string, unknown>): PreviewAnnotation | null {
@@ -65,7 +94,7 @@ function parsePersistedAnnotation(raw: Record<string, unknown>): PreviewAnnotati
   const fileName = typeof raw.fileName === 'string' ? raw.fileName : fileId
   const relativePath = typeof raw.relativePath === 'string' ? raw.relativePath : fileName
   const body = typeof raw.body === 'string' ? raw.body : ''
-  const anchor = raw.anchor && typeof raw.anchor === 'object' ? (raw.anchor as PreviewAnnotation['anchor']) : null
+  const anchor = decodeWireAnchor(raw.anchor)
   if (!id || !fileId || !body || !anchor) return null
   return { id, fileId, fileName, relativePath, anchor, body }
 }
@@ -77,10 +106,18 @@ export const PreviewPanel = memo(function PreviewPanel({
   initialPath = null,
   focus = null,
   attachment = null,
+  visual = null,
   onSelectFile,
+  onSelectGalleryItem,
+  onOpenPreview,
+  onDraft,
+  onSend,
+  pickSent = false,
+  onMarkPickSent,
   onClose,
 }: PreviewPanelProps) {
   const tr = useTr()
+  const [copiedVisual, copyVisualPlain] = useCopied()
   const store = useStore()
   const panelRef = useRef<HTMLDivElement>(null)
   const sheetStageRef = useRef<HTMLDivElement>(null)
@@ -100,7 +137,24 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [annotations, setAnnotations] = useState<PreviewAnnotation[]>([])
   const [collapsed, setCollapsed] = useState(false)
   const [focused, setFocused] = useState<PreviewFocus | null>(focus)
+  const [highlightedVisualTarget, setHighlightedVisualTarget] = useState<string | null>(null)
+  const visualHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [notice, setNotice] = useState('')
+
+  const clearVisualHighlight = useCallback(() => {
+    if (visualHighlightTimerRef.current !== null) {
+      clearTimeout(visualHighlightTimerRef.current)
+      visualHighlightTimerRef.current = null
+    }
+    setHighlightedVisualTarget(null)
+  }, [])
+
+  useEffect(() => () => {
+    if (visualHighlightTimerRef.current !== null) {
+      clearTimeout(visualHighlightTimerRef.current)
+      visualHighlightTimerRef.current = null
+    }
+  }, [])
 
   /** Unified stage toolbar states for PDF / DOCX / Spreadsheet */
   const [zoomMode, setZoomMode] = useState<PreviewZoomMode>('fit')
@@ -128,6 +182,14 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [attachment])
 
   useEffect(() => {
+    if (!visual) return
+    setActivePath(null)
+    setContent(null)
+    setError('')
+    setPending(null)
+  }, [visual])
+
+  useEffect(() => {
     if (!initialPath) return
     setFocused(null)
     setActivePath(initialPath)
@@ -136,16 +198,20 @@ export const PreviewPanel = memo(function PreviewPanel({
   useEffect(() => {
     if (!focus) return
     setFocused(focus)
-    setActivePath(focus.relativePath)
+    if (!('visual' in focus)) setActivePath(focus.relativePath)
     if ('sheet' in focus) {
       setError('')
       setSelectedCell({ row: Math.max(1, focus.row), column: Math.max(0, focus.column - 1) })
     }
   }, [focus])
 
-  // Load workspace previewable files only when preview opens without a specific attachment or initial path.
   useEffect(() => {
-    if (shownTarget || activePath) {
+    clearVisualHighlight()
+  }, [activePath, attachment, visual, clearVisualHighlight])
+
+  // Load workspace previewable files only when preview opens without a specific attachment, visual, or initial path.
+  useEffect(() => {
+    if (shownTarget || activePath || visual) {
       setFilesLoading(false)
       return
     }
@@ -177,7 +243,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [shownTarget, activePath, botId, store, reloadNonce, tabId])
 
   useEffect(() => {
-    if (shownTarget) return
+    if (shownTarget || visual) return
     if (!activePath) {
       setContent(null)
       setError('')
@@ -248,7 +314,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           return bytesPreview()
         }
       }
-      if (target.shared || isDocxName(target.name)) return bytesPreview()
+      if (target.shared || isDocxName(target.name) || attachmentPreviewKind(target.name) === 'image') return bytesPreview()
       const client = await store.ready()
       return loadAttachmentPreview(
         target.name,
@@ -285,14 +351,17 @@ export const PreviewPanel = memo(function PreviewPanel({
     [activePath, files],
   )
 
-  const shown = shownPreview(shownTarget, attachmentKey, attachmentContent, content)
-  const shownFile: PreviewFile | undefined = shownTarget
-    ? (shown ? { name: shownTarget.name, relativePath: shownTarget.name, kind: shown.kind, size: 0 } : undefined)
-    : workspaceFile
+  const shown = visual ? null : shownPreview(shownTarget, attachmentKey, attachmentContent, content)
+  const visualFileId = visual ? visualCardFileId(botId, visual.card) : ''
+  const shownFile: PreviewFile | undefined = visual
+    ? { name: visual.card.title, relativePath: visualFileId, kind: 'html', size: 0 }
+    : shownTarget
+      ? (shown ? { name: shownTarget.name, relativePath: shownTarget.name, kind: shown.kind, size: 0 } : undefined)
+      : workspaceFile
 
   const activeFileId = useMemo(
-    () => (shownFile ? canonicalAnnotationFileId(shownTarget ? attachmentKey : shownFile.relativePath) : ''),
-    [shownFile, shownTarget, attachmentKey],
+    () => (visual ? visualFileId : shownFile ? canonicalAnnotationFileId(shownTarget ? attachmentKey : shownFile.relativePath) : ''),
+    [visual, visualFileId, shownFile, shownTarget, attachmentKey],
   )
 
   // Hydrate persisted annotations for the active file from host KV (`chat.annotations.list`).
@@ -327,7 +396,27 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [tabId, onSelectFile])
 
   useEffect(() => {
-    if (!focused || focused.relativePath !== activePath) return
+    if (!focused) return
+    if ('visual' in focused) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(focused.target)
+        : focused.target.replace(/["\\]/g, '\\$&')
+      const visualTarget = panelRef.current?.querySelector(`[data-visual-target="${escaped}"]`) ?? null
+      if (!visualTarget) return
+      visualTarget.scrollIntoView({ block: 'center' })
+      const targetId = focused.target
+      if (visualHighlightTimerRef.current !== null) {
+        clearTimeout(visualHighlightTimerRef.current)
+      }
+      setHighlightedVisualTarget(targetId)
+      visualHighlightTimerRef.current = setTimeout(() => {
+        visualHighlightTimerRef.current = null
+        setHighlightedVisualTarget((current) => (current === targetId ? null : current))
+      }, 2000)
+      setFocused(null)
+      return
+    }
+    if (focused.relativePath !== activePath) return
     let target: Element | null = null
     if ('line' in focused) {
       target = panelRef.current?.querySelector(`[data-preview-line="${focused.line}"]`) ?? null
@@ -346,7 +435,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!target) return
     target.scrollIntoView({ block: 'center' })
     setFocused(null)
-  }, [activePath, shown, focused, sheetIndex])
+  }, [activePath, shown, focused, sheetIndex, visual])
 
   const isSpreadsheet = Boolean(
     shownFile && (
@@ -464,14 +553,16 @@ export const PreviewPanel = memo(function PreviewPanel({
       ? annotations.find((item) => item.id === pending.editingId)
       : undefined
     const id = pending.editingId ?? crypto.randomUUID()
-    const fileId = existing?.fileId ?? canonicalAnnotationFileId(shownTarget ? attachmentKey : pending.file.relativePath)
+    const fileId = existing?.fileId ?? (visual ? visualFileId : canonicalAnnotationFileId(shownTarget ? attachmentKey : pending.file.relativePath))
     const body = pending.body.trim()
     const shot = pending.screenshotPng ?? existing?.screenshotPng ?? screenshotsRef.current.get(id)
+    const wireFileName = sanitizeAnnotationFileName(pending.file.name, fileId)
+    const wireRelativePath = sanitizeAnnotationRelativePath(pending.file.relativePath, fileId)
     const note: PreviewAnnotation = {
       id,
       fileId,
-      fileName: pending.file.name,
-      relativePath: pending.file.relativePath,
+      fileName: wireFileName,
+      relativePath: wireRelativePath,
       anchor: pending.anchor,
       body,
       ...(shot ? { screenshotPng: shot } : {}),
@@ -485,13 +576,13 @@ export const PreviewPanel = memo(function PreviewPanel({
       .then((client) => client.chatAnnotationsSave(botId, {
         fileId,
         id,
-        fileName: note.fileName,
-        relativePath: note.relativePath,
+        fileName: wireFileName,
+        relativePath: wireRelativePath,
         anchor: toWireAnchor(note.anchor),
         body,
       }))
       .catch(() => undefined)
-  }, [annotations, attachmentKey, botId, pending, shownTarget, store])
+  }, [annotations, attachmentKey, botId, pending, shownTarget, store, visual, visualFileId])
 
   const deleteAnnotation = useCallback((note: PreviewAnnotation) => {
     screenshotsRef.current.delete(note.id)
@@ -535,6 +626,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [annotations, botId, store, tr])
 
   const openEditAnnotation = useCallback((note: PreviewAnnotation, anchorRect?: RectBoxPx) => {
+    clearVisualHighlight()
     const targetFile: PreviewFile = shownFile ?? {
       name: note.fileName,
       relativePath: note.relativePath,
@@ -553,18 +645,24 @@ export const PreviewPanel = memo(function PreviewPanel({
       ...(anchorRect ? { anchorRect } : {}),
       ...(shot ? { screenshotPng: shot } : {}),
     })
-  }, [shownFile])
+  }, [clearVisualHighlight, shownFile])
 
   const handleDownload = useCallback(() => {
     if (!shownFile) return
     let blob: Blob | null = null
     let downloadName = shownFile.name
-    if (shown?.kind === 'pdf') {
+    if (visual) {
+      blob = new Blob([visualToPlainText(visual.card)], { type: 'text/markdown;charset=utf-8' })
+      downloadName = `${visual.card.title || 'visual-card'}.md`
+    } else if (shown?.kind === 'pdf') {
       const bytes = decodeBase64Bytes(shown.data)
       blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/pdf' })
     } else if (shown?.kind === 'docx') {
       const bytes = decodeBase64Bytes(shown.data)
       blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })
+    } else if (shown?.kind === 'image') {
+      const bytes = decodeBase64Bytes(shown.data)
+      blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: shown.mimeType })
     } else if (shown && 'content' in shown) {
       blob = new Blob([shown.content], { type: shown.kind === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' })
     } else if (shown?.kind === 'sheet' && 'sheets' in shown) {
@@ -581,12 +679,46 @@ export const PreviewPanel = memo(function PreviewPanel({
     link.click()
     link.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }, [shown, shownFile, activeSheet?.rows])
+  }, [shown, shownFile, activeSheet?.rows, visual])
 
   const fileAnnotations = useMemo(
     () => annotations.filter((note) => note.fileId === activeFileId || note.relativePath === shownFile?.relativePath),
     [activeFileId, annotations, shownFile?.relativePath],
   )
+
+  const visualAnnotatedTargets = useMemo(
+    () => countVisualTargetAnnotations(fileAnnotations),
+    [fileAnnotations],
+  )
+
+  const activeVisualTarget = pending && 'visual' in pending.anchor
+    ? pending.anchor.target
+    : highlightedVisualTarget
+      ?? (focused && 'visual' in focused ? focused.target : null)
+
+  const openVisualTargetAnnotation = useCallback((anchor: PreviewVisualAnchor, anchorRect?: RectBoxPx) => {
+    if (!shownFile) return
+    clearVisualHighlight()
+    setPending({
+      file: shownFile,
+      body: '',
+      anchor,
+      ...(anchorRect ? { anchorRect } : {}),
+    })
+  }, [clearVisualHighlight, shownFile])
+
+  const canShortcutAnnotate = Boolean(visual || shown?.kind === 'html' || shown?.kind === 'image')
+  const triggerVisualOrHtmlShortcut = useCallback(() => {
+    if (!shownFile) return
+    if (visual) {
+      openVisualTargetAnnotation(visualCardWholeAnchor(visual.card))
+    } else if (shown?.kind === 'html') {
+      openVisualTargetAnnotation(htmlChartAnchor(shownFile.name))
+    } else if (shown?.kind === 'image') {
+      openVisualTargetAnnotation(imagePreviewAnchor(shownFile.name))
+    }
+  }, [openVisualTargetAnnotation, shown?.kind, shownFile, visual])
+  usePreviewAnnotateShortcut(canShortcutAnnotate, triggerVisualOrHtmlShortcut)
 
   const handleLocate = useCallback(() => {
     if (isSpreadsheet) {
@@ -855,7 +987,78 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!htmlContent || !shownFile) return null
     return (
       <div className="preview-stage-host preview-html-host">
+        <div className="preview-chart-bar">
+          <Text size="caption" tone="secondary">
+            {fileAnnotations.length
+              ? tr('{count} review notes ready to send').replace('{count}', String(fileAnnotations.length))
+              : tr('Click an element to annotate')}
+          </Text>
+          <Button
+            kind="secondary"
+            onClick={() => openVisualTargetAnnotation(htmlChartAnchor(shownFile.name))}
+          >
+            {tr('Annotate chart')}
+          </Button>
+        </div>
         <SandboxedHtmlFrame html={htmlContent} title={shownFile.name} />
+      </div>
+    )
+  }
+
+  const renderImage = () => {
+    if (shown?.kind !== 'image' || !shownFile) return null
+    return (
+      <div className="preview-stage-host preview-image-host">
+        <div className="preview-chart-bar">
+          <Text size="caption" tone="secondary">{shownFile.name}</Text>
+          <Button
+            kind="secondary"
+            onClick={() => openVisualTargetAnnotation(imagePreviewAnchor(shownFile.name))}
+          >
+            {tr('Annotate image')}
+          </Button>
+        </div>
+        <div className="preview-image-stage">
+          <img
+            src={`data:${shown.mimeType};base64,${shown.data}`}
+            alt={shownFile.name}
+            draggable={false}
+          />
+        </div>
+      </div>
+    )
+  }
+
+  const renderVisual = () => {
+    if (!visual || !shownFile) return null
+    return (
+      <div className="preview-visual-host">
+        <div className="preview-chart-bar">
+          <Text size="caption" tone="secondary">{tr('Click an element to annotate')}</Text>
+          <div className="preview-chart-bar-actions">
+            <Button kind="secondary" onClick={() => copyVisualPlain(visualToPlainText(visual.card))}>
+              {tr(copiedVisual ? 'Copied' : 'Copy plain text')}
+            </Button>
+            <Button
+              kind="secondary"
+              onClick={() => openVisualTargetAnnotation(visualCardWholeAnchor(visual.card))}
+            >
+              {tr('Annotate')}
+            </Button>
+          </div>
+        </div>
+        <VisualCard
+          card={visual.card}
+          zoomed
+          onOpenPreview={onOpenPreview}
+          onDraft={onDraft}
+          onSend={onSend}
+          pickSent={pickSent}
+          onMarkPickSent={onMarkPickSent}
+          onAnnotateTarget={openVisualTargetAnnotation}
+          annotatedTargets={visualAnnotatedTargets}
+          activeTarget={activeVisualTarget}
+        />
       </div>
     )
   }
@@ -874,28 +1077,40 @@ export const PreviewPanel = memo(function PreviewPanel({
     containerRect: panelBox,
   })
 
-  const isPagedStage = shown?.kind === 'pdf' || shown?.kind === 'docx'
-  const hasStageToolbar = isPagedStage || isSpreadsheet
-  const pickingFile = Boolean(tabId && !shownTarget && !shownFile)
+  const chatEntries = store.allEntries(botId)
+  const pickerGalleryItems = useMemo(() => {
+    if (!onSelectGalleryItem) return [] as GalleryItem[]
+    return collectPreviewGalleryItems(chatEntries, botId, (fileName) =>
+      canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName }),
+    ).filter((item) => !isGalleryItemAlreadyListed(item, [], files))
+  }, [botId, chatEntries, files, onSelectGalleryItem, store.computer.id, store.plugins])
+
+  const isPagedStage = !visual && (shown?.kind === 'pdf' || shown?.kind === 'docx')
+  const hasStageToolbar = !visual && (isPagedStage || isSpreadsheet)
+  const pickingFile = Boolean(tabId && !shownTarget && !shownFile && !visual)
   const emptyBody = emptyPreviewBodyState({
-    hasTarget: Boolean(shownTarget),
+    hasTarget: Boolean(shownTarget || visual),
     hasFile: Boolean(shownFile),
     error,
     loading: filesLoading,
-    canPickFile: Boolean(tabId && onSelectFile),
-    fileCount: files.length,
+    canPickFile: Boolean(tabId && (onSelectFile || onSelectGalleryItem)),
+    fileCount: files.length + (onSelectGalleryItem ? pickerGalleryItems.length : 0),
   })
-  const toolbarFilename = shownFile?.name ?? shownTarget?.name ?? tr('Preview and annotate')
-  const sheetStatusChip = isSpreadsheet && sheetList.length > 0
-    ? (sheetList.length > 1
-        ? `${sheetList.length} sheets`
-        : `${activeSheet?.totalRows ?? activeSheetRows.length} rows`)
-    : undefined
+  const toolbarFilename = visual?.card.title ?? shownFile?.name ?? shownTarget?.name ?? tr('Preview and annotate')
+  const toolbarIcon = visual ? 'chart.bar' : shown?.kind === 'image' ? 'photo' : shown?.kind === 'html' ? 'globe' : undefined
+  const sheetStatusChip = visual
+    ? tr(visualCardTypeLabelKey(visual.card.type))
+    : isSpreadsheet && sheetList.length > 0
+      ? (sheetList.length > 1
+          ? `${sheetList.length} sheets`
+          : `${activeSheet?.totalRows ?? activeSheetRows.length} rows`)
+      : undefined
 
   return (
     <div ref={panelRef} className="preview-panel" tabIndex={-1}>
       {pickingFile ? null : <PreviewToolbar
         filename={toolbarFilename}
+        fileIconName={toolbarIcon}
         statusChip={sheetStatusChip}
         pageCount={isPagedStage ? pageCount : undefined}
         currentPage={isPagedStage ? currentPage : undefined}
@@ -915,7 +1130,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           if (searchMatchCount <= 0) return
           setSearchMatchIndex((idx) => (idx + delta + searchMatchCount) % searchMatchCount)
         } : undefined}
-        onDownload={shown ? handleDownload : undefined}
+        onDownload={shown || visual ? handleDownload : undefined}
         onClose={onClose}
       />}
 
@@ -935,8 +1150,8 @@ export const PreviewPanel = memo(function PreviewPanel({
         </div>
       ) : null}
 
-      <div className={`preview-scroll ${isPagedStage || isSpreadsheet || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
-        {emptyBody === 'picker' && onSelectFile ? (
+      <div className={`preview-scroll ${isPagedStage || isSpreadsheet || (!visual && (shownFile?.kind === 'html' || shown?.kind === 'image')) ? 'preview-scroll-stage' : ''}`}>
+        {emptyBody === 'picker' && (onSelectFile || onSelectGalleryItem) ? (
           <div className="preview-file-picker" role="list" aria-label={tr('Preview')}>
             <div className="preview-picker-title">{tr('Choose a file from this chat to preview it.')}</div>
             {filesTruncated ? (
@@ -944,7 +1159,10 @@ export const PreviewPanel = memo(function PreviewPanel({
                 {tr('Showing first {count} previewable files.').replace('{count}', String(files.length))}
               </div>
             ) : null}
-            {files.map((file) => (
+            {files.length > 0 && pickerGalleryItems.length > 0 ? (
+              <div className="preview-picker-section">{tr('Workspace files')}</div>
+            ) : null}
+            {onSelectFile ? files.map((file) => (
               <button
                 key={file.relativePath}
                 type="button"
@@ -956,7 +1174,25 @@ export const PreviewPanel = memo(function PreviewPanel({
                 <span>{file.name}</span>
                 <span className="preview-file-path">{file.relativePath}</span>
               </button>
-            ))}
+            )) : null}
+            {pickerGalleryItems.length > 0 && onSelectGalleryItem ? (
+              <>
+                <div className="preview-picker-section">{tr('Chat gallery')}</div>
+                {pickerGalleryItems.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="listitem"
+                    className="preview-file-choice"
+                    title={item.name}
+                    onClick={() => onSelectGalleryItem(item)}
+                  >
+                    <span>{item.name}</span>
+                    <span className="preview-file-path">{tr(galleryItemDetail(item))}</span>
+                  </button>
+                ))}
+              </>
+            ) : null}
           </div>
         ) : emptyBody === 'loading' ? (
           <div className="preview-empty">{tr('Loading…')}</div>
@@ -964,11 +1200,13 @@ export const PreviewPanel = memo(function PreviewPanel({
           <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
         ) : null}
         {shownTarget && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
-        {shownFile && isTextTab(shownFile) && !isSpreadsheet ? renderDocument() : null}
-        {shownFile && isSpreadsheet && activeSheet ? renderSheet() : null}
-        {shown?.kind === 'docx' ? renderDocx() : null}
-        {shown?.kind === 'pdf' ? renderPdf() : null}
-        {shown?.kind === 'html' ? renderHtml() : null}
+        {visual ? renderVisual() : null}
+        {!visual && shownFile && isTextTab(shownFile) && !isSpreadsheet ? renderDocument() : null}
+        {!visual && shownFile && isSpreadsheet && activeSheet ? renderSheet() : null}
+        {!visual && shown?.kind === 'docx' ? renderDocx() : null}
+        {!visual && shown?.kind === 'pdf' ? renderPdf() : null}
+        {!visual && shown?.kind === 'html' ? renderHtml() : null}
+        {!visual && shown?.kind === 'image' ? renderImage() : null}
       </div>
 
       {pending ? (
@@ -1046,7 +1284,7 @@ export const PreviewPanel = memo(function PreviewPanel({
               <button
                 type="button"
                 onClick={() => {
-                  if (note.relativePath !== activePath && !shownTarget) openFile(note.relativePath)
+                  if (note.relativePath !== activePath && !shownTarget && !visual) openFile(note.relativePath)
                   openEditAnnotation(note)
                 }}
               >

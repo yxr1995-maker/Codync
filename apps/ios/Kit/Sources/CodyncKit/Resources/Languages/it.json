@@ -3293,5 +3293,19 @@
   "Manual trigger": "Attivazione manuale",
   "Trigger: {trigger}": "Trigger: {trigger}",
   "Notify output": "Output di notifica",
-  "Output: {target}": "Output: {target}"
+  "Output: {target}": "Output: {target}",
+  "Open documents": "Documenti aperti",
+  "Workspace files": "File dell'area di lavoro",
+  "Chat gallery": "Galleria della chat",
+  "Visual card": "Scheda visiva",
+  "Image": "Immagine",
+  "Attachment": "Allegato",
+  "Shared file": "File condiviso",
+  "Annotate chart": "Annota grafico",
+  "Annotate image": "Annota immagine",
+  "Click an element to annotate": "Fai clic su un elemento per annotarlo",
+  "Compare": "Confronto",
+  "Diagram": "Diagramma",
+  "Metrics": "Metriche",
+  "Pick": "Scelta"
 }

@@ -27,6 +27,8 @@ export interface GalleryItem {
   page?: number
   sheet?: string
   html?: string
+  visualIndex?: number
+  visualType?: 'compare' | 'diagram' | 'metrics' | 'pick'
 }
 
 export interface VerifiedFileInput {
@@ -65,6 +67,8 @@ export interface GalleryVisualInput {
   entryId?: string
   createdAt?: number
   size?: number
+  visualIndex?: number
+  visualType?: 'compare' | 'diagram' | 'metrics' | 'pick'
 }
 
 export interface CollectGalleryInput {
@@ -212,6 +216,8 @@ export function collectGalleryItems(input: CollectGalleryInput): GalleryItem[] {
         createdAt: vis.createdAt ?? 0,
         size: vis.size ?? (vis.html ? vis.html.length : undefined),
         html: vis.html,
+        ...(vis.visualIndex !== undefined ? { visualIndex: vis.visualIndex } : {}),
+        ...(vis.visualType ? { visualType: vis.visualType } : {}),
       },
     })
   }

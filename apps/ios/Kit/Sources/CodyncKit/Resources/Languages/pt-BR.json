@@ -3293,5 +3293,19 @@
   "Manual trigger": "Gatilho manual",
   "Trigger: {trigger}": "Gatilho: {trigger}",
   "Notify output": "Saída de notificação",
-  "Output: {target}": "Saída: {target}"
+  "Output: {target}": "Saída: {target}",
+  "Open documents": "Documentos abertos",
+  "Workspace files": "Arquivos do espaço de trabalho",
+  "Chat gallery": "Galeria do chat",
+  "Visual card": "Cartão visual",
+  "Image": "Imagem",
+  "Attachment": "Anexo",
+  "Shared file": "Arquivo compartilhado",
+  "Annotate chart": "Anotar gráfico",
+  "Annotate image": "Anotar imagem",
+  "Click an element to annotate": "Clique em um elemento para anotar",
+  "Compare": "Comparação",
+  "Diagram": "Diagrama",
+  "Metrics": "Métricas",
+  "Pick": "Escolha"
 }

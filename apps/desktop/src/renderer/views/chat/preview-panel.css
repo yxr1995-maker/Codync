@@ -717,7 +717,67 @@
 
 .preview-html-host {
   padding: 12px;
+  gap: 8px;
   background: var(--window-chrome);
+}
+
+.preview-visual-host {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.preview-image-host {
+  padding: 12px;
+  gap: 8px;
+  background: var(--window-chrome);
+}
+
+.preview-image-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.preview-image-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-xs);
+}
+
+.preview-chart-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-s);
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.preview-chart-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.preview-picker-section {
+  margin: 10px 0 4px;
+  padding: 0 4px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--tertiary);
 }
 
 .preview-stage-meta-bar {

@@ -5,19 +5,31 @@ import { collectGalleryItems, type GalleryItem } from './gallery-items.ts'
 
 /** Pure view of a chat's media and files, in the collector's input shape. */
 export function collectComposerGallery(entries: readonly Entry[], botId: string): GalleryItem[] {
-  const visuals: Array<{ id: string; title?: string; kind?: string; html?: string; botId: string; entryId: string; createdAt: number }> = []
+  const visuals: Array<{
+    id: string
+    title?: string
+    kind?: string
+    html?: string
+    botId: string
+    entryId: string
+    createdAt: number
+    visualIndex: number
+    visualType: BubbleVisualCard['type']
+  }> = []
   for (const entry of entries) {
     const resolved = resolveEntryVisuals(entry)
-    for (const card of resolved.cards) {
+    resolved.cards.forEach((card, index) => {
       visuals.push({
-        id: cardVisualId(entry.id, card),
+        id: cardVisualId(entry.id, index, card),
         title: card.title,
-        kind: 'html',
+        kind: 'chart',
         botId,
         entryId: entry.id,
         createdAt: entry.createdAt,
+        visualIndex: index,
+        visualType: card.type,
       })
-    }
+    })
   }
   return collectGalleryItems({
     botId,
@@ -49,6 +61,6 @@ export function collectComposerGallery(entries: readonly Entry[], botId: string)
   })
 }
 
-function cardVisualId(entryId: string, card: BubbleVisualCard): string {
-  return `${entryId}:${card.type}:${card.title}`
+function cardVisualId(entryId: string, index: number, card: BubbleVisualCard): string {
+  return `${entryId}:${index}:${card.type}:${card.title}`
 }

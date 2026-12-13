@@ -17,11 +17,51 @@ export interface PreviewPageAnchor {
   nearbyText?: string
 }
 
-/** A precise place in a workspace file that an annotation refers to. */
+/** Supported visual / chart / image annotation kinds. */
+export type PreviewVisualKind = 'compare' | 'diagram' | 'metrics' | 'pick' | 'chart' | 'image'
+
+/** A visual card, HTML chart, or image target anchor. */
+export interface PreviewVisualAnchor {
+  visual: PreviewVisualKind
+  target: string
+  label: string
+  excerpt: string
+}
+
+/** A precise place in a workspace file or visual card that an annotation refers to. */
 export type PreviewAnchor =
   | { line: number; excerpt: string }
   | { sheet: string; row: number; column: number; header: string; value: string }
   | PreviewPageAnchor
+  | PreviewVisualAnchor
+
+export function isPreviewVisualKind(value: unknown): value is PreviewVisualKind {
+  return (
+    value === 'compare' ||
+    value === 'diagram' ||
+    value === 'metrics' ||
+    value === 'pick' ||
+    value === 'chart' ||
+    value === 'image'
+  )
+}
+
+export function visualKindLabel(kind: PreviewVisualKind): string {
+  switch (kind) {
+    case 'compare':
+      return '对比卡'
+    case 'diagram':
+      return '流程图'
+    case 'metrics':
+      return '指标卡'
+    case 'pick':
+      return '选择卡'
+    case 'chart':
+      return '图表'
+    case 'image':
+      return '图片'
+  }
+}
 
 /** Optional in-memory PNG crop attached when reflowing annotations to chat draft. Source files are never mutated. */
 export interface PreviewAnnotationScreenshot {
@@ -138,6 +178,7 @@ export function annotationLocation(annotation: PreviewAnnotation): string {
   const anchor = annotation.anchor
   if ('line' in anchor) return `第 ${anchor.line} 行`
   if ('sheet' in anchor) return `${anchor.sheet}!${anchor.row} 行 ${anchor.column} 列`
+  if ('visual' in anchor) return anchor.label || visualKindLabel(anchor.visual)
   return `第 ${anchor.page} 页`
 }
 
@@ -148,6 +189,9 @@ export function annotationMarkdown(annotation: PreviewAnnotation, index: number)
   const quoteText = selectedText || excerptText
   const excerpt = quoteText ? `「${quoteText}」` : ''
   let detail = 'sheet' in anchor ? `表头 ${anchor.header}，原值 ${anchor.value}` : excerpt
+  if ('visual' in anchor && quoteText && quoteText.trim() === annotationLocation(annotation).trim()) {
+    detail = ''
+  }
   if ('page' in anchor) {
     const bounds = anchor.selectionRectsPt?.length ? unionPtRects(anchor.selectionRectsPt) : null
     if (!detail && bounds) {
@@ -161,7 +205,7 @@ export function annotationMarkdown(annotation: PreviewAnnotation, index: number)
   return `${index + 1}. [批注 ${index + 1}](${anchorHref(annotation)}) \`${annotation.fileName}\` ${annotationLocation(annotation)}${detail ? ` ${detail}` : ''}${screenshotTag}：${annotation.body}`
 }
 
-/** A stable, clickable anchor on both sides: the message finds the file and the exact row/cell/page/pt-box. */
+/** A stable, clickable anchor on both sides: the message finds the file and the exact row/cell/page/pt-box/visual target. */
 export function anchorHref(annotation: PreviewAnnotation): string {
   const anchor = annotation.anchor
   let query: string
@@ -169,6 +213,9 @@ export function anchorHref(annotation: PreviewAnnotation): string {
     query = `line=${anchor.line}`
   } else if ('sheet' in anchor) {
     query = `sheet=${encodeURIComponent(anchor.sheet)}&row=${anchor.row}&column=${anchor.column}`
+  } else if ('visual' in anchor) {
+    query = `visual=${encodeURIComponent(anchor.visual)}&target=${encodeURIComponent(anchor.target)}`
+    if (anchor.label) query += `&label=${encodeURIComponent(anchor.label)}`
   } else {
     query = `page=${anchor.page}`
     const encodedRects = anchor.selectionRectsPt?.length ? serializePtRects(anchor.selectionRectsPt) : ''
@@ -222,6 +269,9 @@ export function parsePreviewAnchor(href: string): {
   column?: number
   page?: number
   selectionRectsPt?: PreviewPtRect[]
+  visual?: PreviewVisualKind
+  target?: string
+  label?: string
 } | null {
   const match = /^codync-preview:([^?\s]+)\?([^\s)]+)$/.exec(href)
   if (!match) return null
@@ -237,11 +287,104 @@ export function parsePreviewAnchor(href: string): {
   const column = Number(params.get('column'))
   const page = Number(params.get('page'))
   const selectionRectsPt = parseSerializedPtRects(params.get('rects'))
+  const rawVisual = params.get('visual')
+  const visual = isPreviewVisualKind(rawVisual) ? rawVisual : undefined
+  const target = visual ? (params.get('target') ?? 'card') : undefined
+  const label = visual ? (params.get('label') ?? undefined) : undefined
   return {
     relativePath,
     ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
     ...(params.has('sheet') ? { sheet: params.get('sheet') ?? '', row, column } : {}),
     ...(Number.isSafeInteger(page) && page > 0 ? { page } : {}),
     ...(selectionRectsPt ? { selectionRectsPt } : {}),
+    ...(visual ? { visual, target, ...(label ? { label } : {}) } : {}),
   }
+}
+
+/**
+ * Serializes a PreviewAnchor using only fields whitelisted by host `validate_annotation_anchor`.
+ * Visual/chart/image anchors encode `visual:<kind>:<target>` into `quote`, label into `header`, and excerpt into `excerpt`.
+ */
+export function encodeAnchorForWire(anchor: PreviewAnchor): Record<string, unknown> {
+  if ('visual' in anchor) {
+    return {
+      quote: `visual:${anchor.visual}:${anchor.target}`.slice(0, 512),
+      header: anchor.label.slice(0, 200),
+      excerpt: anchor.excerpt.slice(0, 400),
+    }
+  }
+  return { ...anchor }
+}
+
+/** Decodes a persisted host KV anchor object back into a strongly-typed `PreviewAnchor`. */
+export function decodeWireAnchor(raw: unknown): PreviewAnchor | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+
+  if (isPreviewVisualKind(obj.visual)) {
+    return {
+      visual: obj.visual,
+      target: typeof obj.target === 'string' && obj.target ? obj.target : 'card',
+      label: typeof obj.label === 'string' && obj.label ? obj.label : visualKindLabel(obj.visual),
+      excerpt: typeof obj.excerpt === 'string' ? obj.excerpt : '',
+    }
+  }
+
+  if (typeof obj.line === 'number' && Number.isFinite(obj.line)) {
+    return {
+      line: obj.line,
+      excerpt: typeof obj.excerpt === 'string' ? obj.excerpt : '',
+    }
+  }
+
+  if (typeof obj.sheet === 'string') {
+    return {
+      sheet: obj.sheet,
+      row: typeof obj.row === 'number' ? obj.row : 1,
+      column: typeof obj.column === 'number' ? obj.column : 1,
+      header: typeof obj.header === 'string' ? obj.header : '',
+      value: typeof obj.value === 'string' ? obj.value : '',
+    }
+  }
+
+  if (typeof obj.page === 'number' && Number.isFinite(obj.page)) {
+    const anchor: PreviewPageAnchor = {
+      page: obj.page,
+      excerpt: typeof obj.excerpt === 'string' ? obj.excerpt : '',
+    }
+    if (typeof obj.pageWidthPt === 'number') anchor.pageWidthPt = obj.pageWidthPt
+    if (typeof obj.pageHeightPt === 'number') anchor.pageHeightPt = obj.pageHeightPt
+    if (typeof obj.selectedText === 'string') anchor.selectedText = obj.selectedText
+    if (typeof obj.nearbyText === 'string') anchor.nearbyText = obj.nearbyText
+    if (Array.isArray(obj.selectionRectsPt)) {
+      const rects: PreviewPtRect[] = []
+      for (const r of obj.selectionRectsPt) {
+        if (!r || typeof r !== 'object') continue
+        const rec = r as Record<string, unknown>
+        const x = typeof rec.x === 'number' ? rec.x : NaN
+        const y = typeof rec.y === 'number' ? rec.y : NaN
+        const width = typeof rec.width === 'number' ? rec.width : (typeof rec.w === 'number' ? rec.w : NaN)
+        const height = typeof rec.height === 'number' ? rec.height : (typeof rec.h === 'number' ? rec.h : NaN)
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+          rects.push({ x, y, width, height })
+        }
+      }
+      if (rects.length) anchor.selectionRectsPt = rects
+    }
+    return anchor
+  }
+
+  if (typeof obj.quote === 'string' && obj.quote.startsWith('visual:')) {
+    const rest = obj.quote.slice('visual:'.length)
+    const sep = rest.indexOf(':')
+    const kind = sep >= 0 ? rest.slice(0, sep) : rest
+    const target = sep >= 0 ? rest.slice(sep + 1) : 'card'
+    if (isPreviewVisualKind(kind)) {
+      const label = typeof obj.header === 'string' && obj.header ? obj.header : visualKindLabel(kind)
+      const excerpt = typeof obj.excerpt === 'string' ? obj.excerpt : ''
+      return { visual: kind, target: target || 'card', label, excerpt }
+    }
+  }
+
+  return null
 }

@@ -44,8 +44,10 @@ import { FloatingSideAskContent, FloatingSideAskWindow } from './FloatingSideAsk
 import { useSideAsk, type SideAskSession } from './use-side-ask'
 import { PreviewPanel } from './PreviewPanel'
 import { PreviewDocumentMenu } from './PreviewDocumentMenu'
-import { attachmentDocumentId, newPreviewTab, usePreviewWorkbench, workspaceDocumentId } from './preview-workbench'
+import { attachmentDocumentId, newPreviewTab, usePreviewWorkbench, visualDocumentId, workspaceDocumentId } from './preview-workbench'
 import type { PreviewDocument } from './preview-workbench'
+import { attachmentPreviewKind } from './attachment-preview'
+import { findVisualCardInEntries } from './visual-preview-adapter'
 import { VisualZoomPanel } from './VisualCard'
 import { pickCardKey, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import type { AttachmentPreviewTarget } from '@shared/preview'
@@ -56,7 +58,7 @@ import { visualAnnotationDraft } from './visual-annotation-draft'
 import { resolveEntryVisuals } from './visual-cards'
 import type { GalleryItem } from './gallery-items'
 import { buildVerifiedFilePreviewTarget } from './drag-out'
-import { chatPreviewTargets } from './preview-panel'
+import { findChatPreviewAttachment } from './preview-panel'
 import {
   extractChatRightPanelSlots,
   extractFloatingWindowSlots,
@@ -257,14 +259,23 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     if (anchor.line) return { relativePath, line: anchor.line }
     return null
   }
-  const openVisual = useCallback((card: BubbleVisualCard, entryId: string, index: number) => {
+  const openVisual = useCallback((card: BubbleVisualCard, entryId: string, index: number, focus: PreviewFocus | null = null) => {
+    const document: PreviewDocument = {
+      id: visualDocumentId(botId, entryId, index),
+      source: 'visual',
+      path: card.title,
+      visual: { botId, entryId, index, card },
+    }
     setArtifactId(null)
     setPluginTarget(null)
-    setVisualTarget({ card, entryId, index })
+    setVisualTarget(null)
     setPanelFilled(false)
     setPreviewChoosing(false)
-    setWorkbenchMode('visual')
-  }, [setWorkbenchMode])
+    if (group) {
+      workbench.openDocument(botId, document, focus)
+      setWorkbenchMode('preview')
+    } else openPreviewTab(document, focus)
+  }, [botId, group, openPreviewTab, setWorkbenchMode, workbench])
   const markPickSent = useCallback((key: string) => {
     setSentPickCards((prev) => {
       if (prev.has(key)) return prev
@@ -356,15 +367,25 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
     const parsed = explicitAnchor ? null : parsePreviewAnchor(target)
     const anchor = explicitAnchor ?? parsed ?? undefined
     const relativePath = explicitAnchor ? target : (parsed?.relativePath ?? target)
-    const fileName = relativePath.split(/[\\/]/).at(-1) ?? relativePath
-    const targets = chatPreviewTargets(chatEntries, botId)
-    // A preview link written from an attachment uses that file's name; a workspace link keeps its full relative
-    // path. Only a bare filename may fall back to a same-named attachment, so a workspace path cannot be hijacked
-    // by an unrelated uploaded file with the same leaf name.
-    const attachment = targets.find((item) => item.name === relativePath)
-      ?? (relativePath === fileName ? targets.find((item) => item.name === fileName) : undefined)
+    if (parsed?.visual) {
+      const visualHit = findVisualCardInEntries(chatEntries, botId, relativePath)
+      if (visualHit) {
+        openVisual(visualHit.card, visualHit.entryId, visualHit.index, {
+          relativePath,
+          visual: parsed.visual,
+          target: parsed.target ?? 'card',
+          ...(parsed.label ? { label: parsed.label } : {}),
+        })
+        return
+      }
+    }
+    const attachment = findChatPreviewAttachment(chatEntries, botId, relativePath)
     if (attachment) {
-      openAttachment(attachment, anchor)
+      if (attachmentPreviewKind(attachment.name) === 'image') {
+        openNativeAttachment(attachment, anchor)
+      } else {
+        openAttachment(attachment, anchor)
+      }
       return
     }
     setPluginTarget(null)
@@ -380,7 +401,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       workbench.openDocument(botId, document, focusFromAnchor(relativePath, anchor))
       setWorkbenchMode('preview')
     } else openPreviewTab(document, focusFromAnchor(relativePath, anchor))
-  }, [botId, chatEntries, group, openAttachment, openPreviewTab, setWorkbenchMode, workbench])
+  }, [botId, chatEntries, group, openAttachment, openNativeAttachment, openPreviewTab, openVisual, setWorkbenchMode, workbench])
 
   const annotateVisual = useCallback((card: BubbleVisualCard) => {
     addPendingReviewNotes(botId, [visualAnnotationDraft(card, botId)])
@@ -400,16 +421,24 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           ? { shared: { entryId: item.entryId, size: item.size, sha256: item.sha256 } }
           : {}),
       }
-      openAttachment(target)
+      if (item.kind === 'image' || attachmentPreviewKind(item.name) === 'image') {
+        openNativeAttachment(target)
+      } else {
+        openAttachment(target)
+      }
       return
     }
     if (item.source !== 'visual' || !item.entryId) return
     const entry = chatEntries.find((candidate) => candidate.id === item.entryId)
     if (!entry) return
     const cards = resolveEntryVisuals(entry).cards
+    if (typeof item.visualIndex === 'number' && item.visualIndex >= 0 && item.visualIndex < cards.length) {
+      openVisual(cards[item.visualIndex]!, item.entryId, item.visualIndex)
+      return
+    }
     const index = cards.findIndex((candidate) => candidate.title === item.name)
     if (index >= 0) openVisual(cards[index]!, item.entryId, index)
-  }, [chatEntries, botId, openAttachment, openPreviewPath, openVisual])
+  }, [chatEntries, botId, openAttachment, openNativeAttachment, openPreviewPath, openVisual])
   const openRightPanelPlugin = useCallback((
     slot: ReturnType<typeof extractChatRightPanelSlots>[number],
     commandContext?: { command: string; args: string; botId: string; pluginId: string; slotTarget?: string },
@@ -645,9 +674,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
 
   const previewTabViews: PaneView[] = previewDocuments.map((document) => ({
     id: document.id,
-    label: document.path.split(/[\\/]/).at(-1) ?? document.path,
-    title: document.path,
-    icon: artifactPreviewTabIcon(document.path),
+    label: document.source === 'visual' ? (document.visual?.card.title ?? document.path) : (document.path.split(/[\\/]/).at(-1) ?? document.path),
+    title: document.source === 'visual' ? (document.visual?.card.title ?? document.path) : document.path,
+    icon: document.source === 'visual' ? 'chart.bar' : artifactPreviewTabIcon(document.path),
     verbatim: true,
   }))
   const openWorkspaceDocument = useCallback((path: string) => {
@@ -663,9 +692,11 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       documents={previewDocuments}
       activeId={activeDocument?.id ?? null}
       views={ownPanelViews}
+      entries={chatEntries}
       openDocument={openWorkspaceDocument}
       activateDocument={(id) => workbench.activateDocument(botId, id)}
       openView={switchTempToPanelView}
+      onOpenGalleryItem={openGalleryItem}
     />
   ) : undefined)
   const previewTabs = effectiveWorkbenchMode === 'preview' ? previewDocuments.map((document) => ({
@@ -700,6 +731,12 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       share={shareBot}
       close={() => setWorkbenchMode(null)}
       focusComposer={() => setComposerFocus((value) => value + 1)}
+      openPreview={openPreviewPath}
+      onComposerDraft={draftText}
+      onSendText={store.mismatch ? undefined : sendVisualPick}
+      sentPickCards={sentPickCards}
+      onMarkPickSent={markPickSent}
+      onOpenGalleryItem={openGalleryItem}
     />
   )
 
@@ -876,6 +913,12 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                       initialPath={activeDocument?.source === 'workspace' ? activeDocument.path : null}
                       focus={activeDocument?.focus ?? null}
                       attachment={activeDocument?.attachment ?? null}
+                      visual={activeDocument?.visual ?? null}
+                      onOpenPreview={openPreviewPath}
+                      onDraft={draftText}
+                      onSend={store.mismatch ? undefined : sendVisualPick}
+                      pickSent={activeDocument?.visual ? sentPickCards.has(pickCardKey(activeDocument.visual.entryId, activeDocument.visual.index)) : false}
+                      onMarkPickSent={activeDocument?.visual ? () => markPickSent(pickCardKey(activeDocument.visual!.entryId, activeDocument.visual!.index)) : undefined}
                     />
                   </PanelPane>
                 </div>
