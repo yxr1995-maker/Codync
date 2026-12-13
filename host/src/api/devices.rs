@@ -61,6 +61,9 @@ const LOCAL_ONLY: &[&str] = &[
     "groupWorkspaceCall",
     "groupWorkspaceTools",
     "workspaceAudit",
+    "remoteShareCall",
+    "remoteShareTools",
+    "remoteShareAudit",
     "chatCall",
     "teamCall",
     "agentCall",
@@ -360,6 +363,26 @@ mod tests {
         for m in
             ["loginProfileSyncStatus", "syncLoginProfilesEnv", "pushOAuthLoginProfile", "setOAuthLoginProfileOwnership"]
         {
+            assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
+            assert!(permit(&control, m).is_ok(), "{m} allowed for Control");
+            assert!(
+                permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(),
+                "{m} denied for Screen"
+            );
+            assert!(
+                permit(&Caller::Device { key: "k".into(), scopes: vec![] }, m).is_err(),
+                "{m} denied without Control"
+            );
+            assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m} denied for Pairing");
+        }
+        for m in [
+            "remoteSharePolicy",
+            "setRemoteSharePolicy",
+            "remoteSharedMcpTools",
+            "remoteSharedMcpCall",
+            "remoteSharedSkills",
+            "remoteSharedSkillRead",
+        ] {
             assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
             assert!(permit(&control, m).is_ok(), "{m} allowed for Control");
             assert!(

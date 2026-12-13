@@ -53,8 +53,8 @@ pub use skills::{
     skill_details, skills_brief, turn_on_installed_once, update_custom_skill,
 };
 pub(crate) use skills::{
-    apply_distilled_skill_create, apply_distilled_skill_update, body as skill_body, front_matter,
-    import_plugin_skills_from_dir, restore_plugin_skill, validate_skill_id,
+    SkillReadError, apply_distilled_skill_create, apply_distilled_skill_update, body as skill_body, front_matter,
+    import_plugin_skills_from_dir, read_installed_skill_md_safely, restore_plugin_skill, validate_skill_id,
 };
 
 pub use updates::{automatic_loop, refresh_connector};
@@ -222,7 +222,7 @@ impl Skill {
     }
 }
 
-fn skills_dir() -> PathBuf {
+pub(crate) fn skills_dir() -> PathBuf {
     crate::service::data_dir().join("skills")
 }
 

@@ -248,6 +248,19 @@ impl Inner {
         }
         locked(&self.seen).get(peer).is_some_and(|s| s.agents.iter().any(|a| a.id == agent))
     }
+
+    pub(super) fn verify_remote_share_sender(&self, peer: EndpointId, caller_agent: &str) -> bool {
+        if peer == self.me() {
+            return self.owns_agent_sender(caller_agent) || self.is_client_sender(caller_agent);
+        }
+        let seen = locked(&self.seen);
+        let Some(s) = seen.get(&peer) else {
+            return false;
+        };
+        s.client.as_deref() == Some(caller_agent)
+            || s.agents.iter().any(|a| a.id == caller_agent)
+            || s.senders.iter().any(|snd| snd == caller_agent)
+    }
 }
 
 #[cfg(test)]

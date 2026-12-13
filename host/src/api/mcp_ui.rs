@@ -35,6 +35,7 @@ const MAX_URI_LEN: usize = 1024;
 const MAX_ID_LEN: usize = 128;
 const MAX_TOOL_NAME_LEN: usize = 256;
 const MAX_TOOL_LIST_PAGES: usize = 20;
+const MAX_SHARED_TOOLS_PER_SERVER: usize = 256;
 const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug)]
@@ -724,6 +725,139 @@ async fn call_connector_tool(
     Err(McpUiError::BadRequest(format!("MCP server `{}` has no command or URL", connector.id)).into())
 }
 
+/// Lists tools exposed by a connector for cross-machine read-only sharing (never runs tools).
+pub(crate) async fn list_connector_tools_for_share(
+    hub: &Arc<Hub>,
+    connector: &Connector,
+    timeout: Duration,
+) -> Result<Vec<Value>, McpUiError> {
+    if connector.command.is_some() {
+        let mut session = LocalMcpSession::spawn(hub, connector, None).await?;
+        let res = tokio::time::timeout(timeout, async {
+            session.initialize().await?;
+            session.list_all_tools().await
+        })
+        .await;
+        session.shutdown().await;
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(McpUiError::GatewayTimeout("local MCP server timed out".into())),
+        };
+    }
+
+    if connector.url.is_some() {
+        return tokio::time::timeout(timeout, async {
+            for stale in [false, true] {
+                let target = resolve_remote_target(hub, connector, stale).await?;
+                let mut session: Option<String> = None;
+                let mut next_id = 1i64;
+                match remote_init(&target, &mut session, &mut next_id).await? {
+                    RemoteInit::Ready => match remote_list_all_tools(&target, session.as_deref(), &mut next_id).await {
+                        Ok(tools) => return Ok(tools),
+                        Err(RemoteFindError::Unauthorized) if target.oauth && !stale => {}
+                        Err(RemoteFindError::Unauthorized) => return Err(unauthorized_remote_err()),
+                        Err(RemoteFindError::Other(err)) => return Err(err),
+                    },
+                    RemoteInit::Unauthorized if target.oauth && !stale => {}
+                    RemoteInit::Unauthorized => return Err(unauthorized_remote_err()),
+                    RemoteInit::LegacySse => {
+                        let mut legacy = LegacySseSession::open(&target).await?;
+                        legacy.initialize().await?;
+                        return legacy.list_all_tools().await;
+                    }
+                }
+            }
+            Err(unauthorized_remote_err())
+        })
+        .await
+        .map_err(|_| McpUiError::GatewayTimeout("remote MCP server timed out".into()))?;
+    }
+
+    Err(McpUiError::BadRequest(format!("MCP server `{}` has no command or URL", connector.id)))
+}
+
+/// Executes a connector tool only after `verify_read_only` approves its `tools/list` definition in the same session.
+pub(crate) async fn call_connector_read_only_tool_for_share<F>(
+    hub: &Arc<Hub>,
+    connector: &Connector,
+    tool_name: &str,
+    arguments: &Value,
+    timeout: Duration,
+    verify_read_only: F,
+) -> Result<Value, McpUiError>
+where
+    F: Fn(&Value) -> Result<(), McpUiError>,
+{
+    if connector.command.is_some() {
+        let mut session = LocalMcpSession::spawn(hub, connector, None).await?;
+        let res = tokio::time::timeout(timeout, async {
+            session.initialize().await?;
+            let tool_def = session.find_tool(tool_name).await?;
+            verify_read_only(&tool_def)?;
+            session.request("tools/call", json!({ "name": tool_name, "arguments": arguments })).await
+        })
+        .await;
+        session.shutdown().await;
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(McpUiError::GatewayTimeout("local MCP server timed out".into())),
+        };
+    }
+
+    if connector.url.is_some() {
+        return tokio::time::timeout(timeout, async {
+            for stale in [false, true] {
+                let target = resolve_remote_target(hub, connector, stale).await?;
+                let mut session: Option<String> = None;
+                let mut next_id = 1i64;
+                match remote_init(&target, &mut session, &mut next_id).await? {
+                    RemoteInit::Ready => {
+                        let tool_def =
+                            match remote_find_tool(&target, session.as_deref(), &mut next_id, tool_name).await {
+                                Ok(def) => def,
+                                Err(RemoteFindError::Unauthorized) if target.oauth && !stale => continue,
+                                Err(RemoteFindError::Unauthorized) => return Err(unauthorized_remote_err()),
+                                Err(RemoteFindError::Other(err)) => return Err(err),
+                            };
+                        verify_read_only(&tool_def)?;
+                        let call_id = next_id;
+                        let msg = json!({
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "tools/call",
+                            "params": { "name": tool_name, "arguments": arguments },
+                        });
+                        match remote_post(&target, session.as_deref(), &msg).await? {
+                            RemoteReply::Answered(reply) => return unwrap_jsonrpc_result(&reply),
+                            RemoteReply::Unauthorized if target.oauth && !stale => {}
+                            RemoteReply::Unauthorized => return Err(unauthorized_remote_err()),
+                            RemoteReply::UnsupportedStreamable => {
+                                return Err(McpUiError::BadGateway("remote MCP server rejected tools/call".into()));
+                            }
+                        }
+                    }
+                    RemoteInit::Unauthorized if target.oauth && !stale => {}
+                    RemoteInit::Unauthorized => return Err(unauthorized_remote_err()),
+                    RemoteInit::LegacySse => {
+                        let mut legacy = LegacySseSession::open(&target).await?;
+                        legacy.initialize().await?;
+                        let tool_def = legacy.find_tool(tool_name).await?;
+                        verify_read_only(&tool_def)?;
+                        return legacy
+                            .request("tools/call", json!({ "name": tool_name, "arguments": arguments }))
+                            .await;
+                    }
+                }
+            }
+            Err(unauthorized_remote_err())
+        })
+        .await
+        .map_err(|_| McpUiError::GatewayTimeout("remote MCP server timed out".into()))?;
+    }
+
+    Err(McpUiError::BadRequest(format!("MCP server `{}` has no command or URL", connector.id)))
+}
+
 struct LocalMcpSession {
     child: Child,
     stdin: ChildStdin,
@@ -857,6 +991,36 @@ impl LocalMcpSession {
             }
         }
         Err(McpUiError::NotFound(format!("tool `{tool_name}` was not found")))
+    }
+
+    async fn list_all_tools(&mut self) -> Result<Vec<Value>, McpUiError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let listed = self.request("tools/list", params).await?;
+            if let Some(tools) = listed.get("tools").and_then(Value::as_array) {
+                for tool in tools {
+                    if all.len() >= MAX_SHARED_TOOLS_PER_SERVER {
+                        return Ok(all);
+                    }
+                    all.push(tool.clone());
+                }
+            }
+            cursor = listed
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     async fn shutdown(mut self) {
@@ -1214,6 +1378,52 @@ async fn remote_find_tool(
     Err(RemoteFindError::Other(McpUiError::NotFound(format!("tool `{tool_name}` was not found"))))
 }
 
+async fn remote_list_all_tools(
+    target: &RemoteTarget,
+    session: Option<&str>,
+    next_id: &mut i64,
+) -> Result<Vec<Value>, RemoteFindError> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_TOOL_LIST_PAGES {
+        let id = *next_id;
+        *next_id += 1;
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params });
+        let reply = match remote_post(target, session, &msg).await.map_err(RemoteFindError::Other)? {
+            RemoteReply::Answered(r) => r,
+            RemoteReply::Unauthorized => return Err(RemoteFindError::Unauthorized),
+            RemoteReply::UnsupportedStreamable => {
+                return Err(RemoteFindError::Other(McpUiError::BadGateway(
+                    "remote MCP server rejected tools/list".into(),
+                )));
+            }
+        };
+        let listed = unwrap_jsonrpc_result(&reply).map_err(RemoteFindError::Other)?;
+        if let Some(tools) = listed.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if all.len() >= MAX_SHARED_TOOLS_PER_SERVER {
+                    return Ok(all);
+                }
+                all.push(tool.clone());
+            }
+        }
+        cursor = listed
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 async fn parse_http_mcp_response(mut res: reqwest::Response, expected_id: &Value) -> Result<Value, McpUiError> {
     let status = res.status();
     if !status.is_success() {
@@ -1442,6 +1652,36 @@ impl<'a> LegacySseSession<'a> {
             }
         }
         Err(McpUiError::NotFound(format!("tool `{tool_name}` was not found")))
+    }
+
+    async fn list_all_tools(&mut self) -> Result<Vec<Value>, McpUiError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let listed = self.request("tools/list", params).await?;
+            if let Some(tools) = listed.get("tools").and_then(Value::as_array) {
+                for tool in tools {
+                    if all.len() >= MAX_SHARED_TOOLS_PER_SERVER {
+                        return Ok(all);
+                    }
+                    all.push(tool.clone());
+                }
+            }
+            cursor = listed
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 }
 

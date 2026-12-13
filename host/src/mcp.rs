@@ -94,6 +94,7 @@ pub enum Server {
     Composio,
     GroupWorkspace,
     Plugins,
+    RemoteShare,
     /// For coding agents' sessions on this computer that aren't Codync bots (`bot` is empty).
     Network,
 }
@@ -180,6 +181,9 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
             "Tools provided by active Codync plugins installed on this computer.".to_owned(),
             Value::Null,
         ),
+        Server::RemoteShare => {
+            ("codync-remote-share", crate::network::remote_share::MCP_INSTRUCTIONS.to_owned(), Value::Null)
+        }
         // The one server agents that aren't bots add as `codync` (the cloud connector's name too); more tools join it.
         Server::Network => {
             ("codync", crate::chat::team::assistant::INSTRUCTIONS.to_owned(), crate::chat::team::assistant::tools())
@@ -244,6 +248,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                         Server::Computer => computer_tools(port, &token, &bot).await,
                         Server::GroupWorkspace => group_workspace_tools(port, &token, &bot).await,
                         Server::Plugins => plugin_tools(port, &token, &bot).await,
+                        Server::RemoteShare => remote_share_tools(port, &token, &bot).await,
                         _ => json!({"tools": available_tools}),
                     }),
                     None,
@@ -456,6 +461,21 @@ async fn plugin_tools(port: u16, token: &str, bot: &str) -> Value {
     }
 }
 
+/// The `remote-share` tools the host offers for `bot`.
+async fn remote_share_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/remoteShareTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
 /// The call that acknowledges a read of the session's mailbox, made once its result was written.
 struct Ack {
     params: Value,
@@ -560,6 +580,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Composio => ("composioCall", Duration::from_mins(2)),
         Server::GroupWorkspace => ("groupWorkspaceCall", Duration::from_secs(20)),
         Server::Plugins => ("pluginCall", Duration::from_secs(15)),
+        Server::RemoteShare => ("remoteShareCall", Duration::from_secs(25)),
         // A session may wait for its mail, or on a thread.
         Server::Network if params["name"] == "check_inbox" || params["name"] == "thread_wait" => {
             ("agentCall", WAIT_REPLY)
@@ -589,7 +610,8 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                         | Server::Workflows
                         | Server::Network
                         | Server::Connectors
-                        | Server::GroupWorkspace => {
+                        | Server::GroupWorkspace
+                        | Server::RemoteShare => {
                             json!({"content": [{"type": "text", "text": v.to_string()}]})
                         }
                         Server::Composio => json!({"content": [{"type": "text", "text": v["result"].to_string()}]}),
@@ -707,6 +729,7 @@ pub(crate) mod tests {
             ("memory", crate::chat::memory::tools()),
             ("connectors", crate::market::requests::tools()),
             ("composio", crate::market::composio::tools()),
+            ("remote-share", crate::network::remote_share::mcp_tools()),
         ] {
             assert_tool_arrays_declare_items(server, &tools);
         }

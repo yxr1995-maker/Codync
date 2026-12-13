@@ -409,6 +409,186 @@ pub(crate) fn validate_skill_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SkillReadError {
+    PathEscape(String),
+    InvalidId(String),
+    NotFound(String),
+    NotRegularFile(String),
+    TooLarge(String),
+    InvalidUtf8(String),
+    Io(String),
+}
+
+#[cfg(unix)]
+fn open_installed_skill_md_unix(
+    skills_root: &Path,
+    skill_id: &str,
+) -> std::result::Result<std::fs::File, SkillReadError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let canon_root = std::fs::canonicalize(skills_root).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SkillReadError::NotFound(format!("skill '{skill_id}' was not found"))
+        } else {
+            SkillReadError::Io("skills directory is unreadable".into())
+        }
+    })?;
+    let c_root = CString::new(canon_root.as_os_str().as_bytes())
+        .map_err(|_| SkillReadError::PathEscape("skills root contains NUL byte".into()))?;
+    let c_skill_id =
+        CString::new(skill_id).map_err(|_| SkillReadError::PathEscape("skill_id contains NUL byte".into()))?;
+
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_root` is a valid NUL-terminated path string; returns a new FD or -1.
+    let raw_root = unsafe { libc::open(c_root.as_ptr(), dir_flags) };
+    if raw_root < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => SkillReadError::NotFound(format!("skill '{skill_id}' was not found")),
+            Some(libc::ELOOP) => SkillReadError::PathEscape("refusing symlinked skills root".into()),
+            Some(libc::ENOTDIR) => SkillReadError::NotRegularFile("skills root is not a directory".into()),
+            _ => SkillReadError::Io("skills directory is unreadable".into()),
+        });
+    }
+    // SAFETY: `raw_root` is a freshly opened owned descriptor.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    // SAFETY: `root_fd` is a valid open directory FD and `c_skill_id` is NUL-terminated.
+    let raw_skill_dir = unsafe { libc::openat(root_fd.as_raw_fd(), c_skill_id.as_ptr(), dir_flags) };
+    if raw_skill_dir < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => SkillReadError::NotFound(format!("skill '{skill_id}' was not found")),
+            Some(libc::ELOOP) => SkillReadError::PathEscape("refusing symlinked skill directory".into()),
+            Some(libc::ENOTDIR) => {
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `root_fd` is valid, `c_skill_id` is NUL-terminated, and `st` is valid out memory.
+                let rc = unsafe {
+                    libc::fstatat(root_fd.as_raw_fd(), c_skill_id.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+                };
+                if rc == 0 {
+                    // SAFETY: `fstatat` succeeded and initialized `st`.
+                    let st = unsafe { st.assume_init() };
+                    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        return Err(SkillReadError::PathEscape("refusing symlinked skill directory".into()));
+                    }
+                }
+                SkillReadError::NotRegularFile("skill entry is not a directory".into())
+            }
+            _ => SkillReadError::Io("failed to open skill directory".into()),
+        });
+    }
+    // SAFETY: `raw_skill_dir` is a freshly opened owned descriptor.
+    let skill_dir_fd = unsafe { OwnedFd::from_raw_fd(raw_skill_dir) };
+
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `skill_dir_fd` is a valid open directory FD and `"SKILL.md"` is NUL-terminated.
+    let raw_file = unsafe { libc::openat(skill_dir_fd.as_raw_fd(), c"SKILL.md".as_ptr(), file_flags) };
+    if raw_file < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => SkillReadError::NotFound(format!("SKILL.md for '{skill_id}' was not found")),
+            Some(libc::ELOOP) => SkillReadError::PathEscape("refusing symlinked SKILL.md".into()),
+            Some(libc::EISDIR | libc::ENOTDIR | libc::ENXIO) => {
+                SkillReadError::NotRegularFile("SKILL.md is not a regular file".into())
+            }
+            _ => SkillReadError::Io("failed to open SKILL.md".into()),
+        });
+    }
+    // SAFETY: `raw_file` is a freshly opened owned descriptor.
+    let file_fd = unsafe { OwnedFd::from_raw_fd(raw_file) };
+    Ok(std::fs::File::from(file_fd))
+}
+
+#[cfg(not(unix))]
+fn open_installed_skill_md_fallback(
+    skills_root: &Path,
+    skill_id: &str,
+) -> std::result::Result<std::fs::File, SkillReadError> {
+    let canon_root = std::fs::canonicalize(skills_root).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SkillReadError::NotFound(format!("skill '{skill_id}' was not found"))
+        } else {
+            SkillReadError::Io("skills directory is unreadable".into())
+        }
+    })?;
+    let skill_dir = canon_root.join(skill_id);
+    let dir_meta = std::fs::symlink_metadata(&skill_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SkillReadError::NotFound(format!("skill '{skill_id}' was not found"))
+        } else {
+            SkillReadError::Io("failed to inspect skill directory".into())
+        }
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(SkillReadError::PathEscape("refusing symlinked skill directory".into()));
+    }
+    if !dir_meta.is_dir() {
+        return Err(SkillReadError::NotRegularFile("skill entry is not a directory".into()));
+    }
+    let canon_dir = std::fs::canonicalize(&skill_dir)
+        .map_err(|_| SkillReadError::Io("failed to resolve skill directory".into()))?;
+    if !canon_dir.starts_with(&canon_root) || canon_dir.parent() != Some(canon_root.as_path()) {
+        return Err(SkillReadError::PathEscape("skill directory escaped skills root".into()));
+    }
+    let md_path = canon_dir.join("SKILL.md");
+    let md_meta = std::fs::symlink_metadata(&md_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SkillReadError::NotFound(format!("SKILL.md for '{skill_id}' was not found"))
+        } else {
+            SkillReadError::Io("failed to inspect SKILL.md".into())
+        }
+    })?;
+    if md_meta.file_type().is_symlink() {
+        return Err(SkillReadError::PathEscape("refusing symlinked SKILL.md".into()));
+    }
+    if !md_meta.is_file() {
+        return Err(SkillReadError::NotRegularFile("SKILL.md is not a regular file".into()));
+    }
+    std::fs::File::open(&md_path).map_err(|_| SkillReadError::Io("failed to open SKILL.md".into()))
+}
+
+/// Safely reads an installed skill's `SKILL.md` under `skills_root` with traversal, symlink,
+/// regular-file, size-cap, and UTF-8 enforcement (never exposing host OS paths in errors).
+pub(crate) fn read_installed_skill_md_safely(
+    skills_root: &Path,
+    skill_id: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, SkillReadError> {
+    if skill_id.contains("..") || skill_id.contains(['/', '\\', '\0']) {
+        return Err(SkillReadError::PathEscape("skill_id cannot contain path separators or '..'".into()));
+    }
+    if validate_skill_id(skill_id).is_err() {
+        return Err(SkillReadError::InvalidId("invalid skill_id".into()));
+    }
+    #[cfg(unix)]
+    let file = open_installed_skill_md_unix(skills_root, skill_id)?;
+    #[cfg(not(unix))]
+    let file = open_installed_skill_md_fallback(skills_root, skill_id)?;
+
+    // `metadata()` uses `fstat` on the already-opened descriptor, closing TOCTOU races.
+    let md_meta = file.metadata().map_err(|_| SkillReadError::Io("failed to inspect SKILL.md".into()))?;
+    if !md_meta.is_file() {
+        return Err(SkillReadError::NotRegularFile("SKILL.md is not a regular file".into()));
+    }
+    if md_meta.len() > max_bytes as u64 {
+        return Err(SkillReadError::TooLarge(format!("SKILL.md exceeds {max_bytes} bytes limit")));
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(|_| SkillReadError::Io("failed to read SKILL.md".into()))?;
+    if bytes.len() > max_bytes {
+        return Err(SkillReadError::TooLarge(format!("SKILL.md exceeds {max_bytes} bytes limit")));
+    }
+    if bytes.contains(&0) {
+        return Err(SkillReadError::InvalidUtf8("SKILL.md contains NUL bytes".into()));
+    }
+    String::from_utf8(bytes).map_err(|_| SkillReadError::InvalidUtf8("SKILL.md is not valid UTF-8".into()))
+}
+
 fn atomic_write_skill_md(skill_dir: &Path, name: &str, description: &str, body: &str) -> Result<()> {
     let dir_name = skill_dir.file_name().and_then(|n| n.to_str()).context("invalid skill directory name")?;
     validate_skill_id(dir_name)?;
@@ -1885,5 +2065,82 @@ mod tests {
         }
         assert_eq!(res_multi.added.len(), 1);
         assert_eq!(res_multi.added[0]["name"], plugin_skill);
+    }
+
+    #[test]
+    fn read_installed_skill_md_safely_blocks_traversal_symlinks_and_oversize() {
+        let tmp = TempDirGuard::new("codync-safe-skill-read");
+        let root = tmp.0.join("skills");
+        let outside = tmp.0.join("outside.md");
+        std::fs::create_dir_all(root.join("ok-skill")).expect("mkdir ok-skill");
+        std::fs::create_dir_all(root.join("big-skill")).expect("mkdir big-skill");
+        std::fs::create_dir_all(root.join("nul-skill")).expect("mkdir nul-skill");
+        std::fs::write(&outside, "SECRET_OUTSIDE_FILE").expect("write outside");
+        std::fs::write(root.join("ok-skill/SKILL.md"), "---\nname: ok\n---\n\n# Safe\n").expect("write ok");
+        std::fs::write(root.join("big-skill/SKILL.md"), "a".repeat(128)).expect("write big");
+        std::fs::write(root.join("nul-skill/SKILL.md"), b"abc\0def").expect("write nul");
+
+        let ok = read_installed_skill_md_safely(&root, "ok-skill", 4096).expect("valid read");
+        assert!(ok.contains("# Safe"));
+
+        for bad in ["../outside", "ok-skill/SKILL.md", "a\\b", ".."] {
+            assert!(
+                matches!(read_installed_skill_md_safely(&root, bad, 4096), Err(SkillReadError::PathEscape(_))),
+                "expected PathEscape for {bad}"
+            );
+        }
+        assert!(matches!(read_installed_skill_md_safely(&root, "BadUpper", 4096), Err(SkillReadError::InvalidId(_))));
+        assert!(matches!(read_installed_skill_md_safely(&root, "missing", 4096), Err(SkillReadError::NotFound(_))));
+        assert!(matches!(read_installed_skill_md_safely(&root, "big-skill", 64), Err(SkillReadError::TooLarge(_))));
+        assert!(matches!(
+            read_installed_skill_md_safely(&root, "nul-skill", 4096),
+            Err(SkillReadError::InvalidUtf8(_))
+        ));
+
+        std::fs::write(root.join("not-a-dir"), "plain file").expect("write not-a-dir");
+        assert!(matches!(
+            read_installed_skill_md_safely(&root, "not-a-dir", 4096),
+            Err(SkillReadError::NotRegularFile(_))
+        ));
+        std::fs::create_dir_all(root.join("dir-as-md/SKILL.md")).expect("mkdir dir-as-md");
+        assert!(matches!(
+            read_installed_skill_md_safely(&root, "dir-as-md", 4096),
+            Err(SkillReadError::NotRegularFile(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let outside_dir = tmp.0.join("outside_dir");
+            std::fs::create_dir_all(&outside_dir).expect("mkdir outside_dir");
+            std::fs::write(outside_dir.join("SKILL.md"), "OUTSIDE").expect("write outside_dir SKILL.md");
+            std::os::unix::fs::symlink(&outside_dir, root.join("sym-dir")).expect("symlink dir");
+            assert!(matches!(
+                read_installed_skill_md_safely(&root, "sym-dir", 4096),
+                Err(SkillReadError::PathEscape(_))
+            ));
+
+            std::os::unix::fs::symlink(&outside, root.join("sym-dir-to-file")).expect("symlink file");
+            assert!(matches!(
+                read_installed_skill_md_safely(&root, "sym-dir-to-file", 4096),
+                Err(SkillReadError::PathEscape(_))
+            ));
+
+            std::fs::create_dir_all(root.join("sym-md")).expect("mkdir sym-md");
+            std::os::unix::fs::symlink(&outside, root.join("sym-md/SKILL.md")).expect("symlink SKILL.md");
+            assert!(matches!(
+                read_installed_skill_md_safely(&root, "sym-md", 4096),
+                Err(SkillReadError::PathEscape(_))
+            ));
+
+            std::fs::create_dir_all(root.join("fifo-skill")).expect("mkdir fifo-skill");
+            let fifo_path = root.join("fifo-skill/SKILL.md");
+            let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("fifo cstring");
+            // SAFETY: `c_fifo` is a valid NUL-terminated path in an existing temp directory.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(matches!(
+                read_installed_skill_md_safely(&root, "fifo-skill", 4096),
+                Err(SkillReadError::NotRegularFile(_))
+            ));
+        }
     }
 }

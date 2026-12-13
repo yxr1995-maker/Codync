@@ -9,6 +9,7 @@ mod outbox;
 
 use crate::guard::Guard;
 use crate::reach::{Held, Reach};
+use crate::remote_share::{RemoteShareErrorCode, RemoteShareHandler, RemoteShareRequest, RemoteShareResponse};
 use crate::roster::{self, Change, Role, Roster};
 use crate::rules::{self, Rule};
 use crate::types::{Address, Connector, Letter, Message, NodeOptions, Peer, Sent};
@@ -142,6 +143,10 @@ struct Inner {
     workspace_handler: Mutex<Option<Arc<dyn WorkspaceHandler>>>,
     /// Per-peer concurrency limiters for inbound `WorkspaceOp` calls.
     workspace_semaphores: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
+    /// Host handler for authenticated `RemoteShare` RPC calls.
+    remote_share_handler: Mutex<Option<Arc<dyn RemoteShareHandler>>>,
+    /// Per-peer concurrency limiters for inbound `RemoteShare` calls.
+    remote_share_semaphores: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
     /// The command an agent the network knocks on runs to answer.
     reply_command: Mutex<String>,
     /// What the app calls this network; invites carry it (`set_network_name`).
@@ -201,6 +206,8 @@ impl Node {
             dialing: Mutex::default(),
             workspace_handler: Mutex::default(),
             workspace_semaphores: Mutex::default(),
+            remote_share_handler: Mutex::default(),
+            remote_share_semaphores: Mutex::default(),
             reply_command: Mutex::new("codync-network".into()),
             network_name: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -636,6 +643,84 @@ impl Node {
     /// Removes the inbound workspace handler.
     pub fn clear_workspace_handler(&self) {
         *locked(&self.inner.workspace_handler) = None;
+    }
+
+    /// Registers the host handler for inbound cross-machine read-only MCP/skill sharing RPC calls.
+    pub fn set_remote_share_handler(&self, handler: Arc<dyn RemoteShareHandler>) {
+        *locked(&self.inner.remote_share_handler) = Some(handler);
+    }
+
+    /// Removes the inbound remote-share handler.
+    pub fn clear_remote_share_handler(&self) {
+        *locked(&self.inner.remote_share_handler) = None;
+    }
+
+    /// Sends a synchronous read-only remote-share RPC to `computer` on behalf of `caller_agent`.
+    pub async fn remote_share_op(
+        &self,
+        computer: &str,
+        caller_agent: &str,
+        op: RemoteShareRequest,
+        timeout: Duration,
+    ) -> Result<RemoteShareResponse> {
+        if let Err((code, msg)) = wire::check_remote_share(caller_agent, &op) {
+            return Ok(RemoteShareResponse::err(code, msg));
+        }
+        if !self.inner.owns_agent_sender(caller_agent) && !self.inner.is_client_sender(caller_agent) {
+            bail!("{caller_agent} isn't an owned agent or client handle on this computer");
+        }
+        let roster = self.inner.roster()?;
+        let id = roster.find(computer).ok_or_else(|| anyhow!("unknown target computer '{computer}'"))?;
+        let peer_name = roster.name(&id);
+        if id == self.id() {
+            bail!("'{peer_name}' is this computer");
+        }
+        if self.inner.is_known_offline(id) {
+            bail!("target computer '{peer_name}' is offline");
+        }
+        if self.inner.needs_hello(id) {
+            match tokio::time::timeout(timeout, self.inner.hello(id)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    bail!("target computer '{peer_name}' is offline or unreachable: {e:#}");
+                }
+                Err(_) => {
+                    self.inner.saw(id, None);
+                    bail!("target computer '{peer_name}' is offline or unreachable: timed out");
+                }
+            }
+        }
+        let request = Request::RemoteShare { caller_agent: caller_agent.to_owned(), op };
+        match self.inner.call_with_timeout(id, &request, timeout).await {
+            Ok(Response::RemoteShare(resp)) => Ok(resp),
+            Ok(Response::Refused { reason }) => {
+                let lower = reason.to_ascii_lowercase();
+                let code = if lower.contains("does not support") || lower.contains("unsupported") {
+                    RemoteShareErrorCode::Unsupported
+                } else if lower.contains("removed") || lower.contains("not a member") {
+                    RemoteShareErrorCode::UnauthorizedPeer
+                } else {
+                    RemoteShareErrorCode::AccessDenied
+                };
+                Ok(RemoteShareResponse::err(code, reason))
+            }
+            Ok(Response::Later { reason }) => Ok(RemoteShareResponse::err(RemoteShareErrorCode::Busy, reason)),
+            Ok(_) => Ok(RemoteShareResponse::err(
+                RemoteShareErrorCode::Unsupported,
+                format!("{peer_name} gave an unexpected answer to remoteShare"),
+            )),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("unreadable frame") {
+                    return Ok(RemoteShareResponse::err(
+                        RemoteShareErrorCode::Unsupported,
+                        format!("{peer_name} returned an unreadable response (it may not support remote sharing)"),
+                    ));
+                }
+                self.inner.saw(id, None);
+                bail!("target computer '{peer_name}' is offline or unreachable: {msg}");
+            }
+        }
     }
 
     /// Registers a handler for incoming cross-computer `Request::ProfileSync` RPCs.

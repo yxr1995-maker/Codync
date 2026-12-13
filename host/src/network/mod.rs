@@ -10,6 +10,7 @@
 
 mod api;
 mod handles;
+pub mod remote_share;
 pub(crate) mod saved;
 pub mod sessions;
 pub mod workspace_proxy;
@@ -438,6 +439,25 @@ impl Network {
             .collect()
     }
 
+    /// Online paired remote computers eligible for cross-machine read-only MCP/skill discovery.
+    pub fn remote_share_peers(&self) -> Vec<(Slot, Peer)> {
+        self.profile_sync_peers().into_iter().filter(|(_, p)| p.online).collect()
+    }
+
+    /// Sends a synchronous read-only remote-share RPC to `target` (`"<computer>"`, `"<computer>.<network>"`,
+    /// or `"<endpointId>"`).
+    pub async fn remote_share_op(
+        &self,
+        target: &str,
+        caller_agent: &str,
+        op: codync_network::RemoteShareRequest,
+        timeout: Duration,
+    ) -> Result<(Slot, Peer, codync_network::RemoteShareResponse)> {
+        let (slot, peer) = self.resolve_profile_sync_peer(target)?;
+        let resp = slot.node.remote_share_op(&peer.name, caller_agent, op, timeout).await?;
+        Ok((slot, peer, resp))
+    }
+
     /// Resolves a paired peer for login profile sync / OAuth push (`"<computer>"`, `"<computer>.<network>"`,
     /// or `"<endpointId>"`). Rejects unknown, local, ambiguous, or offline targets.
     pub fn resolve_profile_sync_peer(&self, target: &str) -> Result<(Slot, Peer)> {
@@ -633,6 +653,8 @@ pub(crate) fn take_in(
     let slot = Slot { id, name, connector, node: Arc::new(node) };
     slot.node
         .set_workspace_handler(Arc::new(workspace_proxy::HostWorkspaceHandler::new(hub.clone(), slot.name.clone())));
+    slot.node
+        .set_remote_share_handler(Arc::new(remote_share::HostRemoteShareHandler::new(hub.clone(), slot.name.clone())));
     hub.network.register_slot(slot.clone(), &hub.team);
     tokio::spawn(watch(hub.clone(), slot.node.changes()));
     publish(hub);
@@ -660,6 +682,8 @@ pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node)
     register_manage_handler(hub, &node);
     register_profile_sync_handler(hub, &node);
     let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
+    slot.node
+        .set_remote_share_handler(Arc::new(remote_share::HostRemoteShareHandler::new(hub.clone(), slot.name.clone())));
     hub.network.register_slot(slot.clone(), &hub.team);
     publish(hub);
     slot

@@ -12,8 +12,16 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// The methods a bot's MCP servers call the host's tools through.
-const BOT_TOOL_CALLS: [&str; 7] =
-    ["routineCall", "memoryCall", "chatCall", "teamCall", "manageCall", "groupWorkspaceCall", "pluginCall"];
+const BOT_TOOL_CALLS: [&str; 8] = [
+    "routineCall",
+    "memoryCall",
+    "chatCall",
+    "teamCall",
+    "manageCall",
+    "groupWorkspaceCall",
+    "pluginCall",
+    "remoteShareCall",
+];
 
 /// Where a message's files go and are read back from: `bot`'s chat, or with `task` the thread of that task of the
 /// bot's, which the thread's agent reads them from.
@@ -246,6 +254,11 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "pluginCall" => {
             let (bot_id, tool_name) = (str_arg(&b, "botId")?, str_arg(&b, "name")?);
             hub.plugins.call_mcp_tool(hub, bot_id, tool_name, &b["arguments"]).await?
+        }
+        "remoteShareTools" => json!({"tools": crate::network::remote_share::mcp_tools()}),
+        "remoteShareCall" => {
+            let (bot_id, tool_name) = (str_arg(&b, "botId")?, str_arg(&b, "name")?);
+            crate::network::remote_share::call_mcp_host_tool(hub, bot_id, tool_name, &b["arguments"]).await?
         }
         "workspaceAudit" => json!({"entries": hub.workspace_audit_entries()}),
         // A thread the user starts themselves: its first message, as a task of the bot's box, or with no `botId`

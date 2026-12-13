@@ -207,6 +207,7 @@ impl Inner {
         // A dial under way keeps its own lock.
         locked(&self.dialing).retain(|id, _| roster.is_member(id));
         locked(&self.workspace_semaphores).retain(|id, _| roster.is_member(id));
+        locked(&self.remote_share_semaphores).retain(|id, _| roster.is_member(id));
     }
 
     /// Keeps `conn` when none is open to its computer: one that wasn't a member yet when it

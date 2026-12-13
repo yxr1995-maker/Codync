@@ -209,6 +209,8 @@ pub struct Hub {
     pub(crate) mcp_ui: crate::api::mcp_ui::McpUiState,
     /// Login profile cross-machine sync & OAuth exclusive-ownership coordinator.
     pub(crate) profile_sync: crate::agent::profile_sync::Coordinator,
+    /// Cross-machine read-only MCP tool and skill sharing state.
+    pub(crate) remote_share: crate::network::remote_share::State,
     /// This hub, for work a `&self` method hands to another thread.
     me: std::sync::Weak<Self>,
 }
@@ -295,6 +297,7 @@ impl Hub {
             project_settings: crate::agent::project_settings::Cache::default(),
             mcp_ui: crate::api::mcp_ui::McpUiState::default(),
             profile_sync: crate::agent::profile_sync::Coordinator::default(),
+            remote_share: crate::network::remote_share::State::default(),
             analytics: crate::analytics::Analytics::load(&store),
             routines: crate::routines::Routines::default(),
             workflows: crate::workflows::Workflows::default(),

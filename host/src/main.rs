@@ -388,6 +388,13 @@ enum McpServer {
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
     },
+    /// Read-only remote MCP tools and Skills shared across paired computers.
+    RemoteShare {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
 }
 
 /// The database id + local API token live in the database; the token is mirrored to
@@ -596,6 +603,9 @@ async fn host_main() -> Result<()> {
             mcp::serve(bot, port, mcp::Server::GroupWorkspace).await
         }
         Sub::Mcp { server: McpServer::Plugins { bot, port } } => mcp::serve(bot, port, mcp::Server::Plugins).await,
+        Sub::Mcp { server: McpServer::RemoteShare { bot, port } } => {
+            mcp::serve(bot, port, mcp::Server::RemoteShare).await
+        }
         Sub::Mcp { server: McpServer::Network { port, token } } => mcp::serve_network(port, token).await,
         Sub::Mcp { server: McpServer::Local { connector, bot, port } } => mcp::serve_local(connector, bot, port).await,
         Sub::Mcp { server: McpServer::Remote { connector, port } } => mcp::serve_remote(connector, port).await,

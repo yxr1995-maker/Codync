@@ -25,6 +25,7 @@ pub mod guard;
 pub mod hooks;
 mod node;
 mod reach;
+mod remote_share;
 mod roster;
 pub mod rules;
 pub mod sessions;
@@ -35,6 +36,12 @@ mod workspace;
 pub use iroh::EndpointId;
 pub use node::{INVITE_FOR, ManageRequest, Node, ProfileSyncRequest};
 pub use reach::{Reach, post_to_own_claude_session};
+pub use remote_share::{
+    MAX_CONCURRENT_REMOTE_SHARE_PER_PEER, MAX_REMOTE_SHARE_ARGS_BYTES, MAX_REMOTE_SHARE_PAYLOAD, MAX_SERVER_ID_LEN,
+    MAX_SHARED_SKILL_BYTES, MAX_SKILL_ID_LEN, MAX_TOOL_NAME_LEN, REMOTE_SHARE_ACQUIRE_TIMEOUT, REMOTE_SHARE_OP_TIMEOUT,
+    RemoteShareErrorCode, RemoteShareHandler, RemoteSharePayload, RemoteShareRequest, RemoteShareRequestContext,
+    RemoteShareResponse, SharedMcpServerInfo, SharedMcpToolAnnotations, SharedMcpToolInfo, SharedSkillInfo,
+};
 pub use roster::Role;
 pub use rules::{Access, Rule};
 pub use types::{

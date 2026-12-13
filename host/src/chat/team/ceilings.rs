@@ -14,7 +14,7 @@ use std::sync::Mutex;
 /// (a routine, background work, a follow-up, a message to another bot, the bot's instructions, skills, fallbacks or
 /// memory, a dev server, the team) could act later or elsewhere without the ceiling, so it is refused, and so is any
 /// tool added after this list: a new tool is held until it is listed here.
-const UNDER_CEILING: [&str; 22] = [
+const UNDER_CEILING: [&str; 26] = [
     "send_message",
     "send_file",
     "request_decision",
@@ -37,6 +37,10 @@ const UNDER_CEILING: [&str; 22] = [
     "remote_list_dir",
     "remote_read_file",
     "remote_search_files",
+    "remote_shared_mcp_tools",
+    "remote_shared_mcp_call",
+    "remote_shared_skills",
+    "remote_shared_skill_read",
 ];
 
 /// Each bot's ceiling, keyed by the bot whose turn runs (a thread's own id for a thread); a bot under none has no entry.
@@ -136,6 +140,13 @@ mod tests {
                 .into_iter()
                 .filter_map(|t| t["name"].as_str().map(str::to_owned)),
         );
+        offered.extend(
+            crate::network::remote_share::mcp_tools()
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned)),
+        );
         for tool in UNDER_CEILING {
             assert!(offered.iter().any(|t| t == tool), "{tool} isn't a host tool");
         }
@@ -173,6 +184,30 @@ mod tests {
         assert!(ceilings.check_tool("a", "remote_edit_file").is_err(), "remote edits are blocked under a ceiling");
         assert!(ceilings.check_tool("a", "remote_delete_file").is_err(), "remote deletes are blocked under a ceiling");
         assert!(ceilings.check_tool("a", "remote_mkdir").is_err(), "remote mkdir is blocked under a ceiling");
+        assert!(
+            ceilings.check_tool("a", "remote_shared_mcp_tools").is_ok(),
+            "remote shared MCP discovery is allowed under a ceiling"
+        );
+        assert!(
+            ceilings.check_tool("a", "remote_shared_mcp_call").is_ok(),
+            "remote shared read-only MCP call is allowed under a ceiling"
+        );
+        assert!(
+            ceilings.check_tool("a", "remote_shared_skills").is_ok(),
+            "remote shared skills listing is allowed under a ceiling"
+        );
+        assert!(
+            ceilings.check_tool("a", "remote_shared_skill_read").is_ok(),
+            "remote shared skill read is allowed under a ceiling"
+        );
+        assert!(
+            ceilings.check_tool("a", "set_remote_share_policy").is_err(),
+            "policy mutation is blocked under a ceiling"
+        );
+        assert!(
+            ceilings.check_tool("a", "remote_shared_mcp_write").is_err(),
+            "remote write tools are blocked under a ceiling"
+        );
         assert!(ceilings.check_tool("b", "save_routine").is_ok(), "another bot's turn isn't held");
         ceilings.set("a", Access::Allow);
         assert!(!ceilings.holds("a"));

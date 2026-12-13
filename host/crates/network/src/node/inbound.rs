@@ -3,6 +3,10 @@
 use super::{Inner, check_name, locked, remember};
 use crate::guard::digest;
 use crate::reach::Reach;
+use crate::remote_share::{
+    MAX_CONCURRENT_REMOTE_SHARE_PER_PEER, MAX_REMOTE_SHARE_PAYLOAD, REMOTE_SHARE_ACQUIRE_TIMEOUT,
+    REMOTE_SHARE_OP_TIMEOUT, RemoteShareErrorCode, RemoteShareRequest, RemoteShareRequestContext, RemoteShareResponse,
+};
 use crate::roster::Change;
 use crate::rules::{self, Access};
 use crate::types::Message;
@@ -67,8 +71,11 @@ pub(super) async fn take_requests(inner: Weak<Inner>, conn: Connection) {
 }
 
 async fn serve(inner: &Arc<Inner>, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
-    let request: Request = wire::read(&mut recv).await?;
-    let response = inner.answer(peer, request).await;
+    let bytes = wire::read_raw(&mut recv).await?;
+    let response = match serde_json::from_slice::<Request>(&bytes) {
+        Ok(request) => inner.answer(peer, request).await,
+        Err(_) => inner.answer_unknown_frame(peer, &bytes),
+    };
     wire::answer(&mut send, &response).await
 }
 
@@ -77,6 +84,24 @@ fn refuse(reason: impl Into<String>) -> Response {
 }
 
 impl Inner {
+    fn answer_unknown_frame(&self, peer: EndpointId, bytes: &[u8]) -> Response {
+        let Ok(roster) = self.roster() else { return refuse("this computer isn't in a network") };
+        if roster.is_removed(&peer) {
+            return refuse("this computer was removed from the network");
+        }
+        if !roster.is_member(&peer) {
+            return refuse("not a member of this network");
+        }
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && let Some(ty) = map.get("type").and_then(serde_json::Value::as_str)
+            && !ty.is_empty()
+            && ty.len() <= 64
+        {
+            return refuse(format!("unsupported request type '{ty}'"));
+        }
+        refuse("unreadable request frame")
+    }
+
     async fn answer(self: &Arc<Self>, peer: EndpointId, request: Request) -> Response {
         if let Request::Join { network, secret, name } = request {
             return self.admit(peer, &network, &secret, &name).unwrap_or_else(|e| refuse(format!("{e:#}")));
@@ -114,6 +139,10 @@ impl Inner {
                 self.handle_workspace_op(peer, peer_name, caller_agent, group_id, op).await
             }
             Request::ProfileSync { payload } => self.handle_profile_sync(peer, &roster, payload).await,
+            Request::RemoteShare { caller_agent, op } => {
+                let peer_name = roster.name(&peer);
+                self.handle_remote_share(peer, peer_name, caller_agent, op).await
+            }
             Request::Join { .. } => unreachable!("handled above"),
         }
     }
@@ -275,6 +304,99 @@ impl Inner {
                 ))
             }
         }
+    }
+
+    async fn handle_remote_share(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        peer_name: String,
+        caller_agent: String,
+        op: RemoteShareRequest,
+    ) -> Response {
+        self.handle_remote_share_with_timeouts(
+            peer,
+            peer_name,
+            caller_agent,
+            op,
+            REMOTE_SHARE_ACQUIRE_TIMEOUT,
+            REMOTE_SHARE_OP_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn handle_remote_share_with_timeouts(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        peer_name: String,
+        caller_agent: String,
+        op: RemoteShareRequest,
+        acquire_timeout: Duration,
+        op_timeout: Duration,
+    ) -> Response {
+        if let Err((code, msg)) = wire::check_remote_share(&caller_agent, &op) {
+            return Response::RemoteShare(RemoteShareResponse::err(code, msg));
+        }
+        if !self.verify_remote_share_sender(peer, &caller_agent) {
+            return Response::RemoteShare(RemoteShareResponse::err(
+                RemoteShareErrorCode::UnauthorizedPeer,
+                format!("unverified sender {caller_agent}@{peer_name}"),
+            ));
+        }
+        let access = if peer == self.me() {
+            Access::Allow
+        } else {
+            let default = *locked(&self.default_access);
+            rules::access(&locked(&self.rules), default, &peer_name, &caller_agent, "*")
+        };
+        if access == Access::Deny {
+            return Response::RemoteShare(RemoteShareResponse::err(
+                RemoteShareErrorCode::AccessDenied,
+                format!("this computer doesn't accept remote share requests from {caller_agent}@{peer_name}"),
+            ));
+        }
+        let Some(handler) = locked(&self.remote_share_handler).clone() else {
+            return refuse("this computer does not support remote MCP/skill sharing");
+        };
+        let sem = {
+            let mut map = locked(&self.remote_share_semaphores);
+            map.entry(peer).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_SHARE_PER_PEER))).clone()
+        };
+        let Ok(Ok(permit)) = tokio::time::timeout(acquire_timeout, sem.acquire_owned()).await else {
+            return Response::RemoteShare(RemoteShareResponse::err(
+                RemoteShareErrorCode::Busy,
+                "too many concurrent remote share requests from peer",
+            ));
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let ctx = RemoteShareRequestContext {
+            peer_id: peer,
+            peer_name,
+            caller_agent,
+            access,
+            op,
+            cancelled: cancelled.clone(),
+        };
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            handler.handle(ctx).await
+        });
+        let resp = match tokio::time::timeout(op_timeout, worker).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                RemoteShareResponse::err(RemoteShareErrorCode::Internal, format!("remote share worker failed: {err}"))
+            }
+            Err(_) => {
+                cancelled.store(true, Ordering::Relaxed);
+                RemoteShareResponse::err(RemoteShareErrorCode::Timeout, "remote share operation timed out")
+            }
+        };
+        if serde_json::to_vec(&resp).map_or(usize::MAX, |v| v.len()) > MAX_REMOTE_SHARE_PAYLOAD {
+            return Response::RemoteShare(RemoteShareResponse::err(
+                RemoteShareErrorCode::PayloadTooLarge,
+                "remote share response exceeds payload limit",
+            ));
+        }
+        Response::RemoteShare(resp)
     }
 
     /// A letter for one of this computer's agents: checked, then handed to the app or knocked
@@ -872,6 +994,137 @@ mod tests {
         .expect("permit released after worker exited");
         drop(held);
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_OPS_PER_PEER);
+
+        for node in [&desk, &laptop] {
+            node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct EchoRemoteShareHandler {
+        delay_ms: u64,
+        saw_cancelled: Arc<AtomicBool>,
+    }
+
+    impl crate::remote_share::RemoteShareHandler for EchoRemoteShareHandler {
+        fn handle<'a>(
+            &'a self,
+            ctx: RemoteShareRequestContext,
+        ) -> std::pin::Pin<Box<dyn Future<Output = RemoteShareResponse> + Send + 'a>> {
+            Box::pin(async move {
+                if self.delay_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(self.delay_ms);
+                    while Instant::now() < deadline {
+                        if ctx.is_cancelled() {
+                            self.saw_cancelled.store(true, Ordering::Relaxed);
+                            return RemoteShareResponse::err(RemoteShareErrorCode::Timeout, "cancelled");
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                RemoteShareResponse::Ok(crate::remote_share::RemoteSharePayload::SharedSkills { skills: Vec::new() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_share_rpc_enforces_sender_rules_unsupported_and_unknown_frames_over_quic() {
+        use crate::rules::Rule;
+
+        let root = std::env::temp_dir().join(format!("codync-network-rshare-{}", wire::random_hex(8)));
+        let (desk, _) = Node::start(&root.join("desk"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create");
+        desk.set_agents([agent("lead")]);
+
+        let (laptop, _) = Node::start(&root.join("laptop"), &Connector::Private).await.expect("start laptop");
+        laptop.set_default_access(Access::Auto);
+        laptop.set_agents([agent("coder")]);
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join");
+        desk.peers().await.expect("desk hears laptop");
+        laptop.peers().await.expect("laptop hears desk");
+
+        // 1. Unknown future JSON frame returns graceful Refused without breaking subsequent requests.
+        let conn = desk.inner.open(laptop.id()).expect("open conn");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+        send.write_all(br#"{"type":"futureRpcV99","payload":{}}"#).await.expect("write");
+        send.finish().expect("finish");
+        let unknown_resp: Response = wire::read(&mut recv).await.expect("read refused");
+        assert!(
+            matches!(unknown_resp, Response::Refused { ref reason } if reason.contains("unsupported request type 'futureRpcV99'")),
+            "expected Refused for unknown frame type"
+        );
+
+        // 2. Peer without remote_share_handler gracefully maps to Unsupported.
+        let unsupported = desk
+            .remote_share_op("laptop", "lead", RemoteShareRequest::ListSharedSkills, Duration::from_secs(5))
+            .await
+            .expect("returns RemoteShareResponse");
+        assert!(
+            matches!(unsupported, RemoteShareResponse::Err { code: RemoteShareErrorCode::Unsupported, .. }),
+            "expected Unsupported, got {unsupported:?}"
+        );
+
+        // 3. Register handler on laptop; valid sender works, forged sender rejected, Deny rule rejected.
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        laptop.set_remote_share_handler(Arc::new(EchoRemoteShareHandler {
+            delay_ms: 0,
+            saw_cancelled: saw_cancelled.clone(),
+        }));
+
+        let ok = desk
+            .remote_share_op("laptop", "lead", RemoteShareRequest::ListSharedSkills, Duration::from_secs(5))
+            .await
+            .expect("ok");
+        assert!(matches!(ok, RemoteShareResponse::Ok(_)), "expected Ok, got {ok:?}");
+
+        let forged = desk
+            .inner
+            .call(
+                laptop.id(),
+                &Request::RemoteShare { caller_agent: "forged".into(), op: RemoteShareRequest::ListSharedSkills },
+            )
+            .await
+            .expect("forged returns RemoteShare");
+        assert!(matches!(
+            forged,
+            Response::RemoteShare(RemoteShareResponse::Err { code: RemoteShareErrorCode::UnauthorizedPeer, .. })
+        ));
+
+        laptop.set_rules(vec![Rule::new(Access::Deny, "*@desk", "*").expect("deny")]).expect("set_rules");
+        let denied = desk
+            .remote_share_op("laptop", "lead", RemoteShareRequest::ListSharedSkills, Duration::from_secs(5))
+            .await
+            .expect("denied");
+        assert!(matches!(denied, RemoteShareResponse::Err { code: RemoteShareErrorCode::AccessDenied, .. }));
+
+        // 4. Timeout signals cancellation.
+        laptop.set_rules(vec![Rule::new(Access::Allow, "*@desk", "*").expect("allow")]).expect("set_rules");
+        laptop.set_remote_share_handler(Arc::new(EchoRemoteShareHandler {
+            delay_ms: 500,
+            saw_cancelled: saw_cancelled.clone(),
+        }));
+        let timed_out = laptop
+            .inner
+            .handle_remote_share_with_timeouts(
+                desk.id(),
+                "desk".into(),
+                "lead".into(),
+                RemoteShareRequest::ListSharedSkills,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(matches!(
+            timed_out,
+            Response::RemoteShare(RemoteShareResponse::Err { code: RemoteShareErrorCode::Timeout, .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !saw_cancelled.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("handler observed cancellation");
 
         for node in [&desk, &laptop] {
             node.shutdown().await;
