@@ -162,6 +162,13 @@ impl Actor {
             crate::chat::team::Turn::Chat(self.reply_hops.unwrap_or(0))
         };
         self.hub.team.start_turn(&self.cfg.id, team_turn);
+        if let Some(req) = &self.active_request {
+            work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), req.request_id(), req.access());
+        } else if matches!(self.task_source, Source::Request { .. })
+            && let Some((request_id, _task_id, access)) = work::request_for_thread(&self.hub, &self.cfg)
+        {
+            work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), &request_id, access);
+        }
         if hidden {
             self.hidden_turn();
         } else {
@@ -573,14 +580,28 @@ impl Actor {
             }
         }
         if delegated {
+            let has_children = work::request_wait::has_children_for_actor(&self.hub, &self.cfg.id);
             let reply = if stopped {
                 Err(crate::chat::team::no_reply::stopped())
             } else if stop_reason != "end_turn" {
                 Err(crate::chat::team::no_reply::did_not_finish(&stop_reason))
+            } else if let Some(text) = final_text.clone().filter(|s| !s.trim().is_empty()) {
+                Ok(text)
+            } else if has_children {
+                Ok(String::new())
             } else {
-                final_text.clone().filter(|s| !s.trim().is_empty()).ok_or_else(crate::chat::team::no_reply::no_text)
+                Err(crate::chat::team::no_reply::no_text())
             };
-            self.complete_request(reply, stopped);
+            if let Some(request) = self.active_request.take() {
+                work::request_wait::finish_or_park(
+                    &self.hub,
+                    &self.cfg.id,
+                    Some(self.cfg.id.clone()),
+                    request,
+                    reply,
+                    stopped,
+                );
+            }
         }
         self.complete_group(if stopped || failed || stop_reason != "end_turn" {
             Err(anyhow!("turn did not complete ({stop_reason})"))

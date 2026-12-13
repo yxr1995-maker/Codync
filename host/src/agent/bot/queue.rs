@@ -181,19 +181,27 @@ impl Actor {
                 }
                 let old = std::mem::replace(&mut self.base, *base);
                 self.versions.ready(&self.hub, &self.base);
-                // On its own agent the bot takes the new one; on a fallback it keeps that agent (its step may have
-                // moved) until `settle_chain` moves it off one it no longer uses.
-                let mut cfg = if crate::agent::fallback::step_of_in(
+                let on_step0 = crate::agent::fallback::step_of_in(
                     &self.hub.store,
                     &old,
                     &crate::agent::fallback::key_of(&self.cfg),
-                ) == Some(0)
-                {
+                ) == Some(0);
+                let primary_changed = old.backend != self.base.backend
+                    || old.command != self.base.command
+                    || old.login_profile != self.base.login_profile
+                    || old.model != self.base.model
+                    || old.model_options != self.base.model_options;
+                // On its own agent — or when the user explicitly changes primary agent/login/model/options — take
+                // the new Step 0 immediately (clearing any fallback step via `settle_chain` -> `mark_step`).
+                // Otherwise, while on a fallback, keep that agent until `settle_chain` moves it off one it no longer uses.
+                let mut cfg = if on_step0 || primary_changed {
                     crate::agent::fallback::effective_in(&self.hub.store, &self.base, 0)
                 } else {
                     super::fallback::running_in(&self.hub.store, &self.base, &self.cfg)
                 };
-                super::fallback::keep_settled_model_in(&self.hub.store, &old, &self.base, &self.cfg, &mut cfg);
+                if !primary_changed {
+                    super::fallback::keep_settled_model_in(&self.hub.store, &old, &self.base, &self.cfg, &mut cfg);
+                }
                 // The harness reads its own memory's switch when it starts: an agent that can resume its session
                 // restarts into it, one that can't starts afresh.
                 let memory_changed = own_memory::kept(&cfg) != own_memory::kept(&self.cfg);
@@ -341,6 +349,9 @@ impl Actor {
             }
         }
         self.cancel_turn().await;
+        if self.cfg.is_group_chat() || self.active_request.is_some() {
+            work::request_wait::cancel_direct_actor(&self.hub, &self.cfg.id);
+        }
         // A thread whose task waited for a sign-in has no turn to cancel: it no longer needs the user, and its box is
         // looked over again (its task stopped or gave way, so the thread ends).
         if waited
@@ -363,20 +374,24 @@ impl Actor {
     }
 
     async fn cancel_request(&mut self, request_id: &str) {
-        if self.cfg.is_group_chat() {
+        if work::request_wait::cancel_request(&self.hub, request_id) {
+            return;
+        }
+        if self.cfg.is_group_chat() || self.active_request.is_some() {
             if self.active_request.as_ref().is_some_and(|r| r.request_id() == request_id) {
                 self.cancel_turn().await;
                 return;
             }
-            if let Some(pos) = self
-                .queue
-                .iter()
-                .position(|q| matches!(q, Queued::BotRequest(r) if r.request_id() == request_id))
+            if let Some(pos) =
+                self.queue.iter().position(|q| matches!(q, Queued::BotRequest(r) if r.request_id() == request_id))
                 && let Some(Queued::BotRequest(request)) = self.queue.remove(pos)
             {
                 request.cancel();
+                return;
             }
-            return;
+            if self.cfg.is_group_chat() {
+                return;
+            }
         }
         if let Err(error) = work::stop_request(&self.hub, &self.cfg.id, request_id) {
             tracing::warn!(
@@ -777,6 +792,9 @@ impl Actor {
                 self.set_session(Some(&slot), None);
             }
         }
+        if !self.hub.routines.stopping() {
+            work::request_wait::abandon_turn_and_stop_children(&self.hub, &self.cfg.id);
+        }
         self.complete_request(Err(crate::chat::team::no_reply::stopped()), true);
         self.complete_group(Err(anyhow!("stopped")));
         if !shutdown && !self.stopped_for_message && !had_group {
@@ -852,6 +870,7 @@ impl Actor {
         if self.turn.is_some() {
             self.report_turn(false, Some(e), "start_failed");
         }
+        work::request_wait::abandon_turn_and_stop_children(&self.hub, &self.cfg.id);
         self.complete_request(Err(crate::chat::team::no_reply::not_started(format_args!("{e:#}"))), false);
         self.complete_group(Err(anyhow!("couldn't start: {e:#}")));
         if !self.invite_sign_in(e) {
@@ -2159,6 +2178,51 @@ for line in sys.stdin:
         assert!(unrelayed_after.contains(&n3) && unrelayed_after.contains(&n4));
 
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_primary_model_while_on_fallback_switches_to_step_zero_and_clears_fallback_kv() {
+        let dir = std::env::temp_dir().join(format!("codync-bug17a-reconfig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("codync.db")).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = crate::hub::Hub::new(store, "test-host".into(), identity, "tok".into(), 0);
+
+        let initial: crate::store::BotConfig = serde_json::from_value(json!({
+            "id": "b-reconf",
+            "name": "Designer",
+            "backend": "antigravity",
+            "model": "gemini-pro-orchestrator-neon",
+            "modelOptions": {"thought_level": "xhigh"},
+            "fallbacks": [
+                {"backend": "codex", "model": "gpt-5.4", "modelOptions": {"reasoning_effort": "high"}}
+            ]
+        }))
+        .unwrap();
+        hub.store.save_bot(&initial).unwrap();
+
+        let mut actor = super::super::fallback::tests::actor_with(initial.clone(), hub.clone());
+        actor.switch_to(1).await;
+        assert_eq!(actor.cfg.backend, "codex");
+        assert!(hub.store.kv_get("fallback.on.b-reconf").is_some(), "fallback key persisted while on step 1");
+
+        // User edits primary Step 0 model/options while actor is resting on fallback step 1.
+        let mut updated = initial.clone();
+        updated.backend = "antigravity".into();
+        updated.model = Some("claude-opus-5-5".into());
+        updated.model_options.clear();
+        hub.store.save_bot(&updated).unwrap();
+
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        assert!(actor.on_cmd(Cmd::Reconfigure(Box::new(updated)), &done_tx).await);
+
+        assert_eq!(actor.cfg.backend, "antigravity");
+        assert_eq!(actor.cfg.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(actor.cfg.model_options.is_empty(), "stale fallback model_options must not leak");
+        assert_eq!(hub.store.kv_get("fallback.on.b-reconf"), None, "stale fallback.on key must be deleted");
+        assert!(hub.runtime("b-reconf").agent_step.is_none(), "runtime agent_step cleared back to step 0");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

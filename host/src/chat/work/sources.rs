@@ -26,16 +26,30 @@ pub fn source_of(store: &Store, cfg: &BotConfig) -> Source {
     super::task_of(store, cfg).map(|task| task.source).unwrap_or_default()
 }
 
-/// The ceiling a network rule holds thread `cfg`'s turns to: its request's, on another computer's request (`Allow`
-/// for anything else). A request the box no longer holds is held to Ask, so it never works more freely than it got in.
+/// The ceiling a network rule holds thread `cfg`'s turns to: its request's (or its parent request's when spawned
+/// via `add_task`), on another computer's request (`Allow` for anything else). Missing request fails closed to `Ask`.
 pub fn access_of(hub: &Hub, cfg: &BotConfig) -> Access {
     match super::task_of(&hub.store, cfg) {
         Some(task) if matches!(task.source, Source::Request { .. }) => {
             hub.work.requests.locked().get(&task.id).map_or(Access::Ask, BotRequest::access)
         }
+        Some(task) if task.parent_request_id.is_some() => task
+            .parent_request_id
+            .as_deref()
+            .and_then(|req_id| super::request_wait::access_for_request(hub, req_id))
+            .unwrap_or(Access::Ask),
         // An outside app's thread works at the level it was given, kept on its task across restarts.
         _ => super::external::of_thread(&hub.store, cfg).map_or(Access::Allow, |by| by.level.ceiling()),
     }
+}
+
+/// Returns `(request_id, task_id, access)` if `cfg` is a request thread whose boxed `BotRequest` is still live.
+pub(crate) fn request_for_thread(hub: &Hub, cfg: &BotConfig) -> Option<(String, String, Access)> {
+    let task = super::task_of(&hub.store, cfg)?;
+    if !matches!(task.source, Source::Request { .. }) {
+        return None;
+    }
+    hub.work.requests.locked().get(&task.id).map(|req| (req.request_id().to_owned(), task.id.clone(), req.access()))
 }
 
 /// `work_added` for a task that came from `source`.
@@ -192,8 +206,11 @@ pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
     dispatch(hub, bot);
 }
 
-/// Finds the live task holding `request_id` in `bot`'s box (if any) and stops it via [`super::steer::stop`].
+/// Finds the live request `request_id` (parked on derived subtasks or still in `bot`'s box) and stops it.
 pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
+    if super::request_wait::cancel_request(hub, request_id) {
+        return Ok(true);
+    }
     let task_id = {
         let requests = hub.work.requests.locked();
         requests.iter().find(|(_, req)| req.request_id() == request_id).map(|(task_id, _)| task_id.clone())
@@ -357,21 +374,35 @@ fn routine_result(hub: &Hub, bot: &str, task: &Task, run: &str) -> Result<()> {
     hub.routines.complete(hub, run, status, detail, text, &ran)
 }
 
-/// Gives the asking bot its reply: the task's last message, or why there is none.
+/// Gives the asking bot its reply (or parks when waiting on derived `add_task` subtasks).
 fn answer(request: BotRequest, task: &Task) {
+    let hub = request.hub().clone();
     let outcome = task.report.as_ref().map(|report| &report.outcome);
-    match (task.status, outcome) {
+    if task.thread.is_none() && (task.status == Status::Stopped || outcome.is_none()) {
         // Never started: dropping it says it was cancelled before it ran.
-        (Status::Stopped, _) | (_, None) if task.thread.is_none() => drop(request),
-        (Status::Stopped, _) | (_, None) => request.complete(Err(no_reply::stopped()), true),
-        (_, Some(Ok(text))) => request.complete(Ok(text.clone()), false),
+        drop(request);
+        return;
+    }
+    let thread = task.thread.as_deref();
+    let (reply, cancelled) = match (task.status, outcome) {
+        (Status::Stopped, _) | (_, None) => (Err(no_reply::stopped()), true),
+        (_, Some(Ok(text))) => (Ok(text.clone()), false),
         (_, Some(Err(_))) if task.failure == Some(Failure::NoReport) => {
-            request.complete(Err(no_reply::no_text()), false);
+            if thread.is_some_and(|actor| super::request_wait::has_children_for_actor(&hub, actor)) {
+                (Ok(String::new()), false)
+            } else {
+                (Err(no_reply::no_text()), false)
+            }
         }
         (_, Some(Err(why))) if task.failure == Some(Failure::Start) => {
-            request.complete(Err(no_reply::not_started(why.strip_prefix(NOT_STARTED).unwrap_or(why))), false);
+            (Err(no_reply::not_started(why.strip_prefix(NOT_STARTED).unwrap_or(why))), false)
         }
-        (_, Some(Err(why))) => request.complete(Err(no_reply::did_not_finish(why)), false),
+        (_, Some(Err(why))) => (Err(no_reply::did_not_finish(why)), false),
+    };
+    if let Some(actor) = thread {
+        super::request_wait::finish_or_park(&hub, actor, None, request, reply, cancelled);
+    } else {
+        request.complete(reply, cancelled);
     }
 }
 

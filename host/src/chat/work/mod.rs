@@ -35,6 +35,7 @@ pub mod pull;
 mod recall;
 mod rename;
 pub mod reply;
+pub(crate) mod request_wait;
 pub mod rotate;
 mod seen;
 mod sources;
@@ -53,6 +54,7 @@ pub use prompts::Writer;
 pub use prompts::{BRIEF, EACH_TURN, asked, in_thread, relayed, report_notice, report_prompt};
 pub use rename::rename;
 pub use seen::{card_alert_target, mark_seen, user_started};
+pub(crate) use sources::request_for_thread;
 pub use sources::{access_of, add_request, add_routine, add_thread, routines_changed, source_of, stop_request};
 pub use steer::{Steer, cut_in, drop_task, first, retry, start_anyway, stop};
 #[cfg(test)]
@@ -227,6 +229,8 @@ pub struct Work {
     rotate: Mutex<rotate::State>,
     /// Bot → the header rings its `work` last carried (`plan_ring`).
     rings: plan_ring::Rings,
+    /// `BotRequest` turns waiting on derived `add_task` subtasks (`request_wait`).
+    pub(crate) request_wait: request_wait::State,
 }
 
 impl Work {
@@ -536,6 +540,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
     }
     rotate::release(hub, &cfg.id);
     let left = matches!(outcome, Outcome::Waiting { .. });
+    let request_waits_children = request_wait::has_children_for_actor(hub, &cfg.id);
     let mut goes_on = false;
     let mut settled = None;
     let mut asked = None;
@@ -547,6 +552,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
         let Some(task) = tasks::of_thread_mut(tasks, &cfg.id) else {
             return Ok(None);
         };
+        let empty_ok = request_waits_children && matches!(task.source, Source::Request { .. });
         match &outcome {
             Outcome::Waiting { text } => {
                 // The turn asked for the report left work running instead: its report comes once that ends.
@@ -562,6 +568,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
             Outcome::Done(text)
                 if task.settling.is_none()
                     && !task.source.is_routine()
+                    && !empty_ok
                     && report_text(task, text.clone()).is_none()
                     && ask_for_report(hub, cfg, SettleWhy::NoText) =>
             {
@@ -573,7 +580,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
             _ => {}
         }
         asked = task.settling.map(|s| s.why);
-        Ok(end_claimed(tasks, &cfg.id, outcome))
+        Ok(end_claimed_with(tasks, &cfg.id, outcome, empty_ok))
     });
     if let Some(why) = settled {
         settled_event(hub, cfg, why, "asked");
@@ -687,7 +694,11 @@ type Over = (Task, Option<Worktree>);
 
 /// [`end`], with the ended task's worktree claimed.
 fn end_claimed(tasks: &mut [Task], thread: &str, outcome: Outcome) -> Option<Over> {
-    let mut task = end(tasks, thread, outcome)?;
+    end_claimed_with(tasks, thread, outcome, false)
+}
+
+fn end_claimed_with(tasks: &mut [Task], thread: &str, outcome: Outcome, empty_ok: bool) -> Option<Over> {
+    let mut task = end_with(tasks, thread, outcome, empty_ok)?;
     let worktree = worktree::claim(tasks, &task.id);
     // Held for the work that follows it, but its thread removed it: its report says so, not that work goes on there.
     if worktree.is_none()
@@ -722,6 +733,10 @@ fn close(hub: &Arc<Hub>, bot: &str, (task, worktree): Over, then: impl FnOnce(&A
 /// Ends the task `thread` works on, in `tasks`. None: it has none (stopped, or it gave way), or a host restart or a
 /// lost thread cut it off for the first time and it waits again.
 fn end(tasks: &mut [Task], thread: &str, outcome: Outcome) -> Option<Task> {
+    end_with(tasks, thread, outcome, false)
+}
+
+fn end_with(tasks: &mut [Task], thread: &str, outcome: Outcome, empty_ok: bool) -> Option<Task> {
     let front = tasks::front(tasks);
     let task = tasks::of_thread_mut(tasks, thread)?;
     let progress = task.progress.take();
@@ -744,7 +759,8 @@ fn end(tasks: &mut [Task], thread: &str, outcome: Outcome) -> Option<Task> {
                     (Status::Done, Some(Ok(text)), None)
                 }
                 // A routine run with nothing to tell says nothing (`(pass)`), unless the host asked it for its report.
-                None if task.source.is_routine() && task.settling.is_none() => {
+                // A `BotRequest` turn that spawned derived child tasks may also end without extra narration.
+                None if empty_ok || (task.source.is_routine() && task.settling.is_none()) => {
                     (Status::Done, Some(Ok(String::new())), None)
                 }
                 // Asked for its report and gave none (`settling`): what it said along the way is all there is.
@@ -849,6 +865,13 @@ fn finished_properties(task: &Task, agent: Option<&str>) -> serde_json::Map<Stri
 /// request, as the asking bot's reply; a thread the user started, nowhere (they read it there). A report that can't be
 /// handed on stays on its task for the next host start.
 fn deliver(hub: &Hub, bot: &str, task: &Task) {
+    if let Some(req_id) = task.parent_request_id.as_deref() {
+        request_wait::on_child_terminal(hub, req_id, task);
+        if task.report.is_some() {
+            reported(hub, bot, std::slice::from_ref(&task.id));
+        }
+        return;
+    }
     if task.source.is_bot() {
         // With where its work is, as its worktree stands now.
         let Some(report) = task.report.clone().map(|report| Report { worktree: task.worktree.clone(), ..report })
@@ -900,6 +923,7 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
 /// A deleted bot's box goes with it, and so do the requests it hadn't answered.
 pub fn forget(hub: &Hub, bot: &str) {
     let tasks = tasks::load(&hub.store, bot);
+    request_wait::forget_owner(hub, bot);
     sources::forget_requests(hub, &tasks);
     worktree::leave(None, &tasks);
     plain::forget_folders(&tasks);
@@ -982,8 +1006,14 @@ fn pick_up(hub: &Arc<Hub>, bot: &str) -> Result<()> {
     age(hub, bot);
     let (resumed, failed, undelivered, recheck) = tasks::change(hub, bot, |tasks| {
         let recheck = worktree::recheck(tasks);
-        // A request lived in the last process (its notices already say it was interrupted): it is never replayed.
-        tasks.retain(|i| i.status.ended() || !matches!(i.source, Source::Request { .. }));
+        // A request and its derived child tasks lived in the last process (its notices already say it was
+        // interrupted): never replay them, and clear any stale reports on derived subtasks so none leak on startup.
+        tasks.retain(|i| {
+            i.status.ended() || (!matches!(i.source, Source::Request { .. }) && i.parent_request_id.is_none())
+        });
+        for task in tasks.iter_mut().filter(|i| i.parent_request_id.is_some() && i.report.is_some()) {
+            task.report = None;
+        }
         // A thread's actor resumes the turn the last process cut off, or takes over the agent it left running (in
         // the background, which the task waits on); when it won't, nothing of the thread runs.
         let (resumed, cut_off): (Vec<String>, Vec<String>) =

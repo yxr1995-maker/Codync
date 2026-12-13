@@ -3432,6 +3432,109 @@ all done",
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
     }
+
+    #[tokio::test]
+    async fn parked_remote_request_emits_monotonic_heartbeats_and_cascades_cancel_to_children() {
+        let (root, laptop_hub, desk_hub, mut mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
+            Box::pin(paired_remote_hosts()).await;
+        desk_hub.work.request_wait.set_heartbeat_interval_for_test(Duration::from_millis(60));
+        let mika = laptop_hub.store.bot("mika").unwrap().unwrap().config;
+        let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {
+            crate::network::Recipient::There(t) => t,
+            crate::network::Recipient::Here(_) => panic!("expected remote target"),
+        };
+
+        let sent = message(&laptop_hub, &mika, "mika", &to, "derive subtasks").await.unwrap();
+        let req_id = sent["requestId"].as_str().unwrap().to_owned();
+
+        let mut req = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("reviewer receives BotRequest");
+        req.mark_started();
+
+        // Register derived child task in desk_hub and park the remote request.
+        crate::chat::work::request_wait::begin_turn(
+            &desk_hub,
+            "thread-rev",
+            "reviewer",
+            &req_id,
+            codync_network::Access::Allow,
+        );
+        crate::chat::work::request_wait::insert_test_derived_child(
+            &desk_hub,
+            "reviewer",
+            "remote-child-1",
+            "Subtask A",
+            &req_id,
+        );
+        assert!(crate::chat::work::request_wait::record_child_for_request(
+            &desk_hub,
+            "thread-rev",
+            &req_id,
+            "remote-child-1",
+            "Subtask A",
+        ));
+        crate::chat::work::request_wait::finish_or_park(
+            &desk_hub,
+            "thread-rev",
+            None,
+            req,
+            Ok("Delegated".into()),
+            false,
+        );
+
+        // W6-2A: sender side must observe periodic monotonic heartbeats (seq >= 4) while parked.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let history = laptop_hub.store.history("mika", i64::MAX, 50).unwrap();
+                let seq = history
+                    .iter()
+                    .find(|e| e.data["delegationId"] == req_id.as_str())
+                    .and_then(|e| e.data["botMessage"]["stageSeq"].as_u64())
+                    .unwrap_or(0);
+                if seq >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("sender must receive monotonic W6-2A heartbeats past seq 3 while waiting on subtasks");
+
+        // W6-2B: sender cancels the parked remote request -> cascade stops child task on desk and returns Cancelled.
+        let cancel_res = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
+        assert_eq!(cancel_res["status"], "cancelling");
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Cmd::BotReply(r) = mika_rx.recv().await.expect("mika cmd") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("mika receives Cancelled BotReply");
+        assert_eq!(reply.request_id, req_id);
+        assert!(reply.outcome.is_err());
+        assert_eq!(load_request(&laptop_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
+        assert_eq!(load_outbox(&desk_hub.store, &req_id).unwrap().outcome, RequestStatus::Cancelled);
+
+        assert_eq!(
+            crate::chat::work::request_wait::task_status_for_test(&desk_hub, "reviewer", "remote-child-1"),
+            Some(crate::chat::work::Status::Stopped),
+            "remote cancel must cascade-stop derived child"
+        );
+
+        laptop_slot.node.shutdown().await;
+        desk_slot.node.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]

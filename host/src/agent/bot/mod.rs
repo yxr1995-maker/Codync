@@ -54,7 +54,7 @@ pub use commands::{
     remark_saved as remark_agent_skills,
 };
 pub use compaction::{agents_own_size, context_window, offers_threshold};
-pub(crate) use fallback::{kept_step, leave_fallback, owe_move, owe_switch};
+pub(crate) use fallback::{carries_session, kept_step, kept_step_exact, leave_fallback, owe_move, owe_switch};
 use inflight::Inflight;
 pub(crate) use inflight::{forget_running_turn, resumable};
 pub(crate) use launch::{
@@ -1009,6 +1009,7 @@ impl Actor {
                     && self.last_text.is_none()
                     && self.files.summary.is_none()
                     && (self.in_request() || (!self.in_routine() && self.active_group.is_some()))
+                    && !crate::chat::work::request_wait::has_children_for_actor(&self.hub, &self.cfg.id)
             }
             Err(_) => false,
         };
@@ -1165,7 +1166,13 @@ impl Actor {
         self.turn_permit = None;
         crate::chat::work::wake_waiting_bots(&self.hub);
         self.hub.end_turn(&self.cfg.id);
-        self.complete_request(Err(anyhow!("recipient shut down")), true);
+        if self.hub.routines.stopping() {
+            drop(self.active_request.take());
+        } else {
+            crate::chat::work::request_wait::abandon_turn_and_stop_children(&self.hub, &self.cfg.id);
+            self.complete_request(Err(anyhow!("recipient shut down")), true);
+        }
+        crate::chat::work::request_wait::on_actor_shutdown(&self.hub, &self.cfg);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
         self.expire_perms();

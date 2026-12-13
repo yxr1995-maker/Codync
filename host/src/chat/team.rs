@@ -32,6 +32,7 @@ pub use ceilings::Ceilings;
 pub(crate) use remote::{SESSION_WAIT_MS, expire_loop, pump_loop};
 pub use requests::{Requests, Turn};
 
+pub(crate) const MAX_REPLY_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_MESSAGE_BYTES: usize = 32_000;
 /// What an exchange notice keeps of a reply.
 const NOTICE_REPLY_BYTES: usize = 4000;
@@ -162,6 +163,26 @@ impl BotRequest {
         self.lifetime.start();
     }
 
+    pub(crate) fn hub(&self) -> &Arc<Hub> {
+        &self.lifetime.hub
+    }
+
+    /// Returns a cheap cloneable handle for sending periodic `Running` heartbeats while parked on child tasks.
+    pub(crate) fn heartbeat_handle(&self) -> Option<RequestHeartbeat> {
+        if self.lifetime.finished {
+            return None;
+        }
+        match &self.lifetime.back {
+            Back::Remote(to) => Some(RequestHeartbeat {
+                hub: self.lifetime.hub.clone(),
+                to: to.clone(),
+                hops: self.lifetime.hops,
+                target_name: self.lifetime.target_name.clone(),
+            }),
+            Back::Local { .. } | Back::Assistant { .. } => None,
+        }
+    }
+
     /// The bot on this computer that sent it, if one did.
     pub fn sender(&self) -> Option<&str> {
         match &self.lifetime.back {
@@ -213,6 +234,56 @@ impl BotRequest {
             ),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_local_request(
+        hub: &Arc<Hub>,
+        request_id: &str,
+        sender: &str,
+        notice_entry: &str,
+        prompt: &str,
+        access: Access,
+    ) -> Self {
+        Self {
+            prompt: prompt.to_owned(),
+            access,
+            lifetime: MessageLifetime {
+                hub: hub.clone(),
+                request_id: request_id.to_owned(),
+                quote: truncate(prompt, REQUEST_QUOTE_BYTES),
+                back: Back::Local { sender: sender.to_owned() },
+                entries: vec![notice_entry.to_owned()],
+                target_name: "Target".to_owned(),
+                hops: 0,
+                admitted: true,
+                started: true,
+                finished: false,
+            },
+        }
+    }
+}
+
+/// Cloneable handle to emit monotonic `Running` heartbeats for an in-flight cross-computer request while waiting on
+/// derived child subtasks.
+#[derive(Clone)]
+pub(crate) struct RequestHeartbeat {
+    hub: Arc<Hub>,
+    to: remote::Return,
+    hops: u8,
+    target_name: String,
+}
+
+impl RequestHeartbeat {
+    pub(crate) fn send(&self, seq: u32) {
+        remote::heartbeat(
+            &self.hub,
+            &self.to,
+            remote::HeartbeatStage::Running,
+            seq,
+            self.hops,
+            Some(&self.target_name),
+        );
+    }
 }
 
 /// What a recipient's turn came to, on its way back to the bot that sent the request.
@@ -237,6 +308,16 @@ impl BotReply {
 
     pub fn hops(&self) -> u8 {
         self.hops
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outcome(&self) -> std::result::Result<&str, &str> {
+        self.outcome.as_deref().map_err(String::as_str)
     }
 
     fn line(&self) -> String {

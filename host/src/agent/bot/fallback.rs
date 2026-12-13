@@ -9,10 +9,10 @@ mod park;
 mod resend;
 mod tried;
 
-pub(super) use handoff::carries_session;
+pub(crate) use handoff::carries_session;
 pub(crate) use handoff::{owe_move, owe_switch};
 pub(super) use park::resume_step;
-pub(crate) use park::{kept_step, leave_fallback};
+pub(crate) use park::{kept_step, kept_step_exact, leave_fallback};
 
 use super::held::Held;
 use super::{Actor, Done, NoticeStyle};
@@ -125,7 +125,7 @@ pub(super) fn running(base: &BotConfig, current: &BotConfig) -> BotConfig {
 
 /// Store-aware [`running`] including same-engine multi-profile rotation steps.
 pub(super) fn running_in(store: &crate::store::Store, base: &BotConfig, current: &BotConfig) -> BotConfig {
-    match fallback::step_of_in(store, base, &fallback::login::of(current)) {
+    match fallback::step_of_in(store, base, &fallback::key_of(current)) {
         Some(step) => fallback::effective_in(store, base, step),
         None => fallback::on(base, &fallback::chain::own_step(current)),
     }
@@ -160,7 +160,8 @@ pub(super) fn keep_settled_model_in(
     if fallback::login::of(next) != login {
         return;
     }
-    let (Some(was), Some(is)) = (fallback::step_of_in(store, old, &login), fallback::step_of_in(store, base, &login))
+    let key = fallback::key_of(current);
+    let (Some(was), Some(is)) = (fallback::step_of_in(store, old, &key), fallback::step_of_in(store, base, &key))
     else {
         return;
     };
@@ -975,7 +976,7 @@ impl Actor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::agent::bot) mod tests {
     use super::*;
     use crate::hub::Hub;
     use crate::identity::Identity;
@@ -1012,7 +1013,8 @@ mod tests {
         assert_eq!(next.model.as_deref(), Some("sonnet"), "the user picked another model");
     }
 
-    fn actor_with(cfg: BotConfig, hub: std::sync::Arc<Hub>) -> Actor {
+    #[cfg(test)]
+    pub(in crate::agent::bot) fn actor_with(cfg: BotConfig, hub: std::sync::Arc<Hub>) -> Actor {
         let dreamer = mpsc::unbounded_channel().0;
         let lane = Lane::main(&cfg.id);
         Actor {
@@ -1687,5 +1689,52 @@ for line in sys.stdin:
         if let Some(conn) = actor_exhaust.conn.take() {
             conn.acp.kill().await;
         }
+    }
+
+    #[test]
+    fn running_in_and_keep_settled_model_in_match_exact_step_key_on_same_login() {
+        let dir = std::env::temp_dir().join(format!("codync-bug17a-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = test_hub(&dir, false);
+        let base: BotConfig = serde_json::from_value(json!({
+            "id": "b-same-login",
+            "name": "B",
+            "backend": "claude",
+            "model": "opus",
+            "modelOptions": {"effort": "high"},
+            "fallbacks": [
+                {"backend": "claude", "model": "sonnet", "modelOptions": {"effort": "low"}}
+            ]
+        }))
+        .unwrap();
+        let current = fallback::effective_in(&hub.store, &base, 1);
+        assert_eq!(current.model.as_deref(), Some("sonnet"));
+
+        // Non-model edit preserves Step 1's sonnet instead of wrongly matching Step 0 by login.
+        let mut updated = base.clone();
+        updated.description = "new instructions".into();
+        let kept = running_in(&hub.store, &updated, &current);
+        assert_eq!(kept.model.as_deref(), Some("sonnet"), "must stay on Step 1");
+        assert_eq!(kept.description, "new instructions");
+
+        // Changing Step 1's own model on the same login must not keep the stale settled model/options.
+        let mut step1_changed = base.clone();
+        step1_changed.fallbacks[0].model = Some("haiku".into());
+        step1_changed.fallbacks[0].model_options.clear();
+        let mut next = running_in(&hub.store, &step1_changed, &current);
+        keep_settled_model_in(&hub.store, &base, &step1_changed, &current, &mut next);
+        assert_eq!(next.model.as_deref(), Some("opus"), "removed step model must not stay pinned");
+        assert_eq!(next.model_options.get("effort").map(String::as_str), Some("high"));
+
+        // Changing Step 0's model on same login leaves Step 1's options untouched when Step 1 is active.
+        let mut step0_changed = base.clone();
+        step0_changed.model = Some("opus-next".into());
+        step0_changed.model_options.clear();
+        let mut next2 = running_in(&hub.store, &step0_changed, &current);
+        keep_settled_model_in(&hub.store, &base, &step0_changed, &current, &mut next2);
+        assert_eq!(next2.model.as_deref(), Some("sonnet"));
+        assert_eq!(next2.model_options.get("effort").map(String::as_str), Some("low"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,6 +40,14 @@ pub(crate) fn kept_step(store: &Store, base: &BotConfig) -> usize {
     store.kv_get(&on_key(&base.id)).and_then(|b| fallback::step_of_in(store, base, &b)).unwrap_or(0)
 }
 
+/// Whether `fallback.on.<bot>` still matches an exact `key_in` step of `base` (not just a login-level match).
+pub(crate) fn kept_step_exact(store: &Store, base: &BotConfig) -> bool {
+    let Some(saved) = store.kv_get(&on_key(&base.id)) else {
+        return true;
+    };
+    (0..fallback::steps_in(store, base)).any(|s| fallback::key_in(store, base, s) == saved)
+}
+
 /// Bot `base`, which no actor runs, goes back to its own agent: its next start resumes there, not on the fallback it
 /// was on (`kept_step`). Its session is the fallback's: the switch that owes the recap is the caller's (`owe_switch`).
 pub(crate) fn leave_fallback(hub: &Hub, base: &BotConfig) -> anyhow::Result<()> {
@@ -60,7 +68,7 @@ pub(in crate::agent::bot) fn resume_step(hub: &Hub, base: &BotConfig) -> BotConf
 
 impl Actor {
     /// Moves the main session to step `target`'s agent: parks this agent's session and resumes the other's.
-    pub(super) async fn switch_to(&mut self, target: usize) {
+    pub(in crate::agent::bot) async fn switch_to(&mut self, target: usize) {
         let bot = self.base.id.clone();
         let from_login = fallback::login::of(&self.cfg);
         // What this agent has seen of the chat: not a message that starts a turn it won't answer.
