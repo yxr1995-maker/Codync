@@ -6,7 +6,6 @@
 //! responses without being persisted. No schema change.
 
 use crate::api::{revision_arg, validated_group_id};
-use crate::chat::group::concurrency_public::{effective_concurrency_for, host_concurrency_cap};
 use crate::hub::Hub;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -79,10 +78,10 @@ pub(crate) fn stored(hub: &Hub, group_id: &str) -> GroupMeta {
     hub.store.kv_read(&key(group_id)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
-fn with_concurrency_hints(meta: &GroupMeta) -> Result<Value> {
+fn with_concurrency_hints(hub: &Hub, meta: &GroupMeta) -> Result<Value> {
     let mut value = serde_json::to_value(meta)?;
-    value["hostMaxConcurrency"] = json!(host_concurrency_cap());
-    value["effectiveConcurrency"] = json!(effective_concurrency_for(meta.max_concurrency));
+    value["hostMaxConcurrency"] = json!(hub.concurrency.group_hardware_cap());
+    value["effectiveConcurrency"] = json!(hub.concurrency.effective_group_limit(meta.max_concurrency));
     Ok(value)
 }
 
@@ -95,7 +94,7 @@ fn save(hub: &Hub, group_id: &str, meta: GroupMeta, chat_paused: Option<bool>, e
             None => GroupMeta::default(),
         };
         if expected.is_some_and(|revision| revision != current.revision) {
-            return Ok((json!({ "conflict": true, "current": with_concurrency_hints(&current)? }), None));
+            return Ok((json!({ "conflict": true, "current": with_concurrency_hints(hub, &current)? }), None));
         }
         let next_chat_paused = chat_paused.unwrap_or(current.chat_paused);
         let next = GroupMeta { revision: current.revision + 1, chat_paused: next_chat_paused, ..meta };
@@ -104,7 +103,7 @@ fn save(hub: &Hub, group_id: &str, meta: GroupMeta, chat_paused: Option<bool>, e
             return Err(anyhow!("reply policy exceeds the size limit"));
         }
         crate::api::group_kanban::kv_write_tx(tx, &key(group_id), &text)?;
-        Ok((json!({ "meta": with_concurrency_hints(&next)? }), Some((current.chat_paused, next_chat_paused))))
+        Ok((json!({ "meta": with_concurrency_hints(hub, &next)? }), Some((current.chat_paused, next_chat_paused))))
     })?;
     if let Some((prev_paused, next_paused)) = transition {
         if !prev_paused && next_paused {
@@ -131,7 +130,7 @@ pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
         "groupMetaGet" => {
             let group_id = validated_group_id(hub, body)?;
             let meta = record(hub, &group_id)?;
-            Ok(Some(json!({ "meta": with_concurrency_hints(&meta)? })))
+            Ok(Some(json!({ "meta": with_concurrency_hints(hub, &meta)? })))
         }
         "groupMetaSave" => {
             let group_id = validated_group_id(hub, body)?;

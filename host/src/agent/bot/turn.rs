@@ -189,6 +189,10 @@ impl Actor {
         self.leave_gone_folder().await;
         // A new thread that works beside another in one repository does so in a worktree of its own.
         let text = &self.enter_worktree(text).await;
+        if self.active_group.is_none() && self.turn_permit.is_none() {
+            let permit = self.acquire_turn_permit().await?;
+            self.turn_permit = Some(permit);
+        }
         // Memory files changed since (in an editor, say) reach the opening or the next notice.
         let (hub, cfg) = (self.hub.clone(), self.cfg.as_owner());
         let _ = tokio::task::spawn_blocking(move || memory::files::scan(&hub, &cfg)).await;
@@ -224,6 +228,8 @@ impl Actor {
             self.raw_prompt = false;
             self.turn_over(Outcome::Failed(Failure::Restart, work::CUT_OFF.into()));
             self.turn = None;
+            self.turn_permit = None;
+            work::wake_waiting_bots(&self.hub);
             self.end_host_turn(false);
             self.set_inflight(false);
             self.hub.end_turn(&self.cfg.id);
@@ -581,6 +587,7 @@ impl Actor {
         } else {
             Ok(final_text.clone())
         });
+        self.turn_permit = None;
         let goes_on = self.end_task(|| {
             if stopped {
                 Outcome::Stopped
@@ -656,6 +663,7 @@ impl Actor {
         });
         self.wait_for_sign_in(goes_on.as_ref());
         self.hub.end_turn(&self.cfg.id);
+        work::wake_waiting_bots(&self.hub);
         // A room turn's news comes from the group once the room is done (see `group`).
         let more = self.queue.iter().any(|q| matches!(q, Queued::User { .. }));
         // It held back its only answer, a reaction: it said nothing, so there is nothing to tell either.
@@ -680,8 +688,129 @@ impl Actor {
 }
 
 impl Actor {
+    fn take_pending_permit_cancel(&mut self) -> Option<super::PermitCancelKind> {
+        use super::{Cmd, PermitCancelKind};
+        if let Some(pos) = self.pending_cmds.iter().position(|cmd| matches!(cmd, Cmd::Shutdown)) {
+            let _ = self.pending_cmds.remove(pos);
+            self.shutting_down = true;
+            self.stop_requested = true;
+            return Some(PermitCancelKind::Shutdown);
+        }
+        let found = self.pending_cmds.iter().enumerate().find_map(|(idx, cmd)| match cmd {
+            Cmd::Stop => Some((idx, PermitCancelKind::StopAll)),
+            Cmd::CancelGroup { .. } if self.cfg.is_group_chat() => Some((idx, PermitCancelKind::StopAll)),
+            Cmd::CancelGroup { chat } if self.active_group.as_ref().is_some_and(|g| g.lane.chat == *chat) => {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            Cmd::WorkflowStop { step_id } if self.active_workflow.as_deref() == Some(step_id.as_str()) => {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            Cmd::CancelRequest { request_id }
+                if self.active_request.as_ref().is_some_and(|r| r.request_id() == *request_id) =>
+            {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            _ => None,
+        });
+        if let Some((idx, kind)) = found {
+            let _ = self.pending_cmds.remove(idx);
+            self.stop_requested = true;
+            return Some(kind);
+        }
+        None
+    }
+
+    pub(super) async fn acquire_turn_permit(&mut self) -> Result<crate::concurrency::GovernorPermit> {
+        use super::{Cmd, PermitCancelKind, PermitWaitCancelled};
+        if self.shutting_down {
+            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::Shutdown)));
+        }
+        if let Some(kind) = self.take_pending_permit_cancel() {
+            return Err(anyhow!(PermitWaitCancelled(kind)));
+        }
+        let (priority, isolation) = self.turn_priority_and_isolation();
+        let acquire_fut = self.hub.concurrency.acquire(priority, isolation);
+        tokio::pin!(acquire_fut);
+        let deadline = self.routine_deadline.map(tokio::time::Instant::from_std);
+        loop {
+            tokio::select! {
+                biased;
+                cmd = super::recv_cmd(&mut self.cmd_rx) => {
+                    match cmd {
+                        None | Some(Cmd::Shutdown) => {
+                            self.shutting_down = true;
+                            self.stop_requested = true;
+                            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::Shutdown)));
+                        }
+                        Some(Cmd::Stop) => {
+                            self.stop_requested = true;
+                            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::StopAll)));
+                        }
+                        Some(Cmd::WorkflowStop { step_id }) => {
+                            if self.active_workflow.as_deref() == Some(step_id.as_str()) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::WorkflowStop { step_id });
+                        }
+                        Some(Cmd::CancelRequest { request_id }) => {
+                            if self.active_request.as_ref().is_some_and(|r| r.request_id() == request_id) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::CancelRequest { request_id });
+                        }
+                        Some(Cmd::CancelGroup { chat }) => {
+                            if self.cfg.is_group_chat() {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::StopAll)));
+                            }
+                            if self.active_group.as_ref().is_some_and(|g| g.lane.chat == chat) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::CancelGroup { chat });
+                        }
+                        Some(other) => {
+                            self.pending_cmds.push_back(other);
+                        }
+                    }
+                }
+                permit = &mut acquire_fut => return Ok(permit),
+                () = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    return Err(anyhow!(work::SetupTimedOut));
+                }
+            }
+        }
+    }
+
+    fn turn_priority_and_isolation(&self) -> (crate::concurrency::Priority, crate::concurrency::WorkIsolation) {
+        use crate::concurrency::{Priority, WorkIsolation};
+        let priority = if self.in_routine() || self.active_workflow.is_some() {
+            Priority::P3Routine
+        } else if self.in_request() {
+            Priority::P2CrossBot
+        } else if self.cfg.is_thread() {
+            if self.task_source.is_user() { Priority::P0Foreground } else { Priority::P1Interactive }
+        } else if self.source() == TurnSource::User {
+            Priority::P0Foreground
+        } else {
+            Priority::P1Interactive
+        };
+        let is_wt = work::is_worktree(&self.cfg.cwd);
+        let read_only = self.cfg.plan || self.active_group.is_some();
+        let isolation = WorkIsolation::classify(Some(&self.cfg.cwd), is_wt, read_only);
+        (priority, isolation)
+    }
+
     /// Says why the running turn ended early; `stopReason` tells scripts (`codync-host send`) without the words.
-    fn stop_notice(&self, text: &str, reason: &str) {
+    pub(super) fn stop_notice(&self, text: &str, reason: &str) {
         self.notice_data(json!({"text": text, "style": NoticeStyle::Info, "stopReason": reason}));
     }
 

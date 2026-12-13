@@ -672,6 +672,12 @@ mod tests {
             detached_checked: Instant::now(),
             relay: fallback::Relay::default(),
             prompt_id: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
             switch_timeout_override: None,
             rewinding: None,
         }

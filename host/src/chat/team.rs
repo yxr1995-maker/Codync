@@ -260,6 +260,12 @@ impl BotReply {
             entry: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_entry(mut self, entry: String) -> Self {
+        self.entry = Some(entry);
+        self
+    }
 }
 
 /// `replies` reached their sender's turn, or the user stopped it before they did: their notices stop waiting for

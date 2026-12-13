@@ -471,6 +471,51 @@ pub fn turn_over(hub: &Arc<Hub>, bot: &str, stopped: bool) {
     dispatch::run(hub, bot, Some(bot));
 }
 
+const RECOVERY_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Re-dispatches bots whose boxes previously deferred waiting tasks under governor limits or folder leases.
+pub(crate) fn wake_waiting_bots(hub: &Arc<Hub>) {
+    for bot in hub.concurrency.take_waiting_bots() {
+        dispatch(hub, &bot);
+    }
+}
+
+/// Re-dispatches deferred waiting bots once pressure/backpressure cooldown recovery advances.
+pub(crate) fn wake_recovered_waiting_bots(hub: &Arc<Hub>) -> usize {
+    let bots = hub.concurrency.poll_recovery_wake_bots();
+    let count = bots.len();
+    for bot in bots {
+        dispatch(hub, &bot);
+    }
+    count
+}
+
+/// Periodically checks cooled-down governor recovery while `waiting_bots` is non-empty so tasks
+/// delayed only by pressure or 429 cooldown resume without waiting for another task completion.
+pub(crate) fn start_recovery_watcher(hub: &Arc<Hub>) {
+    start_recovery_watcher_with_interval(hub, RECOVERY_WATCH_EVERY);
+}
+
+pub(crate) fn start_recovery_watcher_with_interval(hub: &Arc<Hub>, every: std::time::Duration) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let weak = Arc::downgrade(hub);
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(hub) = weak.upgrade() else { return };
+            if hub.is_stopping() {
+                return;
+            }
+            if hub.concurrency.has_waiting_bots() {
+                wake_recovered_waiting_bots(&hub);
+            }
+        }
+    });
+}
+
 /// Thread `cfg`'s turn ended: its task says how, its result goes where its source reads it (the bot's own work: a
 /// report, as a turn in the chat), and the dispatcher decides what the thread does next. A task the user stopped
 /// reports nothing: they know. While a message the user wrote to its thread still waits for its turn the task isn't
@@ -482,7 +527,10 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
     // A group chat has no task: its room turn's end is the room's (`chat::group`).
     let Some(bot) = cfg.thread_of.as_deref().filter(|_| cfg.in_box()) else { return false };
     let (owner, thread) = (bot.to_owned(), cfg.id.clone());
-    let next = move |hub: &Arc<Hub>| dispatch::run(hub, &owner, Some(&thread));
+    let next = move |hub: &Arc<Hub>| {
+        dispatch::run(hub, &owner, Some(&thread));
+        wake_waiting_bots(hub);
+    };
     if matches!(outcome, Outcome::Stopped | Outcome::Failed(..)) && liveness::is_reclaiming(hub, &cfg.id) {
         return false;
     }
@@ -599,7 +647,10 @@ fn overdue(hub: &Arc<Hub>, bot: &str, thread: &str) {
                 hub.forget_runtime(thread);
             }
             let (owner, thread) = (bot.to_owned(), thread.to_owned());
-            close(hub, bot, over, move |hub| dispatch::run(hub, &owner, Some(&thread)));
+            close(hub, bot, over, move |hub| {
+                dispatch::run(hub, &owner, Some(&thread));
+                wake_waiting_bots(hub);
+            });
         }
         Ok(None) => {}
         Err(error) => {
@@ -895,6 +946,7 @@ pub fn reported(hub: &Hub, bot: &str, delivered: &[String]) {
 /// At host start: old tasks go, and the others pick up where the last process left them.
 pub fn restore(hub: &Arc<Hub>) {
     watch::start(hub);
+    start_recovery_watcher(hub);
     archive::move_old_past(hub);
     let lives = |bot: &str| hub.store.bot(bot).ok().flatten().is_some_and(|r| !r.deleted);
     let threads = hub.store.thread_bots().unwrap_or_default();

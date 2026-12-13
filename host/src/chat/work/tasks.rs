@@ -657,7 +657,8 @@ impl OverCeiling {
 
 /// How many more than `most` work in `in_seats` seats, if more do (never with no ceiling).
 pub(super) fn over_ceiling(in_seats: usize, most: Option<u8>) -> Option<usize> {
-    in_seats.checked_sub(usize::from(most?)).filter(|over| *over > 0)
+    let most = most.filter(|&n| n > 0)?;
+    in_seats.checked_sub(usize::from(most)).filter(|over| *over > 0)
 }
 
 /// Counts `work_over_ceiling`: `over` more of a bot's work than its `maxThreads` takes seats, for `cause`.
@@ -1087,6 +1088,7 @@ pub fn put_working_for_test(store: &Store, bot: &str, thread: &str) {
 
 /// `slow`: the bot runs one thread at a time near the usage limit (its Slow down near usage limit switch).
 fn summary(live: &[(Status, &str, &str)], most: Option<u8>, slow: bool, whose: &str) -> Option<String> {
+    let most = most.filter(|&n| n > 0);
     if live.is_empty() {
         return None;
     }

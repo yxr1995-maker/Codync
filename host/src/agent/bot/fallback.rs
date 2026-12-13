@@ -634,15 +634,37 @@ impl Actor {
             .await
     }
 
+    fn backpressure_kind(reason: Reason) -> Option<crate::concurrency::BackpressureKind> {
+        match reason {
+            Reason::RateLimited => Some(crate::concurrency::BackpressureKind::RateLimit),
+            Reason::UsageLimit => Some(crate::concurrency::BackpressureKind::UsageLimit),
+            Reason::Overloaded => Some(crate::concurrency::BackpressureKind::Overloaded),
+            Reason::OutOfCredits
+            | Reason::SignedOut
+            | Reason::NotStarting
+            | Reason::ModelMissing
+            | Reason::ModeMissing
+            | Reason::EmptyReply => None,
+        }
+    }
+
     async fn fall_back_with_reason(
         &mut self,
         mut reason: Reason,
         error: &anyhow::Error,
         done_tx: &mpsc::UnboundedSender<Done>,
     ) -> bool {
-        let Some(attempt) = self.relay.attempt.clone() else { return false };
+        let Some(attempt) = self.relay.attempt.clone() else {
+            if let Some(kind) = Self::backpressure_kind(reason) {
+                self.hub.concurrency.record_backpressure(kind, &self.cfg.backend);
+            }
+            return false;
+        };
         let mut start_error: Option<anyhow::Error> = None;
         loop {
+            if let Some(kind) = Self::backpressure_kind(reason) {
+                self.hub.concurrency.record_backpressure(kind, &self.cfg.backend);
+            }
             let now = now_ms();
             let (agent, key) = (self.cfg.backend.clone(), fallback::login::of(&self.cfg));
             let login = Login::of(&self.hub.store, &self.cfg);
@@ -722,6 +744,10 @@ impl Actor {
             match self.start_turn(attempt.lane.clone(), &attempt.entries, &attempt.text, false, done_tx).await {
                 Ok(()) => return true,
                 Err(e) => {
+                    if let Some(cancelled) = e.downcast_ref::<super::PermitWaitCancelled>() {
+                        self.handle_permit_cancel(*cancelled).await;
+                        return true;
+                    }
                     let Some(r) = fallback::reason::of(&e) else {
                         self.start_failed(&e);
                         return true;
@@ -864,7 +890,11 @@ impl Actor {
     }
 
     /// A turn that couldn't start: on the next agent if one can take it, otherwise the failure as usual.
-    pub(super) async fn start_error(&mut self, error: anyhow::Error, done_tx: &mpsc::UnboundedSender<Done>) {
+    /// Returns `true` when the queued-turn loop should stop processing further turns (`Stop`/`Shutdown`).
+    pub(super) async fn start_error(&mut self, error: anyhow::Error, done_tx: &mpsc::UnboundedSender<Done>) -> bool {
+        if let Some(cancelled) = error.downcast_ref::<super::PermitWaitCancelled>() {
+            return self.handle_permit_cancel(*cancelled).await;
+        }
         if !self.stop_requested
             && !self.relay.retrying
             && self.transient_start_retries < super::MAX_TRANSIENT_START_RETRIES
@@ -875,16 +905,22 @@ impl Actor {
             self.kill_agent().await;
             tokio::time::sleep(super::TRANSIENT_START_RETRY_DELAY).await;
             let attempt = self.relay.attempt.clone();
-            if let Some(attempt) = attempt
-                && self.start_turn(attempt.lane, &attempt.entries, &attempt.text, false, done_tx).await.is_ok()
-            {
-                return;
+            if let Some(attempt) = attempt {
+                match self.start_turn(attempt.lane, &attempt.entries, &attempt.text, false, done_tx).await {
+                    Ok(()) => return false,
+                    Err(retry_err) => {
+                        if let Some(cancelled) = retry_err.downcast_ref::<super::PermitWaitCancelled>() {
+                            return self.handle_permit_cancel(*cancelled).await;
+                        }
+                    }
+                }
             }
         }
         self.transient_start_retries = 0;
         if !self.fall_back(&error, done_tx).await {
             self.start_failed(&error);
         }
+        self.shutting_down
     }
 
     /// The agent answered a turn: whatever rest it had is over.
@@ -1064,6 +1100,12 @@ mod tests {
             detached_checked: std::time::Instant::now(),
             relay: Relay::default(),
             prompt_id: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: std::collections::VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
             switch_timeout_override: None,
             rewinding: None,
         }

@@ -322,6 +322,12 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         detached_checked: Instant::now(),
         relay: fallback::Relay::default(),
         prompt_id: None,
+        turn_permit: None,
+        cmd_rx: None,
+        pending_cmds: VecDeque::new(),
+        shutting_down: false,
+        defer_queue_start: false,
+        permit_wait_cancelled: false,
         #[cfg(test)]
         switch_timeout_override: None,
         rewinding: None,
@@ -619,11 +625,52 @@ pub(in crate::agent::bot) struct Actor {
     relay: fallback::Relay,
     /// The running turn's `session/prompt`, which a later host can wait on in its place (`adopt`).
     prompt_id: Option<i64>,
+    /// Global concurrency slot and optional same-folder lease held across this turn.
+    turn_permit: Option<crate::concurrency::GovernorPermit>,
+    /// Actor command receiver held inside `Actor` so permit waits remain interruptible by `Stop`/`Shutdown`.
+    cmd_rx: Option<mpsc::UnboundedReceiver<Cmd>>,
+    /// Non-aborting commands received while awaiting a concurrency permit, drained in order on the next loop turn.
+    pending_cmds: VecDeque<Cmd>,
+    shutting_down: bool,
+    defer_queue_start: bool,
+    permit_wait_cancelled: bool,
     #[cfg(test)]
     switch_timeout_override: Option<Duration>,
     /// A rewind waiting for the running turn to end (`rewind`).
     rewinding: Option<rewind::Pending>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PermitCancelKind {
+    StopAll,
+    CurrentTurn,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PermitWaitCancelled(pub(super) PermitCancelKind);
+
+impl PermitWaitCancelled {
+    pub(super) const fn is_shutdown(self) -> bool {
+        matches!(self.0, PermitCancelKind::Shutdown)
+    }
+
+    pub(super) const fn is_stop_all(self) -> bool {
+        matches!(self.0, PermitCancelKind::StopAll)
+    }
+}
+
+impl std::fmt::Display for PermitWaitCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            PermitCancelKind::StopAll => f.write_str("stopped while waiting for concurrency slot"),
+            PermitCancelKind::CurrentTurn => f.write_str("cancelled while waiting for concurrency slot"),
+            PermitCancelKind::Shutdown => f.write_str("shut down while waiting for concurrency slot"),
+        }
+    }
+}
+
+impl std::error::Error for PermitWaitCancelled {}
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -872,6 +919,12 @@ exec python3 -X utf8 -u '{}' "$@"
             detached_checked: std::time::Instant::now(),
             relay: super::fallback::Relay::default(),
             prompt_id: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: std::collections::VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
             switch_timeout_override: Some(std::time::Duration::from_millis(200)),
             rewinding: None,
         };
@@ -991,7 +1044,8 @@ impl Actor {
 
     /// `interrupted`: the previous host process stopped a turn in the bot's chat; resume it first. `kept`: it left
     /// that turn running in the agent's shim, to take over instead.
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>, kept: Option<Kept>) {
+    async fn run(mut self, rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>, kept: Option<Kept>) {
+        self.cmd_rx = Some(rx);
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
         self.done_tx = Some(done_tx.clone());
         let mut flush_tick = tokio::time::interval(Duration::from_millis(300));
@@ -1003,10 +1057,34 @@ impl Actor {
             self.drop_kept(kept, Unkept::NotResumed).await;
         }
         loop {
+            if self.shutting_down {
+                break;
+            }
+            if !self.pending_cmds.is_empty() {
+                self.defer_queue_start = true;
+                while let Some(cmd) = self.pending_cmds.pop_front() {
+                    if !self.on_cmd(cmd, &done_tx).await || self.shutting_down {
+                        self.shutting_down = true;
+                        break;
+                    }
+                }
+                self.defer_queue_start = false;
+                if self.shutting_down {
+                    break;
+                }
+                if self.turn.is_none()
+                    && (!self.queue.is_empty() || self.rewinding.is_some() || self.restart_after_turn)
+                {
+                    self.next_in_queue(&done_tx).await;
+                }
+                if !self.shutting_down && !self.pending_cmds.is_empty() {
+                    continue;
+                }
+            }
             tokio::select! {
-                cmd = rx.recv() => {
+                cmd = recv_cmd(&mut self.cmd_rx) => {
                     let Some(cmd) = cmd else { break };
-                    if !self.on_cmd(cmd, &done_tx).await { break }
+                    if !self.on_cmd(cmd, &done_tx).await || self.shutting_down { break }
                 }
                 Some(file) = self.files.rx.recv() => self.finish_file(file),
                 inc = recv_incoming(&mut self.conn) => self.on_incoming(inc).await,
@@ -1075,6 +1153,17 @@ impl Actor {
         // First: what is let go below (its cards' requests) mustn't reach an agent that stays.
         self.leave_running().await;
         self.files.cancel();
+        if let Some(step) = self.active_workflow.take() {
+            self.routine_deadline = None;
+            self.routine_timed_out = false;
+            let keep = self.hub.workflows.finish(&self.hub, &step, None, None, true);
+            if !keep {
+                let slot = crate::workflows::session_slot(&step);
+                self.set_session(Some(&slot), None);
+            }
+        }
+        self.turn_permit = None;
+        crate::chat::work::wake_waiting_bots(&self.hub);
         self.hub.end_turn(&self.cfg.id);
         self.complete_request(Err(anyhow!("recipient shut down")), true);
         self.complete_group(Err(anyhow!("bot shut down")));
@@ -1148,6 +1237,13 @@ const CANCEL_GRACE: Duration = Duration::from_secs(15);
 async fn recv_incoming(conn: &mut Option<Conn>) -> Option<Incoming> {
     match conn {
         Some(c) => c.rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn recv_cmd(rx: &mut Option<mpsc::UnboundedReceiver<Cmd>>) -> Option<Cmd> {
+    match rx {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }

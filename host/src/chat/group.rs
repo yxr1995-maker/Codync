@@ -45,17 +45,6 @@ use tokio::task::JoinSet;
 /// Absolute safety ceiling on room rounds / replies per user trigger (host hard floor when L2
 /// watchdog is absent, disabled, timed out, or Degraded — never the abandoned 12-turn hard fuse).
 pub(crate) const MAX_SAFETY_CEILING: usize = 50;
-
-/// Read-only entry points for the API layer (the module itself is private to `chat::group`).
-pub mod concurrency_public {
-    pub fn host_concurrency_cap() -> usize {
-        super::concurrency::system_host_cap()
-    }
-
-    pub fn effective_concurrency_for(configured: Option<u8>) -> usize {
-        super::concurrency::system_effective_concurrency(configured)
-    }
-}
 /// A member's turn that runs longer counts as a pass (a test shortens it: `Rooms::set_member_timeout`).
 const MEMBER_TIMEOUT: Duration = Duration::from_mins(10);
 /// Room lines a member is shown per turn.
@@ -281,7 +270,15 @@ async fn dispatch_member(
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
 ) -> MemberOutcome {
-    dispatch_member_inner(&ctx, &member, Some(semaphore), pressure_resources, gate).await
+    dispatch_member_inner(
+        &ctx,
+        &member,
+        Some(semaphore),
+        pressure_resources,
+        gate,
+        crate::concurrency::Priority::P1Interactive,
+    )
+    .await
 }
 
 async fn dispatch_member_pooled(
@@ -289,8 +286,21 @@ async fn dispatch_member_pooled(
     member: GroupMember,
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
+    priority: crate::concurrency::Priority,
 ) -> MemberOutcome {
-    dispatch_member_inner(&ctx, &member, None, pressure_resources, gate).await
+    dispatch_member_inner(&ctx, &member, None, pressure_resources, gate, priority).await
+}
+
+struct GroupPermitGuard {
+    hub: Arc<Hub>,
+    permit: Option<crate::concurrency::GovernorPermit>,
+}
+
+impl Drop for GroupPermitGuard {
+    fn drop(&mut self) {
+        self.permit = None;
+        crate::chat::work::wake_waiting_bots(&self.hub);
+    }
 }
 
 async fn dispatch_member_inner(
@@ -299,6 +309,7 @@ async fn dispatch_member_inner(
     semaphore: Option<Arc<Semaphore>>,
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
+    priority: crate::concurrency::Priority,
 ) -> MemberOutcome {
     if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
         return MemberOutcome::skipped(member);
@@ -315,9 +326,15 @@ async fn dispatch_member_inner(
         member: &member.id,
         member_gen: ctx.member_gen,
     };
-    let _permit = match semaphore {
+    let permit = match semaphore {
         Some(sem) => acquire_permit(&sem, pressure_resources, &gate).await,
         None => None,
+    };
+    let _global_permit = if permit.is_none() {
+        let global = ctx.hub.concurrency.acquire(priority, crate::concurrency::WorkIsolation::ReadOnlyOrChat).await;
+        Some(GroupPermitGuard { hub: Arc::clone(&ctx.hub), permit: Some(global) })
+    } else {
+        None
     };
     if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
         return MemberOutcome::skipped(member);
@@ -559,10 +576,33 @@ fn member_current(hub: &Hub, lane: &Lane, epoch: u64, member: &str, member_gen: 
 pub(crate) fn effective_limit(hub: &Hub, group_id: &str) -> usize {
     let meta = stored_meta(hub, group_id);
     let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
-    let resources = concurrency::SystemResources;
-    let host_cap = concurrency::host_concurrency_cap(&resources);
-    let pressure_cap = concurrency::runtime_pressure_cap(&resources);
-    concurrency::effective_concurrency(&resources, configured, host_cap, pressure_cap)
+    hub.concurrency.effective_group_limit(configured)
+}
+
+fn entry_explicitly_targets_member(entry: &Entry, member: &GroupMember) -> bool {
+    let has_structured =
+        entry.data["directed"] == true && entry.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
+    entry.data["replyTo"]["author"] == member.id.as_str()
+        || specific_mention_in_data(entry, member)
+        || (!has_structured && entry.data["text"].as_str().is_some_and(|t| names(t, member)))
+}
+
+fn ask_priority(hub: &Hub, ask: &rooms::PendingAsk, member: &GroupMember) -> crate::concurrency::Priority {
+    if ask.forced_steer {
+        return crate::concurrency::Priority::P0Foreground;
+    }
+    if ask.round == 0
+        && ask.since.is_none()
+        && ask.late.is_none()
+        && ask
+            .entry_id
+            .as_deref()
+            .and_then(|id| hub.store.entry(id))
+            .is_some_and(|entry| entry_explicitly_targets_member(&entry, member))
+    {
+        return crate::concurrency::Priority::P0Foreground;
+    }
+    crate::concurrency::Priority::P1Interactive
 }
 
 fn group_meta_max_concurrency(hub: &Hub, group_id: &str) -> Option<u8> {
@@ -703,17 +743,8 @@ fn resolve_steer_targets(members: &[GroupMember], admin_id: &str, entry: &Entry)
     if let Some(lead) = members.iter().find(|m| m.lead) {
         return vec![lead.id.clone()];
     }
-    let has_structured =
-        entry.data["directed"] == true && entry.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
-    let specific: Vec<String> = members
-        .iter()
-        .filter(|m| {
-            entry.data["replyTo"]["author"] == m.id.as_str()
-                || specific_mention_in_data(entry, m)
-                || (!has_structured && entry.data["text"].as_str().is_some_and(|t| names(t, m)))
-        })
-        .map(|m| m.id.clone())
-        .collect();
+    let specific: Vec<String> =
+        members.iter().filter(|m| entry_explicitly_targets_member(entry, m)).map(|m| m.id.clone()).collect();
     if !specific.is_empty() {
         return specific;
     }
@@ -1176,7 +1207,9 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let bid = ask.budget_id;
             let round = ask.round;
             let handle = joins.spawn(async move {
-                let outcome = dispatch_member_pooled(ctx, member, resources, gate).await;
+                let outcome =
+                    dispatch_member_pooled(ctx, member, resources, gate, crate::concurrency::Priority::P0Foreground)
+                        .await;
                 (mid, mgen, outcome)
             });
             active.insert(ask.member_id, (mgen, bid, round, handle));
@@ -1256,8 +1289,9 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let mgen = ask.member_gen;
             let bid = ask.budget_id;
             let round = ask.round;
+            let priority = ask_priority(hub, &ask, &member);
             let handle = joins.spawn(async move {
-                let outcome = dispatch_member_pooled(ctx, member, resources, gate).await;
+                let outcome = dispatch_member_pooled(ctx, member, resources, gate, priority).await;
                 (mid, mgen, outcome)
             });
             active.insert(ask.member_id, (mgen, bid, round, handle));
@@ -1332,6 +1366,7 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                 }
                 let (_, budget_id, round, _) = active.remove(&member_id).expect("checked active");
                 in_flight_shown.remove(&member_id);
+                crate::chat::work::wake_waiting_bots(hub);
 
                 if let Some(error) = outcome.fatal {
                     abort_joins(&mut joins, hub, group_id, epoch).await;
@@ -1461,10 +1496,11 @@ fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMembe
     post_member_notice(hub, group_id, lane, &format!("{} couldn't answer here: {error:#}", member.name));
 }
 
-async fn abort_joins<T: 'static>(joins: &mut JoinSet<T>, hub: &Hub, group_id: &str, epoch: u64) {
+async fn abort_joins<T: 'static>(joins: &mut JoinSet<T>, hub: &Arc<Hub>, group_id: &str, epoch: u64) {
     joins.abort_all();
     while joins.join_next().await.is_some() {}
     hub.groups.clear_inflight_for_epoch(group_id, epoch);
+    crate::chat::work::wake_waiting_bots(hub);
 }
 
 /// How a member's turn in a room went ([`ask_member`]).
@@ -1497,6 +1533,40 @@ pub(super) async fn ask_member(
 ) -> Result<Answer> {
     let members = members(hub, group);
     let kind = what.kind;
+    let priority = if trigger_entry
+        .and_then(|id| hub.store.entry(id))
+        .is_some_and(|entry| entry_explicitly_targets_member(&entry, member))
+    {
+        crate::concurrency::Priority::P0Foreground
+    } else {
+        crate::concurrency::Priority::P1Interactive
+    };
+    if !current(hub, lane, epoch) {
+        return Ok(Answer::Unheard);
+    }
+    let mut epoch_rx = hub.groups.subscribe_epoch(&group.id);
+    let permit = {
+        let acquire_fut = hub.concurrency.acquire(priority, crate::concurrency::WorkIsolation::ReadOnlyOrChat);
+        tokio::pin!(acquire_fut);
+        loop {
+            if !current(hub, lane, epoch) {
+                return Ok(Answer::Unheard);
+            }
+            tokio::select! {
+                biased;
+                changed = epoch_rx.changed() => {
+                    if changed.is_err() || !current(hub, lane, epoch) {
+                        return Ok(Answer::Unheard);
+                    }
+                }
+                permit = &mut acquire_fut => break permit,
+            }
+        }
+    };
+    let _global_permit = GroupPermitGuard { hub: Arc::clone(hub), permit: Some(permit) };
+    if !current(hub, lane, epoch) {
+        return Ok(Answer::Unheard);
+    }
     let mut local_meta: Option<(String, String)> = None;
     let answer = match &member.kind {
         MemberKind::Local(cfg) => {
@@ -1658,7 +1728,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     }
     let baseline_kanban_rev = kanban_revision(hub, group_id);
     let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
-    let host_cap = concurrency::system_host_cap();
+    let host_cap = hub.concurrency.group_hardware_cap();
     let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
     // The group's limits (off by default): the room turn stops at the rounds or replies the user set.
     let limits = group(hub, group_id)?.limits;

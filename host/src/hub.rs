@@ -139,6 +139,7 @@ pub struct Hub {
     pub workflows: crate::workflows::Workflows,
     pub team: crate::chat::team::Requests,
     pub ceilings: crate::chat::team::Ceilings,
+    pub concurrency: crate::concurrency::Governor,
     /// The team lock: changes to the team through `manage`, one at a time.
     pub team_writes: crate::chat::manage::Writes,
     /// What outside apps' MCP calls keep while the host runs (`chat::team::control`).
@@ -246,6 +247,42 @@ impl Hub {
         plugins_root: std::path::PathBuf,
     ) -> Arc<Self> {
         #[cfg(test)]
+        let concurrency = crate::concurrency::Governor::for_tests();
+        #[cfg(not(test))]
+        let concurrency = crate::concurrency::Governor::new();
+        Self::new_with_concurrency(store, host_id, identity, token, port, plugins_root, concurrency)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_governor(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        concurrency: crate::concurrency::Governor,
+    ) -> Arc<Self> {
+        Self::new_with_concurrency(
+            store,
+            host_id,
+            identity,
+            token,
+            port,
+            service::data_dir().join("plugins"),
+            concurrency,
+        )
+    }
+
+    fn new_with_concurrency(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        plugins_root: std::path::PathBuf,
+        concurrency: crate::concurrency::Governor,
+    ) -> Arc<Self> {
+        #[cfg(test)]
         crate::agent::init_runtime();
         let (events, _) = broadcast::channel(1024);
         let screen = Arc::new(Screen::new(Screen::load_enabled(&store), events.clone()));
@@ -263,6 +300,7 @@ impl Hub {
             workflows: crate::workflows::Workflows::default(),
             team,
             ceilings: crate::chat::team::Ceilings::default(),
+            concurrency,
             team_writes: crate::chat::manage::Writes::default(),
             control: crate::chat::team::control::Control::default(),
             work: crate::chat::work::Work::default(),

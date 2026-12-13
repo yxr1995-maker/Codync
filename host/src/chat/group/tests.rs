@@ -1814,3 +1814,132 @@ async fn explicit_stop_cancels_all_concurrent_members_and_clears_all_queued_entr
     assert!(room.replies(&main).is_empty(), "explicit stop cancels all in-flight replies");
     room.shutdown().await;
 }
+
+#[test]
+fn ask_priority_promotes_explicit_mentions_replies_and_steers_to_p0() {
+    let dir = std::env::temp_dir().join(format!("codync-ask-prio-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let hub = Hub::new(
+        store,
+        "test".into(),
+        crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+        "tok".into(),
+        0,
+    );
+    let lane = Lane::main("g1");
+    let member_a = GroupMember::local(bot("a", "Alice"));
+    let member_b = GroupMember::local(bot("b", "Bob"));
+
+    let mention_entry = hub.store.insert_entry(&lane, EntryKind::User, 1, &json!({"text": "@alice check"})).unwrap();
+    let broadcast_entry =
+        hub.store.insert_entry(&lane, EntryKind::User, 2, &json!({"text": "hello everyone"})).unwrap();
+    let all_entry = hub.store.insert_entry(&lane, EntryKind::User, 3, &json!({"text": "@all please look"})).unwrap();
+    let reply_entry = hub
+        .store
+        .insert_entry(&lane, EntryKind::User, 4, &json!({"text": "why?", "replyTo": {"id": "m1", "author": "b"}}))
+        .unwrap();
+
+    let base = |entry_id: Option<&str>| rooms::PendingAsk {
+        member_id: "a".into(),
+        member_gen: 0,
+        round: 0,
+        budget_id: 1,
+        entry_id: entry_id.map(str::to_owned),
+        after_seq: None,
+        since: None,
+        late: None,
+        cited_seq: None,
+        forced_steer: false,
+        trigger_seq: 1,
+    };
+
+    assert_eq!(
+        ask_priority(&hub, &base(Some(&mention_entry.id)), &member_a),
+        crate::concurrency::Priority::P0Foreground
+    );
+    assert_eq!(
+        ask_priority(&hub, &base(Some(&mention_entry.id)), &member_b),
+        crate::concurrency::Priority::P1Interactive
+    );
+    assert_eq!(
+        ask_priority(&hub, &base(Some(&broadcast_entry.id)), &member_a),
+        crate::concurrency::Priority::P1Interactive
+    );
+    assert_eq!(ask_priority(&hub, &base(Some(&all_entry.id)), &member_a), crate::concurrency::Priority::P1Interactive);
+    assert_eq!(ask_priority(&hub, &base(Some(&reply_entry.id)), &member_b), crate::concurrency::Priority::P0Foreground);
+    assert_eq!(
+        ask_priority(&hub, &rooms::PendingAsk { forced_steer: true, ..base(Some(&broadcast_entry.id)) }, &member_a),
+        crate::concurrency::Priority::P0Foreground
+    );
+    assert_eq!(
+        ask_priority(&hub, &rooms::PendingAsk { round: 1, ..base(Some(&mention_entry.id)) }, &member_a),
+        crate::concurrency::Priority::P1Interactive
+    );
+    assert_eq!(
+        ask_priority(&hub, &rooms::PendingAsk { since: Some(1), ..base(Some(&mention_entry.id)) }, &member_a),
+        crate::concurrency::Priority::P1Interactive
+    );
+    assert_eq!(
+        ask_priority(&hub, &rooms::PendingAsk { late: Some(1), ..base(Some(&mention_entry.id)) }, &member_a),
+        crate::concurrency::Priority::P1Interactive
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn speak_report_acquires_and_releases_governor_slot() {
+    let room = Room::with(&["a", "b"]);
+    let main = Lane::main(&room.group);
+    let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
+
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            room.hub
+                .concurrency
+                .acquire(crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+                .await,
+        );
+    }
+    assert_eq!(room.hub.concurrency.status().active_count, 8);
+
+    // speak::report must wait for a Governor slot before starting member `a`.
+    speak::report(&room.hub, "a", &crew, report("t1", "BLOCK hold_speak"));
+    room.until(|| room.hub.concurrency.status().waiting_count == 1, "speak waits for governor permit").await;
+    assert!(!room.asked("a"), "member must not run while governor slots are saturated");
+
+    // Free 1 slot -> member `a` starts and holds EXACTLY 1 permit (7 held + 1 speak = 8, neither 0 nor 2).
+    held.pop();
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a starts speak turn").await;
+    let during = room.hub.concurrency.status();
+    assert_eq!(during.active_count, 8, "speak turn must hold exactly 1 governor permit");
+    assert_eq!(during.waiting_count, 0);
+
+    // Finish member `a` -> speak permit releases cleanly (back to 7).
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    room.until(|| room.replies(&main).len() == 1, "a completes speak reply").await;
+    room.until(|| room.hub.concurrency.status().active_count == 7, "speak permit released on completion").await;
+
+    // Re-saturate and stop while speak waits -> ask_member drops its waiting permit immediately and falls back home.
+    held.push(
+        room.hub
+            .concurrency
+            .acquire(crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+            .await,
+    );
+    speak::report(&room.hub, "a", &crew, report("t2", "BLOCK hold_cancel"));
+    room.until(|| room.hub.concurrency.status().waiting_count == 1, "second speak waits for slot").await;
+    stop(&room.hub, &room.group);
+    let fell_back_home = || {
+        room.hub.store.messages_after(&main, 0, 100).unwrap().iter().any(|e| e.data["groupTask"]["task"] == "t2")
+            && room.hub.runtime("a").status == BotStatus::Working
+    };
+    room.until(fell_back_home, "group stop cancels waiting speak permit and falls back home").await;
+    assert_eq!(std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(), 1);
+    let _ = room.hub.send_cmd("a", Cmd::Stop);
+    room.until(|| room.hub.concurrency.status().waiting_count == 0, "private fallback actor cancels cleanly").await;
+    drop(held);
+    assert_eq!(room.hub.concurrency.status().active_count, 0);
+    room.shutdown().await;
+}

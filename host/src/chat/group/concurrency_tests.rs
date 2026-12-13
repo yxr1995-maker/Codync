@@ -1,13 +1,14 @@
 use super::concurrency::tests::FakeResources;
 use super::concurrency::*;
 use super::*;
+use crate::LockExt;
+use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 const GIB: u64 = 1024 * 1024 * 1024;
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn resources(cpus: usize, total_gib: u64, available_gib: u64) -> FakeResources {
     FakeResources { logical_cpus: cpus, total_ram_bytes: total_gib * GIB, available_ram_bytes: available_gib * GIB }
@@ -15,70 +16,48 @@ fn resources(cpus: usize, total_gib: u64, available_gib: u64) -> FakeResources {
 
 #[test]
 fn static_cap_hardware_examples() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let initial = std::env::var(ENV_OVERRIDE).ok();
-    // SAFETY: ENV_LOCK serializes process-wide env var mutation and restores it before returning.
-    unsafe { std::env::remove_var(ENV_OVERRIDE) }
+    let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+    let _env = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
     let fixture = resources(4, 16, 8);
     assert_eq!(host_concurrency_cap(&fixture), 4);
     let fixture = resources(4, 8, 4);
     assert_eq!(host_concurrency_cap(&fixture), 2);
     let fixture = resources(8, 32, 16);
     assert_eq!(host_concurrency_cap(&fixture), 8);
-    if let Some(value) = initial {
-        // SAFETY: ENV_LOCK serializes process-wide env var restoration.
-        unsafe { std::env::set_var(ENV_OVERRIDE, value) }
-    }
 }
 
 #[test]
 fn static_cap_never_leaves_1_to_16() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let initial = std::env::var(ENV_OVERRIDE).ok();
-    // SAFETY: ENV_LOCK serializes process-wide env var mutation and restores it before returning.
-    unsafe { std::env::remove_var(ENV_OVERRIDE) }
+    let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+    let _env = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
     let fixture = resources(0, 0, 0);
     assert_eq!(host_concurrency_cap(&fixture), 1);
     let fixture = resources(1, 1, 1);
     assert_eq!(host_concurrency_cap(&fixture), 1);
     let fixture = resources(64, 1024, 512);
     assert_eq!(host_concurrency_cap(&fixture), 16);
-    if let Some(value) = initial {
-        // SAFETY: ENV_LOCK serializes process-wide env var restoration.
-        unsafe { std::env::set_var(ENV_OVERRIDE, value) }
-    }
 }
 
 #[test]
 fn env_override_is_clamped_and_never_zero() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let initial = std::env::var(ENV_OVERRIDE).ok();
+    let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+    let _restore = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
     let fixture = resources(4, 16, 8);
-    // SAFETY: single-threaded test isolates the override and restores it before returning.
-    unsafe {
-        std::env::set_var(ENV_OVERRIDE, "9");
+    {
+        let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("9"));
+        assert_eq!(host_concurrency_cap(&fixture), 4);
     }
-    assert_eq!(host_concurrency_cap(&fixture), 4);
-    // SAFETY: single-threaded test isolates the override and restores it before returning.
-    unsafe {
-        std::env::set_var(ENV_OVERRIDE, "1");
+    {
+        let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("1"));
+        assert_eq!(host_concurrency_cap(&fixture), 1);
     }
-    assert_eq!(host_concurrency_cap(&fixture), 1);
-    // SAFETY: single-threaded test isolates the override and restores it before returning.
-    unsafe {
-        std::env::set_var(ENV_OVERRIDE, "0");
+    {
+        let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("0"));
+        assert!(host_concurrency_cap(&fixture) >= 1);
     }
-    assert!(host_concurrency_cap(&fixture) >= 1);
-    // SAFETY: single-threaded test isolates the override and restores it before returning.
-    unsafe {
-        std::env::set_var(ENV_OVERRIDE, "not-a-number");
-    }
-    assert!(host_concurrency_cap(&fixture) >= 1);
-    match initial {
-        // SAFETY: single-threaded test restores the prior value before returning.
-        Some(value) => unsafe { std::env::set_var(ENV_OVERRIDE, value) },
-        // SAFETY: single-threaded test restores the prior value before returning.
-        None => unsafe { std::env::remove_var(ENV_OVERRIDE) },
+    {
+        let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("not-a-number"));
+        assert!(host_concurrency_cap(&fixture) >= 1);
     }
 }
 

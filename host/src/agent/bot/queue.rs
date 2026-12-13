@@ -452,13 +452,16 @@ impl Actor {
     }
 
     pub(super) async fn next_in_queue(&mut self, done_tx: &mpsc::UnboundedSender<Done>) {
+        if self.defer_queue_start {
+            return;
+        }
         // A rewind stopped the turn that just ended: it goes first, and takes what waited after its message.
         self.finish_rewind().await;
         if self.turn.is_none() && std::mem::take(&mut self.restart_after_turn) {
             self.restart_agent().await;
         }
         let main = Lane::main(&self.cfg.id);
-        while self.turn.is_none() && !self.queue.is_empty() {
+        while self.turn.is_none() && !self.queue.is_empty() && !self.shutting_down && self.pending_cmds.is_empty() {
             // What the rest of the queue works on is the user's, or this computer's own: only bot replies carry
             // another computer's text.
             self.hub.ceilings.set(&self.cfg.id, Access::Allow);
@@ -473,9 +476,13 @@ impl Actor {
                             self.routine_deadline = Some(Instant::now() + prepared.timeout);
                             let result = self.start_turn(prepared.lane, &[], &prepared.prompt, false, done_tx).await;
                             if let Err(error) = result {
-                                self.routine_deadline = None;
-                                self.hub.workflows.finish(&self.hub, &id, None, Some(&format!("{error:#}")), false);
-                                self.active_workflow = None;
+                                if let Some(cancelled) = error.downcast_ref::<super::PermitWaitCancelled>() {
+                                    if self.handle_permit_cancel(*cancelled).await {
+                                        break;
+                                    }
+                                } else {
+                                    self.fail_unstarted_workflow(&id, &error);
+                                }
                             } else if let Err(error) = crate::workflows::agent_mark_started(&self.hub, &id) {
                                 tracing::warn!(error = format!("{error:#}"), "couldn't mark a workflow step started");
                             }
@@ -505,16 +512,21 @@ impl Actor {
                     self.enforce_turn_turbo_boundary().await;
                     self.reply_hops = replies.iter().map(crate::chat::team::BotReply::hops).max();
                     let prompt = crate::chat::team::reply_prompt(&replies, access);
+                    self.permit_wait_cancelled = false;
                     let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await;
                     let started = result.is_ok();
-                    if let Err(e) = result {
-                        self.start_error(e, done_tx).await;
-                    }
+                    let stop_queue = if let Err(e) = result { self.start_error(e, done_tx).await } else { false };
                     // Only once the agent has the prompt (or the turn failed where the user sees it): a host restart
                     // before that relays them again from their notices. From then on a restart resumes the turn: the
                     // one write that takes them also marks it running.
-                    let running = (started && self.resumes()).then(|| self.inflight_row(true));
-                    crate::chat::team::relayed(&self.hub, &replies, running.as_slice());
+                    // Never mark relayed when cancelled or shut down while waiting for a concurrency permit.
+                    if !self.permit_wait_cancelled && !self.shutting_down {
+                        let running = (started && self.resumes()).then(|| self.inflight_row(true));
+                        crate::chat::team::relayed(&self.hub, &replies, running.as_slice());
+                    }
+                    if stop_queue {
+                        break;
+                    }
                     continue;
                 }
                 Some(Queued::TaskReport(_)) => {
@@ -532,7 +544,11 @@ impl Actor {
                     match self.start_turn(main.clone(), &[], &prompt, false, done_tx).await {
                         // A task this turn adds carries the chain on.
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
-                        Err(e) => self.start_error(e, done_tx).await,
+                        Err(e) => {
+                            if self.start_error(e, done_tx).await {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -546,7 +562,11 @@ impl Actor {
                     match self.start_turn(main.clone(), &[], &prompt, false, done_tx).await {
                         // A task this turn adds carries the chain on, as a report's turn does.
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
-                        Err(e) => self.start_error(e, done_tx).await,
+                        Err(e) => {
+                            if self.start_error(e, done_tx).await {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -558,7 +578,11 @@ impl Actor {
                     match self.start_turn(main.clone(), &[], &prompt, false, done_tx).await {
                         // A task this turn adds carries the chain on, as a report's turn does.
                         Ok(()) => self.hub.work.answering(&self.cfg.id, hops),
-                        Err(e) => self.start_error(e, done_tx).await,
+                        Err(e) => {
+                            if self.start_error(e, done_tx).await {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -568,8 +592,10 @@ impl Actor {
                     };
                     self.host_turn = Some(HostTurn::Opening);
                     self.prompt_call = call;
-                    if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx).await {
-                        self.start_error(e, done_tx).await;
+                    if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx).await
+                        && self.start_error(e, done_tx).await
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -580,8 +606,10 @@ impl Actor {
                     match self.hub.routines.begin_follow_up(&self.hub, &self.cfg.id, &id) {
                         Ok(Some(prompt)) => {
                             self.host_turn = Some(HostTurn::FollowUp);
-                            if let Err(e) = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await {
-                                self.start_error(e, done_tx).await;
+                            if let Err(e) = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await
+                                && self.start_error(e, done_tx).await
+                            {
+                                break;
                             }
                         }
                         // Cancelled while it waited for its turn.
@@ -624,7 +652,11 @@ impl Actor {
                                 self.hub.work.answering(&self.cfg.id, hops);
                             }
                         }
-                        Err(e) => self.start_error(e, done_tx).await,
+                        Err(e) => {
+                            if self.start_error(e, done_tx).await {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -643,8 +675,10 @@ impl Actor {
                     request.mark_started();
                     self.active_request = Some(request);
                     let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await;
-                    if let Err(e) = result {
-                        self.start_error(e, done_tx).await;
+                    if let Err(e) = result
+                        && self.start_error(e, done_tx).await
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -676,10 +710,142 @@ impl Actor {
             if lane == main {
                 self.handoff = self.take_handoff().or_else(|| self.handoff.take());
             }
-            if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await {
-                self.start_error(e, done_tx).await;
+            if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await
+                && self.start_error(e, done_tx).await
+            {
+                break;
             }
         }
+    }
+
+    fn drain_pending_turns_to_queue(&mut self) {
+        let mut remaining = std::collections::VecDeque::new();
+        while let Some(cmd) = self.pending_cmds.pop_front() {
+            match cmd {
+                Cmd::FollowUp(id) => self.queue.push_back(Queued::FollowUp(id)),
+                Cmd::TaskReport(report) => self.queue.push_back(Queued::TaskReport(report)),
+                Cmd::WorkflowStep { step_id } => self.queue.push_back(Queued::WorkflowStep(step_id)),
+                Cmd::Watchdog(stuck) => {
+                    self.queue.retain(|q| !matches!(q, Queued::Watchdog(s) if s.thread() == stuck.thread()));
+                    self.queue.push_back(Queued::Watchdog(stuck));
+                }
+                Cmd::TaskAnswer { prompt, hops } => self.queue.push_back(Queued::TaskAnswer { prompt, hops }),
+                Cmd::Send { lane, entry_id, mut text } => {
+                    if self.cfg.is_thread() || !self.try_decision_message(&lane, &entry_id, &mut text) {
+                        self.queue.push_back(Queued::User { lane, entry_id, text });
+                    }
+                }
+                Cmd::Group(turn) => {
+                    self.queue.retain(|q| !matches!(q, Queued::Group(g) if g.lane == turn.lane));
+                    self.queue.push_back(Queued::Group(turn));
+                }
+                Cmd::BotRequest(request) if self.cfg.is_group_chat() => {
+                    self.queue.push_back(Queued::BotRequest(request));
+                }
+                // Buffered BotReply commands received while waiting for a permit were never handed to the agent:
+                // leave them out of `queue` during `StopAll` so `stop()` does not falsely mark them relayed.
+                Cmd::BotReply(_) => {}
+                Cmd::Prompt { text, call } => self.queue.push_back(Queued::Prompt { text, call }),
+                other => remaining.push_back(other),
+            }
+        }
+        self.pending_cmds = remaining;
+    }
+
+    pub(super) async fn handle_permit_cancel(&mut self, cancelled: super::PermitWaitCancelled) -> bool {
+        self.permit_wait_cancelled = true;
+        self.cancel_unstarted_turn(cancelled.is_shutdown());
+        if cancelled.is_stop_all() {
+            self.drain_pending_turns_to_queue();
+            self.stop().await;
+            return true;
+        }
+        cancelled.is_shutdown()
+    }
+
+    fn cancel_unstarted_turn(&mut self, shutdown: bool) {
+        if self.turn.is_some() {
+            self.report_turn(true, None, "cancelled");
+        }
+        let had_group = self.active_group.is_some();
+        if let Some(step) = self.active_workflow.take() {
+            self.routine_deadline = None;
+            self.routine_timed_out = false;
+            let keep = self.hub.workflows.finish(&self.hub, &step, None, None, true);
+            if !keep {
+                let slot = crate::workflows::session_slot(&step);
+                self.set_session(Some(&slot), None);
+            }
+        }
+        self.complete_request(Err(crate::chat::team::no_reply::stopped()), true);
+        self.complete_group(Err(anyhow!("stopped")));
+        if !shutdown && !self.stopped_for_message && !had_group {
+            self.stop_notice("Stopped.", "cancelled");
+        }
+        self.turn_permit = None;
+        let _ = self.end_task(|| Outcome::Stopped);
+        self.forget_tried();
+        self.relay.carried = None;
+        self.compacting = None;
+        self.raw_prompt = false;
+        self.turn = None;
+        self.turn_deadline = None;
+        self.turn_timed_out = false;
+        self.last_progress = None;
+        self.turn_silent_timed_out = false;
+        self.routine_deadline = None;
+        self.routine_timed_out = false;
+        self.reply_hops = None;
+        self.stop_requested = false;
+        self.end_host_turn(false);
+        memory::turns::drop_turn(&self.cfg.id);
+        self.set_inflight(false);
+        self.hub.set_runtime(&self.id(), |r| {
+            r.status = BotStatus::Idle;
+            r.activity.clear();
+            r.started_at = None;
+            r.lane = None;
+            r.message = None;
+            r.session = None;
+        });
+        self.hub.end_turn(&self.cfg.id);
+        work::wake_waiting_bots(&self.hub);
+    }
+
+    fn fail_unstarted_workflow(&mut self, step_id: &str, error: &anyhow::Error) {
+        if self.turn.is_some() {
+            self.report_turn(false, Some(error), "start_failed");
+        }
+        self.turn_permit = None;
+        self.routine_deadline = None;
+        self.routine_timed_out = false;
+        let keep = self.hub.workflows.finish(&self.hub, step_id, None, Some(&format!("{error:#}")), false);
+        if !keep {
+            let slot = crate::workflows::session_slot(step_id);
+            self.set_session(Some(&slot), None);
+        }
+        self.active_workflow = None;
+        self.forget_tried();
+        self.relay.carried = None;
+        self.turn = None;
+        self.turn_deadline = None;
+        self.turn_timed_out = false;
+        self.last_progress = None;
+        self.turn_silent_timed_out = false;
+        self.reply_hops = None;
+        self.end_host_turn(false);
+        memory::turns::drop_turn(&self.cfg.id);
+        self.set_inflight(false);
+        self.hub.set_runtime(&self.id(), |r| {
+            r.status = BotStatus::Failed;
+            r.activity = "Couldn't start".into();
+            r.started_at = None;
+            r.lane = None;
+            r.message = None;
+            r.session = None;
+        });
+        self.hub.end_turn(&self.cfg.id);
+        work::wake_waiting_bots(&self.hub);
     }
 
     pub(super) fn start_failed(&mut self, e: &anyhow::Error) {
@@ -692,6 +858,7 @@ impl Actor {
             // `{:#}` keeps the reason ("starting `npx …`: EACCES"), not just "agent process exited".
             self.failure_notice(e, &format!("Couldn't start the agent: {e:#}"), "start_failed");
         }
+        self.turn_permit = None;
         let goes_on = self.end_task(|| Outcome::start_failed(e));
         self.forget_tried();
         // What the chain carried in (a recap, a takeover) was this turn's; the user's handoff waits for the next.
@@ -716,6 +883,7 @@ impl Actor {
         });
         self.wait_for_sign_in(goes_on.as_ref());
         self.hub.end_turn(&self.cfg.id);
+        work::wake_waiting_bots(&self.hub);
     }
 
     /// The host-started turn is over; what it was, for the turn's end to act on. `answered`: the agent ended it
@@ -794,7 +962,11 @@ impl Actor {
             RESUME_PROMPT.to_owned()
         };
         if let Err(e) = self.start_turn(lane, &[], &prompt, true, done_tx).await {
-            self.start_failed(&e);
+            if let Some(cancelled) = e.downcast_ref::<super::PermitWaitCancelled>() {
+                self.handle_permit_cancel(*cancelled).await;
+            } else {
+                self.start_failed(&e);
+            }
         }
     }
 
@@ -1422,6 +1594,12 @@ for line in sys.stdin:
             detached_checked: Instant::now(),
             relay: crate::agent::bot::fallback::Relay::default(),
             prompt_id: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: std::collections::VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
             switch_timeout_override: Some(Duration::from_millis(200)),
             rewinding: None,
         };
@@ -1437,6 +1615,550 @@ for line in sys.stdin:
             .await
             .expect("actor loop must not freeze on stalled Reconfigure")
             .expect("actor task joined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_and_shutdown_cancel_actor_waiting_for_governor_permit_immediately() {
+        let dir = std::env::temp_dir().join(format!("codync-permit-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let hub = crate::hub::Hub::new(
+            store,
+            "permit-cancel-test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).expect("identity"),
+            "test".into(),
+            0,
+        );
+        let cfg = bot("b-wait", "Waiter", dir.to_str().unwrap());
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.spawn_bot(cfg.clone());
+
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(
+                hub.concurrency
+                    .acquire(
+                        crate::concurrency::Priority::P0Foreground,
+                        crate::concurrency::WorkIsolation::ReadOnlyOrChat,
+                    )
+                    .await,
+            );
+        }
+        assert_eq!(hub.concurrency.status().active_count, 8);
+
+        let lane = Lane::main(&cfg.id);
+        let e1 =
+            hub.store.insert_entry(&lane, crate::store::EntryKind::User, 1, &json!({"text": "first"})).expect("e1");
+        hub.send_cmd(&cfg.id, Cmd::Send { lane: lane.clone(), entry_id: e1.id, text: "first".into() })
+            .expect("send e1");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("actor enters permit wait");
+
+        // 1. Cmd::Stop interrupts permit wait immediately and settles runtime to Idle.
+        hub.send_cmd(&cfg.id, Cmd::Stop).expect("send stop");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.concurrency.status().waiting_count > 0 || hub.runtime(&cfg.id).status != BotStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Cmd::Stop must cancel permit wait immediately");
+
+        // 2. Hub::shutdown interrupts permit wait immediately without waiting for the 5s shutdown timeout.
+        let e2 =
+            hub.store.insert_entry(&lane, crate::store::EntryKind::User, 2, &json!({"text": "second"})).expect("e2");
+        hub.send_cmd(&cfg.id, Cmd::Send { lane, entry_id: e2.id, text: "second".into() }).expect("send e2");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("actor enters second permit wait");
+
+        tokio::time::timeout(Duration::from_secs(1), hub.shutdown())
+            .await
+            .expect("shutdown must cancel permit wait promptly without hitting 5s timeout");
+        assert_eq!(hub.concurrency.status().waiting_count, 0);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workflow_step_cancelled_or_shutdown_while_waiting_for_permit_settles_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("codync-wf-permit-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let hub = crate::hub::Hub::new(
+            store,
+            "wf-permit-cancel-test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).expect("identity"),
+            "test".into(),
+            0,
+        );
+        let cfg = bot("b-wf", "WorkflowBot", dir.to_str().unwrap());
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.spawn_bot(cfg.clone());
+
+        let graph: crate::workflows::Graph = serde_json::from_value(json!({
+            "nodes": [
+                {
+                    "id": "n1",
+                    "kind": "trigger",
+                    "at": {"x": 0.0, "y": 0.0},
+                    "fields": {"trigger": "manual"}
+                },
+                {
+                    "id": "n2",
+                    "kind": "agent",
+                    "at": {"x": 100.0, "y": 0.0},
+                    "fields": {"botId": "b-wf", "task": "Run step"}
+                }
+            ],
+            "edges": [
+                {"id": "edge1", "from": "n1", "to": "n2", "type": "text"}
+            ],
+            "strokes": []
+        }))
+        .expect("valid graph");
+        let created = hub.workflows.create(&hub, "CancelTest", Some(graph), None, None, None).expect("create wf");
+        let wf_id = created["workflow"]["id"].as_str().expect("wf id").to_owned();
+
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(
+                hub.concurrency
+                    .acquire(
+                        crate::concurrency::Priority::P0Foreground,
+                        crate::concurrency::WorkIsolation::ReadOnlyOrChat,
+                    )
+                    .await,
+            );
+        }
+
+        let agent_step_id = |detail: &serde_json::Value| -> String {
+            detail["run"]["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|s| s["kind"] == "agent"))
+                .and_then(|s| s["id"].as_str())
+                .expect("agent step id")
+                .to_owned()
+        };
+
+        // 1. WorkflowStop cancels active step waiting on permit and settles workflow_steps to `stopped`.
+        let run1 = crate::workflows::start_run(&hub, &wf_id, "req-wf-1", None, "go").expect("start run 1");
+        let step1 = agent_step_id(&run1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("workflow step enters permit wait");
+
+        hub.send_cmd(&cfg.id, Cmd::WorkflowStop { step_id: step1.clone() }).expect("send WorkflowStop");
+        let step_status = |id: &str| -> String {
+            hub.store
+                .with_immediate(|tx| {
+                    Ok(tx.query_row("SELECT status FROM workflow_steps WHERE id = ?1", [id], |r| {
+                        r.get::<_, String>(0)
+                    })?)
+                })
+                .expect("query step status")
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.concurrency.status().waiting_count > 0
+                || hub.runtime(&cfg.id).status != BotStatus::Idle
+                || step_status(&step1) == "running"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("WorkflowStop must settle step waiting for permit without hanging");
+        assert_eq!(step_status(&step1), "stopped");
+
+        // 2. Hub::shutdown also settles an active WorkflowStep waiting on permit cleanly.
+        let run2 = crate::workflows::start_run(&hub, &wf_id, "req-wf-2", None, "go").expect("start run 2");
+        let step2 = agent_step_id(&run2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second workflow step enters permit wait");
+
+        tokio::time::timeout(Duration::from_secs(1), hub.shutdown())
+            .await
+            .expect("shutdown must cancel workflow step permit wait promptly");
+        assert_eq!(hub.concurrency.status().waiting_count, 0);
+        assert_eq!(step_status(&step2), "stopped");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_cmds_drain_applies_workflow_stop_before_starting_next_buffered_step() {
+        let dir = std::env::temp_dir().join(format!("codync-wf-pending-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let hub = crate::hub::Hub::new(
+            store,
+            "wf-pending-stop-test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).expect("identity"),
+            "test".into(),
+            0,
+        );
+        let cfg = bot("b-wf-drain", "WorkflowDrainBot", dir.to_str().unwrap());
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.spawn_bot(cfg.clone());
+
+        let graph: crate::workflows::Graph = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "n1", "kind": "trigger", "at": {"x": 0.0, "y": 0.0}, "fields": {"trigger": "manual"}},
+                {"id": "n2", "kind": "agent", "at": {"x": 100.0, "y": 0.0}, "fields": {"botId": "b-wf-drain", "task": "Run"}}
+            ],
+            "edges": [{"id": "edge1", "from": "n1", "to": "n2", "type": "text"}],
+            "strokes": []
+        }))
+        .expect("valid graph");
+        let created1 =
+            hub.workflows.create(&hub, "DrainStopTest1", Some(graph.clone()), None, None, None).expect("create wf1");
+        let wf1_id = created1["workflow"]["id"].as_str().expect("wf1 id").to_owned();
+        let created2 = hub.workflows.create(&hub, "DrainStopTest2", Some(graph), None, None, None).expect("create wf2");
+        let wf2_id = created2["workflow"]["id"].as_str().expect("wf2 id").to_owned();
+
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(
+                hub.concurrency
+                    .acquire(
+                        crate::concurrency::Priority::P0Foreground,
+                        crate::concurrency::WorkIsolation::ReadOnlyOrChat,
+                    )
+                    .await,
+            );
+        }
+
+        let agent_step_id = |detail: &serde_json::Value| -> String {
+            detail["run"]["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|s| s["kind"] == "agent"))
+                .and_then(|s| s["id"].as_str())
+                .expect("agent step id")
+                .to_owned()
+        };
+        let step_status = |id: &str| -> String {
+            hub.store
+                .with_immediate(|tx| {
+                    Ok(tx.query_row("SELECT status FROM workflow_steps WHERE id = ?1", [id], |r| {
+                        r.get::<_, String>(0)
+                    })?)
+                })
+                .expect("query step status")
+        };
+
+        let run1 = crate::workflows::start_run(&hub, &wf1_id, "req-drain-1", None, "go").expect("start run 1");
+        let step1 = agent_step_id(&run1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("step1 enters permit wait");
+
+        // While step1 is blocked in acquire_turn_permit(), queue step2, then stop step2, then stop step1.
+        let run2 = crate::workflows::start_run(&hub, &wf2_id, "req-drain-2", None, "go").expect("start run 2");
+        let step2 = agent_step_id(&run2);
+        hub.send_cmd(&cfg.id, Cmd::WorkflowStop { step_id: step2.clone() }).expect("stop step2");
+        hub.send_cmd(&cfg.id, Cmd::WorkflowStop { step_id: step1.clone() }).expect("stop step1");
+
+        // While all 8 permits remain held, BOTH steps must settle immediately and waiting_count must drop to 0.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.concurrency.status().waiting_count > 0
+                || hub.runtime(&cfg.id).status != BotStatus::Idle
+                || step_status(&step1) == "running"
+                || step_status(&step2) == "running"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both step1 and buffered step2 must cancel without waiting on permit");
+        assert_eq!(step_status(&step1), "stopped");
+        assert_eq!(step_status(&step2), "stopped");
+
+        // Releasing slots must not wake or start step2.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(step_status(&step2), "stopped");
+
+        tokio::time::timeout(Duration::from_secs(1), hub.shutdown()).await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acquire_turn_permit_honors_pending_cancel_and_shutdown() {
+        let dir = std::env::temp_dir().join(format!("codync-pending-permit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let hub = crate::hub::Hub::new(
+            store,
+            "pending-permit-test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).expect("identity"),
+            "test".into(),
+            0,
+        );
+        let cfg = bot("b-pend", "PendingBot", dir.to_str().unwrap());
+        let (dreamer, _) = mpsc::unbounded_channel();
+        let make_actor = || Actor {
+            hub: hub.clone(),
+            base: cfg.clone(),
+            cfg: cfg.clone(),
+            conn: None,
+            session_id: None,
+            run_sessions: std::collections::HashMap::new(),
+            lane: Lane::main(&cfg.id),
+            turn_session: None,
+            active_group: None,
+            active_request: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            turn_deadline: None,
+            turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
+            no_text_retried: false,
+            transient_start_retries: 0,
+            session_fresh: false,
+            model_moved: false,
+            unfiled: crate::agent::bot::codex_section::Unfiled::default(),
+            profile_resend: std::collections::HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            applied_system: std::collections::HashMap::new(),
+            dreamer: dreamer.clone(),
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            told: None,
+            turn_reminders: 0,
+            turn_context_bytes: 0,
+            announce: None,
+            first_prompt: None,
+            turn: None,
+            queue: std::collections::VecDeque::new(),
+            steers_in_flight: std::collections::HashMap::new(),
+            held_done: None,
+            joined_failure: None,
+            task_source: work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: Seg::None,
+            tools: std::collections::HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            sent: Vec::new(),
+            reacted: Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: crate::agent::bot::files::FileShares::default(),
+            perms: std::collections::HashMap::new(),
+            asked: std::collections::HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            plan_mode_left: false,
+            plan_mode: None,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            heard: Instant::now(),
+            exit_tail: None,
+            agent_error: None,
+            agent_text: String::new(),
+            refusal_mentions_limit: false,
+            restart_before_turn: false,
+            restart_when_free: false,
+            restart_after_turn: false,
+            launched_remote_workspace: None,
+            fast_support: codync_agent::config::FastModeSupport::default(),
+            idle_checked: Instant::now(),
+            own_turn_due: None,
+            detached_checked: Instant::now(),
+            relay: crate::agent::bot::fallback::Relay::default(),
+            prompt_id: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: std::collections::VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
+            switch_timeout_override: None,
+            rewinding: None,
+        };
+
+        let mut actor = make_actor();
+        actor.active_workflow = Some("step-pending".into());
+        actor.pending_cmds.push_back(Cmd::WorkflowStop { step_id: "step-pending".into() });
+        let err = actor.acquire_turn_permit().await.expect_err("pending WorkflowStop cancels immediately");
+        let cancelled = err.downcast_ref::<crate::agent::bot::PermitWaitCancelled>().expect("PermitWaitCancelled");
+        assert_eq!(cancelled.0, crate::agent::bot::PermitCancelKind::CurrentTurn);
+        assert!(actor.pending_cmds.is_empty());
+
+        let mut actor_shut = make_actor();
+        actor_shut.pending_cmds.push_back(Cmd::Stop);
+        actor_shut.pending_cmds.push_back(Cmd::Shutdown);
+        let err_shut = actor_shut.acquire_turn_permit().await.expect_err("pending Shutdown wins");
+        let shut = err_shut.downcast_ref::<crate::agent::bot::PermitWaitCancelled>().expect("PermitWaitCancelled");
+        assert_eq!(shut.0, crate::agent::bot::PermitCancelKind::Shutdown);
+        assert!(actor_shut.shutting_down);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bot_reply_cancelled_or_shutdown_while_waiting_for_permit_keeps_relaying_marker() {
+        let dir = std::env::temp_dir().join(format!("codync-botreply-permit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let hub = crate::hub::Hub::new(
+            store,
+            "botreply-permit-test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).expect("identity"),
+            "test".into(),
+            0,
+        );
+        let cfg = bot("b-rep", "ReplyBot", dir.to_str().unwrap());
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.spawn_bot(cfg.clone());
+
+        let lane = Lane::main(&cfg.id);
+        let insert_relaying = |turn: i64, del_id: &str| {
+            let notice = hub
+                .store
+                .insert_entry(
+                    &lane,
+                    crate::store::EntryKind::Notice,
+                    turn,
+                    &json!({
+                        "delegationId": del_id,
+                        "status": "completed",
+                        "relaying": true,
+                        "botMessage": {
+                            "sourceBotId": cfg.id,
+                            "targetBotId": "b-worker",
+                            "text": "check",
+                            "reply": "done",
+                        },
+                    }),
+                )
+                .expect("insert relaying notice");
+            hub.store.kv_set(&format!("reply.relaying.{}", notice.id), "full reply").expect("kv relaying");
+            notice.id
+        };
+
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(
+                hub.concurrency
+                    .acquire(
+                        crate::concurrency::Priority::P0Foreground,
+                        crate::concurrency::WorkIsolation::ReadOnlyOrChat,
+                    )
+                    .await,
+            );
+        }
+
+        // 1. Cmd::Stop while awaiting permit (n1) and another Cmd::BotReply buffered in pending_cmds (n2).
+        let n1 = insert_relaying(1, "del-1");
+        let n2 = insert_relaying(2, "del-2");
+        hub.send_cmd(
+            &cfg.id,
+            Cmd::BotReply(crate::chat::team::BotReply::test_reply(Access::Allow).with_entry(n1.clone())),
+        )
+        .expect("send n1");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("n1 enters permit wait");
+
+        hub.send_cmd(
+            &cfg.id,
+            Cmd::BotReply(crate::chat::team::BotReply::test_reply(Access::Allow).with_entry(n2.clone())),
+        )
+        .expect("send n2");
+        hub.send_cmd(&cfg.id, Cmd::Stop).expect("send stop");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.concurrency.status().waiting_count > 0 || hub.runtime(&cfg.id).status != BotStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Stop clears wait");
+
+        for id in [&n1, &n2] {
+            let entry = hub.store.entry(id).expect("entry present");
+            assert_eq!(entry.data["relaying"], json!(true), "{id} must retain relaying flag");
+            assert!(hub.store.kv_get(&format!("reply.relaying.{id}")).is_some(), "{id} kv payload kept");
+        }
+        let unrelayed: Vec<String> =
+            hub.store.unrelayed_replies().expect("unrelayed").into_iter().map(|e| e.id).collect();
+        assert!(unrelayed.contains(&n1) && unrelayed.contains(&n2));
+
+        // 2. Hub::shutdown while awaiting permit (n3) and another buffered in pending_cmds (n4).
+        let n3 = insert_relaying(3, "del-3");
+        let n4 = insert_relaying(4, "del-4");
+        hub.send_cmd(
+            &cfg.id,
+            Cmd::BotReply(crate::chat::team::BotReply::test_reply(Access::Allow).with_entry(n3.clone())),
+        )
+        .expect("send n3");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.concurrency.status().waiting_count < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("n3 enters permit wait");
+        hub.send_cmd(
+            &cfg.id,
+            Cmd::BotReply(crate::chat::team::BotReply::test_reply(Access::Allow).with_entry(n4.clone())),
+        )
+        .expect("send n4");
+
+        tokio::time::timeout(Duration::from_secs(1), hub.shutdown()).await.expect("shutdown completes cleanly");
+        assert_eq!(hub.concurrency.status().waiting_count, 0);
+        for id in [&n3, &n4] {
+            let entry = hub.store.entry(id).expect("entry present");
+            assert_eq!(entry.data["relaying"], json!(true), "{id} must retain relaying flag on shutdown");
+            assert!(hub.store.kv_get(&format!("reply.relaying.{id}")).is_some(), "{id} kv kept on shutdown");
+        }
+        let unrelayed_after: Vec<String> =
+            hub.store.unrelayed_replies().expect("unrelayed").into_iter().map(|e| e.id).collect();
+        assert!(unrelayed_after.contains(&n3) && unrelayed_after.contains(&n4));
+
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

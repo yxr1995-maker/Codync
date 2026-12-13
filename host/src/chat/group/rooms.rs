@@ -235,6 +235,11 @@ impl Rooms {
         Arc::clone(&rooms.entry(group_id.to_owned()).or_default().wake)
     }
 
+    pub(super) fn subscribe_epoch(&self, group_id: &str) -> watch::Receiver<u64> {
+        let mut rooms = self.rooms.locked();
+        rooms.entry(group_id.to_owned()).or_default().epoch_tx.subscribe()
+    }
+
     /// Rule d: returns `true` when an incoming group message must enter `queued` (no free concurrency slot or all
     /// resolved target members are currently busy).
     pub(super) fn should_queue(&self, group_id: &str, targets: &[String], effective_limit: usize) -> bool {

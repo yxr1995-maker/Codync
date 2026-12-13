@@ -219,6 +219,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             }
             serde_json::to_value(hub.usage.locked().visible())?
         }
+        "concurrencyStatus" => {
+            let status: crate::concurrency::ConcurrencyStatus = hub.concurrency.status();
+            serde_json::to_value(status)?
+        }
         // Whether the Usage screens list this agent's limits.
         "setUsageShown" => {
             let id = str_arg(&b, "id")?.to_owned();

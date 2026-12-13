@@ -9,6 +9,7 @@ mod background;
 mod chat;
 mod cloud_cli;
 mod compat;
+mod concurrency;
 mod dev_servers;
 mod distill;
 mod environment;
