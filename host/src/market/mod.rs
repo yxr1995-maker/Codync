@@ -44,7 +44,7 @@ pub(crate) use asked::slash_words;
 pub use asked::{Askable, SkillsAsked, Words, asked_skills, expand_command, slash_command};
 pub(crate) use command_line::split_command;
 pub use connector_update::update_connector;
-pub(crate) use custom::validate_url;
+pub(crate) use custom::{ensure_public_host, validate_url};
 pub use custom::{add_custom_connector, request_custom_connector};
 pub use install::{InstallRefused, import_connectors, install_connector, list_connectors, remove_connector};
 pub use registry::{browse_connectors, connector_info, refresh_first_page};

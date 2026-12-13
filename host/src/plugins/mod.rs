@@ -847,10 +847,71 @@ impl PluginManager {
         out
     }
 
+    /// Returns whether `plugin_id` is enabled in `store`, verified, and not degraded or uninstalled.
+    pub(crate) fn is_enabled_and_verified(&self, store: &Store, plugin_id: &str) -> bool {
+        let Ok(kv) = store.plugins_state() else {
+            return false;
+        };
+        if !kv.plugins.get(plugin_id).is_some_and(|rec| rec.enabled) {
+            return false;
+        }
+        let entries = self.entries.locked();
+        let Some(entry) = entries.get(plugin_id) else {
+            return false;
+        };
+        let rt = entry.runtime.locked();
+        let Some(verified) = &rt.verified else {
+            return false;
+        };
+        if matches!(rt.state, PluginState::Disabled | PluginState::Degraded | PluginState::Uninstalled | PluginState::Draining)
+        {
+            return false;
+        }
+        verified.is_lazy() || (rt.state == PluginState::Running && rt.running.is_some())
+    }
+
+    /// Returns whether `plugin_id` is enabled, verified, and declares `tool_name`.
+    pub(crate) fn plugin_has_tool(&self, store: &Store, plugin_id: &str, tool_name: &str) -> bool {
+        if !self.is_enabled_and_verified(store, plugin_id) {
+            return false;
+        }
+        let entries = self.entries.locked();
+        let Some(entry) = entries.get(plugin_id) else {
+            return false;
+        };
+        let rt = entry.runtime.locked();
+        rt.verified
+            .as_ref()
+            .is_some_and(|verified| verified.manifest.tools.iter().any(|tool| tool.name == tool_name))
+    }
+
     /// Forwards an MCP `tools/call` to the owning `Running` plugin via JSON-RPC `tool/invoke` with bounded timeout.
     pub async fn call_mcp_tool(
         self: &Arc<Self>,
         hub: &Arc<Hub>,
+        bot_id: &str,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        self.call_mcp_tool_inner(hub, None, bot_id, tool_name, args).await
+    }
+
+    /// Forwards an MCP `tools/call` strictly to `plugin_id` (refusing other plugins even on tool name collision).
+    pub(crate) async fn call_mcp_tool_for_plugin(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        plugin_id: &str,
+        bot_id: &str,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        self.call_mcp_tool_inner(hub, Some(plugin_id), bot_id, tool_name, args).await
+    }
+
+    async fn call_mcp_tool_inner(
+        self: &Arc<Self>,
+        hub: &Arc<Hub>,
+        plugin_filter: Option<&str>,
         bot_id: &str,
         tool_name: &str,
         args: &Value,
@@ -882,6 +943,11 @@ impl PluginManager {
         let target = {
             let entries = self.entries.locked();
             entries.values().find_map(|entry| {
+                if let Some(only) = plugin_filter
+                    && entry.id != only
+                {
+                    return None;
+                }
                 let rt = entry.runtime.locked();
                 let verified = rt.verified.as_ref()?;
                 if !verified.manifest.tools.iter().any(|tool| tool.name == tool_name) {

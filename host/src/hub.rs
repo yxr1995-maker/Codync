@@ -204,6 +204,8 @@ pub struct Hub {
     remote_workspaces: Mutex<HashMap<String, RemoteGroupWorkspace>>,
     /// Each bot's `projectSettings`, so its snapshot never reads the disk under `emit_lock`.
     pub project_settings: crate::agent::project_settings::Cache,
+    /// Ephemeral confirmation tokens and write locks for MCP App UI RPCs (`api::mcp_ui`).
+    pub(crate) mcp_ui: crate::api::mcp_ui::McpUiState,
     /// This hub, for work a `&self` method hands to another thread.
     me: std::sync::Weak<Self>,
 }
@@ -230,6 +232,17 @@ impl Hub {
     }
 
     pub fn new(store: Store, host_id: String, identity: Identity, token: String, port: u16) -> Arc<Self> {
+        Self::with_plugins_root(store, host_id, identity, token, port, service::data_dir().join("plugins"))
+    }
+
+    pub(crate) fn with_plugins_root(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        plugins_root: std::path::PathBuf,
+    ) -> Arc<Self> {
         #[cfg(test)]
         crate::agent::init_runtime();
         let (events, _) = broadcast::channel(1024);
@@ -241,6 +254,7 @@ impl Hub {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             project_settings: crate::agent::project_settings::Cache::default(),
+            mcp_ui: crate::api::mcp_ui::McpUiState::default(),
             analytics: crate::analytics::Analytics::load(&store),
             routines: crate::routines::Routines::default(),
             workflows: crate::workflows::Workflows::default(),
@@ -280,7 +294,7 @@ impl Hub {
             terms,
             model_lists: crate::agent::auth::InFlight::default(),
             dev_servers: crate::dev_servers::DevServers::default(),
-            plugins: crate::plugins::PluginManager::new(service::data_dir().join("plugins"), events_for_plugins),
+            plugins: crate::plugins::PluginManager::new(plugins_root, events_for_plugins),
             workspace_audit: Mutex::default(),
             remote_workspaces: Mutex::default(),
         })

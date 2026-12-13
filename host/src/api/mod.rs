@@ -13,6 +13,7 @@ mod host;
 mod http;
 mod marketplace;
 mod mcp;
+pub(crate) mod mcp_ui;
 mod network;
 mod plugins;
 mod remote;
@@ -52,6 +53,8 @@ pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
         plugins::bridge_error_status(bridge_err)
     } else if let Some(ui_err) = e.downcast_ref::<UiAssetError>() {
         plugins::ui_error_status(ui_err)
+    } else if let Some(mcp_ui_err) = e.downcast_ref::<mcp_ui::McpUiError>() {
+        mcp_ui::error_status(mcp_ui_err)
     } else if e.is::<Forbidden>() {
         (StatusCode::FORBIDDEN, e.to_string())
     } else if e.is::<crate::remote::cloud::Conflict>() {
@@ -152,6 +155,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         ControlFlow::Continue(b) => b,
     };
     let b = match mcp::call(hub, method, b)? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
+    let b = match mcp_ui::call(hub, caller, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };

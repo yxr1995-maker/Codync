@@ -337,6 +337,12 @@ mod tests {
             permit(&Caller::Local, "pluginBridgeToken").is_ok() && permit(&Caller::Local, "pluginBridgeCall").is_ok()
         );
         assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, "pluginBridgeToken").is_err());
+        for m in ["readMcpUiResource", "callMcpToolFromUi"] {
+            assert!(permit(&Caller::Local, m).is_ok(), "{m}");
+            assert!(permit(&control, m).is_ok(), "{m}");
+            assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] }, m).is_err(), "{m}");
+            assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m}");
+        }
         assert!(permit(&control, "mcpClients").is_ok() && permit(&control, "mcpClientRevoke").is_ok());
         // The group details rows read and write this computer's group records from any paired device with control.
         for m in ["groupKanbanGet", "groupKanbanSave", "groupMetaGet", "groupMetaSave"] {
