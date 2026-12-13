@@ -185,6 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn hops_boundary_admits_exact_limit_and_refuses_limit_plus_one() {
+        let mut guard = Guard::default();
+        let t = Instant::now();
+        for (idx, limit) in [MIN_MAX_HOPS, 12, DEFAULT_MAX_HOPS, MAX_MAX_HOPS].into_iter().enumerate() {
+            guard.set_max_hops(limit);
+            let pair = format!("a{idx}>b{idx}");
+            guard
+                .admit(pair.clone(), limit, u64::try_from(idx).unwrap_or(0) + 10, t)
+                .unwrap_or_else(|e| panic!("hops == max_hops ({limit}) should be admitted: {e}"));
+            let err = guard
+                .admit(pair, limit + 1, u64::try_from(idx).unwrap_or(0) + 20, t)
+                .expect_err("hops == max_hops + 1 should be refused");
+            assert!(err.contains(&limit.to_string()), "refusal should mention limit {limit}: {err}");
+        }
+    }
+
+    #[test]
     fn quiet_pairs_are_forgotten() {
         let mut guard = Guard::default();
         let t = Instant::now();

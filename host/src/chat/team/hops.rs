@@ -97,4 +97,156 @@ mod tests {
         assert_eq!(limit(&store), 100);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn cross_machine_message_enforces_max_hops_exact_and_plus_one_boundary() {
+        use crate::chat::calls::context::tests::bot;
+        use crate::chat::team::{Turn, remote};
+        use crate::hub::Hub;
+        use crate::remote::identity::Identity;
+        use codync_network::{Agent, AgentKind, Connector, Node, Reach};
+        use serde_json::json;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("codync-hops-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(&dir.join("codync.db")).expect("open store");
+        let mika = bot("mika", "Mika", "/tmp");
+        store.save_bot(&mika).expect("save mika");
+        let hub = Hub::new(store, "desk".into(), Identity::load_or_create(&dir).expect("identity"), "tok".into(), 0);
+
+        let (desk, _desk_inbox) = Node::start(&dir.join("desk-net"), &Connector::Private).await.expect("start desk");
+        desk.create("desk").expect("create desk network");
+        let (laptop, mut laptop_inbox) =
+            Node::start(&dir.join("laptop-net"), &Connector::Private).await.expect("start laptop");
+        let reviewer =
+            Agent { id: "reviewer".into(), name: "Reviewer".into(), about: String::new(), kind: AgentKind::Codync };
+        laptop.set_agents([(reviewer, Reach::App)]);
+        laptop.join(&desk.invite().expect("invite"), "laptop").await.expect("join laptop");
+
+        let desk_slot = crate::network::attach_test_node(&hub, "home", "home", desk);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let peers = desk_slot.node.peers().await.unwrap_or_default();
+                if peers.iter().any(|p| p.name == "laptop" && p.agents.iter().any(|a| a.id == "reviewer")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("laptop agent listed on desk");
+
+        let to = match hub.network.recipient("reviewer@laptop").expect("resolve recipient") {
+            crate::network::Recipient::There(t) => t,
+            crate::network::Recipient::Here(_) => panic!("expected remote recipient"),
+        };
+
+        // Configure max_hops = 3 on both sender and receiver.
+        let limit = set(&hub.store, 3).expect("persist max_hops=3");
+        hub.network.set_max_hops(&hub.team, limit);
+        laptop.set_max_hops(limit);
+
+        // hops == max_hops (Turn::Chat(2) -> outgoing hop 3) is admitted and delivered.
+        hub.team.start_turn(&mika.id, Turn::Chat(2));
+        let ok = remote::message(&hub, &mika, &mika.id, &to, "at exact hop boundary")
+            .await
+            .expect("hops == max_hops should succeed");
+        assert_eq!(ok["status"], json!("queued"));
+        let delivered = tokio::time::timeout(Duration::from_secs(5), laptop_inbox.recv())
+            .await
+            .expect("laptop receives boundary message")
+            .expect("inbox open");
+        assert_eq!(delivered.hops, 3);
+        hub.team.end_turn(&mika.id);
+
+        // hops == max_hops + 1 (Turn::Chat(3) -> outgoing hop 4) is refused on sender pre-check.
+        hub.team.start_turn(&mika.id, Turn::Chat(3));
+        let sender_err = remote::message(&hub, &mika, &mika.id, &to, "past sender limit")
+            .await
+            .expect_err("hops == max_hops + 1 must be refused")
+            .to_string();
+        assert!(sender_err.contains("3 handoffs"), "unexpected refusal: {sender_err}");
+        assert!(laptop_inbox.try_recv().is_err(), "refused boundary message must not be delivered");
+
+        // Raise sender to 10 while receiver stays at 3: receiver guard still refuses hop 4.
+        let higher = set(&hub.store, 10).expect("persist max_hops=10");
+        hub.network.set_max_hops(&hub.team, higher);
+        let recv_err = remote::message(&hub, &mika, &mika.id, &to, "past receiver limit")
+            .await
+            .expect_err("receiver guard must refuse hops == max_hops + 1")
+            .to_string();
+        assert!(recv_err.contains("3 handoffs"), "expected receiver refusal naming 3 handoffs, got: {recv_err}");
+        assert!(laptop_inbox.try_recv().is_err(), "receiver must drop refused message");
+        hub.team.end_turn(&mika.id);
+
+        desk_slot.node.shutdown().await;
+        laptop.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn take_in_concurrent_with_set_team_max_hops_never_leaves_stale_limit() {
+        use crate::api::devices::Caller;
+        use crate::hub::Hub;
+        use crate::network::saved::Saved;
+        use crate::remote::identity::Identity;
+        use codync_network::{Connector, Node};
+        use serde_json::json;
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!("codync-hops-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(&dir.join("codync.db")).expect("open store");
+        let hub = Hub::new(store, "race".into(), Identity::load_or_create(&dir).expect("identity"), "tok".into(), 0);
+
+        let mut prepared = Vec::new();
+        for idx in 0..6 {
+            let (node, inbox) =
+                Node::start(&dir.join(format!("n{idx}")), &Connector::Private).await.expect("start node");
+            let saved = Saved::new(format!("net-{idx}"), format!("net-{idx}"), Connector::Private);
+            prepared.push((saved, node, inbox));
+        }
+
+        let barrier = Arc::new(Barrier::new(prepared.len() + 1));
+        let mut handles = Vec::with_capacity(prepared.len());
+        for (saved, node, inbox) in prepared {
+            let hub = Arc::clone(&hub);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                crate::network::take_in(&hub, &saved, node, inbox);
+            }));
+        }
+
+        let setter_hub = Arc::clone(&hub);
+        let setter_barrier = Arc::clone(&barrier);
+        let setter = tokio::spawn(async move {
+            setter_barrier.wait();
+            for next in [12_u64, 23, 34, 45, 7] {
+                let res = crate::api::dispatch(&setter_hub, &Caller::Local, "setTeamMaxHops", json!({"limit": next}))
+                    .await
+                    .expect("setTeamMaxHops succeeds");
+                assert_eq!(res["limit"], json!(next));
+                tokio::task::yield_now().await;
+            }
+        });
+
+        setter.await.expect("setter joins");
+        for handle in handles {
+            handle.await.expect("take_in joins");
+        }
+
+        let slots = hub.network.slots();
+        assert_eq!(slots.len(), 6, "all 6 slots registered");
+        assert_eq!(hub.team.max_hops(), 7, "team limit settled on final value");
+        for slot in &slots {
+            assert_eq!(slot.node.max_hops(), 7, "slot {} missed final max_hops=7", slot.id);
+        }
+
+        for slot in slots {
+            slot.node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

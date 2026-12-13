@@ -396,8 +396,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let limit =
                 b["limit"].as_u64().and_then(|n| u32::try_from(n).ok()).context("limit must be a whole number")?;
             let limit = crate::chat::team::hops::set(&hub.store, limit)?;
-            hub.team.set_max_hops(limit);
-            hub.network.set_max_hops(limit);
+            hub.network.set_max_hops(&hub.team, limit);
             let _ = hub.events.send(json!({"type": "teamMaxHops", "limit": limit}));
             json!({"limit": limit})
         }

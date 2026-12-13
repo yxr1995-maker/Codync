@@ -553,8 +553,8 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
 }
 
 /// Thread `cfg`'s task still works, but nothing of it runs or waits any more (`why`): the host asks it for its report
-/// once ([`phase::Phase::Settling`]); its task fails if none comes by [`phase::SETTLE_DEADLINE_MS`]. Once only: a
-/// thread asked already isn't asked again.
+/// once ([`phase::Phase::Settling`]); its task fails if none comes by [`phase::SETTLE_DEADLINE_MS`] while idle, or
+/// [`phase::SETTLE_HARDCAP_MS`] unconditionally. Once only: a thread asked already isn't asked again.
 pub fn settle(hub: &Arc<Hub>, cfg: &BotConfig, why: SettleWhy) {
     let Some(bot) = cfg.thread_of.as_deref().filter(|_| cfg.in_box()) else { return };
     let asked = tasks::change(hub, bot, |tasks| {
@@ -574,8 +574,9 @@ pub fn settle(hub: &Arc<Hub>, cfg: &BotConfig, why: SettleWhy) {
     }
 }
 
-/// The report thread `thread` of `bot` was asked for (`settle`) didn't come by its deadline: its task fails
-/// (`NoReport`), with what it said along the way, unless a turn of it began or it reported meanwhile.
+/// The report thread `thread` of `bot` was asked for (`settle`) didn't come by its deadline (or exceeded
+/// [`phase::SETTLE_HARDCAP_MS`] even while `busy`): its task fails (`NoReport`), with what it said along the way,
+/// unless it reported meanwhile.
 fn overdue(hub: &Arc<Hub>, bot: &str, thread: &str) {
     let ended = tasks::change(hub, bot, |tasks| {
         let late = tasks::of_thread(tasks, thread)
@@ -588,6 +589,14 @@ fn overdue(hub: &Arc<Hub>, bot: &str, thread: &str) {
         Ok(Some((over, why))) => {
             if let Ok(Some(row)) = hub.store.bot(thread) {
                 settled_event(hub, &row.config, why, "overdue");
+            }
+            if hub.has_actor(thread) {
+                hub.stop_actor(thread);
+            } else if matches!(
+                hub.runtime(thread).status,
+                crate::hub::BotStatus::Working | crate::hub::BotStatus::NeedsYou
+            ) {
+                hub.forget_runtime(thread);
             }
             let (owner, thread) = (bot.to_owned(), thread.to_owned());
             close(hub, bot, over, move |hub| dispatch::run(hub, &owner, Some(&thread)));

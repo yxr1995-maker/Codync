@@ -194,6 +194,15 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("days".into(), b["days"].as_u64().unwrap_or(0).into());
             Event::SettingChanged
         }
+        "setTeamMaxHops" => {
+            let min = u64::from(crate::chat::team::hops::MIN_MAX_HOPS);
+            let max = u64::from(crate::chat::team::hops::MAX_MAX_HOPS);
+            let limit = b["limit"].as_u64().filter(|n| (min..=max).contains(n))?;
+            p.insert("setting".into(), "team_max_hops".into());
+            p.insert("on".into(), true.into());
+            p.insert("limit".into(), limit.into());
+            Event::SettingChanged
+        }
         "setUsageOrder" => {
             p.insert("setting".into(), "usage_order".into());
             p.insert("on".into(), true.into());

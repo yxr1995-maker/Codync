@@ -734,3 +734,21 @@ fn a_new_session_names_where_it_was_started_with_a_fixed_word() {
     assert_eq!(via(json!({"botId": "b1"})), "menu", "a client from before `/new`");
     assert_eq!(via(json!({"botId": "b1", "via": "something else"})), "menu", "never the value as sent");
 }
+
+#[test]
+fn set_team_max_hops_maps_sanitized_setting_changed_and_ignores_invalid_values() {
+    for valid in [1_u64, 50, 100] {
+        let got = props("setTeamMaxHops", &json!({"limit": valid, "note": "private-text"}));
+        assert_eq!(
+            got,
+            Some((
+                Event::SettingChanged,
+                json!({"setting": "team_max_hops", "on": true, "limit": valid, "client": "local"}),
+            )),
+            "valid limit={valid} must map cleanly without extra request fields"
+        );
+    }
+    for invalid in [json!({"limit": 0}), json!({"limit": 101}), json!({"limit": "50"}), json!({})] {
+        assert_eq!(props("setTeamMaxHops", &invalid), None, "invalid payload {invalid} must not emit");
+    }
+}

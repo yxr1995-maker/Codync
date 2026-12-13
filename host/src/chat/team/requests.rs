@@ -60,12 +60,12 @@ pub(super) struct RequestState {
 impl Requests {
     /// The handoff limit in force.
     pub fn max_hops(&self) -> u8 {
-        self.1.load(Ordering::Relaxed)
+        self.1.load(Ordering::Acquire)
     }
 
     /// The user's new limit, clamped to the range it may hold.
     pub fn set_max_hops(&self, limit: u8) {
-        self.1.store(limit.clamp(MIN_MAX_HOPS, MAX_MAX_HOPS), Ordering::Relaxed);
+        self.1.store(limit.clamp(MIN_MAX_HOPS, MAX_MAX_HOPS), Ordering::Release);
     }
 
     #[cfg(test)]

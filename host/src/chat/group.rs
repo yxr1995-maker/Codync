@@ -360,10 +360,11 @@ async fn dispatch_member_inner(
             };
             match ctx.hub.plugins.invoke_hook(Some(&ctx.hub), crate::plugins::EVENT_ON_GROUP_TURN, &hook_ctx).await {
                 crate::plugins::HookVerdict::Fuse { reason } => {
+                    let safe_reason = sanitize_watchdog_reason(&reason);
                     tracing::info!(
                         group = %ctx.lane.chat,
                         member = %member.id,
-                        reason = %reason,
+                        reason = %safe_reason,
                         "group turn fused by plugin hook"
                     );
                     return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
@@ -1529,10 +1530,11 @@ pub(super) async fn ask_member(
                 };
                 match hub.plugins.invoke_hook(Some(hub), crate::plugins::EVENT_ON_GROUP_TURN, &group_hook_ctx).await {
                     crate::plugins::HookVerdict::Fuse { reason } => {
+                        let safe_reason = sanitize_watchdog_reason(&reason);
                         tracing::info!(
                             group = %group.id,
                             member = %member.id,
-                            reason = %reason,
+                            reason = %safe_reason,
                             "group turn fused by plugin hook"
                         );
                         trip_room(hub, &group.id, lane, Some(epoch), &reason);
@@ -1877,6 +1879,59 @@ fn group_turn_hook_meta(
     })
 }
 
+/// Fixed classification codes for group watchdog fuse reasons (no raw model/plugin text crosses the boundary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogReasonCode {
+    PingPong,
+    Repetition,
+    Stalled,
+    SemanticFlag,
+}
+
+impl WatchdogReasonCode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PingPong => "ping_pong",
+            Self::Repetition => "repetition",
+            Self::Stalled => "stalled",
+            Self::SemanticFlag => "semantic_flag",
+        }
+    }
+
+    fn classify(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("ping_pong") || lower.contains("ping-pong") || lower.contains("pingpong") {
+            Self::PingPong
+        } else if lower.contains("repetition") || lower.contains("repeat") || lower.contains("duplicate") {
+            Self::Repetition
+        } else if lower.contains("stalled")
+            || lower.contains("stall")
+            || lower.contains("stagnat")
+            || lower.contains("no_progress")
+            || lower.contains("no progress")
+        {
+            Self::Stalled
+        } else {
+            Self::SemanticFlag
+        }
+    }
+}
+
+/// Maps any plugin/model/fallback fuse reason to `<fixed_code>#<8hex>` (SHA-256 prefix) so free text or chat
+/// content never enters room notices, logs, or `PostHog` analytics.
+fn sanitize_watchdog_reason(raw: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let trimmed = raw.trim();
+    let code = WatchdogReasonCode::classify(trimmed);
+    let digest = Sha256::digest(format!("codync-watchdog-reason:{trimmed}"));
+    let mut short = String::with_capacity(8);
+    for byte in &digest[..4] {
+        let _ = write!(short, "{byte:02x}");
+    }
+    format!("{}#{short}", code.as_str())
+}
+
 /// Fuse from an L2 `on_group_turn` plugin: trip the room, cancel in-flight member turns, emit Notice + analytics.
 fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>, reason: &str) {
     let Some((_cancelled, dropped)) = hub.groups.trip(group_id, expected_epoch) else {
@@ -1889,19 +1944,16 @@ fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>
         cancel_local_members(hub, group_id, &row.config.members);
     }
     if hub.groups.is_tripped(group_id) {
-        let notice_text = if reason.trim().is_empty() {
-            WATCHDOG_PAUSE_NOTICE.to_owned()
-        } else {
-            format!("{WATCHDOG_PAUSE_NOTICE}（原因：{reason}）")
-        };
+        let safe_reason = sanitize_watchdog_reason(reason);
+        let notice_text = format!("{WATCHDOG_PAUSE_NOTICE}（原因：{safe_reason}）");
         let data = json!({
             "text": notice_text,
             "style": NoticeStyle::Info,
             "watchdog": true,
-            "reason": reason,
+            "reason": safe_reason,
         });
         hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
-        let properties = json!({"groupId": group_id, "reason": reason});
+        let properties = json!({"groupId": group_id, "reason": safe_reason});
         analytics::capture(hub, Event::WatchdogFlagged, properties.as_object().cloned().unwrap_or_default());
     }
 }
@@ -2850,5 +2902,62 @@ mod builtin_guard_tests {
         start_from(&hub, &group_cfg, lane.clone(), report.seq);
         assert!(!hub.groups.is_running("g1"), "start_from must not start room chatter when chatPaused is true");
         assert!(hub.store.entry(&work_entry.id).is_some(), "member work lane entry remains untouched");
+    }
+
+    #[test]
+    fn watchdog_reason_sanitizes_to_fixed_enum_code_and_stable_hash() {
+        let assert_shape = |got: &str, expected_prefix: &str| {
+            let (code, hex) = got.split_once('#').expect("sanitized reason must have #<8hex>");
+            assert_eq!(code, expected_prefix, "unexpected code in {got}");
+            assert_eq!(hex.len(), 8, "expected 8 hex chars in {got}");
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{got}");
+        };
+
+        let p1 = sanitize_watchdog_reason("ping_pong loop with secret text A");
+        let p2 = sanitize_watchdog_reason("  ping_pong loop with secret text A  ");
+        let p3 = sanitize_watchdog_reason("ping-pong different secret B");
+        assert_shape(&p1, "ping_pong");
+        assert_eq!(p1, p2, "trimming and same input must produce deterministic hash");
+        assert_shape(&p3, "ping_pong");
+        assert_ne!(p1, p3, "distinct free text must produce distinct hashes");
+        assert!(!p1.contains("secret"));
+
+        assert_shape(&sanitize_watchdog_reason("builtin_fallback_repeat_loop"), "repetition");
+        assert_shape(&sanitize_watchdog_reason("stalled with no progress"), "stalled");
+        assert_shape(&sanitize_watchdog_reason("custom model free text sk-live-secret"), "semantic_flag");
+        assert_shape(&sanitize_watchdog_reason("   "), "semantic_flag");
+    }
+
+    #[test]
+    fn trip_room_emits_only_sanitized_reason_in_notice_and_analytics() {
+        let (hub, _group_cfg, _members, lane) = guard_fixture();
+        let (_turn, _) = hub.groups.start(&lane);
+        let raw_reason = "Bots ping_pong repeating SECRET_CHAT_TEXT sk-live-999";
+
+        trip_room(&hub, "g1", &lane, None, raw_reason);
+
+        assert!(hub.groups.is_tripped("g1"), "room should be tripped");
+        let expected = sanitize_watchdog_reason(raw_reason);
+        assert!(expected.starts_with("ping_pong#"), "unexpected sanitized code: {expected}");
+
+        let history = hub.store.history(&lane.chat, i64::MAX, 20).expect("group history");
+        let notice = history
+            .iter()
+            .find(|e| e.kind == EntryKind::Notice.as_str() && e.data["watchdog"] == true)
+            .expect("watchdog notice saved");
+        assert_eq!(notice.data["reason"].as_str(), Some(expected.as_str()));
+        let notice_text = notice.data["text"].as_str().expect("notice text");
+        assert!(notice_text.contains(&expected), "notice text should display sanitized code: {notice_text}");
+        assert!(!notice_text.contains("SECRET_CHAT_TEXT"), "chat secret leaked in notice text");
+        assert!(!notice_text.contains("sk-live-999"), "token leaked in notice text");
+
+        let events = analytics::tests::drained(&hub);
+        let flagged =
+            events.iter().find(|e| e["event"] == "watchdog_flagged").expect("WatchdogFlagged analytics event");
+        assert_eq!(flagged["properties"]["groupId"], "g1");
+        assert_eq!(flagged["properties"]["reason"].as_str(), Some(expected.as_str()));
+        let serialized = flagged.to_string();
+        assert!(!serialized.contains("SECRET_CHAT_TEXT"), "chat secret leaked in analytics: {serialized}");
+        assert!(!serialized.contains("sk-live-999"), "token leaked in analytics: {serialized}");
     }
 }

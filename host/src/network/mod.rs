@@ -101,11 +101,21 @@ impl Network {
         self.slots.locked().clone()
     }
 
-    /// Every network's node takes the user's handoff limit: a chain it sends or takes stops there.
-    pub fn set_max_hops(&self, limit: u8) {
-        for slot in self.slots() {
+    /// Updates the handoff limit and applies it to every registered network node under `slots` so
+    /// concurrent `take_in` registration cannot miss an update or overwrite it with a stale limit.
+    pub fn set_max_hops(&self, team: &crate::chat::team::Requests, limit: u8) {
+        let slots = self.slots.locked();
+        team.set_max_hops(limit);
+        for slot in slots.iter() {
             slot.node.set_max_hops(limit);
         }
+    }
+
+    /// Registers `slot` and synchronizes its `max_hops` from `team` atomically under `slots`.
+    fn register_slot(&self, slot: Slot, team: &crate::chat::team::Requests) {
+        let mut slots = self.slots.locked();
+        slot.node.set_max_hops(team.max_hops());
+        slots.push(slot);
     }
 
     /// A network by its id or its name; the only one when `which` is `None`.
@@ -543,7 +553,7 @@ async fn start_node(saved: &saved::Saved) -> Result<(Node, tokio::sync::mpsc::Re
 
 /// A started node becomes one of this computer's networks: its rules and name, what this computer
 /// offers and sends as, and the letters that reach it.
-fn take_in(
+pub(crate) fn take_in(
     hub: &Arc<Hub>,
     saved: &saved::Saved,
     node: Node,
@@ -561,7 +571,7 @@ fn take_in(
     let slot = Slot { id, name, connector, node: Arc::new(node) };
     slot.node
         .set_workspace_handler(Arc::new(workspace_proxy::HostWorkspaceHandler::new(hub.clone(), slot.name.clone())));
-    hub.network.slots.locked().push(slot.clone());
+    hub.network.register_slot(slot.clone(), &hub.team);
     tokio::spawn(watch(hub.clone(), slot.node.changes()));
     publish(hub);
     tokio::spawn(crate::chat::team::remote::listen(hub.clone(), slot.id.clone(), inbox));
@@ -587,7 +597,7 @@ pub(crate) fn attach_test_node(hub: &Arc<Hub>, id: &str, name: &str, node: Node)
     node.set_client_sender(Some(CLIENT_HANDLE));
     register_manage_handler(hub, &node);
     let slot = Slot { id: id.into(), name: name.into(), connector: Connector::Private, node: Arc::new(node) };
-    hub.network.slots.locked().push(slot.clone());
+    hub.network.register_slot(slot.clone(), &hub.team);
     publish(hub);
     slot
 }
