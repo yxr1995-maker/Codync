@@ -326,7 +326,7 @@ export class HostClient {
   }
 
   /** Workspace files that can be previewed in the right-hand workbench (or all workspace files when `includeAll` is set). */
-  previewFiles(botId: string, options?: { includeAll?: boolean }): Promise<{ files: PreviewFile[] }> {
+  previewFiles(botId: string, options?: { includeAll?: boolean }): Promise<{ files: PreviewFile[]; truncated?: boolean }> {
     return this.call('previewFiles', options?.includeAll ? { botId, includeAll: true } : { botId })
   }
 

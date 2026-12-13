@@ -3206,5 +3206,6 @@
   "Pause chatter": "暫停續聊",
   "Steer now": "立即插話",
   "Chatter paused · Background tasks continue": "已暫停續聊 · 後台任務繼續",
-  "Resume chat": "恢復群聊"
+  "Resume chat": "恢復群聊",
+  "Showing first {count} previewable files.": "僅顯示前 {count} 個可預覽檔案。"
 }

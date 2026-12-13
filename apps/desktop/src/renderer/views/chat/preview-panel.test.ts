@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AttachmentPreviewTarget, PreviewContent } from '@shared/preview'
 import type { Entry } from '@shared/models'
-import { attachmentKeyOf, chatPreviewTargets, isUnknownMethodError, previewLinks, shownPreview, shownSheet } from './preview-panel.ts'
+import { attachmentKeyOf, chatPreviewTargets, emptyPreviewBodyState, initialPreviewFilesLoading, isUnknownMethodError, previewLinks, shownPreview, shownSheet } from './preview-panel.ts'
 
 const target = (uploadId: string, name: string, entryId?: string): AttachmentPreviewTarget => ({
   botId: 'b1',
@@ -94,4 +94,72 @@ test('the chat list is every file the chat can open, newest first, one row per n
     { botId: 'b1', uploadId: 'f2', name: 'table.xls', shared: { entryId: 'g2', size: 3, sha256: 'cd' } },
     { botId: 'b1', uploadId: 'a1', name: 'lease.pdf' },
   ])
+})
+
+test('emptyPreviewBodyState suppresses empty workspace copy whenever an error is shown', () => {
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: false,
+    error: 'too many preview files',
+    loading: false,
+    canPickFile: true,
+    fileCount: 0,
+  }), 'none')
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: false,
+    error: '',
+    loading: false,
+    canPickFile: true,
+    fileCount: 3,
+  }), 'picker')
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: false,
+    error: '',
+    loading: true,
+    canPickFile: true,
+    fileCount: 0,
+  }), 'loading')
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: false,
+    error: '',
+    loading: false,
+    canPickFile: true,
+    fileCount: 0,
+  }), 'empty')
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: true,
+    hasFile: false,
+    error: '',
+    loading: false,
+    canPickFile: true,
+    fileCount: 0,
+  }), 'none')
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: true,
+    error: '',
+    loading: false,
+    canPickFile: true,
+    fileCount: 0,
+  }), 'none')
+})
+
+test('initialPreviewFilesLoading starts true only when preview mounts without attachment or initialPath', () => {
+  assert.equal(initialPreviewFilesLoading({ attachment: null, initialPath: null }), true)
+  assert.equal(initialPreviewFilesLoading({ attachment: undefined, initialPath: undefined }), true)
+  assert.equal(initialPreviewFilesLoading({ attachment: null, initialPath: '' }), true)
+  assert.equal(initialPreviewFilesLoading({ attachment: null, initialPath: 'README.md' }), false)
+  assert.equal(initialPreviewFilesLoading({ attachment: target('u1', 'lease.pdf'), initialPath: null }), false)
+  assert.equal(initialPreviewFilesLoading({ attachment: target('u1', 'lease.pdf'), initialPath: 'README.md' }), false)
+  assert.equal(emptyPreviewBodyState({
+    hasTarget: false,
+    hasFile: false,
+    error: '',
+    loading: initialPreviewFilesLoading({ attachment: null, initialPath: null }),
+    canPickFile: true,
+    fileCount: 0,
+  }), 'loading')
 })

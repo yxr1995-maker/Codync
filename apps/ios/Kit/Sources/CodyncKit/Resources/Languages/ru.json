@@ -3206,5 +3206,6 @@
   "Pause chatter": "Приостановить чат",
   "Steer now": "Вмешаться сейчас",
   "Chatter paused · Background tasks continue": "Чат приостановлен · Фоновые задачи продолжаются",
-  "Resume chat": "Возобновить чат"
+  "Resume chat": "Возобновить чат",
+  "Showing first {count} previewable files.": "Показаны первые {count} файлов для предпросмотра."
 }

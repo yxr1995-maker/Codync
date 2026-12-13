@@ -3206,5 +3206,6 @@
   "Pause chatter": "대화 일시 중지",
   "Steer now": "지금 개입",
   "Chatter paused · Background tasks continue": "대화 일시 중지됨 · 백그라운드 작업 계속",
-  "Resume chat": "채팅 재개"
+  "Resume chat": "채팅 재개",
+  "Showing first {count} previewable files.": "미리 볼 수 있는 처음 {count}개 파일만 표시합니다."
 }

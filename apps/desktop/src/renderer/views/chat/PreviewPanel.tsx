@@ -25,7 +25,7 @@ import {
   serializeSheetToCsv,
   type SheetCellKind,
 } from './file-preview-snippet'
-import { attachmentKeyOf, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
+import { attachmentKeyOf, emptyPreviewBodyState, initialPreviewFilesLoading, isUnknownMethodError, shownPreview, shownSheet } from './preview-panel'
 import {
   computeCommentEditorPosition,
   isPreviewEscapeEvent,
@@ -87,6 +87,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   const screenshotsRef = useRef(new Map<string, PreviewAnnotationScreenshot>())
 
   const [files, setFiles] = useState<PreviewFile[]>([])
+  const [filesTruncated, setFilesTruncated] = useState(false)
+  const [filesLoading, setFilesLoading] = useState(() => initialPreviewFilesLoading({ attachment, initialPath }))
   const [activePath, setActivePath] = useState<string | null>(initialPath)
   const [content, setContent] = useState<PreviewContent | null>(null)
   const [sheetIndex, setSheetIndex] = useState(0)
@@ -143,22 +145,33 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Load workspace previewable files only when preview opens without a specific attachment or initial path.
   useEffect(() => {
-    if (shownTarget || activePath) return
+    if (shownTarget || activePath) {
+      setFilesLoading(false)
+      return
+    }
     let alive = true
+    setFiles([])
+    setFilesTruncated(false)
+    setFilesLoading(true)
     store.ready().then((client) => client.previewFiles(botId)).then((result) => {
       if (!alive) return
       setFiles(result.files)
+      setFilesTruncated(Boolean(result.truncated))
+      setError('')
       if (!tabId) setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
     }).catch((reason: unknown) => {
       if (!alive) return
+      setFiles([])
+      setFilesTruncated(false)
       if (!isUnknownMethodError(reason)) {
         setError(String(reason))
         return
       }
-      setFiles([])
       setError('')
       setActivePath(null)
       setContent(null)
+    }).finally(() => {
+      if (alive) setFilesLoading(false)
     })
     return () => { alive = false }
   }, [shownTarget, activePath, botId, store, reloadNonce, tabId])
@@ -864,6 +877,14 @@ export const PreviewPanel = memo(function PreviewPanel({
   const isPagedStage = shown?.kind === 'pdf' || shown?.kind === 'docx'
   const hasStageToolbar = isPagedStage || isSpreadsheet
   const pickingFile = Boolean(tabId && !shownTarget && !shownFile)
+  const emptyBody = emptyPreviewBodyState({
+    hasTarget: Boolean(shownTarget),
+    hasFile: Boolean(shownFile),
+    error,
+    loading: filesLoading,
+    canPickFile: Boolean(tabId && onSelectFile),
+    fileCount: files.length,
+  })
   const toolbarFilename = shownFile?.name ?? shownTarget?.name ?? tr('Preview and annotate')
   const sheetStatusChip = isSpreadsheet && sheetList.length > 0
     ? (sheetList.length > 1
@@ -915,27 +936,32 @@ export const PreviewPanel = memo(function PreviewPanel({
       ) : null}
 
       <div className={`preview-scroll ${isPagedStage || isSpreadsheet || shownFile?.kind === 'html' ? 'preview-scroll-stage' : ''}`}>
-        {!shownTarget && !shownFile ? (
-          tabId && onSelectFile && files.length ? (
-            <div className="preview-file-picker" role="list" aria-label={tr('Preview')}>
-              <div className="preview-picker-title">{tr('Choose a file from this chat to preview it.')}</div>
-              {files.map((file) => (
-                <button
-                  key={file.relativePath}
-                  type="button"
-                  role="listitem"
-                  className="preview-file-choice"
-                  title={file.relativePath}
-                  onClick={() => onSelectFile(file.relativePath)}
-                >
-                  <span>{file.name}</span>
-                  <span className="preview-file-path">{file.relativePath}</span>
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
-          )
+        {emptyBody === 'picker' && onSelectFile ? (
+          <div className="preview-file-picker" role="list" aria-label={tr('Preview')}>
+            <div className="preview-picker-title">{tr('Choose a file from this chat to preview it.')}</div>
+            {filesTruncated ? (
+              <div className="preview-picker-notice" role="status">
+                {tr('Showing first {count} previewable files.').replace('{count}', String(files.length))}
+              </div>
+            ) : null}
+            {files.map((file) => (
+              <button
+                key={file.relativePath}
+                type="button"
+                role="listitem"
+                className="preview-file-choice"
+                title={file.relativePath}
+                onClick={() => onSelectFile(file.relativePath)}
+              >
+                <span>{file.name}</span>
+                <span className="preview-file-path">{file.relativePath}</span>
+              </button>
+            ))}
+          </div>
+        ) : emptyBody === 'loading' ? (
+          <div className="preview-empty">{tr('Loading…')}</div>
+        ) : emptyBody === 'empty' ? (
+          <div className="preview-empty">{tr('No previewable files in this workspace')}</div>
         ) : null}
         {shownTarget && !shown && !error ? <div className="preview-empty">{tr('Loading…')}</div> : null}
         {shownFile && isTextTab(shownFile) && !isSpreadsheet ? renderDocument() : null}

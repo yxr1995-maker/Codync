@@ -222,6 +222,10 @@ fn local_target(hub: &Hub, body: &Value) -> std::result::Result<(PathBuf, Vec<St
     Ok((path, parts, name))
 }
 
+fn is_ignored_workspace_dir(name: &str) -> bool {
+    matches!(name, "node_modules" | "target" | "dist" | "build" | "out" | "__pycache__")
+}
+
 fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
     let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
     let prefix = body["prefix"].as_str().unwrap_or("");
@@ -232,21 +236,17 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
     if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
         return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
     }
+    let limit = if include_all { MAX_ALL_WORKSPACE_FILES } else { MAX_PREVIEW_FILES };
+    let mut truncated = false;
     let mut files = Vec::new();
     let mut dirs = VecDeque::from([(start, parts, 0_usize)]);
-    while let Some((dir, parent, depth)) = dirs.pop_front() {
-        if include_all && files.len() >= MAX_ALL_WORKSPACE_FILES {
-            break;
-        }
+    'walk: while let Some((dir, parent, depth)) = dirs.pop_front() {
         let mut entries: Vec<_> =
             std::fs::read_dir(&dir).map_err(|e| BridgeError::Internal(e.into()))?.flatten().collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
-                continue;
-            }
-            if include_all && matches!(name.as_str(), "node_modules" | "target") {
                 continue;
             }
             let entry_path = entry.path();
@@ -257,7 +257,10 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
             let mut rel = parent.clone();
             rel.push(name.clone());
             if meta.is_dir() {
-                if files.len() < MAX_ALL_WORKSPACE_FILES && depth < 3 {
+                if is_ignored_workspace_dir(&name) {
+                    continue;
+                }
+                if depth < 3 {
                     dirs.push_back((entry_path, rel, depth + 1));
                 }
             } else if meta.is_file() {
@@ -270,12 +273,9 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
                     preview_kind(&name)
                 };
                 if let Some(kind) = kind {
-                    if include_all {
-                        if files.len() >= MAX_ALL_WORKSPACE_FILES {
-                            break;
-                        }
-                    } else if files.len() >= MAX_PREVIEW_FILES {
-                        return Err(BridgeError::PayloadTooLarge("too many preview files".into()));
+                    if files.len() >= limit {
+                        truncated = true;
+                        break 'walk;
                     }
                     files.push(json!({
                         "name": name,
@@ -293,7 +293,7 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
             .cmp(&right["name"].as_str())
             .then_with(|| left["relativePath"].as_str().cmp(&right["relativePath"].as_str()))
     });
-    Ok(json!({ "files": files }))
+    Ok(json!({ "files": files, "truncated": truncated }))
 }
 
 fn guarded_read(path: &Path, limit: usize, label: &str) -> std::result::Result<Vec<u8>, BridgeError> {
@@ -791,13 +791,92 @@ mod tests {
     }
 
     #[test]
-    fn include_all_caps_at_file_limit_and_preview_default_still_rejects_over_limit() {
-        let fixture = Fixture::new("include_all_cap");
-        for i in 0..505 {
+    fn preview_files_skips_ignored_directories_and_hidden_entries() {
+        let fixture = Fixture::new("ignored_dirs");
+        std::fs::create_dir_all(fixture.workspace.join("docs")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("node_modules/many")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("target/doc")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("dist")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("build")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("out")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("__pycache__")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join(".hidden")).unwrap();
+        std::fs::create_dir_all(fixture.dir.join("outside")).unwrap();
+
+        std::fs::write(fixture.workspace.join("README.md"), "# readme\n").unwrap();
+        std::fs::write(fixture.workspace.join("docs/guide.md"), "# guide\n").unwrap();
+        std::fs::write(fixture.workspace.join("node_modules/pkg/README.md"), "ignored").unwrap();
+        for i in 0..205 {
+            std::fs::write(fixture.workspace.join(format!("node_modules/many/m-{i:03}.md")), "ignored").unwrap();
+        }
+        std::fs::write(fixture.workspace.join("target/doc/index.html"), "<html></html>").unwrap();
+        std::fs::write(fixture.workspace.join("dist/report.html"), "<html></html>").unwrap();
+        std::fs::write(fixture.workspace.join("build/notes.txt"), "ignored").unwrap();
+        std::fs::write(fixture.workspace.join("out/summary.md"), "ignored").unwrap();
+        std::fs::write(fixture.workspace.join("__pycache__/cache.txt"), "ignored").unwrap();
+        std::fs::write(fixture.workspace.join(".hidden/secret.md"), "hidden").unwrap();
+        std::fs::write(fixture.dir.join("outside/outside.md"), "outside").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fixture.dir.join("outside"), fixture.workspace.join("outside_link")).unwrap();
+
+        let preview = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert_eq!(preview["truncated"], false);
+        let paths: Vec<&str> =
+            preview["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert_eq!(paths, ["README.md", "docs/guide.md"]);
+
+        let all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        assert_eq!(all["truncated"], false);
+        let all_paths: Vec<&str> =
+            all["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert_eq!(all_paths, ["README.md", "docs/guide.md"]);
+    }
+
+    #[test]
+    fn preview_and_include_all_truncate_at_file_limits() {
+        let fixture = Fixture::new("truncate_limits");
+        for i in 0..MAX_PREVIEW_FILES {
             std::fs::write(fixture.workspace.join(format!("item-{i:03}.txt")), "x").unwrap();
         }
-        assert!(matches!(list_files(&fixture.hub, &json!({"botId": "b1"})), Err(BridgeError::PayloadTooLarge(_))));
-        let capped = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
-        assert_eq!(capped["files"].as_array().unwrap().len(), MAX_ALL_WORKSPACE_FILES);
+        let exact = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert_eq!(exact["files"].as_array().unwrap().len(), MAX_PREVIEW_FILES);
+        assert_eq!(exact["truncated"], false);
+
+        std::fs::create_dir_all(fixture.workspace.join("nested")).unwrap();
+        std::fs::write(fixture.workspace.join("nested/extra.md"), "extra").unwrap();
+        let truncated_preview = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert_eq!(truncated_preview["files"].as_array().unwrap().len(), MAX_PREVIEW_FILES);
+        assert_eq!(truncated_preview["truncated"], true);
+        let preview_paths: Vec<&str> = truncated_preview["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["relativePath"].as_str())
+            .collect();
+        assert!(!preview_paths.contains(&"nested/extra.md"));
+
+        // Workspace currently has MAX_PREVIEW_FILES (200) item-*.txt files plus nested/extra.md (201 total).
+        // Add 299 more files to reach exactly MAX_ALL_WORKSPACE_FILES (500).
+        for i in MAX_PREVIEW_FILES..(MAX_ALL_WORKSPACE_FILES - 1) {
+            std::fs::write(fixture.workspace.join(format!("item-{i:03}.txt")), "x").unwrap();
+        }
+        let exact_all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        assert_eq!(exact_all["files"].as_array().unwrap().len(), MAX_ALL_WORKSPACE_FILES);
+        assert_eq!(exact_all["truncated"], false);
+
+        // One more file pushes total to 501 (MAX_ALL_WORKSPACE_FILES + 1), triggering truncation.
+        std::fs::write(
+            fixture.workspace.join(format!("item-{:03}.txt", MAX_ALL_WORKSPACE_FILES - 1)),
+            "x",
+        )
+        .unwrap();
+        let over_preview = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        assert_eq!(over_preview["files"].as_array().unwrap().len(), MAX_PREVIEW_FILES);
+        assert_eq!(over_preview["truncated"], true);
+
+        let capped_all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        assert_eq!(capped_all["files"].as_array().unwrap().len(), MAX_ALL_WORKSPACE_FILES);
+        assert_eq!(capped_all["truncated"], true);
     }
 }

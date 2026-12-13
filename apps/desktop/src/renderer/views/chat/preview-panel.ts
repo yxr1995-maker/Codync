@@ -83,3 +83,32 @@ export function chatPreviewTargets(entries: Entry[], botId: string): AttachmentP
   const seen = new Set<string>()
   return targets.reverse().filter((target) => !seen.has(target.name) && seen.add(target.name))
 }
+
+export type EmptyPreviewBodyState = 'picker' | 'loading' | 'empty' | 'none'
+
+/**
+ * What the preview scroll body shows when no attachment or workspace file is open.
+ * Never falls through to "no previewable files" while an error banner is showing.
+ */
+export function emptyPreviewBodyState(params: {
+  hasTarget: boolean
+  hasFile: boolean
+  error: string
+  loading: boolean
+  canPickFile: boolean
+  fileCount: number
+}): EmptyPreviewBodyState {
+  if (params.hasTarget || params.hasFile) return 'none'
+  if (params.error) return 'none'
+  if (params.canPickFile && params.fileCount > 0) return 'picker'
+  if (params.loading) return 'loading'
+  return 'empty'
+}
+
+/** Whether a newly mounted PreviewPanel needs to load the workspace file list before rendering an empty state. */
+export function initialPreviewFilesLoading(params: {
+  attachment: AttachmentPreviewTarget | null | undefined
+  initialPath: string | null | undefined
+}): boolean {
+  return !params.attachment && !params.initialPath
+}

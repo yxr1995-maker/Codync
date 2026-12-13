@@ -26,6 +26,37 @@ test('the workbench opens one mode, switches between modes, and closes on its ow
   assert.equal(toggleWorkbenchMode('details', 'plugin'), 'plugin')
 })
 
+test('preview panel avoids contradictory error and empty states and surfaces truncated list notices', () => {
+  const previewSource = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  const menuSource = readFileSync(new URL('./PreviewDocumentMenu.tsx', import.meta.url), 'utf8')
+  const previewCss = readFileSync(new URL('./preview-panel.css', import.meta.url), 'utf8')
+
+  assert.match(previewSource, /emptyPreviewBodyState\(/)
+  assert.match(previewSource, /useState\(\(\) => initialPreviewFilesLoading\(\{\s*attachment,\s*initialPath\s*\}\)\)/)
+  assert.match(previewSource, /filesTruncated/)
+  assert.match(previewSource, /preview-picker-notice/)
+  assert.match(previewSource, /Showing first \{count\} previewable files\./)
+  assert.match(previewSource, /emptyBody === 'empty' \? \(\s*<div className="preview-empty">\{tr\('No previewable files in this workspace'\)\}<\/div>/)
+  assert.match(menuSource, /result\.truncated/)
+  assert.match(menuSource, /sanitizePreviewError/)
+  const noticeRule = previewCss.match(/\.preview-picker-notice\s*\{([^}]*)\}/)?.[1]
+  assert.ok(noticeRule, '.preview-picker-notice rule expected')
+  assert.doesNotMatch(noticeRule, /margin(?:-[a-z]+)?\s*:[^;]*-\d/)
+  const spacingDecls = noticeRule.match(/\b(?:margin|margin-[a-z]+|padding|padding-[a-z]+|gap)\s*:[^;]*/g) ?? []
+  assert.ok(spacingDecls.some((decl) => /^margin\b/.test(decl)), 'notice margin declaration expected')
+  assert.ok(spacingDecls.some((decl) => /^padding\b/.test(decl)), 'notice padding declaration expected')
+  const allowedGridPx = new Set([0, 2, 4, 8, 12, 16, 24, 32])
+  for (const decl of spacingDecls) {
+    for (const px of decl.match(/\b\d+px\b/g) ?? []) {
+      assert.equal(allowedGridPx.has(Number.parseInt(px, 10)), true, `out-of-grid spacing in .preview-picker-notice: ${decl}`)
+    }
+  }
+  assert.match(noticeRule, /margin:\s*0 0 8px;/)
+  assert.match(noticeRule, /padding:\s*8px 12px;/)
+  assert.match(previewCss, /\.preview-empty\s*\{\s*padding:\s*16px 0;/)
+  assert.match(previewCss, /\.preview-error-strip\s*\+\s*\.preview-scroll:not\(\.preview-scroll-stage\)\s*\{/)
+})
+
 test('workbench mode includes plugin and visual', () => {
   const modes: WorkbenchMode[] = ['details', 'preview', 'plugin', 'visual']
   assert.deepEqual(modes, ['details', 'preview', 'plugin', 'visual'])

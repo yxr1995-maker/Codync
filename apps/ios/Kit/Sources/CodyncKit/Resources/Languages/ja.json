@@ -3206,5 +3206,6 @@
   "Pause chatter": "自動応答を一時停止",
   "Steer now": "今すぐ割り込む",
   "Chatter paused · Background tasks continue": "自動応答を一時停止中 · バックグラウンドタスクは継続",
-  "Resume chat": "チャットを再開"
+  "Resume chat": "チャットを再開",
+  "Showing first {count} previewable files.": "プレビュー可能な最初の {count} 件のファイルを表示しています。"
 }

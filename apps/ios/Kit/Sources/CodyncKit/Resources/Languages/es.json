@@ -3206,5 +3206,6 @@
   "Pause chatter": "Pausar charla",
   "Steer now": "Intervenir ahora",
   "Chatter paused · Background tasks continue": "Charla en pausa · Las tareas en segundo plano continúan",
-  "Resume chat": "Reanudar chat"
+  "Resume chat": "Reanudar chat",
+  "Showing first {count} previewable files.": "Mostrando los primeros {count} archivos previsualizables."
 }
