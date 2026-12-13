@@ -834,7 +834,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::LockExt;
-    use crate::agent::bot::synthetic_cursor_end;
+    use crate::agent::bot::{synthetic_antigravity_quota_end, synthetic_cursor_end};
     use crate::agent::bot::{BotHandle, Reacted, Seg, launch};
     use crate::chat::calls::context::tests::{bot, hub};
     use serde_json::json;
@@ -856,6 +856,99 @@ mod tests {
             synthetic_cursor_end(&done, false, "cursor", false, Some("I explain Error: RetriableError: ...\n```\n"))
                 .is_none(),
             "a real answer with a code block is not a failure"
+        );
+    }
+
+    #[test]
+    fn antigravity_quota_warning_end_turn_routes_to_usage_limit_fallback() {
+        let done = Ok(json!({"stopReason": "end_turn"}));
+        let third_party = "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 7h30m50s.\n";
+        let individual = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m52s.\n";
+
+        for (text, expected_ms) in [
+            (third_party, (7 * 3_600 + 30 * 60 + 50) * 1_000),
+            (individual, (3 * 3_600 + 41 * 60 + 52) * 1_000),
+        ] {
+            let error = synthetic_antigravity_quota_end(&done, false, "antigravity", false, Some(text))
+                .expect("antigravity quota end_turn warning must route to fallback");
+            let rpc = error.downcast_ref::<codync_agent::acp::RpcError>().expect("rpc error");
+            assert_eq!(rpc.code, codync_agent::acp::INTERNAL_ERROR);
+            assert_eq!(rpc.kind.as_deref(), Some("usage_limit_exceeded"));
+            assert_eq!(
+                crate::agent::fallback::reason::of(&error),
+                Some(crate::agent::fallback::Reason::UsageLimit)
+            );
+            assert_eq!(
+                crate::agent::fallback::reason::parse_resets_at(&error.to_string(), 1_000),
+                Some(1_000 + expected_ms)
+            );
+        }
+
+        // Variation selector U+FE0F without Resets in, non-⚠ quota prefix + Resets in, and generic ⚠ quota reached + Resets in.
+        for text in [
+            "\u{26A0}\u{FE0F} Individual quota reached. Please upgrade your subscription.",
+            "Third-party quota reached. Resets in 15m.",
+            "⚠ Team quota reached. Please contact admin. Resets in 2h10m.",
+        ] {
+            let error = synthetic_antigravity_quota_end(&done, false, "antigravity", false, Some(text))
+                .expect("variant quota notice should match");
+            let rpc = error.downcast_ref::<codync_agent::acp::RpcError>().expect("rpc error");
+            assert_eq!(rpc.kind.as_deref(), Some("usage_limit_exceeded"));
+        }
+
+        // Negative guards: must not trigger false positives.
+        assert!(synthetic_antigravity_quota_end(&done, true, "antigravity", false, Some(third_party)).is_none());
+        assert!(synthetic_antigravity_quota_end(&done, false, "claude", false, Some(third_party)).is_none());
+        assert!(synthetic_antigravity_quota_end(&done, false, "cursor", false, Some(third_party)).is_none());
+        assert!(synthetic_antigravity_quota_end(&done, false, "antigravity", true, Some(third_party)).is_none());
+        for other_stop in ["cancelled", "refusal", "max_tokens"] {
+            let other = Ok(json!({"stopReason": other_stop}));
+            assert!(
+                synthetic_antigravity_quota_end(&other, false, "antigravity", false, Some(third_party)).is_none(),
+                "{other_stop} must not trigger synthetic end"
+            );
+        }
+        let long_text = format!("⚠ Individual quota reached. {}", "x".repeat(600));
+        assert!(synthetic_antigravity_quota_end(&done, false, "antigravity", false, Some(&long_text)).is_none());
+        assert!(
+            synthetic_antigravity_quota_end(
+                &done,
+                false,
+                "antigravity",
+                false,
+                Some("⚠ Third-party quota reached.\n```\nexample\n```")
+            )
+            .is_none()
+        );
+        assert!(
+            synthetic_antigravity_quota_end(
+                &done,
+                false,
+                "antigravity",
+                false,
+                Some("When Antigravity hits a limit it prints: ⚠ Third-party quota reached. Resets in 7h30m50s.")
+            )
+            .is_none()
+        );
+        assert!(
+            synthetic_antigravity_quota_end(
+                &done,
+                false,
+                "antigravity",
+                false,
+                Some("⚠ Warning: disk usage is above 90%.")
+            )
+            .is_none()
+        );
+        assert!(
+            synthetic_antigravity_quota_end(
+                &done,
+                false,
+                "antigravity",
+                false,
+                Some("Individual quota reached can happen if you run many jobs.")
+            )
+            .is_none()
         );
     }
 

@@ -103,7 +103,7 @@ pub fn of(error: &anyhow::Error) -> Option<Reason> {
 
 /// Additional quota-exhaustion text emitted by adapters without a structured `errorKind`
 /// (e.g., Antigravity / Gemini ACP `RESOURCE_EXHAUSTED` or quota-exceeded messages).
-const EXTRA_USAGE_LIMIT_TEXT: [&str; 9] = [
+const EXTRA_USAGE_LIMIT_TEXT: [&str; 11] = [
     "usage_limit_exceeded",
     "resource_exhausted",
     "quota exceeded",
@@ -113,6 +113,8 @@ const EXTRA_USAGE_LIMIT_TEXT: [&str; 9] = [
     "insufficient_quota",
     "daily limit reached",
     "weekly limit reached",
+    "individual quota reached",
+    "third-party quota reached",
 ];
 
 /// The agent can't run until the user signs in or installs it, so retrying won't help: the same tests
@@ -173,37 +175,62 @@ fn is_rate_limited_text(message: &str) -> bool {
         || lower.contains("rate-limit exceeded")
 }
 
+fn duration_unit_ms(unit: &str) -> Option<i64> {
+    match unit {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Some(1),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000),
+        "d" | "day" | "days" => Some(86_400_000),
+        _ => None,
+    }
+}
+
 /// Extracts a relative reset or retry-after duration from an error message when no usage window
-/// gives a `resets_at` timestamp (bounded to `[1s, 7d]`).
+/// gives a `resets_at` timestamp (bounded to `[1s, 7d]`). Supports both single-unit (`45m`,
+/// `2 hours`, `Retry-After: 30`) and compound (`7h30m50s`, `1 hour, 20 minutes and 5 seconds`)
+/// durations.
 pub fn parse_resets_at(message: &str, now: i64) -> Option<i64> {
     const MAX_DELTA_MS: i64 = 7 * 24 * 60 * 60 * 1000;
     let lower = message.to_ascii_lowercase();
     for cue in ["resets in ", "reset in ", "retry in ", "retry after ", "retry-after: ", "retry-after ", "try again in "] {
         let Some(pos) = lower.find(cue) else { continue };
-        let rest = lower[pos + cue.len()..].trim_start();
-        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits_len == 0 {
+        let mut cursor = lower[pos + cue.len()..].trim_start();
+        let mut total_ms: i64 = 0;
+        let mut parts: usize = 0;
+        loop {
+            let digits_len = cursor.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len == 0 {
+                break;
+            }
+            let Ok(value) = cursor[..digits_len].parse::<i64>() else { break };
+            let after_digits = cursor[digits_len..].trim_start();
+            let unit_len = after_digits.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let unit_str = &after_digits[..unit_len];
+            if let Some(unit_ms) = duration_unit_ms(unit_str) {
+                total_ms = total_ms.saturating_add(value.saturating_mul(unit_ms));
+                parts += 1;
+                cursor = after_digits[unit_len..].trim_start();
+                if let Some(after_comma) = cursor.strip_prefix(',') {
+                    cursor = after_comma.trim_start();
+                }
+                if let Some(after_and) = cursor.strip_prefix("and")
+                    && after_and.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    cursor = after_and.trim_start();
+                }
+            } else if parts == 0 && (cue.starts_with("retry") || after_digits.is_empty()) {
+                total_ms = value.saturating_mul(1_000);
+                parts = 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        if parts == 0 || total_ms <= 0 {
             continue;
         }
-        let Ok(value) = rest[..digits_len].parse::<i64>() else { continue };
-        if value <= 0 {
-            continue;
-        }
-        let unit = rest[digits_len..].trim_start();
-        let unit_ms = if unit.starts_with("ms") || unit.starts_with("millisecond") {
-            1_i64
-        } else if unit.starts_with('h') || unit.starts_with("hr") {
-            3_600_000_i64
-        } else if unit.starts_with('m') {
-            60_000_i64
-        } else if unit.starts_with('d') {
-            86_400_000_i64
-        } else if unit.starts_with('s') || cue.starts_with("retry") || unit.is_empty() {
-            1_000_i64
-        } else {
-            continue;
-        };
-        let delta = value.saturating_mul(unit_ms).clamp(1_000, MAX_DELTA_MS);
+        let delta = total_ms.clamp(1_000, MAX_DELTA_MS);
         return Some(now.saturating_add(delta));
     }
     None
@@ -325,5 +352,44 @@ mod tests {
         assert_eq!(of(&error), Some(Reason::UsageLimit), "it goes through the same cooldown as Claude's limit");
         let error = codync_agent::acp::refusal::prompt_result(refusal, "Too many requests").expect_err("an RpcError");
         assert_eq!(of(&error), Some(Reason::RateLimited), "a rate limit rests it only briefly");
+    }
+
+    #[test]
+    fn antigravity_quota_warnings_and_compound_reset_durations_are_parsed() {
+        let individual = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m52s.\n";
+        let third_party = "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 7h30m50s.\n";
+        assert_eq!(of(&rpc(-32603, individual, None)), Some(Reason::UsageLimit));
+        assert_eq!(of(&rpc(-32603, third_party, None)), Some(Reason::UsageLimit));
+
+        let expected_third_party = 10_000 + (7 * 3_600 + 30 * 60 + 50) * 1_000;
+        let expected_individual = 10_000 + (3 * 3_600 + 41 * 60 + 52) * 1_000;
+        assert_eq!(parse_resets_at("Resets in 7h30m50s.", 10_000), Some(expected_third_party));
+        assert_eq!(parse_resets_at(third_party, 10_000), Some(expected_third_party));
+        assert_eq!(parse_resets_at("Resets in 3h41m52s.", 10_000), Some(expected_individual));
+        assert_eq!(parse_resets_at(individual, 10_000), Some(expected_individual));
+        assert_eq!(
+            parse_resets_at("resets in 1d2h3m4s", 10_000),
+            Some(10_000 + (86_400 + 2 * 3_600 + 3 * 60 + 4) * 1_000)
+        );
+        assert_eq!(
+            parse_resets_at("resets in 2h 15m 10s", 10_000),
+            Some(10_000 + (2 * 3_600 + 15 * 60 + 10) * 1_000)
+        );
+        assert_eq!(
+            parse_resets_at("resets in 1 hour, 20 minutes and 5 seconds", 10_000),
+            Some(10_000 + (3_600 + 20 * 60 + 5) * 1_000)
+        );
+        assert_eq!(parse_resets_at("resets in 0h 15m 30s", 10_000), Some(10_000 + (15 * 60 + 30) * 1_000));
+        assert_eq!(parse_resets_at("resets in 0s", 10_000), None);
+        assert_eq!(parse_resets_at("resets in 10 minutes 429 error", 10_000), Some(10_000 + 10 * 60_000));
+        assert_eq!(parse_resets_at("resets in 500ms", 10_000), Some(10_000 + 1_000));
+        assert_eq!(parse_resets_at("resets in 10d", 10_000), Some(10_000 + 7 * 86_400 * 1_000));
+
+        let refusal = serde_json::json!({"stopReason": "refusal"});
+        for text in [individual, third_party] {
+            let error = codync_agent::acp::refusal::prompt_result(refusal.clone(), text).expect_err("an RpcError");
+            assert_eq!(of(&error), Some(Reason::UsageLimit));
+            assert!(parse_resets_at(&error.to_string(), 10_000).is_some());
+        }
     }
 }

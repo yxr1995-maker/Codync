@@ -654,7 +654,11 @@ impl Actor {
             // this login for): the same login goes on with its next model (`settle_model`), the login itself doesn't
             // rest.
             let on_model = self.model_scoped(reason, now);
-            let rest = if on_model { self.rest_model(reason, now) } else { self.rest_failed(reason, &login, failed, now) };
+            let rest = if on_model {
+                self.rest_model(reason, failed, now)
+            } else {
+                self.rest_failed(reason, &login, failed, now)
+            };
             let passed = if on_model { fallback::key_of(&self.cfg) } else { key };
             if matches!(reason, Reason::ModelMissing | Reason::ModeMissing) {
                 self.relay.skipped.push(passed.clone());
@@ -1288,5 +1292,358 @@ mod tests {
             "profile cooldown persists across restart"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct AgyStubEnv {
+        dir: std::path::PathBuf,
+        _search_path: codync_agent::backends::TestSearchPath,
+    }
+
+    #[cfg(unix)]
+    impl Drop for AgyStubEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn setup_agy_profiles(
+        hub: &Hub,
+        dir: &std::path::Path,
+        behaviors: &[(&str, Vec<String>, &str)],
+    ) -> (Vec<String>, AgyStubEnv) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        *hub.store.secret_key.locked() = Some(zeroize::Zeroizing::new(vec![7; 32]));
+        std::fs::create_dir_all(dir).expect("create agy stub dir");
+        let search_path = codync_agent::backends::TestSearchPath::set(dir.to_path_buf());
+
+        let mut profile_ids = Vec::new();
+        let mut behavior_map = serde_json::Map::new();
+        for (slot_name, chunks, stop_reason) in behaviors {
+            let created = crate::agent::login_profiles::add(
+                &hub.store,
+                "antigravity",
+                crate::agent::login_profiles::Kind::ApiKey,
+            )
+            .await
+            .expect("add api key login profile");
+            let id = created["id"].as_str().expect("profile id").to_owned();
+            let gemini_home = dir.join(format!("gemini-{slot_name}"));
+            std::fs::create_dir_all(&gemini_home).expect("create gemini home");
+            let vars = json!({ "GEMINI_HOME": gemini_home.to_string_lossy() });
+            crate::agent::login_profiles::keys::set(
+                &hub.store,
+                &id,
+                vars.as_object().expect("vars map"),
+                &[],
+            )
+            .await
+            .expect("set profile vars");
+            behavior_map.insert(
+                id.clone(),
+                json!({ "chunks": chunks, "stopReason": stop_reason }),
+            );
+            profile_ids.push(id);
+        }
+
+        let behavior_path = dir.join("agy_behavior.json");
+        std::fs::write(&behavior_path, Value::Object(behavior_map).to_string()).expect("write agy behavior");
+        let script = dir.join("agy_stub.py");
+        let body = format!(
+            r#"import json, os, sys
+behavior_file = {behavior_file:?}
+with open(behavior_file, "r", encoding="utf-8") as f:
+    behaviors = json.load(f)
+profile = os.environ.get("CODYNC_AGENT_ACCOUNT", "")
+def send(value):
+    print(json.dumps({{"jsonrpc": "2.0", **value}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if rid is None:
+        continue
+    if method == "initialize":
+        send({{"id": rid, "result": {{
+            "protocolVersion": 1,
+            "agentCapabilities": {{
+                "loadSession": True,
+                "sessionCapabilities": {{"resume": {{}}, "close": {{}}, "load": {{}}, "list": {{}}}}
+            }},
+            "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.25"}}
+        }}}})
+    elif method in ("session/new", "session/load", "session/resume"):
+        send({{"id": rid, "result": {{"sessionId": "s1"}}}})
+    elif method == "session/prompt":
+        cfg = behaviors.get(profile, {{"chunks": ["ok"], "stopReason": "end_turn"}})
+        for chunk in cfg["chunks"]:
+            send({{"method": "session/update", "params": {{
+                "sessionId": "s1",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": chunk}}}}
+            }}}})
+        send({{"id": rid, "result": {{"stopReason": cfg["stopReason"]}}}})
+    else:
+        send({{"id": rid, "result": {{}}}})
+"#,
+            behavior_file = behavior_path.display()
+        );
+        std::fs::write(&script, body).expect("write agy stub script");
+        let agy = dir.join("agy");
+        std::fs::write(
+            &agy,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.25; exit 0; fi\nexec python3 -X utf8 -u '{}' \"$@\"\n",
+                script.display()
+            ),
+        )
+        .expect("write agy wrapper");
+        for path in [&script, &agy] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod agy stub");
+        }
+        (profile_ids, AgyStubEnv { dir: dir.to_path_buf(), _search_path: search_path })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_end_turn_quota_warning_falls_back_to_backup_profile_with_reset_cooldown() {
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-agy-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = test_hub(&dir, false);
+        let warning_part1 = "\n";
+        let warning_part2 = "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 7h30m50s.\n";
+        let (profiles, _stub) = setup_agy_profiles(
+            &hub,
+            &dir,
+            &[
+                ("p1", vec![warning_part1.to_owned(), warning_part2.to_owned()], "end_turn"),
+                ("p2", vec!["recovered on p2".to_owned()], "end_turn"),
+                ("p3", vec!["recovered on p3".to_owned()], "end_turn"),
+            ],
+        )
+        .await;
+        let (p1, p2, p3) = (profiles[0].clone(), profiles[1].clone(), profiles[2].clone());
+
+        // Verify fallback.cursor_end_error=off does NOT disable Antigravity quota detection.
+        hub.store.kv_set("fallback.cursor_end_error", "off").unwrap();
+        hub.store
+            .kv_set(
+                "rotate.b-agy",
+                &json!({"enabled": true, "profiles": [p1, p2, p3], "cooldownMs": 60_000}).to_string(),
+            )
+            .unwrap();
+        let base: BotConfig = serde_json::from_value(json!({
+            "id": "b-agy",
+            "name": "AgyBot",
+            "backend": "antigravity",
+            "loginProfile": p1,
+            "cwd": dir.to_string_lossy(),
+            "fallbacks": []
+        }))
+        .unwrap();
+        hub.store.save_bot(&base).unwrap();
+        let user_entry = hub
+            .add_entry(&Lane::main("b-agy"), EntryKind::User, 1, &json!({"text": "hello"}))
+            .expect("user entry");
+
+        let mut actor = actor_with(base.clone(), hub.clone());
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        let before_ms = now_ms();
+        actor
+            .start_turn(Lane::main("b-agy"), std::slice::from_ref(&user_entry.id), "hello", false, &done_tx)
+            .await
+            .expect("turn 1 starts on p1");
+        let done1 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("p1 done")
+            .expect("done1 value");
+        actor.on_turn_done(done1, &done_tx).await;
+        let after_ms = now_ms();
+
+        assert_eq!(actor.cfg.login_profile.as_deref(), Some(p2.as_str()), "switched from p1 to backup profile p2");
+        let expected_delta = (7 * 3_600 + 30 * 60 + 50) * 1_000;
+        let p1_login = fallback::login::key("antigravity", None, Some(&p1));
+        let rest_p1 = rest::get(&hub.store, &p1_login, after_ms).expect("p1 entered cooldown");
+        assert_eq!(rest_p1.reason, Reason::UsageLimit);
+        assert!(
+            rest_p1.until >= before_ms + expected_delta && rest_p1.until <= after_ms + expected_delta,
+            "p1 cooldown {} should reflect 7h30m50s reset",
+            rest_p1.until
+        );
+
+        let done2 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("p2 done")
+            .expect("done2 value");
+        actor.on_turn_done(done2, &done_tx).await;
+
+        let history = hub.store.history("b-agy", i64::MAX, 50).unwrap();
+        assert!(
+            !history.iter().any(|e| {
+                e.kind == EntryKind::Agent.as_str()
+                    && e.data["final"] == true
+                    && e.data["text"].as_str().is_some_and(|t| t.contains("Third-party quota reached"))
+            }),
+            "quota warning must never be finalized as an agent reply: {history:?}"
+        );
+        assert!(
+            history.iter().any(|e| {
+                e.kind == EntryKind::Agent.as_str()
+                    && e.data["final"] == true
+                    && e.data["text"] == "recovered on p2"
+            }),
+            "backup profile reply must be finalized: {history:?}"
+        );
+
+        if let Some(conn) = actor.conn.take() {
+            conn.acp.kill().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_thread_request_quota_warning_rotates_via_owner_pool_and_handles_exhaustion() {
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-agy-thread-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = test_hub(&dir, false);
+        let individual = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m52s.\n";
+        let (profiles, _stub) = setup_agy_profiles(
+            &hub,
+            &dir,
+            &[
+                ("p1", vec![individual.to_owned()], "end_turn"),
+                ("p2", vec!["thread request answered on p2".to_owned()], "end_turn"),
+            ],
+        )
+        .await;
+        let (p1, p2) = (profiles[0].clone(), profiles[1].clone());
+
+        let owner: BotConfig = serde_json::from_value(json!({
+            "id": "b-owner",
+            "name": "Owner",
+            "backend": "antigravity",
+            "loginProfile": p1,
+            "cwd": dir.to_string_lossy(),
+            "fallbacks": []
+        }))
+        .unwrap();
+        hub.store.save_bot(&owner).unwrap();
+        hub.store
+            .kv_set(
+                "rotate.b-owner",
+                &json!({"enabled": true, "profiles": [p1, p2], "cooldownMs": 60_000}).to_string(),
+            )
+            .unwrap();
+
+        let thread_cfg: BotConfig = serde_json::from_value(json!({
+            "id": "thread-req-1",
+            "name": "ThreadReq",
+            "threadOf": "b-owner",
+            "backend": "antigravity",
+            "loginProfile": p1,
+            "cwd": dir.to_string_lossy(),
+            "fallbacks": []
+        }))
+        .unwrap();
+        hub.store.save_bot(&thread_cfg).unwrap();
+
+        // Part A: BotRequest on a thread rotates from p1 to p2 via owner's rotate.b-owner pool.
+        let mut actor = actor_with(thread_cfg.clone(), hub.clone());
+        actor.active_request =
+            Some(crate::chat::team::BotRequest::test_request(&hub, "check quota", codync_network::Access::Allow));
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        let before_ms = now_ms();
+        actor
+            .start_turn(Lane::main("thread-req-1"), &[], "check quota", false, &done_tx)
+            .await
+            .expect("thread turn starts on p1");
+        let done1 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("p1 done")
+            .expect("done1 value");
+        actor.on_turn_done(done1, &done_tx).await;
+        let after_ms = now_ms();
+
+        assert_eq!(actor.cfg.login_profile.as_deref(), Some(p2.as_str()), "thread rotated to p2 via owner pool");
+        assert!(actor.active_request.is_some(), "BotRequest must stay open while retrying on backup profile");
+        let expected_delta = (3 * 3_600 + 41 * 60 + 52) * 1_000;
+        let p1_login = fallback::login::key("antigravity", None, Some(&p1));
+        let rest_p1 = rest::get(&hub.store, &p1_login, after_ms).expect("p1 entered cooldown");
+        assert_eq!(rest_p1.reason, Reason::UsageLimit);
+        assert!(rest_p1.until >= before_ms + expected_delta && rest_p1.until <= after_ms + expected_delta);
+
+        let done2 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("p2 done")
+            .expect("done2 value");
+        actor.on_turn_done(done2, &done_tx).await;
+        assert!(actor.active_request.is_none(), "BotRequest completed after p2 answered");
+        if let Some(conn) = actor.conn.take() {
+            conn.acp.kill().await;
+        }
+
+        // Part B: Exhaustion — when p2 also hits quota warning, no agent entry is finalized=true and error notice has chainStatus.
+        let behavior_path = dir.join("agy_behavior.json");
+        std::fs::write(
+            &behavior_path,
+            json!({
+                p1.clone(): { "chunks": [individual], "stopReason": "end_turn" },
+                p2.clone(): { "chunks": [individual], "stopReason": "end_turn" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rest::clear(&hub.store, &p1_login);
+        rest::clear(&hub.store, &fallback::login::key("antigravity", None, Some(&p2)));
+
+        let thread_exhaust: BotConfig = serde_json::from_value(json!({
+            "id": "thread-req-2",
+            "name": "ThreadExhaust",
+            "threadOf": "b-owner",
+            "backend": "antigravity",
+            "loginProfile": p1,
+            "cwd": dir.to_string_lossy(),
+            "fallbacks": []
+        }))
+        .unwrap();
+        hub.store.save_bot(&thread_exhaust).unwrap();
+        let entry_exhaust = hub
+            .add_entry(&Lane::main("thread-req-2"), EntryKind::User, 1, &json!({"text": "exhaust"}))
+            .expect("exhaust entry");
+
+        let mut actor_exhaust = actor_with(thread_exhaust, hub.clone());
+        let (done_tx2, mut done_rx2) = mpsc::unbounded_channel();
+        actor_exhaust
+            .start_turn(Lane::main("thread-req-2"), &[entry_exhaust.id], "exhaust", false, &done_tx2)
+            .await
+            .expect("exhaust turn starts on p1");
+        let ex1 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx2.recv())
+            .await
+            .expect("ex1 done")
+            .expect("ex1 value");
+        actor_exhaust.on_turn_done(ex1, &done_tx2).await;
+        assert_eq!(actor_exhaust.cfg.login_profile.as_deref(), Some(p2.as_str()));
+
+        let ex2 = tokio::time::timeout(std::time::Duration::from_secs(10), done_rx2.recv())
+            .await
+            .expect("ex2 done")
+            .expect("ex2 value");
+        actor_exhaust.on_turn_done(ex2, &done_tx2).await;
+
+        let history2 = hub.store.history("thread-req-2", i64::MAX, 50).unwrap();
+        assert!(
+            !history2.iter().any(|e| e.kind == EntryKind::Agent.as_str() && e.data["final"] == true),
+            "exhausted turn must not finalize any quota warning as an agent reply: {history2:?}"
+        );
+        let err_notice = history2
+            .iter()
+            .rfind(|e| e.kind == EntryKind::Notice.as_str() && e.data["style"] == "error")
+            .expect("error notice on exhaustion");
+        assert_eq!(err_notice.data["chainStatus"].as_array().map(Vec::len), Some(2));
+        if let Some(conn) = actor_exhaust.conn.take() {
+            conn.acp.kill().await;
+        }
     }
 }

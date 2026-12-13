@@ -133,11 +133,52 @@ fn synthetic_cursor_end(
     Some(RpcError { code: acp::INTERNAL_ERROR, message: text.to_owned(), kind: Some("overloaded".into()) }.into())
 }
 
+fn synthetic_antigravity_quota_end(
+    done: &Result<Value>,
+    stop_requested: bool,
+    backend: &str,
+    has_tools: bool,
+    text: Option<&str>,
+) -> Option<anyhow::Error> {
+    if stop_requested || backend != "antigravity" || has_tools {
+        return None;
+    }
+    let Ok(value) = done else { return None };
+    if acp::StopReason::of(value) != acp::StopReason::EndTurn {
+        return None;
+    }
+    let text = text?.trim();
+    if text.is_empty() || text.len() > 600 || text.contains("```") {
+        return None;
+    }
+    let starts_with_warning = text.starts_with('\u{26A0}');
+    let opens_with_quota = acp::refusal::limit_kind(text) == Some("usage_limit_exceeded");
+    let lower = text.to_ascii_lowercase();
+    let has_quota_reset_signature = lower.contains("quota reached")
+        && lower.contains("resets in ")
+        && crate::agent::fallback::reason::parse_resets_at(text, 0).is_some();
+    if !((starts_with_warning && (opens_with_quota || has_quota_reset_signature))
+        || (opens_with_quota && has_quota_reset_signature))
+    {
+        return None;
+    }
+    Some(
+        RpcError { code: acp::INTERNAL_ERROR, message: text.to_owned(), kind: Some("usage_limit_exceeded".into()) }
+            .into(),
+    )
+}
+
 fn final_text(actor: &Actor) -> Option<String> {
+    let id = actor.last_text.as_ref()?;
+    if let Seg::Open { kind: SegKind::Text, entry_id, buf, .. } = &actor.seg
+        && entry_id == id
+    {
+        return (!buf.trim().is_empty()).then(|| buf.clone());
+    }
     actor
-        .last_text
-        .as_ref()
-        .and_then(|id| actor.hub.store.entry(id))
+        .hub
+        .store
+        .entry(id)
         .and_then(|entry| entry.data["text"].as_str().map(str::to_owned))
         .filter(|text| !text.trim().is_empty())
 }
@@ -856,16 +897,15 @@ impl Actor {
     }
 
     fn synthetic_end_error(&self, done: &Result<Value>) -> Option<anyhow::Error> {
-        if self.hub.store.kv_get("fallback.cursor_end_error").as_deref() == Some("off") {
-            return None;
+        let text = final_text(self);
+        let has_tools = !self.tools.is_empty();
+        if self.hub.store.kv_get("fallback.cursor_end_error").as_deref() != Some("off")
+            && let Some(error) =
+                synthetic_cursor_end(done, self.stop_requested, &self.cfg.backend, has_tools, text.as_deref())
+        {
+            return Some(error);
         }
-        synthetic_cursor_end(
-            done,
-            self.stop_requested,
-            &self.cfg.backend,
-            !self.tools.is_empty(),
-            final_text(self).as_deref(),
-        )
+        synthetic_antigravity_quota_end(done, self.stop_requested, &self.cfg.backend, has_tools, text.as_deref())
     }
 
     /// The connected adapter's `agentInfo.name`, as analytics events name it.
@@ -906,6 +946,7 @@ impl Actor {
             if self.fall_back(&error, done_tx).await {
                 return;
             }
+            self.last_text = None;
             done = Err(error);
         }
         let empty_reply = match &done {
