@@ -586,6 +586,7 @@ async fn losing_member_dispatch_keeps_the_existing_flight() {
         members: roster,
         lane,
         epoch: turn.epoch,
+        member_gen: 0,
         since: turn.since,
         entry_id: turn.entry_id.clone(),
         after_seq: turn.after_seq,
@@ -657,6 +658,7 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
             name: name.to_owned(),
             description: String::new(),
             skills: Vec::new(),
+            lead: false,
             kind: MemberKind::Remote { address, target: None },
         }
     };
@@ -716,6 +718,7 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
             name: name.to_owned(),
             description: String::new(),
             skills: Vec::new(),
+            lead: false,
             kind: MemberKind::Remote { address, target: None },
         }
     };
@@ -965,7 +968,7 @@ async fn group_queues_user_message_while_room_running_and_drains_after_turn() {
 }
 
 #[tokio::test]
-async fn group_steer_interrupts_active_turn_cancels_local_members_and_runs_steered_message() {
+async fn group_steer_targets_admin_or_fallback_without_cancelling_non_admin_members() {
     let room = Room::new();
     let main = Lane::main(&room.group);
 
@@ -988,10 +991,18 @@ async fn group_steer_interrupts_active_turn_cancels_local_members_and_runs_steer
     assert_eq!(steered.data["status"], "sent");
 
     room.until(|| room.replies(&main).iter().any(|(who, _)| who == "b"), "b answers steered message").await;
+    // Rule b: non-target `a` must NOT be cancelled by steering `@b`.
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "a stays running undisturbed");
+
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
     room.settle().await;
 
     let replies = room.replies(&main);
-    assert_eq!(replies, [("b".to_owned(), "reply: group".to_owned())], "a was cancelled by Cmd::CancelGroup");
+    assert_eq!(
+        replies,
+        [("b".to_owned(), "reply: group".to_owned()), ("a".to_owned(), "reply: group".to_owned())],
+        "b answers steer immediately while non-admin a completes undisturbed"
+    );
     room.shutdown().await;
 }
 
@@ -1381,6 +1392,7 @@ async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
             name: name.to_owned(),
             description: String::new(),
             skills: Vec::new(),
+            lead: false,
             kind: MemberKind::Remote { address, target: None },
         }
     };
@@ -1540,4 +1552,265 @@ fn a_members_task_line_asks_nobody_into_the_room() {
     assert_eq!(asked, ["a"], "a task's title names nobody");
     let cited_ids = ids(cited(&members, &[said("hi"), line("Finished: @Bob check @all", 2)], &HashMap::new()));
     assert_eq!(cited_ids, Vec::<String>::new(), "nor does its result");
+}
+
+impl Room {
+    async fn settle_members(&self, member_ids: &[&str]) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let idle = member_ids
+                    .iter()
+                    .flat_map(|&b| [b.to_owned(), self.thread(b)])
+                    .all(|id| self.hub.runtime(&id).status == BotStatus::Idle);
+                if idle && self.hub.bots_json(0).unwrap().iter().all(|b| b["status"] == "idle") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("all room members settle");
+    }
+}
+
+#[tokio::test]
+async fn rule_d_idle_target_with_free_slot_sends_immediately_and_busy_target_queues() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
+        .unwrap();
+
+    let first = room.send("@a BLOCK first", None).await;
+    assert_eq!(first.data["status"], "sent");
+    room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a is running").await;
+
+    // Rule d: a is running (1/2 slots used), b is idle -> @b enters directly as `sent` and runs alongside a.
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    let second = room.send("@b second_immediate", None).await;
+    assert_eq!(second.data["status"], "sent", "idle target with free slot must bypass queue");
+
+    // Rule d: a is busy -> @a enters `queued` even though a concurrency slot is free.
+    let third = room.send("@a third_for_busy_a", None).await;
+    assert_eq!(third.data["status"], "queued", "busy target itself must queue until free");
+
+    room.until(
+        || room.replies(&main).iter().any(|(who, _)| who == "b"),
+        "idle b answers immediately while a keeps running",
+    )
+    .await;
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "a was never interrupted");
+    assert_eq!(
+        std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(),
+        1,
+        "queued message for busy a waits until a finishes turn 1"
+    );
+
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    room.until(|| room.replies(&main).len() == 3, "a finishes turn 1 then drains queued turn 2").await;
+    room.settle_members(&["a", "b", "c"]).await;
+
+    assert_eq!(room.hub.store.entry(&third.id).unwrap().data["status"], "sent");
+    assert_eq!(
+        std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(),
+        2
+    );
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn rule_c_freed_slot_immediately_backfills_idle_queued_target_without_waiting_for_slow_member() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
+        .unwrap();
+
+    let m_a = room.send("@a BLOCK fast_a", None).await;
+    let m_c = room.send("@c BLOCK slow_c", None).await;
+    assert_eq!(m_a.data["status"], "sent");
+    assert_eq!(m_c.data["status"], "sent");
+    room.until(
+        || {
+            room.hub.runtime(&room.thread("a")).status == BotStatus::Working
+                && room.hub.runtime(&room.thread("c")).status == BotStatus::Working
+        },
+        "a and c fill both concurrency slots",
+    )
+    .await;
+
+    // Both slots full: first queued msg targets busy `c`, second targets idle `b`.
+    let q_c = room.send("@c queued_for_c", None).await;
+    let q_b = room.send("@b queued_for_b", None).await;
+    assert_eq!(q_c.data["status"], "queued");
+    assert_eq!(q_b.data["status"], "queued");
+
+    // Release `a` and allow `b`, while keeping `c` blocked!
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+
+    // Rule c: freeing `a`'s slot must immediately backfill idle `b` (even behind queued `@c`) without waiting for `c`.
+    room.until(
+        || room.replies(&main).iter().any(|(who, _)| who == "b"),
+        "b backfills freed slot before slow c finishes",
+    )
+    .await;
+    assert_eq!(room.hub.runtime(&room.thread("c")).status, BotStatus::Working, "slow c is still running");
+    assert_eq!(room.hub.store.entry(&q_b.id).unwrap().data["status"], "sent");
+    assert_eq!(room.hub.store.entry(&q_c.id).unwrap().data["status"], "queued");
+
+    std::fs::write(room.dir.join("c/release"), "go").unwrap();
+    room.until(|| room.replies(&main).len() == 4, "c finishes slow turn then drains queued_for_c").await;
+    room.settle_members(&["a", "b", "c"]).await;
+    assert_eq!(room.hub.store.entry(&q_c.id).unwrap().data["status"], "sent");
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn rule_c_round_two_mention_starts_immediately_when_slot_frees_without_waiting_for_slow_peer() {
+    let room = Room::with(&["a", "b", "c"]);
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
+        .unwrap();
+
+    // Allow `a` and `b` not to block on the historical `BLOCK` keyword from `c`'s prompt.
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    room.send("@c BLOCK slow_peer", None).await;
+    room.until(|| room.hub.runtime(&room.thread("c")).status == BotStatus::Working, "c starts slow turn").await;
+
+    // `a` answers fast with `@b over to you` (PING) and frees its slot -> `b` starts round 2 immediately while `c` is still busy.
+    room.send("@a PING", None).await;
+    room.until(
+        || {
+            room.hub.runtime(&room.thread("c")).status == BotStatus::Working
+                && room.dir.join("b/prompts.jsonl").exists()
+        },
+        "b starts round-2 mention while slow c is still working",
+    )
+    .await;
+    assert_eq!(room.hub.runtime(&room.thread("c")).status, BotStatus::Working);
+
+    std::fs::write(room.dir.join("c/release"), "go").unwrap();
+    room.settle_members(&["a", "b", "c"]).await;
+    room.shutdown().await;
+}
+
+#[test]
+fn rule_b_steer_target_priority_follows_admin_lead_mention_first_and_never_broadcasts() {
+    let mut lead_bot = bot("b", "Bob");
+    lead_bot.lead = true;
+    let with_lead = [GroupMember::local(bot("a", "Alice")), GroupMember::local(lead_bot), GroupMember::local(bot("c", "Cara"))];
+    let without_lead = [GroupMember::local(bot("a", "Alice")), GroupMember::local(bot("b", "Bob")), GroupMember::local(bot("c", "Cara"))];
+
+    // 1. Configured admin wins over lead and @mentions.
+    assert_eq!(resolve_steer_targets(&with_lead, "c", &said("@alice hurry")), ["c"]);
+    // 2. Missing/invalid admin falls back to lead bot.
+    assert_eq!(resolve_steer_targets(&with_lead, "", &said("@alice hurry")), ["b"]);
+    assert_eq!(resolve_steer_targets(&with_lead, "gone", &said("@alice hurry")), ["b"]);
+    // 3. No admin and no lead -> specifically @-mentioned member(s) in this message.
+    assert_eq!(resolve_steer_targets(&without_lead, "", &said("@cara hurry")), ["c"]);
+    let mut directed = said("@a actually c");
+    directed.data["mentions"] = json!(["c"]);
+    directed.data["directed"] = json!(true);
+    assert_eq!(resolve_steer_targets(&without_lead, "", &directed), ["c"]);
+    // 4. No admin, no lead, and no specific mention (or @all) -> first member only (never all members).
+    assert_eq!(resolve_steer_targets(&without_lead, "", &said("change direction")), ["a"]);
+    assert_eq!(resolve_steer_targets(&without_lead, "", &said("@all change direction")), ["a"]);
+}
+
+#[tokio::test]
+async fn rule_b_steer_cancels_only_configured_admin_and_leaves_non_admin_running() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    room.hub
+        .store
+        .kv_set(
+            &format!("group_meta:{}", room.group),
+            &json!({"adminId": "b", "maxConcurrency": 2}).to_string(),
+        )
+        .unwrap();
+
+    room.send("@a BLOCK work_a", None).await;
+    room.send("@b BLOCK work_b", None).await;
+    room.until(
+        || {
+            room.hub.runtime(&room.thread("a")).status == BotStatus::Working
+                && room.hub.runtime(&room.thread("b")).status == BotStatus::Working
+        },
+        "both a (non-admin) and b (admin) are working",
+    )
+    .await;
+
+    // Slots full (2/2): even though message mentions `@c`, admin `b` owns steer routing.
+    let queued = room.send("@c steer direction", None).await;
+    assert_eq!(queued.data["status"], "queued");
+
+    crate::api::dispatch(&room.hub, &Caller::Local, "steer", json!({"botId": room.group, "entryId": queued.id}))
+        .await
+        .unwrap();
+    assert_eq!(room.hub.store.entry(&queued.id).unwrap().data["status"], "sent");
+
+    // Admin `b`'s previous turn is cancelled and `b` gets the steered prompt; non-admin `a` keeps running untouched.
+    room.until(
+        || std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap_or_default().lines().count() == 2,
+        "admin b receives steered turn",
+    )
+    .await;
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "non-admin a stays Working");
+    assert_eq!(
+        std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(),
+        1
+    );
+    assert!(!room.asked("c"), "c was not dispatched because admin b took the steer");
+
+    std::fs::write(room.dir.join("b/release"), "go").unwrap();
+    room.until(|| room.replies(&main) == [("b".to_owned(), "reply: group".to_owned())], "b finishes steered reply").await;
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "a still untouched after b finishes");
+
+    std::fs::write(room.dir.join("a/release"), "go").unwrap();
+    room.settle_members(&["a", "b", "c"]).await;
+    assert_eq!(
+        room.replies(&main),
+        [("b".to_owned(), "reply: group".to_owned()), ("a".to_owned(), "reply: group".to_owned())]
+    );
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_stop_cancels_all_concurrent_members_and_clears_all_queued_entries() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
+        .unwrap();
+
+    room.send("@a BLOCK hold_a", None).await;
+    room.send("@b BLOCK hold_b", None).await;
+    room.until(
+        || {
+            room.hub.runtime(&room.thread("a")).status == BotStatus::Working
+                && room.hub.runtime(&room.thread("b")).status == BotStatus::Working
+        },
+        "both a and b working",
+    )
+    .await;
+
+    let q1 = room.send("@c queued_1", None).await;
+    let q2 = room.send("@a queued_2", None).await;
+    assert_eq!(q1.data["status"], "queued");
+    assert_eq!(q2.data["status"], "queued");
+
+    crate::api::dispatch(&room.hub, &Caller::Local, "stop", json!({"botId": room.group})).await.unwrap();
+    room.settle_members(&["a", "b", "c"]).await;
+
+    assert_eq!(room.hub.store.entry(&q1.id).unwrap().data["status"], "cancelled");
+    assert_eq!(room.hub.store.entry(&q2.id).unwrap().data["status"], "cancelled");
+    assert!(!room.asked("c"), "queued message for c must not run after explicit stop");
+    assert!(room.replies(&main).is_empty(), "explicit stop cancels all in-flight replies");
+    room.shutdown().await;
 }

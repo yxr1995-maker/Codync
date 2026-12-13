@@ -7,12 +7,12 @@ const here = new URL('.', import.meta.url)
 const bannerTsx = readFileSync(new URL('./GroupTurnBanner.tsx', here), 'utf8')
 const bannerCss = readFileSync(new URL('./group-turn-banner.css', here), 'utf8')
 const chatView = readFileSync(new URL('./ChatView.tsx', here), 'utf8')
+const queuedTsx = readFileSync(new URL('./QueuedMessages.tsx', here), 'utf8')
 const botStore = readFileSync(new URL('../../store/bot-store.ts', here), 'utf8')
 const languages = ['de', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-Hans', 'zh-Hant']
 const newKeys = [
   'Group chat in progress',
   'Pause chatter',
-  'Steer now',
   'Chatter paused · Background tasks continue',
   'Resume chat',
 ]
@@ -63,22 +63,23 @@ test('group-meta parses, defaults, and preserves chatPaused across partial saves
   })
 })
 
-test('GroupTurnBanner mounts inside ChatView composer-dock and follows visual/lint rules', () => {
+test('GroupTurnBanner mounts inside ChatView composer-dock and keeps QueuedMessages as sole steer entry', () => {
   assert.match(chatView, /import \{ GroupTurnBanner \} from '\.\/GroupTurnBanner'/)
-  assert.match(chatView, /<WorkCapsule botId=\{botId\} open=\{openWork\} \/>\s*<GroupTurnBanner botId=\{botId\} onFocusComposer=\{[^}]+\} \/>\s*<QueuedMessages botId=\{botId\}[^>]*\/>/)
+  assert.match(chatView, /<WorkCapsule botId=\{botId\} open=\{openWork\} \/>\s*<GroupTurnBanner botId=\{botId\} \/>\s*<QueuedMessages botId=\{botId\}[^>]*\/>/)
   assert.match(bannerTsx, /isGroup\(bot\)/)
   assert.match(bannerTsx, /if \(!group \|\| !meta\) return null/)
   assert.match(bannerTsx, /isWorkingIn\(bot, botId\)/)
   assert.match(bannerTsx, /store\.setGroupChatPaused\(botId, true\)/)
   assert.match(bannerTsx, /store\.setGroupChatPaused\(botId, false\)/)
-  assert.match(bannerTsx, /store\.sendAndSteer\(/)
+  assert.doesNotMatch(bannerTsx, /Steer now|steerNow|sendAndSteer/)
   assert.match(bannerTsx, /import \{ WorkDot \} from '\.\/WorkMark'/)
   assert.match(bannerTsx, /<WorkDot mark=\{paused \? 'waiting' : 'live'\} \/>/)
   assert.doesNotMatch(bannerTsx, /\bfetch\b|style=\{\{|\b(?:spin|spinner|pulse|loader)\b/i)
   assert.doesNotMatch(bannerCss, /margin[^;]*:-|\bborder\s*:|\bborder-(?:top|right|bottom|left|width|color|style)\s*:/)
   assert.doesNotMatch(bannerCss, /group-turn-banner-dot|var\(--bubble-agent\)|opacity:\s*0\.45\b/)
   assert.match(botStore, /setGroupChatPaused\(/)
-  assert.match(botStore, /sendAndSteer\(/)
+  assert.doesNotMatch(botStore, /sendAndSteer\(/)
+  assert.match(queuedTsx, /title="Send now"[^>]*onClick=\{\(\) => store\.steer\(entry\)\}/)
   const loadMetaFn = botStore.slice(botStore.indexOf('loadGroupMeta('), botStore.indexOf('async setGroupChatPaused('))
   assert.doesNotMatch(loadMetaFn, /lastError|setError/)
 })

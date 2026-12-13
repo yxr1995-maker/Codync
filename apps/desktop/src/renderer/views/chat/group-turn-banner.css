@@ -1,4 +1,4 @@
-/* GroupTurnBanner: live group chatter indicator with 1-click pause/resume and steer actions above the composer. */
+/* GroupTurnBanner: live group chatter indicator with 1-click pause/resume actions above the composer. */
 .group-turn-banner-slot {
   width: 100%;
   max-width: var(--column);

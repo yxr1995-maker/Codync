@@ -1,6 +1,5 @@
 import {
   isWorking,
-  isWorkingIn,
   needsYou,
   normalizeBot,
   unseen,
@@ -160,9 +159,9 @@ export class BotStore extends BotSync {
     }
   }
 
-  private async sendEntry(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<Entry | null> {
+  async send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<boolean> {
     const trimmed = text.trim()
-    if ((!trimmed && !files.length && !replyTo) || this.retired) return null
+    if ((!trimmed && !files.length && !replyTo) || this.retired) return false
     this.lastSentNonce = nonce
     const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
     if (call) data.call = call
@@ -189,34 +188,12 @@ export class BotStore extends BotSync {
       // Only once it arrived, so a resend counts once.
       noteActiveDay()
       if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
-      return e
+      return true
     } catch (error) {
       if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
       this.markLocal(nonce, botId, 'failed')
-      return null
+      return false
     }
-  }
-
-  send(text: string, botId: string, options: SendOptions = {}): Promise<boolean> {
-    return this.sendEntry(text, botId, options).then((entry) => entry !== null)
-  }
-
-  /** Sends a group correction message and immediately steers it into the running room turn if still active. */
-  async sendAndSteer(text: string, botId: string, options: SendOptions = {}): Promise<boolean> {
-    const entry = await this.sendEntry(text, botId, options)
-    if (!entry) return false
-    const bot = this.bots.get(botId)
-    if (entry.data.status === 'queued' || (bot && isWorkingIn(bot, botId))) {
-      try {
-        await this.withLink((client) => client.call('steer', { botId, entryId: entry.id }), true)
-      } catch (error) {
-        const msg = errorText(error)
-        if (!msg.includes("isn't waiting")) {
-          this.setError(msg)
-        }
-      }
-    }
-    return true
   }
 
   /** Asks this computer to update itself while it's behind this app (`installHostUpdate`). */

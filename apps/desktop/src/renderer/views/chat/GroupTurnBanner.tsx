@@ -1,19 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { isChatPaused } from '@shared/group-meta'
 import { isGroup, isWorkingIn } from '@shared/models'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { ComposerReveal } from './Composer'
-import { extractMentions } from './mentions'
 import { WorkDot } from './WorkMark'
 import './group-turn-banner.css'
 
 /**
  * Live status banner above the group composer showing when a multi-bot turn is running or chatter is paused,
- * offering 1-click chatter pause/resume and immediate draft steering.
+ * offering 1-click chatter pause/resume.
  */
-export function GroupTurnBanner({ botId, onFocusComposer }: { botId: string; onFocusComposer: () => void }) {
+export function GroupTurnBanner({ botId }: { botId: string }) {
   const tr = useTr()
   const store = useStore()
   const bot = store.bots.get(botId) ?? null
@@ -22,7 +21,6 @@ export function GroupTurnBanner({ botId, onFocusComposer }: { botId: string; onF
   const meta = store.groupMeta(botId)
   const paused = isChatPaused(meta)
   const saving = store.isGroupMetaSaving(botId)
-  const [steering, setSteering] = useState(false)
 
   useEffect(() => {
     if (!group || store.isOffline) return
@@ -33,26 +31,6 @@ export function GroupTurnBanner({ botId, onFocusComposer }: { botId: string; onF
   if (!group || !meta) return null
 
   const open = live || paused
-
-  const steerNow = async () => {
-    if (steering || store.isOffline) return
-    const draft = store.composerDrafts.get(botId)
-    const trimmed = draft.trim()
-    if (!trimmed) {
-      onFocusComposer()
-      return
-    }
-    setSteering(true)
-    try {
-      const members = store.members(bot)
-      const targeting = extractMentions(draft, members)
-      const sent = await store.sendAndSteer(trimmed, botId, targeting.mentions.length ? targeting : {})
-      if (sent) store.composerDrafts.set(botId, '')
-    } finally {
-      setSteering(false)
-      onFocusComposer()
-    }
-  }
 
   return (
     <ComposerReveal open={open}>
@@ -76,24 +54,14 @@ export function GroupTurnBanner({ botId, onFocusComposer }: { botId: string; onF
                   {tr('Resume chat')}
                 </button>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    className="group-turn-banner-action"
-                    disabled={saving || steering || store.isOffline}
-                    onClick={() => void store.setGroupChatPaused(botId, true)}
-                  >
-                    {tr('Pause chatter')}
-                  </button>
-                  <button
-                    type="button"
-                    className="group-turn-banner-action primary"
-                    disabled={steering || store.isOffline}
-                    onClick={() => void steerNow()}
-                  >
-                    {tr('Steer now')}
-                  </button>
-                </>
+                <button
+                  type="button"
+                  className="group-turn-banner-action"
+                  disabled={saving || store.isOffline}
+                  onClick={() => void store.setGroupChatPaused(botId, true)}
+                >
+                  {tr('Pause chatter')}
+                </button>
               )}
             </div>
           </div>

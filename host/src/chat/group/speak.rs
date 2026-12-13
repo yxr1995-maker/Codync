@@ -98,12 +98,12 @@ pub fn follow_up(hub: &Hub, bot: &str, group: &str, id: String) -> bool {
     true
 }
 
-/// Queues `speak` in `group`'s room, starting its turn when none runs.
+/// Queues `speak` in `group`'s room, starting its coordinator when none runs.
 fn place(hub: &Hub, group: &str, speak: Speak) {
     let lane = Lane::main(group);
-    let Some(turn) = hub.groups.speak(&lane, speak) else { return };
+    let Some(epoch) = hub.groups.speak(&lane, speak) else { return };
     if let Some(hub) = hub.me() {
-        super::spawn(&hub, group.to_owned(), lane, turn);
+        super::spawn_coordinator(&hub, group.to_owned(), lane, epoch);
     } else {
         // The host is going away: a report is redelivered at its next start.
         tracing::warn!(group, "a member's words in a group found no host to run them");

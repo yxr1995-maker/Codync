@@ -3204,7 +3204,6 @@
   "Update Codync on {host}: editing a queued message needs {version} or newer.": "请更新 {host} 上的 Codync：编辑排队中的消息需要 {version} 或更高版本。",
   "Group chat in progress": "群聊进行中",
   "Pause chatter": "暂停续聊",
-  "Steer now": "立即插话",
   "Chatter paused · Background tasks continue": "已暂停续聊 · 后台任务继续",
   "Resume chat": "恢复群聊",
   "Showing first {count} previewable files.": "仅显示前 {count} 个可预览文件。"

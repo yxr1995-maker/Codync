@@ -755,7 +755,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
             // The artifact over the chat has its own box (two would both take the voice shortcut).
             <>
               <WorkCapsule botId={botId} open={openWork} />
-              <GroupTurnBanner botId={botId} onFocusComposer={() => setComposerFocus((value) => value + 1)} />
+              <GroupTurnBanner botId={botId} />
               <QueuedMessages botId={botId} restoreReply={setReplyTo} />
               <Composer
                 botId={botId}

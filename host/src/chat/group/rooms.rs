@@ -14,13 +14,14 @@ use super::speak::Speak;
 use crate::LockExt;
 use crate::store::{Lane, now_ms};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// Late room turns per message of the user's, so members handing work back and forth late can't go on forever.
 pub(super) const MAX_LATE_TURNS: u32 = 3;
-/// A room turn to run.
+/// A room turn to run (retained for internal unit tests calling `run`).
+#[cfg(test)]
 pub(super) struct Turn {
     pub epoch: u64,
     /// A late turn: the `seq` of the oldest late answer it follows up (`None`: started directly).
@@ -31,8 +32,22 @@ pub(super) struct Turn {
     pub entry_id: Option<String>,
     /// Sequence floor for agent replies belonging to a dequeued or steered turn.
     pub after_seq: Option<i64>,
-    /// A member speaking up by itself started it.
-    pub speak: Option<Speak>,
+}
+
+/// One member dispatch unit queued in the room's slot pool.
+#[derive(Clone, Debug)]
+pub(super) struct PendingAsk {
+    pub member_id: String,
+    pub member_gen: u64,
+    pub round: usize,
+    pub budget_id: u64,
+    pub entry_id: Option<String>,
+    pub after_seq: Option<i64>,
+    pub since: Option<i64>,
+    pub late: Option<i64>,
+    pub cited_seq: Option<i64>,
+    pub forced_steer: bool,
+    pub trigger_seq: i64,
 }
 
 #[derive(Clone)]
@@ -50,12 +65,18 @@ struct QueuedEntry {
 }
 
 struct Room {
-    /// Moves with every room turn and with Stop: a turn whose epoch isn't current ends before its next speaker.
+    /// Room-wide epoch bumped on Stop, watchdog trip, or `pause_chatter` (never by Rule d concurrent messages or Rule b steers).
     epoch: u64,
-    /// The epoch of the room turn running now.
+    /// The epoch of the room coordinator running now.
     running: Option<u64>,
-    /// User messages queued while a room turn is running, oldest first.
+    /// Per-member generation bumped when `steer()` targets that specific member so stale replies drop without affecting peers.
+    member_gen: HashMap<String, u64>,
+    /// User messages queued while concurrency slots are full or their target member is busy, oldest first.
     queued: VecDeque<QueuedEntry>,
+    /// Member dispatches waiting for an open concurrency slot or their own single-flight turn to free up.
+    pending_asks: VecDeque<PendingAsk>,
+    /// Member IDs whose active coordinator task must be aborted by a targeted `steer()`.
+    steered_cancels: Vec<String>,
     /// The oldest late answer (its `seq`) no room turn has followed up yet.
     pending: Option<i64>,
     /// Late room turns since the user's last message.
@@ -64,13 +85,16 @@ struct Room {
     tripped: bool,
     /// Remote member currently being awaited in the foreground.
     remote: Vec<RemoteActive>,
-    /// `(group, member)` keys whose room turn is in flight; one reply thread at a time.
-    inflight: HashSet<String>,
+    /// Members whose room turn is currently in flight (`member_id -> member_gen`); one reply thread at a time.
+    inflight: HashMap<String, u64>,
     epoch_tx: watch::Sender<u64>,
     user_epoch_tx: watch::Sender<u64>,
     stop_tx: watch::Sender<u64>,
     /// Members waiting to speak up by themselves, first come first.
     speaking: VecDeque<Speak>,
+    /// Wakes the running room coordinator when new asks, queued entries, steers, or stop/trip occur.
+    wake: Arc<Notify>,
+    next_budget_id: u64,
 }
 
 impl Default for Room {
@@ -81,62 +105,94 @@ impl Default for Room {
         Self {
             epoch: 0,
             running: None,
+            member_gen: HashMap::new(),
             queued: VecDeque::new(),
+            pending_asks: VecDeque::new(),
+            steered_cancels: Vec::new(),
             pending: None,
             late_turns: 0,
             tripped: false,
             remote: Vec::new(),
-            inflight: HashSet::new(),
+            inflight: HashMap::new(),
             epoch_tx,
             user_epoch_tx,
             stop_tx,
             speaking: VecDeque::new(),
+            wake: Arc::new(Notify::new()),
+            next_budget_id: 0,
         }
     }
 }
 
 impl Room {
-    fn begin(&mut self, late: Option<i64>, since: Option<i64>, speak: Option<Speak>) -> Turn {
+    fn gen_of(&self, member: &str) -> u64 {
+        self.member_gen.get(member).copied().unwrap_or(0)
+    }
+
+    fn alloc_budget(&mut self) -> u64 {
+        self.next_budget_id += 1;
+        self.next_budget_id
+    }
+
+    fn effective_active_slots(&self, effective_limit: usize) -> usize {
+        let pending_idle = self
+            .pending_asks
+            .iter()
+            .filter(|a| !self.inflight.contains_key(&a.member_id))
+            .map(|a| a.member_id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let inflight = self.inflight.len();
+        inflight.max((inflight + pending_idle).min(effective_limit))
+    }
+
+    fn member_is_busy(&self, member: &str) -> bool {
+        self.inflight.contains_key(member) || self.pending_asks.iter().any(|a| a.member_id == member)
+    }
+
+    #[cfg(test)]
+    fn begin(&mut self, late: Option<i64>, since: Option<i64>) -> Turn {
         self.epoch += 1;
         self.running = Some(self.epoch);
         self.remote.clear();
         self.inflight.clear();
+        self.steered_cancels.clear();
         let _ = self.epoch_tx.send(self.epoch);
-        Turn { epoch: self.epoch, late, since, entry_id: None, after_seq: None, speak }
+        Turn { epoch: self.epoch, late, since, entry_id: None, after_seq: None }
     }
 
-    fn begin_entry(&mut self, entry_id: String, after_seq: Option<i64>) -> Turn {
+    fn begin_coordinator(&mut self) -> u64 {
         self.epoch += 1;
         self.running = Some(self.epoch);
         self.remote.clear();
         self.inflight.clear();
+        self.steered_cancels.clear();
         let _ = self.epoch_tx.send(self.epoch);
-        Turn { epoch: self.epoch, late: None, since: None, entry_id: Some(entry_id), after_seq, speak: None }
+        self.epoch
     }
 
-    /// The late room turn for the pending late answers, while the allowance lasts.
-    fn follow_up(&mut self) -> Option<Turn> {
-        if self.tripped {
-            self.pending = None;
-            return None;
-        }
-        let late = self.pending.take()?;
-        if self.late_turns >= MAX_LATE_TURNS {
-            return None;
-        }
-        self.late_turns += 1;
-        Some(self.begin(Some(late), None, None))
+    fn push_ask(&mut self, mut ask: PendingAsk) {
+        ask.member_gen = self.gen_of(&ask.member_id);
+        self.pending_asks.retain(|existing| existing.member_id != ask.member_id || existing.forced_steer);
+        self.pending_asks.push_back(ask);
     }
 
-    /// What runs once a room turn ended: the late answers' turn, else the next member that speaks up.
-    fn next(&mut self) -> Option<Turn> {
-        self.follow_up().or_else(|| {
-            if self.tripped {
-                return None;
-            }
-            let speak = self.speaking.pop_front()?;
-            Some(self.begin(None, None, Some(speak)))
-        })
+    fn reset_active_state(&mut self) {
+        self.epoch += 1;
+        self.running = None;
+        self.remote.clear();
+        self.inflight.clear();
+        self.pending_asks.clear();
+        self.steered_cancels.clear();
+        self.member_gen.clear();
+        self.pending = None;
+        self.late_turns = MAX_LATE_TURNS;
+        let _ = self.epoch_tx.send(self.epoch);
+        let next_user = *self.user_epoch_tx.borrow() + 1;
+        let _ = self.user_epoch_tx.send(next_user);
+        let next_stop = *self.stop_tx.borrow() + 1;
+        let _ = self.stop_tx.send(next_stop);
+        self.wake.notify_one();
     }
 }
 
@@ -160,9 +216,8 @@ impl Default for Rooms {
 }
 
 impl Rooms {
-    /// The user wrote in `lane`: its room turn, which ends the one running there, and the members' words that hadn't
-    /// started, which it drops. Marked running before it is spawned, so a late answer landing meanwhile waits for it
-    /// instead of replacing it.
+    /// Starts a direct turn handle (used by internal tests calling `run` / `begin_member`).
+    #[cfg(test)]
     pub(super) fn start(&self, lane: &Lane) -> (Turn, Vec<Speak>) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
@@ -172,41 +227,98 @@ impl Rooms {
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
         let dropped = room.speaking.drain(..).collect();
-        (room.begin(None, None, None), dropped)
+        (room.begin(None, None), dropped)
     }
 
-    /// A bot posted into `lane` via `message_group` at `seq`: its room turn starts from that entry.
-    pub(super) fn start_from(&self, lane: &Lane, seq: i64) -> (Turn, Vec<Speak>) {
+    pub(super) fn room_wake(&self, group_id: &str) -> Arc<Notify> {
+        let mut rooms = self.rooms.locked();
+        Arc::clone(&rooms.entry(group_id.to_owned()).or_default().wake)
+    }
+
+    /// Rule d: returns `true` when an incoming group message must enter `queued` (no free concurrency slot or all
+    /// resolved target members are currently busy).
+    pub(super) fn should_queue(&self, group_id: &str, targets: &[String], effective_limit: usize) -> bool {
+        let rooms = self.rooms.locked();
+        let Some(room) = rooms.get(group_id) else {
+            return false;
+        };
+        if room.running.is_none() || targets.is_empty() {
+            return false;
+        }
+        let active = room.effective_active_slots(effective_limit);
+        if active >= effective_limit {
+            return true;
+        }
+        !targets.iter().any(|target| !room.member_is_busy(target))
+    }
+
+    /// Dispatches a `sent` user message into the room's slot pool without cancelling currently running peers.
+    /// Returns `(Some(epoch_to_spawn), dropped_speaks, budget_id)`.
+    pub(super) fn dispatch_asks(
+        &self,
+        lane: &Lane,
+        targets: &[String],
+        entry_id: Option<&str>,
+        since: Option<i64>,
+        trigger_seq: i64,
+        is_user_trigger: bool,
+    ) -> (Option<u64>, Vec<Speak>, u64) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
-        room.pending = None;
-        room.late_turns = 0;
-        room.tripped = false;
-        let next_user = *room.user_epoch_tx.borrow() + 1;
-        let _ = room.user_epoch_tx.send(next_user);
-        let dropped = room.speaking.drain(..).collect();
-        (room.begin(None, Some(seq), None), dropped)
+        if is_user_trigger {
+            room.pending = None;
+            room.late_turns = 0;
+            room.tripped = false;
+            let next_user = *room.user_epoch_tx.borrow() + 1;
+            let _ = room.user_epoch_tx.send(next_user);
+        }
+        let dropped = if is_user_trigger { room.speaking.drain(..).collect() } else { Vec::new() };
+        let budget_id = room.alloc_budget();
+        for target in targets {
+            room.push_ask(PendingAsk {
+                member_id: target.clone(),
+                member_gen: 0,
+                round: 0,
+                budget_id,
+                entry_id: entry_id.map(str::to_owned),
+                after_seq: None,
+                since,
+                late: None,
+                cited_seq: None,
+                forced_steer: false,
+                trigger_seq,
+            });
+        }
+        if room.running.is_some() {
+            room.wake.notify_one();
+            (None, dropped, budget_id)
+        } else if targets.is_empty() {
+            (None, dropped, budget_id)
+        } else {
+            (Some(room.begin_coordinator()), dropped, budget_id)
+        }
     }
 
-    /// A member speaks up in `lane` by itself: its room turn to run now, or `None` when one runs (it follows as that
-    /// one ends). Reports waiting for the same member there join one turn.
-    pub(super) fn speak(&self, lane: &Lane, speak: Speak) -> Option<Turn> {
+    /// A member speaks up in `lane` by itself: starts the coordinator when idle, else queues in `room.speaking`.
+    pub(super) fn speak(&self, lane: &Lane, speak: Speak) -> Option<u64> {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
         if room.running.is_none() {
-            return Some(room.begin(None, None, Some(speak)));
+            room.speaking.push_back(speak);
+            return Some(room.begin_coordinator());
         }
         let mut speak = speak;
         for waiting in &mut room.speaking {
             speak = waiting.join(speak)?;
         }
         room.speaking.push_back(speak);
+        room.wake.notify_one();
         None
     }
 
-    /// A member's answer that @-mentions someone landed at `seq` after its room turn stopped waiting: the late
-    /// room turn to run now, or `None` when one runs (it follows the answer up as it ends) or none is allowed.
-    pub(super) fn late(&self, lane: &Lane, seq: i64) -> Option<Turn> {
+    /// A member's answer that @-mentions someone landed at `seq` after its room turn stopped waiting: starts the
+    /// coordinator if idle and allowance remains, else records `pending` for the running coordinator.
+    pub(super) fn late(&self, lane: &Lane, seq: i64) -> Option<u64> {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
         if room.tripped {
@@ -214,31 +326,44 @@ impl Rooms {
         }
         room.pending = Some(room.pending.map_or(seq, |p| p.min(seq)));
         if room.running.is_some() {
+            room.wake.notify_one();
             return None;
         }
-        room.follow_up()
+        if room.late_turns >= MAX_LATE_TURNS {
+            room.pending = None;
+            return None;
+        }
+        Some(room.begin_coordinator())
     }
 
     pub(crate) fn is_running(&self, group_id: &str) -> bool {
         self.rooms.locked().get(group_id).is_some_and(|room| room.running.is_some())
     }
 
-    /// Queues `entry_id` on `lane` if a room turn is currently running, dropping any unstarted member speaks/follow-ups;
-    /// returns `None` if the room is idle.
+    /// Queues `entry_id` on `lane` if a room coordinator is currently running, dropping any unstarted member
+    /// speaks/follow-ups; returns `None` if the room is idle.
     pub(super) fn enqueue_if_running(&self, lane: &Lane, entry_id: &str) -> Option<Vec<Speak>> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
-        if room.running.is_none() {
-            return None;
-        }
+        room.running?;
         if !room.queued.iter().any(|q| q.entry_id == entry_id) {
             room.queued.push_back(QueuedEntry { entry_id: entry_id.to_owned(), lane: lane.clone() });
         }
-        Some(room.speaking.drain(..).collect())
+        let dropped = room.speaking.drain(..).collect();
+        room.wake.notify_one();
+        Some(dropped)
     }
 
-    /// Promotes a queued entry to run immediately on `lane`, superseding the active room turn.
-    pub(super) fn steer_entry(&self, lane: &Lane, entry_id: &str, after_seq: Option<i64>) -> Option<(Turn, Vec<Speak>)> {
+    /// Rule b: promotes a queued entry to run immediately on ONLY `targets` (admin or fallback), without bumping
+    /// `room.epoch` or cancelling non-target members in flight.
+    pub(super) fn steer_entry_targeted(
+        &self,
+        lane: &Lane,
+        entry_id: &str,
+        targets: &[String],
+        after_seq: Option<i64>,
+        trigger_seq: i64,
+    ) -> Option<(Option<u64>, Vec<Speak>, u64)> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
         let pos = room.queued.iter().position(|q| q.entry_id == entry_id && &q.lane == lane)?;
@@ -249,7 +374,38 @@ impl Rooms {
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
         let dropped = room.speaking.drain(..).collect();
-        Some((room.begin_entry(entry_id.to_owned(), after_seq), dropped))
+        let budget_id = room.alloc_budget();
+        for target in targets.iter().rev() {
+            let generation = room.member_gen.entry(target.clone()).or_insert(0);
+            *generation += 1;
+            let new_gen = *generation;
+            room.inflight.remove(target);
+            room.remote.retain(|r| r.member != *target);
+            if !room.steered_cancels.contains(target) {
+                room.steered_cancels.push(target.clone());
+            }
+            room.pending_asks.retain(|ask| ask.member_id != *target);
+            room.pending_asks.push_front(PendingAsk {
+                member_id: target.clone(),
+                member_gen: new_gen,
+                round: 0,
+                budget_id,
+                entry_id: Some(entry_id.to_owned()),
+                after_seq,
+                since: None,
+                late: None,
+                cited_seq: None,
+                forced_steer: true,
+                trigger_seq,
+            });
+        }
+        let spawn_epoch = if room.running.is_some() {
+            room.wake.notify_one();
+            None
+        } else {
+            Some(room.begin_coordinator())
+        };
+        Some((spawn_epoch, dropped, budget_id))
     }
 
     /// Removes a queued entry before it runs.
@@ -265,75 +421,232 @@ impl Rooms {
         true
     }
 
-    /// `epoch`'s room turn ended: the next queued user turn or late room turn that follows up, if any.
-    #[cfg_attr(not(test), allow(dead_code, reason = "test-only convenience wrapper"))]
-    pub(super) fn ended(&self, lane: &Lane, epoch: u64) -> Option<Turn> {
-        self.ended_at(lane, epoch, None)
-    }
-
-    pub(super) fn ended_at(&self, lane: &Lane, epoch: u64, after_seq: Option<i64>) -> Option<Turn> {
-        self.ended_at_with_followup(lane, epoch, after_seq, true)
-    }
-
-    pub(super) fn ended_at_with_followup(
-        &self,
-        lane: &Lane,
-        epoch: u64,
-        after_seq: Option<i64>,
-        allow_late_followup: bool,
-    ) -> Option<Turn> {
+    pub(super) fn take_steered_cancels(&self, group_id: &str, epoch: u64) -> Vec<String> {
         let mut rooms = self.rooms.locked();
-        let room = rooms.get_mut(&lane.chat)?;
-        if room.running != Some(epoch) {
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) else {
+            return Vec::new();
+        };
+        std::mem::take(&mut room.steered_cancels)
+    }
+
+    pub(super) fn pop_forced_steers(&self, group_id: &str, epoch: u64, active: &HashSet<String>) -> Vec<PendingAsk> {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut picked = HashSet::new();
+        let mut rest = VecDeque::with_capacity(room.pending_asks.len());
+        while let Some(ask) = room.pending_asks.pop_front() {
+            if ask.forced_steer && !active.contains(&ask.member_id) && picked.insert(ask.member_id.clone()) {
+                out.push(ask);
+            } else {
+                rest.push_back(ask);
+            }
+        }
+        room.pending_asks = rest;
+        out
+    }
+
+    pub(super) fn pop_ready_ask(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        active: &HashSet<String>,
+        round_zero_only: bool,
+    ) -> Option<PendingAsk> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped)?;
+        let pos = room.pending_asks.iter().position(|a| {
+            !active.contains(&a.member_id) && if round_zero_only { a.round == 0 } else { a.round > 0 }
+        })?;
+        room.pending_asks.remove(pos)
+    }
+
+    pub(super) fn queued_candidates(&self, group_id: &str, lane: &Lane, epoch: u64) -> Vec<String> {
+        let rooms = self.rooms.locked();
+        let Some(room) = rooms.get(group_id).filter(|r| r.epoch == epoch && !r.tripped) else {
+            return Vec::new();
+        };
+        room.queued.iter().filter(|q| &q.lane == lane).map(|q| q.entry_id.clone()).collect()
+    }
+
+    pub(super) fn pending_members(&self, group_id: &str, epoch: u64) -> HashSet<String> {
+        let rooms = self.rooms.locked();
+        let Some(room) = rooms.get(group_id).filter(|r| r.epoch == epoch) else {
+            return HashSet::new();
+        };
+        room.pending_asks.iter().map(|a| a.member_id.clone()).collect()
+    }
+
+    pub(super) fn claim_queued_entry(&self, group_id: &str, epoch: u64, entry_id: &str) -> Option<u64> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped)?;
+        let pos = room.queued.iter().position(|q| q.entry_id == entry_id)?;
+        room.queued.remove(pos);
+        room.pending = None;
+        room.late_turns = 0;
+        let next_user = *room.user_epoch_tx.borrow() + 1;
+        let _ = room.user_epoch_tx.send(next_user);
+        Some(room.alloc_budget())
+    }
+
+    pub(super) fn push_asks(&self, group_id: &str, epoch: u64, asks: Vec<PendingAsk>) {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped) else {
+            return;
+        };
+        for ask in asks {
+            room.push_ask(ask);
+        }
+    }
+
+    pub(super) fn push_cited_asks(&self, group_id: &str, epoch: u64, asks: Vec<PendingAsk>) {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped) else {
+            return;
+        };
+        for mut ask in asks {
+            if room.pending_asks.iter().any(|existing| existing.member_id == ask.member_id) {
+                continue;
+            }
+            ask.member_gen = room.gen_of(&ask.member_id);
+            room.pending_asks.push_back(ask);
+        }
+    }
+
+    pub(super) fn drop_budget_asks(&self, group_id: &str, epoch: u64, budget_id: u64) {
+        let mut rooms = self.rooms.locked();
+        if let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) {
+            room.pending_asks.retain(|a| a.budget_id != budget_id);
+        }
+    }
+
+    pub(super) fn drop_later_round_asks(&self, group_id: &str, epoch: u64) {
+        let mut rooms = self.rooms.locked();
+        if let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) {
+            room.pending_asks.retain(|a| a.round == 0);
+        }
+    }
+
+    pub(super) fn take_late_if_allowed(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        allow_late_followup: bool,
+    ) -> Option<(i64, u64)> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.get_mut(group_id).filter(|r| r.epoch == epoch)?;
+        if room.tripped || !allow_late_followup {
+            room.pending = None;
             return None;
+        }
+        if room.late_turns >= MAX_LATE_TURNS {
+            room.pending = None;
+            return None;
+        }
+        let late = room.pending.take()?;
+        room.late_turns += 1;
+        Some((late, room.alloc_budget()))
+    }
+
+    pub(super) fn take_speak_for_coordinator(&self, group_id: &str, epoch: u64) -> Option<Speak> {
+        let mut rooms = self.rooms.locked();
+        let room = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped)?;
+        room.speaking.pop_front()
+    }
+
+    pub(super) fn finish_if_idle(&self, group_id: &str, epoch: u64, allow_late_followup: bool) -> bool {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group_id) else {
+            return true;
+        };
+        if room.epoch != epoch {
+            return true;
+        }
+        if !allow_late_followup || room.tripped || room.late_turns >= MAX_LATE_TURNS {
+            room.pending = None;
+        }
+        let has_work = !room.pending_asks.is_empty()
+            || !room.steered_cancels.is_empty()
+            || !room.queued.is_empty()
+            || room.pending.is_some()
+            || (!room.tripped && !room.speaking.is_empty());
+        if has_work {
+            return false;
         }
         room.running = None;
         room.remote.clear();
         room.inflight.clear();
-        if !room.tripped
-            && let Some(pos) = room.queued.iter().position(|q| &q.lane == lane)
-            && let Some(next) = room.queued.remove(pos)
-        {
-            room.pending = None;
-            room.late_turns = 0;
-            let next_user = *room.user_epoch_tx.borrow() + 1;
-            let _ = room.user_epoch_tx.send(next_user);
-            return Some(room.begin_entry(next.entry_id, after_seq));
-        }
-        if !allow_late_followup {
-            room.pending = None;
-            return None;
-        }
-        room.next()
+        true
     }
 
     pub fn current(&self, lane: &Lane, epoch: u64) -> bool {
         self.rooms.locked().get(&lane.chat).is_some_and(|room| room.epoch == epoch)
     }
 
-    /// Reserves one member's slot in the current epoch. A stale epoch or a duplicate is rejected.
-    pub(super) fn begin_member(&self, group: &str, epoch: u64, member: &str) -> bool {
+    pub fn is_member_current(&self, lane: &Lane, epoch: u64, member: &str, member_gen: u64) -> bool {
         self.rooms
             .locked()
-            .get_mut(group)
-            .is_some_and(|room| room.epoch == epoch && room.inflight.insert(format!("{group}\0{member}")))
+            .get(&lane.chat)
+            .is_some_and(|room| room.epoch == epoch && !room.tripped && room.gen_of(member) == member_gen)
+    }
+
+    /// Reserves one member's slot in the current epoch. A stale epoch or a duplicate is rejected.
+    #[cfg(test)]
+    pub(super) fn begin_member(&self, group: &str, epoch: u64, member: &str) -> bool {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group).filter(|r| r.epoch == epoch && !r.inflight.contains_key(member)) else {
+            return false;
+        };
+        let generation = room.gen_of(member);
+        room.inflight.insert(member.to_owned(), generation);
+        true
+    }
+
+    /// Reserves one member's slot in `(epoch, member_gen)`. Stale epoch/gen or duplicate is rejected.
+    pub(super) fn begin_member_gen(&self, group: &str, epoch: u64, member: &str, member_gen: u64) -> bool {
+        let mut rooms = self.rooms.locked();
+        let Some(room) = rooms.get_mut(group) else {
+            return false;
+        };
+        if room.epoch != epoch || room.gen_of(member) != member_gen || room.inflight.contains_key(member) {
+            return false;
+        }
+        room.inflight.insert(member.to_owned(), member_gen);
+        true
     }
 
     /// Releases a member's slot for `epoch`, even after its turn was cancelled or timed out.
+    #[cfg(test)]
     pub(super) fn end_member(&self, group: &str, epoch: u64, member: &str) {
         if let Some(room) = self.rooms.locked().get_mut(group)
             && room.epoch == epoch
         {
-            room.inflight.remove(&format!("{group}\0{member}"));
+            room.inflight.remove(member);
         }
     }
 
-    pub(super) fn clear_inflight(&self, group: &str) {
-        if let Some(room) = self.rooms.locked().get_mut(group) {
+    /// Releases a member's slot only if the flight still matches `(epoch, member_gen)` so an aborted steer's
+    /// late `Drop` never clears the newer steered flight.
+    pub(super) fn end_member_gen(&self, group: &str, epoch: u64, member: &str, member_gen: u64) {
+        if let Some(room) = self.rooms.locked().get_mut(group)
+            && room.epoch == epoch
+            && room.inflight.get(member) == Some(&member_gen)
+        {
+            room.inflight.remove(member);
+        }
+    }
+
+    pub(super) fn clear_inflight_for_epoch(&self, group: &str, epoch: u64) {
+        if let Some(room) = self.rooms.locked().get_mut(group)
+            && room.epoch == epoch
+        {
             room.inflight.clear();
         }
     }
 
+    #[cfg(test)]
     pub(super) fn inflight_len(&self, group: &str) -> usize {
         self.rooms.locked().get(group).map_or(0, |room| room.inflight.len())
     }
@@ -349,18 +662,8 @@ impl Rooms {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(group)?;
         let drained = room.queued.drain(..).map(|q| q.entry_id).collect();
-        room.epoch += 1;
-        room.running = None;
-        room.remote.clear();
-        room.inflight.clear();
-        room.pending = None;
-        room.late_turns = MAX_LATE_TURNS;
         room.tripped = false;
-        let _ = room.epoch_tx.send(room.epoch);
-        let next_user = *room.user_epoch_tx.borrow() + 1;
-        let _ = room.user_epoch_tx.send(next_user);
-        let next_stop = *room.stop_tx.borrow() + 1;
-        let _ = room.stop_tx.send(next_stop);
+        room.reset_active_state();
         let dropped = room.speaking.drain(..).collect();
         Some((drained, dropped))
     }
@@ -375,17 +678,7 @@ impl Rooms {
         }
         let cancelled_epoch = room.epoch;
         room.tripped = true;
-        room.epoch += 1;
-        room.running = None;
-        room.remote.clear();
-        room.inflight.clear();
-        room.pending = None;
-        room.late_turns = MAX_LATE_TURNS;
-        let _ = room.epoch_tx.send(room.epoch);
-        let next_user = *room.user_epoch_tx.borrow() + 1;
-        let _ = room.user_epoch_tx.send(next_user);
-        let next_stop = *room.stop_tx.borrow() + 1;
-        let _ = room.stop_tx.send(next_stop);
+        room.reset_active_state();
         let dropped = room.speaking.drain(..).collect();
         Some((cancelled_epoch, dropped))
     }
@@ -399,17 +692,7 @@ impl Rooms {
     pub(super) fn pause_chatter(&self, group: &str) -> bool {
         let mut rooms = self.rooms.locked();
         let Some(room) = rooms.get_mut(group) else { return false };
-        room.epoch += 1;
-        room.running = None;
-        room.remote.clear();
-        room.inflight.clear();
-        room.pending = None;
-        room.late_turns = MAX_LATE_TURNS;
-        let _ = room.epoch_tx.send(room.epoch);
-        let next_user = *room.user_epoch_tx.borrow() + 1;
-        let _ = room.user_epoch_tx.send(next_user);
-        let next_stop = *room.stop_tx.borrow() + 1;
-        let _ = room.stop_tx.send(next_stop);
+        room.reset_active_state();
         true
     }
 
@@ -476,21 +759,22 @@ mod tests {
         assert!(rooms.late(&main, 7).is_none(), "the user's turn runs from the start: a late answer waits for it");
         assert!(rooms.late(&main, 5).is_none());
         assert!(rooms.current(&main, first.epoch), "and doesn't end it");
-        let follow_up = rooms.ended(&main, first.epoch).expect("its end follows the late answers up");
-        assert_eq!(follow_up.late, Some(5), "from the oldest one");
-        assert!(rooms.ended(&main, first.epoch).is_none(), "an old turn ending changes nothing");
-        assert!(rooms.ended(&main, follow_up.epoch).is_none(), "nothing landed meanwhile");
+        let follow_up = rooms.take_late_if_allowed("g", first.epoch, true).expect("its end follows the late answers up");
+        assert_eq!(follow_up.0, 5, "from the oldest one");
+        assert!(rooms.finish_if_idle("g", first.epoch, true), "nothing landed meanwhile");
 
         for _ in 1..MAX_LATE_TURNS {
-            let late = rooms.late(&main, 9).expect("no turn runs: a late one starts");
-            assert!(rooms.ended(&main, late.epoch).is_none());
+            let epoch = rooms.late(&main, 9).expect("no turn runs: a late one starts");
+            assert!(rooms.take_late_if_allowed("g", epoch, true).is_some());
+            assert!(rooms.finish_if_idle("g", epoch, true));
         }
         assert!(rooms.late(&main, 9).is_none(), "members handing work back and forth late stop here");
 
         let (next, _) = rooms.start(&main);
-        assert!(rooms.ended(&main, next.epoch).is_none());
-        let late = rooms.late(&main, 12).expect("the user's next message allows more");
-        assert!(rooms.ended(&main, late.epoch).is_none());
+        assert!(rooms.finish_if_idle("g", next.epoch, true));
+        let epoch = rooms.late(&main, 12).expect("the user's next message allows more");
+        assert!(rooms.take_late_if_allowed("g", epoch, true).is_some());
+        assert!(rooms.finish_if_idle("g", epoch, true));
         assert!(rooms.stop("g").is_some());
         assert!(rooms.late(&main, 13).is_none(), "none after Stop");
         assert!(rooms.stop("other").is_none(), "no room turn ran there");
@@ -517,16 +801,18 @@ mod tests {
     fn members_speak_up_after_the_running_turn_and_the_users_message_drops_them() {
         let rooms = Rooms::default();
         let main = Lane::main("g");
-        let now = rooms.speak(&main, report("a", "t1")).expect("no turn runs: it begins");
-        assert_eq!(now.speak.as_ref().map(tasks), Some(vec!["t1".to_owned()]));
+        let epoch = rooms.speak(&main, report("a", "t1")).expect("no turn runs: it begins");
+        let first_speak = rooms.take_speak_for_coordinator("g", epoch).unwrap();
+        assert_eq!(tasks(&first_speak), ["t1".to_owned()]);
         assert!(rooms.speak(&main, report("a", "t2")).is_none(), "one runs: it waits");
         assert!(rooms.speak(&main, report("a", "t3")).is_none());
         assert!(rooms.speak(&main, report("b", "t4")).is_none());
-        let next = rooms.ended(&main, now.epoch).expect("its end starts the next");
-        assert_eq!(next.speak.as_ref().map(tasks), Some(vec!["t2".to_owned(), "t3".to_owned()]), "a's join");
-        let (_, dropped) = rooms.start(&main);
+        let next = rooms.take_speak_for_coordinator("g", epoch).expect("its end starts the next");
+        assert_eq!(tasks(&next), ["t2".to_owned(), "t3".to_owned()], "a's join");
+        let (spawned, dropped, _) = rooms.dispatch_asks(&main, &["a".into()], Some("u1"), None, 1, true);
+        assert!(spawned.is_none(), "existing coordinator stays running without bumping epoch");
         assert_eq!(dropped.iter().map(tasks).collect::<Vec<_>>(), [["t4".to_owned()]], "the user's message drops b's");
-        assert!(!rooms.current(&main, next.epoch), "and ends the running one");
+        assert!(rooms.current(&main, epoch), "room epoch stays intact for concurrent dispatch");
     }
 
     #[test]
@@ -561,8 +847,31 @@ mod tests {
         let (second, _) = rooms.start(&main);
         assert!(rooms.late(&main, 12).is_none());
         assert!(
-            rooms.ended_at_with_followup(&main, second.epoch, None, false).is_none(),
+            rooms.take_late_if_allowed("g", second.epoch, false).is_none(),
             "follow-up late turns are suppressed when allow_late_followup is false"
         );
+    }
+
+    #[test]
+    fn targeted_steer_only_bumps_target_member_gen_and_leaves_peers_current() {
+        let rooms = Rooms::default();
+        let main = Lane::main("g");
+        let (epoch, _, _) = rooms.dispatch_asks(&main, &["a".into(), "b".into()], Some("u1"), None, 1, true);
+        let epoch = epoch.unwrap();
+        assert!(rooms.begin_member_gen("g", epoch, "a", 0));
+        assert!(rooms.begin_member_gen("g", epoch, "b", 0));
+        assert!(rooms.enqueue_if_running(&main, "u2").is_some());
+
+        let (spawned, _, _) = rooms
+            .steer_entry_targeted(&main, "u2", &["b".into()], Some(1), 2)
+            .expect("queued entry steered");
+        assert!(spawned.is_none(), "existing coordinator wakes without epoch bump");
+        assert!(rooms.is_member_current(&main, epoch, "a", 0), "non-admin peer stays current");
+        assert!(!rooms.is_member_current(&main, epoch, "b", 0), "steered target old gen is invalidated");
+        assert!(rooms.is_member_current(&main, epoch, "b", 1), "steered target new gen is current");
+        // Stale gen=0 MemberFlight drop of `b` must not clear a newly acquired gen=1 flight.
+        assert!(rooms.begin_member_gen("g", epoch, "b", 1));
+        rooms.end_member_gen("g", epoch, "b", 0);
+        assert_eq!(rooms.inflight_len("g"), 2, "both a(gen=0) and b(gen=1) stay in flight");
     }
 }

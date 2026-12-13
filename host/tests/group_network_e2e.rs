@@ -425,7 +425,7 @@ async fn remote_member_timeout_skips_slow_peer_and_continues_turn_rotation() {
 }
 
 #[tokio::test]
-async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
+async fn targeted_steer_increments_member_gen_discards_stale_remote_reply_and_keeps_peer_alive() {
     let (desk, laptop, reviewer, lead) = two_computers().await;
     let group = laptop
         .call(
@@ -440,11 +440,17 @@ async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
         .as_str()
         .unwrap()
         .to_owned();
+    laptop
+        .call(
+            "groupMetaSave",
+            json!({"groupId": &group, "revision": 1, "adminId": "reviewer@desk"}),
+        )
+        .await;
 
-    // Only Reviewer on desk should block on "BLOCK"; Lead must answer Epoch 2 immediately.
+    // Only Reviewer on desk should block on "BLOCK"; Lead must answer concurrently via Rule d without interruption.
     std::fs::write(common::folder(&laptop.home, "Lead").join("release"), "").unwrap();
 
-    // Epoch 1: wait on reviewer@desk while it blocks mid-turn (PING would otherwise trigger a round-2 @b handoff).
+    // Admin reviewer@desk starts and blocks in turn 1 (PING would produce "@b over to you" if not discarded).
     laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk BLOCK PING first turn"})).await;
     laptop
         .wait_bot(&group, |bot| {
@@ -463,29 +469,36 @@ async fn new_user_message_increments_epoch_and_discards_stale_remote_reply() {
     .await
     .expect("reviewer@desk never started working");
 
-    // Epoch 2: queueing then steering a user message preempts the remote wait; Lead answers the new epoch.
-    let queued = laptop.call("send", json!({"botId": &group, "text": "@lead second turn"})).await;
-    assert_eq!(queued["entry"]["data"]["status"], "queued");
-    laptop.call("steer", json!({"botId": &group, "entryId": queued["entry"]["id"]})).await;
+    // Rule d: idle Lead enters directly as `sent` and finishes without cancelling busy reviewer@desk.
+    let direct = laptop.call("send", json!({"botId": &group, "text": "@lead concurrent turn"})).await;
+    assert_eq!(direct["entry"]["data"]["status"], "sent");
     let lead_reply = laptop.wait_for(&group, |e| is_final(e) && e["data"]["author"] == lead).await;
     assert_eq!(lead_reply["data"]["text"], "reply: group");
-    let settled = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
-    assert_eq!(settled["lastMessage"], "Lead: reply: group");
 
-    // Unblock Reviewer on desk so it finishes and sends its stale epoch-1 reply over the wire.
+    // Rule d + b: targeting busy admin reviewer@desk queues, and steering preempts only reviewer@desk.
+    let queued = laptop.call("send", json!({"botId": &group, "text": "@reviewer@desk second turn"})).await;
+    assert_eq!(queued["entry"]["data"]["status"], "queued");
+    laptop.call("steer", json!({"botId": &group, "entryId": queued["entry"]["id"]})).await;
+
+    // Unblock Reviewer on desk: stale gen-0 reply ("@b over to you") is discarded; gen-1 reply ("reply: group") lands.
     std::fs::write(common::folder(&desk.home, "Reviewer").join("release"), "").unwrap();
+    let rev_reply = laptop
+        .wait_for(&group, |e| is_final(e) && e["data"]["author"] == "reviewer@desk")
+        .await;
+    assert_eq!(rev_reply["data"]["text"], "reply: group");
     desk.wait_bot(&reviewer, |b| b["status"] == "idle").await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let settled = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
+    assert_eq!(settled["lastMessage"], "Reviewer on desk: reply: group");
 
     let history = laptop.call("history", json!({"botId": &group})).await;
     let entries = history["entries"].as_array().unwrap();
     let finals: Vec<&Value> = entries.iter().filter(|e| is_final(e)).collect();
-    assert_eq!(finals.len(), 1, "only epoch-2 reply should be present: {finals:?}");
-    assert_eq!(finals[0]["data"]["author"], lead);
-    assert!(!entries.iter().any(|e| e["data"]["author"] == "reviewer@desk"), "stale remote reply leaked: {entries:?}");
+    assert_eq!(finals.len(), 2, "lead concurrent reply + steered reviewer reply only: {finals:?}");
+    assert!(
+        !entries.iter().any(|e| e["data"]["text"].as_str() == Some("@b over to you")),
+        "stale gen-0 remote reply leaked: {entries:?}"
+    );
     assert!(!entries.iter().any(|e| e["kind"] == "notice"), "no error notice expected: {entries:?}");
-    let after = laptop.wait_bot(&group, |b| b["status"] == "idle").await;
-    assert_eq!(after["lastMessage"], "Lead: reply: group");
 }
 
 #[tokio::test]

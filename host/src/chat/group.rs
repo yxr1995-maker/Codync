@@ -31,6 +31,7 @@ use crate::remote::push::{self, AlertKind};
 use crate::store::{BotConfig, BotKind, Entry, EntryKind, Lane, LimitKey, RemoteWorkspaceAccess, Store};
 use anyhow::{Result, anyhow, bail};
 pub use rooms::Rooms;
+#[cfg(test)]
 use rooms::Turn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -112,6 +113,7 @@ pub(crate) struct GroupMember {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) skills: Vec<String>,
+    pub(crate) lead: bool,
     kind: MemberKind,
 }
 
@@ -123,6 +125,7 @@ impl GroupMember {
             name: cfg.name.clone(),
             description: cfg.description.clone(),
             skills: cfg.skills.clone(),
+            lead: cfg.lead,
             kind: MemberKind::Local(Box::new(cfg)),
         }
     }
@@ -175,8 +178,10 @@ pub struct GroupTurn {
     pub prompt: String,
     /// The newest message `prompt` shows (its `seq`): a reaction goes on what the member saw.
     pub shown: i64,
-    /// The room turn that asked; a member skips it once a newer one started (see [`Rooms::current`]).
+    /// The room coordinator epoch that asked; a member skips it once Stop/trip/pause bumps it.
     pub epoch: u64,
+    /// Per-member generation bumped when `steer()` specifically targets this member.
+    pub member_gen: u64,
     /// The group chat's session is new: the prompt shows the room's recent lines, not only those since it spoke.
     pub fresh: bool,
     /// The reply the room sees, or `None` for a pass.
@@ -232,11 +237,12 @@ struct MemberFlight<'a> {
     group: &'a str,
     epoch: u64,
     member: &'a str,
+    member_gen: u64,
 }
 
 impl Drop for MemberFlight<'_> {
     fn drop(&mut self) {
-        self.hub.groups.end_member(self.group, self.epoch, self.member);
+        self.hub.groups.end_member_gen(self.group, self.epoch, self.member, self.member_gen);
     }
 }
 
@@ -258,6 +264,7 @@ struct DispatchContext {
     members: Vec<GroupMember>,
     lane: Lane,
     epoch: u64,
+    member_gen: u64,
     since: Option<i64>,
     entry_id: Option<String>,
     after_seq: Option<i64>,
@@ -266,6 +273,7 @@ struct DispatchContext {
     since_user: Vec<Entry>,
 }
 
+#[cfg(test)]
 async fn dispatch_member(
     ctx: Arc<DispatchContext>,
     member: GroupMember,
@@ -273,27 +281,45 @@ async fn dispatch_member(
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
 ) -> MemberOutcome {
-    dispatch_member_inner(&ctx, &member, semaphore, pressure_resources, gate).await
+    dispatch_member_inner(&ctx, &member, Some(semaphore), pressure_resources, gate).await
+}
+
+async fn dispatch_member_pooled(
+    ctx: Arc<DispatchContext>,
+    member: GroupMember,
+    pressure_resources: Arc<dyn HostResources>,
+    gate: Arc<DispatchGate>,
+) -> MemberOutcome {
+    dispatch_member_inner(&ctx, &member, None, pressure_resources, gate).await
 }
 
 async fn dispatch_member_inner(
     ctx: &DispatchContext,
     member: &GroupMember,
-    semaphore: Arc<Semaphore>,
+    semaphore: Option<Arc<Semaphore>>,
     pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
 ) -> MemberOutcome {
-    if !current(&ctx.hub, &ctx.lane, ctx.epoch) {
+    if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
         return MemberOutcome::skipped(member);
     }
-    // One reply thread per (group, member): only this task may ready it for this epoch.
-    if !ctx.hub.groups.begin_member(&ctx.lane.chat, ctx.epoch, &member.id) {
+    // One reply thread per (group, member): only this task may ready it for this (epoch, member_gen).
+    if !ctx.hub.groups.begin_member_gen(&ctx.lane.chat, ctx.epoch, &member.id, ctx.member_gen) {
         tracing::trace!(group = %ctx.lane.chat, member = %member.id, "group member already in flight");
         return MemberOutcome::skipped(member);
     }
-    let _flight = MemberFlight { hub: &ctx.hub, group: &ctx.lane.chat, epoch: ctx.epoch, member: &member.id };
-    let _permit = acquire_permit(&semaphore, pressure_resources, &gate).await;
-    if !current(&ctx.hub, &ctx.lane, ctx.epoch) {
+    let _flight = MemberFlight {
+        hub: &ctx.hub,
+        group: &ctx.lane.chat,
+        epoch: ctx.epoch,
+        member: &member.id,
+        member_gen: ctx.member_gen,
+    };
+    let _permit = match semaphore {
+        Some(sem) => acquire_permit(&sem, pressure_resources, &gate).await,
+        None => None,
+    };
+    if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
         return MemberOutcome::skipped(member);
     }
     let mut local_meta = None;
@@ -355,7 +381,7 @@ async fn dispatch_member_inner(
             ) {
                 return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
             }
-            if !current(&ctx.hub, &ctx.lane, ctx.epoch) {
+            if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
                 return MemberOutcome::skipped(member);
             }
             let (prompt, shown) = match ask(
@@ -372,9 +398,13 @@ async fn dispatch_member_inner(
                 Ok(result) => result,
                 Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
             };
-            let trigger_answers = match since_last_user_message(&ctx.hub, &ctx.lane) {
-                Ok(since_user) => answers(&since_user),
-                Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
+            let trigger_answers = if let Some(entry_id) = ctx.entry_id.as_deref() {
+                vec![entry_id.to_owned()]
+            } else {
+                match since_last_user_message(&ctx.hub, &ctx.lane) {
+                    Ok(since_user) => answers(&since_user),
+                    Err(error) => return MemberOutcome { fatal: Some(error), ..MemberOutcome::skipped(member) },
+                }
             };
             let (reply, answer) = oneshot::channel();
             local_meta = Some((chat.clone(), cfg.backend.clone()));
@@ -384,6 +414,7 @@ async fn dispatch_member_inner(
                 prompt,
                 shown,
                 epoch: ctx.epoch,
+                member_gen: ctx.member_gen,
                 fresh,
                 reply,
                 answers: trigger_answers,
@@ -451,6 +482,7 @@ async fn dispatch_member_inner(
                 &target,
                 &ctx.lane,
                 ctx.epoch,
+                ctx.member_gen,
                 &prompt,
             ) {
                 Ok(answer) => answer,
@@ -469,7 +501,14 @@ async fn dispatch_member_inner(
         Ok(Ok(Ok(Some(text)))) => Some(text),
         Ok(_) => None,
         Err(_) => {
-            tokio::spawn(answered_late(ctx.hub.clone(), ctx.lane.clone(), member.id.clone(), answer));
+            tokio::spawn(answered_late(
+                ctx.hub.clone(),
+                ctx.lane.clone(),
+                ctx.epoch,
+                member.id.clone(),
+                ctx.member_gen,
+                answer,
+            ));
             None
         }
     };
@@ -510,6 +549,19 @@ async fn acquire_permit(
 
 fn current(hub: &Hub, lane: &Lane, epoch: u64) -> bool {
     hub.groups.current(lane, epoch) && !hub.groups.is_tripped(&lane.chat)
+}
+
+fn member_current(hub: &Hub, lane: &Lane, epoch: u64, member: &str, member_gen: u64) -> bool {
+    hub.groups.is_member_current(lane, epoch, member, member_gen) && !hub.groups.is_tripped(&lane.chat)
+}
+
+pub(crate) fn effective_limit(hub: &Hub, group_id: &str) -> usize {
+    let meta = stored_meta(hub, group_id);
+    let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
+    let resources = concurrency::SystemResources;
+    let host_cap = concurrency::host_concurrency_cap(&resources);
+    let pressure_cap = concurrency::runtime_pressure_cap(&resources);
+    concurrency::effective_concurrency(&resources, configured, host_cap, pressure_cap)
 }
 
 fn group_meta_max_concurrency(hub: &Hub, group_id: &str) -> Option<u8> {
@@ -591,32 +643,156 @@ pub fn sync_remote_workspaces(hub: &Hub, group: &BotConfig, removed: &[String], 
     }
 }
 
-/// The user wrote in a group lane: start a room turn there (ending one still running, and dropping the members'
-/// words that hadn't started).
-pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
-    // Every member's dreaming reads the user's words here, also a member that passes or isn't asked.
-    for member in &group.members {
-        if !crate::network::is_remote_address(member) {
-            let _ = hub.send_cmd(member, Cmd::DreamRecount);
-        }
+fn synthetic_user_entry(group_id: &str, data: &Value) -> Entry {
+    Entry {
+        id: String::new(),
+        seq: 0,
+        bot_id: group_id.to_owned(),
+        rev: 0,
+        kind: EntryKind::User.as_str().to_owned(),
+        turn: 0,
+        data: data.clone(),
+        created_at: 0,
+        updated_at: 0,
     }
-    let (turn, dropped) = hub.groups.start(&lane);
-    speak::dropped(hub, &group.id, dropped);
-    // Supersede any in-flight remote ask from the previous epoch before the new turn asks again.
-    super::team::remote::cancel_group_waiters(hub, &group.id);
-    spawn(hub, group.id.clone(), lane, turn);
 }
 
-/// A bot posted into a group lane via `message_group` at `seq`: start a room turn from that entry.
+fn targets_for_entry(hub: &Hub, cfg: &BotConfig, entry: &Entry) -> Vec<String> {
+    let meta = stored_meta(hub, &cfg.id);
+    let group_members = members(hub, cfg);
+    responders(&group_members, std::slice::from_ref(entry), meta.reply_policy, &meta.admin_id)
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+/// Rule d: returns `true` when an incoming user message in `cfg` must enter `queued` (all concurrency slots
+/// occupied or all target bots currently busy).
+pub fn should_queue_message(hub: &Hub, cfg: &BotConfig, data: &Value) -> bool {
+    if !hub.groups.is_running(&cfg.id) {
+        return false;
+    }
+    let synthetic = synthetic_user_entry(&cfg.id, data);
+    let targets = targets_for_entry(hub, cfg, &synthetic);
+    let limit = effective_limit(hub, &cfg.id);
+    hub.groups.should_queue(&cfg.id, &targets, limit)
+}
+
+fn specific_mention_in_data(entry: &Entry, member: &GroupMember) -> bool {
+    let Some(arr) = entry.data.get("mentions").and_then(Value::as_array) else {
+        return false;
+    };
+    let remote = matches!(member.kind, MemberKind::Remote { .. });
+    arr.iter().filter_map(Value::as_str).any(|target| {
+        !target.eq_ignore_ascii_case("all")
+            && !target.eq_ignore_ascii_case("everyone")
+            && if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }
+    })
+}
+
+/// Rule b: resolves who `steer()` cancels and dispatches to:
+/// 1. Configured `group_meta.admin_id` (if valid member)
+/// 2. Group's `lead` bot
+/// 3. Specific `@`-mentioned member(s) in this steered message (ignoring `@all` / `@everyone`)
+/// 4. First member in the group
+fn resolve_steer_targets(members: &[GroupMember], admin_id: &str, entry: &Entry) -> Vec<String> {
+    if !admin_id.is_empty() && members.iter().any(|m| m.id == admin_id) {
+        return vec![admin_id.to_owned()];
+    }
+    if let Some(lead) = members.iter().find(|m| m.lead) {
+        return vec![lead.id.clone()];
+    }
+    let has_structured =
+        entry.data["directed"] == true && entry.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
+    let specific: Vec<String> = members
+        .iter()
+        .filter(|m| {
+            entry.data["replyTo"]["author"] == m.id.as_str()
+                || specific_mention_in_data(entry, m)
+                || (!has_structured && entry.data["text"].as_str().is_some_and(|t| names(t, m)))
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    if !specific.is_empty() {
+        return specific;
+    }
+    members.first().map(|m| vec![m.id.clone()]).unwrap_or_default()
+}
+
+/// Dispatches an already-`sent` user entry (`entry_id`) into the room's slot pool without cancelling peers.
+pub fn dispatch_sent(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, entry_id: &str) {
+    dream_recount_local_members(hub, &group.members);
+    let Some(entry) = hub.store.entry(entry_id) else {
+        start(hub, group, lane);
+        return;
+    };
+    let meta = stored_meta(hub, &group.id);
+    let targets = targets_for_entry(hub, group, &entry);
+    let (spawn_epoch, dropped, _budget_id) =
+        hub.groups.dispatch_asks(&lane, &targets, Some(entry_id), None, entry.seq, true);
+    speak::dropped(hub, &group.id, dropped);
+    if targets.is_empty() && meta.reply_policy == ReplyPolicy::Mention {
+        let data = json!({
+            "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
+            "style": NoticeStyle::Info,
+        });
+        hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&group.id), &data);
+        return;
+    }
+    if let Some(epoch) = spawn_epoch {
+        spawn_coordinator(hub, group.id.clone(), lane, epoch);
+    }
+}
+
+/// The user wrote (or answered a durable approval) in a group lane: dispatch the latest user turn into the slot pool.
+pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
+    if let Ok(since_user) = since_last_user_message(hub, &lane)
+        && let Some(entry) = since_user.first().filter(|e| e.kind == EntryKind::User.as_str())
+    {
+        dispatch_sent(hub, group, lane, &entry.id);
+        return;
+    }
+    dream_recount_local_members(hub, &group.members);
+    let group_members = members(hub, group);
+    let meta = stored_meta(hub, &group.id);
+    let since_user = since_last_user_message(hub, &lane).unwrap_or_default();
+    let targets: Vec<String> = responders(&group_members, &since_user, meta.reply_policy, &meta.admin_id)
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect();
+    let trigger_seq = since_user.first().map_or(0, |e| e.seq);
+    let (spawn_epoch, dropped, _) = hub.groups.dispatch_asks(&lane, &targets, None, None, trigger_seq, true);
+    speak::dropped(hub, &group.id, dropped);
+    if let Some(epoch) = spawn_epoch {
+        spawn_coordinator(hub, group.id.clone(), lane, epoch);
+    }
+}
+
+/// A bot posted into a group lane via `message_group` at `seq`: dispatch its responders into the slot pool.
 pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
     if stored_meta(hub, &group.id).chat_paused {
         notify_group_runtime(hub, group);
         return;
     }
-    let (turn, dropped) = hub.groups.start_from(&lane, seq);
+    let active_entries: Vec<Entry> = hub
+        .store
+        .messages_after(&lane, seq - 1, HISTORY_LINES)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(is_active_group_entry)
+        .collect();
+    let meta = stored_meta(hub, &group.id);
+    let group_members = members(hub, group);
+    let targets: Vec<String> = responders(&group_members, &active_entries, meta.reply_policy, &meta.admin_id)
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect();
+    let (spawn_epoch, dropped, _) =
+        hub.groups.dispatch_asks(&lane, &targets, None, Some(seq), seq.saturating_sub(1), false);
     speak::dropped(hub, &group.id, dropped);
-    super::team::remote::cancel_group_waiters(hub, &group.id);
-    spawn(hub, group.id.clone(), lane, turn);
+    if let Some(epoch) = spawn_epoch {
+        spawn_coordinator(hub, group.id.clone(), lane, epoch);
+    }
 }
 
 fn cancel_local_members(hub: &Hub, group_id: &str, members: &[String]) {
@@ -648,14 +824,22 @@ pub fn enqueue_or_start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, entry_id:
         hub.set_entry(entry_id, &e.data);
         hub.emit_bot(&group.id);
     }
-    start(hub, group, lane);
+    dispatch_sent(hub, group, lane, entry_id);
 }
 
-/// Immediately interrupts the active room turn and runs a queued user message.
+/// Rule b: promotes a queued user message and interrupts ONLY the group admin (or fallback: lead -> mentioned -> first
+/// member), leaving non-admin replies in flight undisturbed.
 pub fn steer(hub: &Arc<Hub>, group: &BotConfig, entry_id: &str) -> Result<()> {
     let lane = Lane::main(&group.id);
+    let entry = hub.store.entry(entry_id).ok_or_else(|| anyhow!("that message isn't waiting any more"))?;
+    let meta = stored_meta(hub, &group.id);
+    let group_members = members(hub, group);
+    let targets = resolve_steer_targets(&group_members, &meta.admin_id, &entry);
     let after_seq = hub.store.messages_after(&lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq));
-    let Some((turn, dropped)) = hub.groups.steer_entry(&lane, entry_id, after_seq) else {
+    let trigger_seq = after_seq.unwrap_or(entry.seq);
+    let Some((spawn_epoch, dropped, _)) =
+        hub.groups.steer_entry_targeted(&lane, entry_id, &targets, after_seq, trigger_seq)
+    else {
         anyhow::bail!("that message isn't waiting any more");
     };
     speak::dropped(hub, &group.id, dropped);
@@ -663,11 +847,13 @@ pub fn steer(hub: &Arc<Hub>, group: &BotConfig, entry_id: &str) -> Result<()> {
         e.data["status"] = "sent".into();
         hub.set_entry(entry_id, &e.data);
     }
-    super::team::remote::cancel_group_waiters(hub, &group.id);
-    cancel_local_members(hub, &group.id, &group.members);
+    super::team::remote::cancel_group_member_waiters(hub, &group.id, &targets);
+    cancel_local_members(hub, &group.id, &targets);
     notify_group_runtime(hub, group);
     dream_recount_local_members(hub, &group.members);
-    spawn(hub, group.id.clone(), lane, turn);
+    if let Some(epoch) = spawn_epoch {
+        spawn_coordinator(hub, group.id.clone(), lane, epoch);
+    }
     Ok(())
 }
 
@@ -755,36 +941,514 @@ fn promote_queued_entry(hub: &Hub, group_id: &str, entry_id: &str) {
     }
 }
 
-/// Runs `turn` in the background, then queued user turns or late/speak room turns that follow it up ([`Rooms::ended_at`]).
-fn spawn(hub: &Arc<Hub>, group_id: String, lane: Lane, turn: Turn) {
+struct BudgetState {
+    replies: usize,
+    baseline_kanban_rev: Option<u64>,
+    entry_id: Option<String>,
+    after_seq: Option<i64>,
+    since: Option<i64>,
+    late: Option<i64>,
+    trigger_seq: i64,
+    limit_emitted: bool,
+}
+
+impl BudgetState {
+    fn from_ask(hub: &Hub, group_id: &str, ask: &rooms::PendingAsk) -> Self {
+        Self {
+            replies: 0,
+            baseline_kanban_rev: kanban_revision(hub, group_id),
+            entry_id: ask.entry_id.clone(),
+            after_seq: ask.after_seq,
+            since: ask.since,
+            late: ask.late,
+            trigger_seq: ask.trigger_seq,
+            limit_emitted: false,
+        }
+    }
+
+    fn since_entries(&self, hub: &Hub, lane: &Lane) -> Result<Vec<Entry>> {
+        if let Some(seq) = self.since.or(self.late) {
+            return Ok(hub
+                .store
+                .messages_after(lane, seq - 1, HISTORY_LINES)?
+                .into_iter()
+                .filter(is_active_group_entry)
+                .collect());
+        }
+        if let Some(entry_id) = self.entry_id.as_deref()
+            && let Some(trigger) = hub.store.entry(entry_id)
+        {
+            let floor = self.after_seq.unwrap_or(trigger.seq);
+            let mut out = vec![trigger];
+            for e in hub.store.messages_after(lane, floor, HISTORY_LINES)? {
+                if e.id != entry_id && e.kind == EntryKind::Agent.as_str() {
+                    out.push(e);
+                }
+            }
+            return Ok(out);
+        }
+        since_last_user_message(hub, lane)
+    }
+}
+
+fn since_for_ask(hub: &Hub, lane: &Lane, ask: &rooms::PendingAsk) -> Result<Vec<Entry>> {
+    if let Some(seq) = ask.since.or(ask.late) {
+        return Ok(hub
+            .store
+            .messages_after(lane, seq - 1, HISTORY_LINES)?
+            .into_iter()
+            .filter(is_active_group_entry)
+            .collect());
+    }
+    if let Some(entry_id) = ask.entry_id.as_deref()
+        && let Some(trigger) = hub.store.entry(entry_id)
+    {
+        let floor = ask.after_seq.unwrap_or(trigger.seq);
+        let mut out = vec![trigger];
+        for e in hub.store.messages_after(lane, floor, HISTORY_LINES)? {
+            if e.id != entry_id && e.kind == EntryKind::Agent.as_str() {
+                out.push(e);
+            }
+        }
+        return Ok(out);
+    }
+    since_last_user_message(hub, lane)
+}
+
+/// Runs the group's slot-pool coordinator in the background: dispatches ready targets immediately up to the
+/// concurrency limit, backfills queued user entries as soon as any member frees a slot, and exits atomically
+/// when idle.
+pub(super) fn spawn_coordinator(hub: &Arc<Hub>, group_id: String, lane: Lane, epoch: u64) {
     let hub = hub.clone();
     tokio::spawn(async move {
         if let Ok(cfg) = group(&hub, &group_id) {
             notify_group_runtime(&hub, &cfg);
         }
-        // The newest message each member was shown when last asked: what it passed on, it has seen.
-        let mut asked: HashMap<String, i64> = HashMap::new();
-        let mut turn = Some(turn);
-        while let Some(mut t) = turn {
-            if let Some(entry_id) = t.entry_id.as_deref() {
-                asked.clear();
-                promote_queued_entry(&hub, &group_id, entry_id);
-            }
-            let ran = match t.speak.take() {
-                Some(words) => speak::run(&hub, &group_id, &lane, t.epoch, words, &mut asked).await,
-                None => run(&hub, &group_id, &lane, &t, &mut asked).await,
-            };
-            if let Err(error) = ran {
-                tracing::warn!(group = group_id, error = format!("{error:#}"), "room turn failed");
-            }
-            let after_seq = hub.store.messages_after(&lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq));
-            let allow_followup = !stored_meta(&hub, &group_id).chat_paused;
-            turn = hub.groups.ended_at_with_followup(&lane, t.epoch, after_seq, allow_followup);
+        if let Err(error) = run_coordinator(&hub, &group_id, &lane, epoch).await {
+            tracing::warn!(group = group_id, error = format!("{error:#}"), "room coordinator failed");
         }
         if let Ok(cfg) = group(&hub, &group_id) {
             notify_group_runtime(&hub, &cfg);
         }
     });
+}
+
+fn promote_next_queued_into_asks(
+    hub: &Hub,
+    lane: &Lane,
+    epoch: u64,
+    members: &[GroupMember],
+    meta: &crate::api::group_meta::GroupMeta,
+    active: &HashSet<String>,
+    budgets: &mut HashMap<u64, BudgetState>,
+) -> bool {
+    let group_id = &lane.chat;
+    let pending_members = hub.groups.pending_members(group_id, epoch);
+    for candidate_id in hub.groups.queued_candidates(group_id, lane, epoch) {
+        let Some(entry) = hub.store.entry(&candidate_id) else {
+            let _ = hub.groups.claim_queued_entry(group_id, epoch, &candidate_id);
+            continue;
+        };
+        let targets: Vec<String> =
+            responders(members, std::slice::from_ref(&entry), meta.reply_policy, &meta.admin_id)
+                .into_iter()
+                .map(|m| m.id.clone())
+                .collect();
+        let can_start = targets.is_empty()
+            || targets.iter().any(|t| !active.contains(t) && !pending_members.contains(t));
+        if !can_start {
+            continue;
+        }
+        let Some(budget_id) = hub.groups.claim_queued_entry(group_id, epoch, &candidate_id) else {
+            continue;
+        };
+        let after_seq = hub.store.messages_after(lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq));
+        promote_queued_entry(hub, group_id, &candidate_id);
+        if targets.is_empty() {
+            if meta.reply_policy == ReplyPolicy::Mention {
+                let data = json!({
+                    "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
+                    "style": NoticeStyle::Info,
+                });
+                hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+            }
+            return true;
+        }
+        let trigger_seq = after_seq.unwrap_or(entry.seq);
+        budgets.insert(
+            budget_id,
+            BudgetState {
+                replies: 0,
+                baseline_kanban_rev: kanban_revision(hub, group_id),
+                entry_id: Some(candidate_id.clone()),
+                after_seq,
+                since: None,
+                late: None,
+                trigger_seq,
+                limit_emitted: false,
+            },
+        );
+        let asks = targets
+            .into_iter()
+            .map(|member_id| rooms::PendingAsk {
+                member_id,
+                member_gen: 0,
+                round: 0,
+                budget_id,
+                entry_id: Some(candidate_id.clone()),
+                after_seq,
+                since: None,
+                late: None,
+                cited_seq: None,
+                forced_steer: false,
+                trigger_seq,
+            })
+            .collect();
+        hub.groups.push_asks(group_id, epoch, asks);
+        return true;
+    }
+    false
+}
+
+async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64) -> Result<()> {
+    let wake = hub.groups.room_wake(group_id);
+    let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
+    let mut asked: HashMap<String, i64> = HashMap::new();
+    let mut in_flight_shown: HashMap<String, i64> = HashMap::new();
+    let mut budgets: HashMap<u64, BudgetState> = HashMap::new();
+    let mut active: HashMap<String, (u64, u64, usize, tokio::task::AbortHandle)> = HashMap::new();
+    let mut joins: JoinSet<(String, u64, MemberOutcome)> = JoinSet::new();
+    let mut last_reply: Option<Reply> = None;
+
+    loop {
+        if !current(hub, lane, epoch) {
+            abort_joins(&mut joins, hub, group_id, epoch).await;
+            return Ok(());
+        }
+
+        // Apply any targeted steer cancellations immediately without interrupting non-target members.
+        for cancelled in hub.groups.take_steered_cancels(group_id, epoch) {
+            if let Some((_, _, _, handle)) = active.remove(&cancelled) {
+                handle.abort();
+            }
+            in_flight_shown.remove(&cancelled);
+        }
+
+        let cfg = group(hub, group_id)?;
+        let group_members = members(hub, &cfg);
+        let meta = stored_meta(hub, group_id);
+        let (max_rounds, max_replies) =
+            (cfg.limits.count(LimitKey::GroupRounds), cfg.limits.count(LimitKey::GroupReplies));
+        let effective = effective_limit(hub, group_id);
+
+        // 1. Dispatch forced steers immediately so non-admins in normal slots never block an admin steer.
+        let active_keys: HashSet<String> = active.keys().cloned().collect();
+        for ask in hub.groups.pop_forced_steers(group_id, epoch, &active_keys) {
+            let Some(member) = group_members.iter().find(|m| m.id == ask.member_id).cloned() else {
+                continue;
+            };
+            let budget =
+                budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
+            let since_user = since_for_ask(hub, lane, &ask)?;
+            let gate = Arc::new(DispatchGate::default());
+            let _ = gate.baseline_kanban_rev.set(budget.baseline_kanban_rev);
+            let ctx = Arc::new(DispatchContext {
+                hub: hub.clone(),
+                group: cfg.clone(),
+                members: group_members.clone(),
+                lane: lane.clone(),
+                epoch,
+                member_gen: ask.member_gen,
+                since: ask.since,
+                entry_id: ask.entry_id.clone(),
+                after_seq: ask.after_seq,
+                round: ask.round,
+                replies: budget.replies,
+                since_user,
+            });
+            let dispatched_seq =
+                hub.store.messages_after(lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq)).unwrap_or(0);
+            in_flight_shown.insert(member.id.clone(), dispatched_seq);
+            let resources = pressure_resources.clone();
+            let mid = member.id.clone();
+            let mgen = ask.member_gen;
+            let bid = ask.budget_id;
+            let round = ask.round;
+            let handle = joins.spawn(async move {
+                let outcome = dispatch_member_pooled(ctx, member, resources, gate).await;
+                (mid, mgen, outcome)
+            });
+            active.insert(ask.member_id, (mgen, bid, round, handle));
+        }
+
+        // 2. Fill free slots up to `effective`: round-0 asks -> queued backfill (Rule c) -> round > 0 cited asks.
+        while active.len() < effective {
+            if !current(hub, lane, epoch) {
+                abort_joins(&mut joins, hub, group_id, epoch).await;
+                return Ok(());
+            }
+            let active_keys: HashSet<String> = active.keys().cloned().collect();
+            let next_ask = if let Some(ask) = hub.groups.pop_ready_ask(group_id, epoch, &active_keys, true) {
+                Some(ask)
+            } else if promote_next_queued_into_asks(
+                hub,
+                lane,
+                epoch,
+                &group_members,
+                &meta,
+                &active_keys,
+                &mut budgets,
+            ) {
+                continue;
+            } else {
+                hub.groups.pop_ready_ask(group_id, epoch, &active_keys, false)
+            };
+
+            let Some(ask) = next_ask else {
+                break;
+            };
+            let Some(member) = group_members.iter().find(|m| m.id == ask.member_id).cloned() else {
+                continue;
+            };
+            if ask.round > 0 && stored_meta(hub, group_id).chat_paused {
+                hub.groups.drop_later_round_asks(group_id, epoch);
+                continue;
+            }
+            if ask.round > 0
+                && ask.cited_seq.is_some_and(|s| {
+                    hub.store.last_spoke(lane, &ask.member_id) >= s
+                        || asked.get(&ask.member_id).copied().unwrap_or(0) >= s
+                })
+            {
+                continue;
+            }
+            let budget =
+                budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
+            if budget.replies >= MAX_SAFETY_CEILING
+                || max_replies.is_some_and(|max| budget.replies >= max)
+                || max_rounds.is_some_and(|max| ask.round >= max)
+            {
+                continue;
+            }
+            let since_user = since_for_ask(hub, lane, &ask)?;
+            let gate = Arc::new(DispatchGate::default());
+            let _ = gate.baseline_kanban_rev.set(budget.baseline_kanban_rev);
+            let ctx = Arc::new(DispatchContext {
+                hub: hub.clone(),
+                group: cfg.clone(),
+                members: group_members.clone(),
+                lane: lane.clone(),
+                epoch,
+                member_gen: ask.member_gen,
+                since: ask.since,
+                entry_id: ask.entry_id.clone(),
+                after_seq: ask.after_seq,
+                round: ask.round,
+                replies: budget.replies,
+                since_user,
+            });
+            let dispatched_seq =
+                hub.store.messages_after(lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq)).unwrap_or(0);
+            in_flight_shown.insert(member.id.clone(), dispatched_seq);
+            let resources = pressure_resources.clone();
+            let mid = member.id.clone();
+            let mgen = ask.member_gen;
+            let bid = ask.budget_id;
+            let round = ask.round;
+            let handle = joins.spawn(async move {
+                let outcome = dispatch_member_pooled(ctx, member, resources, gate).await;
+                (mid, mgen, outcome)
+            });
+            active.insert(ask.member_id, (mgen, bid, round, handle));
+        }
+
+        // 3. When all active tasks and queued/pending asks drain, run any pending late follow-up or speak turn.
+        if active.is_empty() {
+            let allow_late = !stored_meta(hub, group_id).chat_paused;
+            if let Some((late_seq, budget_id)) = hub.groups.take_late_if_allowed(group_id, epoch, allow_late) {
+                let since_late = hub.store.messages_after(lane, late_seq - 1, HISTORY_LINES)?;
+                let targets: Vec<String> =
+                    cited(&group_members, &since_late, &asked).into_iter().map(|m| m.id.clone()).collect();
+                if !targets.is_empty() {
+                    budgets.insert(
+                        budget_id,
+                        BudgetState {
+                            replies: 0,
+                            baseline_kanban_rev: kanban_revision(hub, group_id),
+                            entry_id: None,
+                            after_seq: None,
+                            since: None,
+                            late: Some(late_seq),
+                            trigger_seq: late_seq - 1,
+                            limit_emitted: false,
+                        },
+                    );
+                    let asks = targets
+                        .into_iter()
+                        .map(|member_id| rooms::PendingAsk {
+                            member_id,
+                            member_gen: 0,
+                            round: 0,
+                            budget_id,
+                            entry_id: None,
+                            after_seq: None,
+                            since: None,
+                            late: Some(late_seq),
+                            cited_seq: None,
+                            forced_steer: false,
+                            trigger_seq: late_seq - 1,
+                        })
+                        .collect();
+                    hub.groups.push_asks(group_id, epoch, asks);
+                    continue;
+                }
+            }
+            if let Some(words) = hub.groups.take_speak_for_coordinator(group_id, epoch) {
+                if let Err(error) = speak::run(hub, group_id, lane, epoch, words, &mut asked).await {
+                    tracing::warn!(group = group_id, error = format!("{error:#}"), "room speak turn failed");
+                }
+                continue;
+            }
+            if hub.groups.finish_if_idle(group_id, epoch, allow_late) {
+                break;
+            }
+            continue;
+        }
+
+        tokio::select! {
+            Some(joined) = joins.join_next(), if !joins.is_empty() => {
+                let (member_id, member_gen, outcome) = match joined {
+                    Ok(res) => res,
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            tracing::warn!(group = group_id, error = format!("{error:#}"), "group member task failed");
+                        }
+                        continue;
+                    }
+                };
+                if active.get(&member_id).is_none_or(|(cur_gen, _, _, _)| *cur_gen != member_gen) {
+                    continue;
+                }
+                let (_, budget_id, round, _) = active.remove(&member_id).expect("checked active");
+                in_flight_shown.remove(&member_id);
+
+                if let Some(error) = outcome.fatal {
+                    abort_joins(&mut joins, hub, group_id, epoch).await;
+                    return Err(error);
+                }
+                if let Some(text) = outcome.notice {
+                    post_member_notice(hub, group_id, lane, &text);
+                }
+                if let Some(reason) = outcome.fused {
+                    trip_room(hub, group_id, lane, Some(epoch), &reason);
+                    abort_joins(&mut joins, hub, group_id, epoch).await;
+                    return Ok(());
+                }
+                if outcome.shown > 0 {
+                    asked.insert(outcome.member.id.clone(), outcome.shown);
+                }
+                if let Some(text) = outcome.replied {
+                    let Some(budget) = budgets.get_mut(&budget_id) else { continue };
+                    budget.replies += 1;
+                    if let Some((thread_id, backend)) = outcome.local_meta {
+                        let after_hub = Arc::clone(hub);
+                        let after_ctx = crate::plugins::HookContext {
+                            bot_id: Some(outcome.member.id.clone()),
+                            chat_id: Some(lane.chat.clone()),
+                            thread_id: Some(thread_id),
+                            group_id: Some(group_id.to_owned()),
+                            turn: Some(hub.store.max_turn(group_id)),
+                            source: Some("Group".into()),
+                            backend: Some(backend),
+                            message_len: None,
+                            reply_len: Some(text.len()),
+                            meta: json!({
+                                "round": round,
+                                "replies": budget.replies,
+                                "groupId": group_id,
+                            }),
+                        };
+                        tokio::spawn(async move {
+                            let verdict = after_hub
+                                .plugins
+                                .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
+                                .await;
+                            crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_AFTER_REPLY, &verdict);
+                        });
+                    }
+                    last_reply = Some(Reply::of(&outcome.member, text));
+
+                    let hit_max_replies = max_replies.is_some_and(|max| budget.replies >= max);
+                    if budget.replies >= MAX_SAFETY_CEILING || hit_max_replies {
+                        if hit_max_replies && !budget.limit_emitted {
+                            budget.limit_emitted = true;
+                            limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies);
+                        }
+                        hub.groups.drop_budget_asks(group_id, epoch, budget_id);
+                        let peer_ids: Vec<String> = active
+                            .iter()
+                            .filter(|(_, (_, bid, _, _))| *bid == budget_id)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for peer in peer_ids {
+                            if let Some((_, _, _, handle)) = active.remove(&peer) {
+                                handle.abort();
+                            }
+                            in_flight_shown.remove(&peer);
+                        }
+                        continue;
+                    }
+
+                    if !stored_meta(hub, group_id).chat_paused {
+                        let since_user = budget.since_entries(hub, lane)?;
+                        let mut effective_asked = asked.clone();
+                        for (id, seq) in &in_flight_shown {
+                            effective_asked
+                                .entry(id.clone())
+                                .and_modify(|cur| *cur = (*cur).max(*seq))
+                                .or_insert(*seq);
+                        }
+                        let newly_cited: Vec<String> = cited(&group_members, &since_user, &effective_asked)
+                            .into_iter()
+                            .map(|m| m.id.clone())
+                            .collect();
+                        if !newly_cited.is_empty() {
+                            let next_round = round + 1;
+                            if max_rounds.is_some_and(|max| next_round >= max) {
+                                if !budget.limit_emitted {
+                                    budget.limit_emitted = true;
+                                    limited(hub, group_id, lane, LimitKey::GroupRounds, next_round);
+                                }
+                            } else if next_round < MAX_SAFETY_CEILING {
+                                let latest_seq =
+                                    since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str()).map(|e| e.seq).max();
+                                let asks = newly_cited
+                                    .into_iter()
+                                    .map(|mid| rooms::PendingAsk {
+                                        member_id: mid,
+                                        member_gen: 0,
+                                        round: next_round,
+                                        budget_id,
+                                        entry_id: budget.entry_id.clone(),
+                                        after_seq: budget.after_seq,
+                                        since: budget.since,
+                                        late: budget.late,
+                                        cited_seq: latest_seq,
+                                        forced_steer: false,
+                                        trigger_seq: budget.trigger_seq,
+                                    })
+                                    .collect();
+                                hub.groups.push_cited_asks(group_id, epoch, asks);
+                            }
+                        }
+                    }
+                }
+            }
+            () = wake.notified() => {}
+        }
+    }
+
+    last_reply.map_or(Ok(()), |reply| reply.alert(hub, group_id))
 }
 
 fn post_member_notice(hub: &Hub, group_id: &str, lane: &Lane, text: &str) {
@@ -796,10 +1460,10 @@ fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMembe
     post_member_notice(hub, group_id, lane, &format!("{} couldn't answer here: {error:#}", member.name));
 }
 
-async fn abort_joins(joins: &mut JoinSet<MemberOutcome>, hub: &Hub, group_id: &str) {
+async fn abort_joins<T: 'static>(joins: &mut JoinSet<T>, hub: &Hub, group_id: &str, epoch: u64) {
     joins.abort_all();
     while joins.join_next().await.is_some() {}
-    hub.groups.clear_inflight(group_id);
+    hub.groups.clear_inflight_for_epoch(group_id, epoch);
 }
 
 /// How a member's turn in a room went ([`ask_member`]).
@@ -890,6 +1554,7 @@ pub(super) async fn ask_member(
                 prompt,
                 shown,
                 epoch,
+                member_gen: 0,
                 fresh,
                 reply,
                 answers,
@@ -929,6 +1594,7 @@ pub(super) async fn ask_member(
                 &target,
                 lane,
                 epoch,
+                0,
                 &prompt,
             ) {
                 Ok(answer) => answer,
@@ -972,13 +1638,14 @@ pub(super) async fn ask_member(
         Ok(Ok(Ok(None))) => Answer::Silent,
         Ok(_) => Answer::Unheard,
         Err(_) if kind == TurnKind::Room => {
-            tokio::spawn(answered_late(hub.clone(), lane.clone(), member.id.clone(), answer));
+            tokio::spawn(answered_late(hub.clone(), lane.clone(), epoch, member.id.clone(), 0, answer));
             Answer::Overdue
         }
         Err(_) => Answer::Overdue,
     })
 }
 
+#[cfg(test)]
 async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &mut HashMap<String, i64>) -> Result<()> {
     let mut replies: usize = 0;
     let mut last_reply: Option<Reply> = None;
@@ -1043,6 +1710,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             members: members.clone(),
             lane: lane.clone(),
             epoch: turn.epoch,
+            member_gen: 0,
             since: turn.since,
             entry_id: turn.entry_id.clone(),
             after_seq: turn.after_seq,
@@ -1054,7 +1722,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         let mut spoke = 0;
         for member in round_speakers.into_iter().cloned().collect::<Vec<_>>() {
             if !current(hub, lane, turn.epoch) {
-                abort_joins(&mut joins, hub, group_id).await;
+                abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                 return Ok(());
             }
             if replies >= MAX_SAFETY_CEILING {
@@ -1075,7 +1743,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 }
             };
             if let Some(error) = outcome.fatal {
-                abort_joins(&mut joins, hub, group_id).await;
+                abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                 return Err(error);
             }
             if let Some(text) = outcome.notice {
@@ -1083,7 +1751,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             }
             if let Some(reason) = outcome.fused {
                 trip_room(hub, group_id, lane, Some(turn.epoch), &reason);
-                abort_joins(&mut joins, hub, group_id).await;
+                abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                 return Ok(());
             }
             if outcome.shown > 0 {
@@ -1120,18 +1788,18 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 }
                 last_reply = Some(Reply::of(&outcome.member, text));
                 if replies >= MAX_SAFETY_CEILING {
-                    abort_joins(&mut joins, hub, group_id).await;
+                    abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                     break 'rounds;
                 }
                 if max_replies.is_some_and(|max| replies >= max) {
                     capped = Some((LimitKey::GroupReplies, replies));
-                    abort_joins(&mut joins, hub, group_id).await;
+                    abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                     break 'rounds;
                 }
             }
         }
         if !current(hub, lane, turn.epoch) || hub.groups.inflight_len(group_id) > 0 {
-            abort_joins(&mut joins, hub, group_id).await;
+            abort_joins(&mut joins, hub, group_id, turn.epoch).await;
             return Ok(());
         }
         if spoke == 0 {
@@ -1243,19 +1911,23 @@ fn trip_room(hub: &Hub, group_id: &str, lane: &Lane, expected_epoch: Option<u64>
 async fn answered_late(
     hub: Arc<Hub>,
     lane: Lane,
+    epoch: u64,
     member_id: String,
+    member_gen: u64,
     answer: oneshot::Receiver<Result<Option<String>>>,
 ) {
     let Ok(Ok(Some(text))) = answer.await else { return };
-    if hub.groups.is_tripped(&lane.chat) || stored_meta(&hub, &lane.chat).chat_paused {
+    if !hub.groups.is_member_current(&lane, epoch, &member_id, member_gen)
+        || stored_meta(&hub, &lane.chat).chat_paused
+    {
         return;
     }
     let Ok(group) = group(&hub, &lane.chat) else { return };
     let named = named_by(&members(&hub, &group), &member_id, &text).next().is_some();
     // ponytail: the answer is placed by its `seq`, taken when it began streaming; a teammate that spoke while it
     // streamed counts as having seen it. Rare (an overdue answer's last few seconds); place by `rev` if it bites.
-    if named && let Some(turn) = hub.groups.late(&lane, hub.store.last_spoke(&lane, &member_id)) {
-        spawn(&hub, group.id, lane, turn);
+    if named && let Some(spawn_epoch) = hub.groups.late(&lane, hub.store.last_spoke(&lane, &member_id)) {
+        spawn_coordinator(&hub, group.id, lane, spawn_epoch);
     }
 }
 
@@ -1344,6 +2016,7 @@ fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
                 name: r.config.name.clone(),
                 description: r.config.description.clone(),
                 skills: r.config.skills.clone(),
+                lead: r.config.lead,
                 kind: MemberKind::Local(Box::new(r.config)),
             })
         }
@@ -1356,6 +2029,7 @@ fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
                 name,
                 description,
                 skills: Vec::new(),
+                lead: false,
                 kind: MemberKind::Remote { address: target.address.clone(), target: Some(target) },
             })
         }
@@ -1366,6 +2040,7 @@ fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
                 name,
                 description: String::new(),
                 skills: Vec::new(),
+                lead: false,
                 kind: MemberKind::Remote { address, target: None },
             }
         }),
@@ -1390,6 +2065,7 @@ pub(super) fn members(hub: &Hub, group: &BotConfig) -> Vec<GroupMember> {
                 name: r.config.name.clone(),
                 description: r.config.description.clone(),
                 skills: r.config.skills.clone(),
+                lead: r.config.lead,
                 kind: MemberKind::Local(Box::new(r.config)),
             })
         })
@@ -1403,6 +2079,7 @@ fn is_active_group_entry(e: &Entry) -> bool {
     e.data["status"] != "queued" && e.data["status"] != "cancelled" && e.data["removed"] != true
 }
 
+#[cfg(test)]
 fn since_for_turn(hub: &Hub, lane: &Lane, turn: &Turn) -> Result<Vec<Entry>> {
     if let Some(seq) = turn.since {
         return Ok(hub
@@ -1444,6 +2121,7 @@ fn answers(since: &[Entry]) -> Vec<String> {
 /// user's room turn asks who their message names (or everyone) first; a late one asks who the late answers name,
 /// looking only at messages from the oldest of them on (`since_late`). The group's reply policy narrows that first
 /// round: `mention` asks only who the message names, `admin` asks the admin when nobody is named.
+#[cfg(test)]
 fn speakers<'a>(
     members: &'a [GroupMember],
     since_user: &[Entry],

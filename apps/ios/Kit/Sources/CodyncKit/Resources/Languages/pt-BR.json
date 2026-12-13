@@ -3204,7 +3204,6 @@
   "Update Codync on {host}: editing a queued message needs {version} or newer.": "Atualize o Codync em {host}: editar uma mensagem na fila exige a versão {version} ou mais recente.",
   "Group chat in progress": "Chat em grupo em andamento",
   "Pause chatter": "Pausar conversa",
-  "Steer now": "Intervir agora",
   "Chatter paused · Background tasks continue": "Conversa pausada · Tarefas em segundo plano continuam",
   "Resume chat": "Retomar chat",
   "Showing first {count} previewable files.": "Mostrando os primeiros {count} arquivos pré-visualizáveis."

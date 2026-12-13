@@ -596,8 +596,10 @@ impl Actor {
                     let Some(Queued::Group(mut turn)) = self.queue.pop_front() else {
                         unreachable!("front is a group turn")
                     };
-                    // A newer message in the room (or Stop) ended the room turn that queued this.
-                    if turn.reply.is_closed() || !self.hub.groups.current(&turn.lane, turn.epoch) {
+                    // A newer Stop/pause or targeted steer ended the room turn that queued this.
+                    if turn.reply.is_closed()
+                        || !self.hub.groups.is_member_current(&turn.lane, turn.epoch, self.cfg.owner(), turn.member_gen)
+                    {
                         continue;
                     }
                     if let Err(error) = crate::chat::group::refresh(&self.hub, &mut turn, self.cfg.owner()) {

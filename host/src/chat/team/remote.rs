@@ -597,8 +597,10 @@ enum ReplyTo {
         member_id: String,
         member_name: String,
         lane: Lane,
-        /// Room epoch that dispatched this ask; Stop / a newer user message supersedes it.
+        /// Room epoch that dispatched this ask; Stop / watchdog / pause supersedes it.
         epoch: u64,
+        /// Per-member generation bumped when `steer()` specifically targets this member.
+        member_gen: u64,
         tx: tokio::sync::oneshot::Sender<Result<Option<String>>>,
     },
     /// The asker's replies, by the letter's id: the cloud assistant's, or an agent's on this
@@ -664,6 +666,27 @@ impl Waiting {
         let ids: Vec<String> = all
             .iter()
             .filter(|(_, w)| matches!(&w.to, ReplyTo::Group { lane, .. } if lane.chat == group))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            all.remove(&id);
+        }
+        n
+    }
+
+    /// Drops pending remote group waiters only for `members` in `group` (used by targeted `steer()`).
+    pub(crate) fn take_group_member_waiters(&self, group: &str, members: &[String]) -> usize {
+        let mut all = self.all.locked();
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    &w.to,
+                    ReplyTo::Group { lane, member_id, .. }
+                        if lane.chat == group && members.iter().any(|m| m == member_id)
+                )
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let n = ids.len();
@@ -1591,7 +1614,7 @@ pub(crate) fn send_group_workspace_sync(hub: &Hub, group: &BotConfig, member_id:
     });
 }
 
-/// Drops pending remote group waiters for `group` when Stop / a newer user epoch / a watchdog trip
+/// Drops pending remote group waiters for `group` when Stop / a watchdog trip / pause
 /// supersedes the room turn that asked. Restores the cancel path lost when `ask_group` was replaced.
 pub(crate) fn cancel_group_waiters(hub: &Hub, group: &str) {
     let n = hub.waiting.take_group_waiters(group);
@@ -1600,10 +1623,18 @@ pub(crate) fn cancel_group_waiters(hub: &Hub, group: &str) {
     }
 }
 
+/// Drops pending remote group waiters only for `members` in `group` when targeted `steer()` interrupts them.
+pub(crate) fn cancel_group_member_waiters(hub: &Hub, group: &str, members: &[String]) {
+    let n = hub.waiting.take_group_member_waiters(group, members);
+    if n > 0 {
+        tracing::debug!(group, cancelled = n, ?members, "dropped steered remote group member waiters");
+    }
+}
+
 /// Sends a remote group turn to `to` and returns the oneshot receiver awaited by `chat::group::run`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "group turn identity, lane, epoch, and prompt are distinct call-site fields"
+    reason = "group turn identity, lane, epoch, member_gen, and prompt are distinct call-site fields"
 )]
 pub(crate) fn ask_group_member(
     hub: &Arc<Hub>,
@@ -1613,6 +1644,7 @@ pub(crate) fn ask_group_member(
     to: &Target,
     lane: &Lane,
     epoch: u64,
+    member_gen: u64,
     prompt: &str,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<Option<String>>>> {
     let slot = hub.network.slot(Some(&to.network))?;
@@ -1632,6 +1664,7 @@ pub(crate) fn ask_group_member(
                 member_name: member_name.to_owned(),
                 lane: lane.clone(),
                 epoch,
+                member_gen,
                 tx,
             },
             quote: truncate(&body, REQUEST_QUOTE_BYTES),
@@ -2214,10 +2247,10 @@ fn replied(
             }
             return;
         }
-        ReplyTo::Group { member_id, member_name, lane, epoch, tx } => {
-            // Stop / a newer user message / watchdog trip bumped the room epoch: drop silently —
-            // no late final and no error notice (matches user Stop and epoch-preempt contracts).
-            if !hub.groups.current(&lane, epoch) {
+        ReplyTo::Group { member_id, member_name, lane, epoch, member_gen, tx } => {
+            // Stop / watchdog trip / pause or targeted steer bumped the room epoch or member_gen: drop silently —
+            // no late final and no error notice (matches user Stop and epoch/gen-preempt contracts).
+            if !hub.groups.is_member_current(&lane, epoch, &member_id, member_gen) {
                 let _ = tx.send(Ok(None));
                 return;
             }
