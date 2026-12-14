@@ -304,6 +304,9 @@ enum McpServer {
         /// For the lead bot: it may suggest a plan thread (`open_plan`).
         #[arg(long)]
         lead: bool,
+        /// For a boxed `BotRequest` thread: it may spawn derived subtasks (`add_task`).
+        #[arg(long)]
+        request_thread: bool,
     },
     /// Discover and ask the user's other bots for help.
     Team {
@@ -594,7 +597,9 @@ async fn host_main() -> Result<()> {
         Sub::Mcp { server: McpServer::Computer { bot, port } } => mcp::serve(bot, port, mcp::Server::Computer).await,
         Sub::Mcp { server: McpServer::Routines { bot, port } } => mcp::serve(bot, port, mcp::Server::Routines).await,
         Sub::Mcp { server: McpServer::Workflows { bot, port } } => mcp::serve(bot, port, mcp::Server::Workflows).await,
-        Sub::Mcp { server: McpServer::Chat { bot, port, plan, lead } } => mcp::serve_chat(bot, port, plan, lead).await,
+        Sub::Mcp { server: McpServer::Chat { bot, port, plan, lead, request_thread } } => {
+            mcp::serve_chat(bot, port, plan, lead, request_thread).await
+        }
         Sub::Mcp { server: McpServer::Team { bot, port } } => mcp::serve(bot, port, mcp::Server::Team).await,
         Sub::Mcp { server: McpServer::Manage { bot, port } } => mcp::serve(bot, port, mcp::Server::Manage).await,
         Sub::Mcp { server: McpServer::Memory { bot, port } } => mcp::serve(bot, port, mcp::Server::Memory).await,

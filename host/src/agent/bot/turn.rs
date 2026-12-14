@@ -163,10 +163,16 @@ impl Actor {
         };
         self.hub.team.start_turn(&self.cfg.id, team_turn);
         if let Some(req) = &self.active_request {
+            if let Some(relay) = req.relay().cloned() {
+                self.hub.team.set_active_relay(&self.cfg.id, req.request_id(), req.hops(), relay);
+            }
             work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), req.request_id(), req.access());
         } else if matches!(self.task_source, Source::Request { .. })
-            && let Some((request_id, _task_id, access)) = work::request_for_thread(&self.hub, &self.cfg)
+            && let Some((request_id, _task_id, access, hops, relay)) = work::request_for_thread(&self.hub, &self.cfg)
         {
+            if let Some(relay) = relay {
+                self.hub.team.set_active_relay(&self.cfg.id, &request_id, hops, relay);
+            }
             work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), &request_id, access);
         }
         if hidden {
@@ -515,7 +521,8 @@ impl Actor {
                     e.data["final"] = true.into();
                     if !self.in_request() {
                         crate::chat::visuals::apply_to_entry_data(&mut e.data);
-                        let ws_bot_id = self.active_group.as_ref().map_or(self.cfg.id.as_str(), |g| g.lane.chat.as_str());
+                        let ws_bot_id =
+                            self.active_group.as_ref().map_or(self.cfg.id.as_str(), |g| g.lane.chat.as_str());
                         crate::chat::file_refs::apply_for_bot(&self.hub, ws_bot_id, &mut e.data);
                     }
                     self.hub.set_entry(&id, &e.data);

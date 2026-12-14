@@ -155,16 +155,23 @@ impl Actor {
             && self.effective_remote_workspace().as_ref().is_some_and(|w| w.access.is_enabled());
         let plugins = self.hub.plugins.has_running_tools();
         let gets = |name: &str| gets_server(name, &self.cfg, bots_own, composio, memory, remote_workspace, plugins);
+        let is_request_thread = self.cfg.in_box()
+            && !self.cfg.plan
+            && matches!(self.task_source, crate::chat::work::Source::Request { .. });
         for name in crate::mcp::BUILTIN_SERVERS.into_iter().filter(|name| gets(name)) {
             // A thread's `memory` server is the thread's too: it reads and writes its bot's memory (`memory::tool_call`),
             // and what it writes is its own turn's.
             let mut args = vec![name, "--bot", &self.cfg.id];
-            // A plan thread's `chat` server lists its plan tools; the lead bot's lists `open_plan`.
+            // A plan thread's `chat` server lists its plan tools; the lead bot's lists `open_plan`;
+            // a boxed `BotRequest` thread's lists `add_task`.
             if name == "chat" && self.cfg.plan {
                 args.push("--plan");
             }
             if name == "chat" && self.cfg.lead && !self.cfg.is_thread() {
                 args.push("--lead");
+            }
+            if name == "chat" && is_request_thread {
+                args.push("--request-thread");
             }
             servers.push(crate::mcp::acp_server(name, &exe, &args, port));
         }
@@ -746,8 +753,57 @@ mod tests {
         .expect("valid bot");
         let gets = |name: &str| gets_server(name, &cfg, true, true, || true, true, true);
         assert!(gets("computer") && gets("chat") && gets("memory"));
-        for name in ["team", "routines", "manage", "workflows", "connectors", "composio", "group-workspace", "plugins"] {
+        for name in ["team", "routines", "manage", "workflows", "connectors", "composio", "group-workspace", "plugins"]
+        {
             assert!(!gets(name), "{name}");
         }
+    }
+
+    #[test]
+    fn request_thread_chat_mcp_includes_flag_only_for_request_source() {
+        let dir = std::env::temp_dir().join(format!("codync-session-req-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Arc::clone(&Hub::new(
+            store,
+            "test".into(),
+            crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+            "tok".into(),
+            0,
+        ));
+        let chat_args = |actor: &Actor| -> Vec<String> {
+            actor.mcp_servers().unwrap().as_array().unwrap().iter().find(|s| s["name"] == "chat").unwrap()["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let mut req_thread = crate::chat::calls::context::tests::bot("thread-req", "Coder", "/tmp");
+        req_thread.connectors.clear();
+        req_thread.thread_of = Some("b1".into());
+        let mut actor = actor_with(req_thread, hub.clone());
+        actor.task_source = crate::chat::work::Source::Request { id: Some("a".into()) };
+        assert!(chat_args(&actor).iter().any(|a| a == "--request-thread"));
+
+        actor.task_source = crate::chat::work::Source::Bot;
+        assert!(!chat_args(&actor).iter().any(|a| a == "--request-thread"));
+
+        actor.task_source = crate::chat::work::Source::User;
+        assert!(!chat_args(&actor).iter().any(|a| a == "--request-thread"));
+
+        actor.task_source = crate::chat::work::Source::Routine { id: "r1".into(), run: "run1".into() };
+        assert!(!chat_args(&actor).iter().any(|a| a == "--request-thread"));
+
+        let mut plan_thread = crate::chat::calls::context::tests::bot("thread-plan", "Coder", "/tmp");
+        plan_thread.connectors.clear();
+        plan_thread.thread_of = Some("b1".into());
+        plan_thread.plan = true;
+        let mut plan_actor = actor_with(plan_thread, hub);
+        plan_actor.task_source = crate::chat::work::Source::Request { id: None };
+        assert!(!chat_args(&plan_actor).iter().any(|a| a == "--request-thread"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

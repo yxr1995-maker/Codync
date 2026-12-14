@@ -11,7 +11,7 @@
 use super::steer;
 use super::tasks::{self, Status, Task};
 use crate::LockExt;
-use crate::chat::team::{BotRequest, MAX_REPLY_BYTES, RequestHeartbeat, no_reply};
+use crate::chat::team::{BotRequest, MAX_REPLY_BYTES, RequestHeartbeat, RequestStatus, no_reply, relay};
 use crate::hub::Hub;
 use crate::store::BotConfig;
 use anyhow::Result;
@@ -42,12 +42,27 @@ pub(crate) struct ChildOutcome {
     pub(crate) summary: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RelayChildSpec {
+    pub(crate) request_id: String,
+    pub(crate) target_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RelayChildOutcome {
+    pub(crate) target_name: String,
+    pub(crate) status: RequestStatus,
+    pub(crate) outcome: std::result::Result<String, String>,
+}
+
 struct ActiveTurn {
     request_id: String,
     owner_bot: String,
     access: Access,
     children: Vec<ChildSpec>,
     early_outcomes: HashMap<String, ChildOutcome>,
+    child_relays: Vec<RelayChildSpec>,
+    early_relay_outcomes: HashMap<String, RelayChildOutcome>,
     cancelled: bool,
 }
 
@@ -61,6 +76,8 @@ struct PendingRequest {
     main_reply: String,
     children: Vec<ChildSpec>,
     outcomes: HashMap<String, ChildOutcome>,
+    child_relays: Vec<RelayChildSpec>,
+    relay_outcomes: HashMap<String, RelayChildOutcome>,
     heartbeat_abort: Option<AbortHandle>,
 }
 
@@ -119,6 +136,8 @@ pub(crate) fn begin_turn(hub: &Hub, actor_id: &str, owner_bot: &str, request_id:
             access,
             children: Vec::new(),
             early_outcomes: HashMap::new(),
+            child_relays: Vec::new(),
+            early_relay_outcomes: HashMap::new(),
             cancelled: false,
         },
     );
@@ -130,9 +149,15 @@ pub(crate) fn active_for_actor(hub: &Hub, actor_id: &str) -> Option<(String, Str
     inner.active.get(actor_id).filter(|a| !a.cancelled).map(|a| (a.request_id.clone(), a.owner_bot.clone(), a.access))
 }
 
-/// Whether `actor_id`'s active `BotRequest` turn is live and has already added one or more child tasks.
+/// Whether `actor_id`'s active `BotRequest` turn is live and has already added one or more child tasks or child relays.
 pub(crate) fn has_children_for_actor(hub: &Hub, actor_id: &str) -> bool {
-    hub.work.request_wait.inner.locked().active.get(actor_id).is_some_and(|a| !a.cancelled && !a.children.is_empty())
+    hub.work
+        .request_wait
+        .inner
+        .locked()
+        .active
+        .get(actor_id)
+        .is_some_and(|a| !a.cancelled && (!a.children.is_empty() || !a.child_relays.is_empty()))
 }
 
 /// Associates a newly added child task with `actor_id`'s active `BotRequest` turn only if that exact
@@ -157,6 +182,41 @@ pub(crate) fn record_child_for_request(
     true
 }
 
+/// Associates a newly spawned child relay `message_bot` request with `actor_id`'s active `BotRequest` turn
+/// only if `expected_request_id` is still active and has not been cancelled.
+pub(crate) fn record_child_relay_for_request(
+    hub: &Hub,
+    actor_id: &str,
+    expected_request_id: &str,
+    child_request_id: &str,
+    target_name: &str,
+) -> bool {
+    let mut inner = hub.work.request_wait.inner.locked();
+    let Some(active) = inner.active.get_mut(actor_id) else {
+        return false;
+    };
+    if active.cancelled || active.request_id != expected_request_id {
+        return false;
+    }
+    if !active.child_relays.iter().any(|c| c.request_id == child_request_id) {
+        active
+            .child_relays
+            .push(RelayChildSpec { request_id: child_request_id.to_owned(), target_name: target_name.to_owned() });
+    }
+    true
+}
+
+/// Removes a previously recorded child relay spec when delivery fails before admission.
+pub(crate) fn rollback_child_relay(hub: &Hub, actor_id: &str, expected_request_id: &str, child_request_id: &str) {
+    let mut inner = hub.work.request_wait.inner.locked();
+    if let Some(active) = inner.active.get_mut(actor_id)
+        && active.request_id == expected_request_id
+    {
+        active.child_relays.retain(|c| c.request_id != child_request_id);
+        active.early_relay_outcomes.remove(child_request_id);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn record_child(hub: &Hub, actor_id: &str, task_id: &str, title: &str) -> Option<String> {
     let mut inner = hub.work.request_wait.inner.locked();
@@ -177,8 +237,8 @@ pub(crate) fn access_for_request(hub: &Hub, request_id: &str) -> Option<Access> 
         .or_else(|| inner.active.values().find(|a| a.request_id == request_id).map(|a| a.access))
 }
 
-/// Finishes `request` immediately when no child tasks exist (or on failure/stop, cascade-stopping children),
-/// or parks `request` until all derived child tasks reach terminal states.
+/// Finishes `request` immediately when no child tasks or child relays exist (or on failure/stop, cascade-stopping
+/// children and relays), or parks `request` until all derived child tasks and child relays reach terminal states.
 pub(crate) fn finish_or_park(
     hub: &Arc<Hub>,
     actor_id: &str,
@@ -190,13 +250,14 @@ pub(crate) fn finish_or_park(
     struct Immediate {
         request: BotRequest,
         child_ids_to_stop: Option<(String, Vec<String>)>,
+        child_relays_to_cancel: Vec<String>,
         main_reply: Result<String>,
         cancelled: bool,
     }
 
     enum Step {
         Immediate(Box<Immediate>),
-        CheckBox { request_id: String, owner_bot: String },
+        CheckBox { request_id: String, owner_bot: String, has_subtasks: bool },
     }
 
     let step = {
@@ -206,19 +267,24 @@ pub(crate) fn finish_or_park(
             Some(active) if active.cancelled => {
                 let child_ids = (!active.children.is_empty())
                     .then(|| (active.owner_bot, active.children.into_iter().map(|c| c.task_id).collect()));
+                let child_relays = active.child_relays.into_iter().map(|r| r.request_id).collect();
                 Step::Immediate(Box::new(Immediate {
                     request,
                     child_ids_to_stop: child_ids,
+                    child_relays_to_cancel: child_relays,
                     main_reply: Err(no_reply::stopped()),
                     cancelled: true,
                 }))
             }
-            Some(active) if !active.children.is_empty() => {
+            Some(active) if !active.children.is_empty() || !active.child_relays.is_empty() => {
                 if stopped || main_reply.is_err() {
-                    let child_ids = active.children.iter().map(|c| c.task_id.clone()).collect();
+                    let child_ids = (!active.children.is_empty())
+                        .then(|| (active.owner_bot, active.children.into_iter().map(|c| c.task_id).collect()));
+                    let child_relays = active.child_relays.into_iter().map(|r| r.request_id).collect();
                     Step::Immediate(Box::new(Immediate {
                         request,
-                        child_ids_to_stop: Some((active.owner_bot, child_ids)),
+                        child_ids_to_stop: child_ids,
+                        child_relays_to_cancel: child_relays,
                         main_reply,
                         cancelled: stopped,
                     }))
@@ -226,8 +292,9 @@ pub(crate) fn finish_or_park(
                     let main_text = main_reply.unwrap_or_default();
                     let request_id = active.request_id;
                     let owner_bot = active.owner_bot;
+                    let has_subtasks = !active.children.is_empty();
                     // Transition atomically into `pending` before releasing the lock so any concurrent
-                    // `on_child_terminal` sees the waiter with zero gap.
+                    // `on_child_terminal` / `on_child_relay_terminal` sees the waiter with zero gap.
                     inner.pending.insert(
                         request_id.clone(),
                         PendingRequest {
@@ -238,15 +305,18 @@ pub(crate) fn finish_or_park(
                             main_reply: main_text,
                             children: active.children,
                             outcomes: active.early_outcomes,
+                            child_relays: active.child_relays,
+                            relay_outcomes: active.early_relay_outcomes,
                             heartbeat_abort: None,
                         },
                     );
-                    Step::CheckBox { request_id, owner_bot }
+                    Step::CheckBox { request_id, owner_bot, has_subtasks }
                 }
             }
             _ => Step::Immediate(Box::new(Immediate {
                 request,
                 child_ids_to_stop: None,
+                child_relays_to_cancel: Vec::new(),
                 main_reply,
                 cancelled: stopped,
             })),
@@ -255,21 +325,48 @@ pub(crate) fn finish_or_park(
 
     match step {
         Step::Immediate(done) => {
+            if !done.child_relays_to_cancel.is_empty() {
+                relay::cascade_cancel_children(hub, &done.child_relays_to_cancel);
+            }
             if let Some((owner_bot, child_ids)) = done.child_ids_to_stop {
                 stop_children(hub, &owner_bot, &child_ids);
             }
             done.request.complete(done.main_reply, done.cancelled);
         }
-        Step::CheckBox { request_id, owner_bot } => {
-            settle_or_arm_parked(hub, &request_id, &owner_bot);
+        Step::CheckBox { request_id, owner_bot, has_subtasks } => {
+            settle_or_arm_parked(hub, &request_id, &owner_bot, has_subtasks);
         }
     }
 }
 
 /// Reconciles a freshly parked `PendingRequest` against current box state, either completing it if all
-/// children already terminated or arming periodic W6-2A heartbeats and dispatching the owner's box.
-fn settle_or_arm_parked(hub: &Arc<Hub>, request_id: &str, owner_bot: &str) {
-    let box_tasks = tasks::load(&hub.store, owner_bot);
+/// children and relays already terminated or arming periodic W6-2A heartbeats and dispatching the owner's box.
+fn settle_or_arm_parked(hub: &Arc<Hub>, request_id: &str, owner_bot: &str, has_subtasks: bool) {
+    let box_tasks = if has_subtasks { tasks::load(&hub.store, owner_bot) } else { Vec::new() };
+    let missing_relays: Vec<(String, String)> = {
+        let inner = hub.work.request_wait.inner.locked();
+        inner
+            .pending
+            .get(request_id)
+            .map(|p| {
+                p.child_relays
+                    .iter()
+                    .filter(|r| !p.relay_outcomes.contains_key(&r.request_id))
+                    .map(|r| (r.request_id.clone(), r.target_name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let ended_relays: Vec<(String, String, RequestStatus)> = missing_relays
+        .into_iter()
+        .filter_map(|(id, name)| {
+            hub.team
+                .relay_tracker()
+                .ended_status(&id)
+                .filter(|status| matches!(status, RequestStatus::Failed | RequestStatus::Cancelled))
+                .map(|status| (id, name, status))
+        })
+        .collect();
     let mut completed: Option<(PendingRequest, String)> = None;
     let mut initial_hb: Option<RequestHeartbeat> = None;
 
@@ -300,9 +397,28 @@ fn settle_or_arm_parked(hub: &Arc<Hub>, request_id: &str, owner_bot: &str) {
                 }
             }
         }
+        for (relay_id, target_name, status) in ended_relays {
+            if matches!(status, RequestStatus::Completed) {
+                continue;
+            }
+            p.relay_outcomes.entry(relay_id).or_insert_with(|| RelayChildOutcome {
+                target_name,
+                status,
+                outcome: Err(match status {
+                    RequestStatus::Cancelled => "Relayed request was cancelled before finishing.".to_owned(),
+                    _ => "Relayed request ended before completing.".to_owned(),
+                }),
+            });
+        }
         if all_children_terminal(p) {
             if let Some(done) = inner.pending.remove(request_id) {
-                let text = aggregate_reply(&done.main_reply, &done.children, &done.outcomes);
+                let text = aggregate_reply_with_relays(
+                    &done.main_reply,
+                    &done.children,
+                    &done.outcomes,
+                    &done.child_relays,
+                    &done.relay_outcomes,
+                );
                 completed = Some((done, text));
             }
         } else if let Some(hb) = p.request.as_ref().and_then(BotRequest::heartbeat_handle) {
@@ -321,7 +437,9 @@ fn settle_or_arm_parked(hub: &Arc<Hub>, request_id: &str, owner_bot: &str) {
     if let Some(hb) = initial_hb {
         hb.send(3);
     }
-    super::dispatch(hub, owner_bot);
+    if has_subtasks {
+        super::dispatch(hub, owner_bot);
+    }
 }
 
 fn spawn_heartbeat_task(
@@ -356,12 +474,58 @@ fn spawn_heartbeat_task(
 
 fn all_children_terminal(p: &PendingRequest) -> bool {
     p.children.iter().all(|c| p.outcomes.contains_key(&c.task_id))
+        && p.child_relays.iter().all(|r| p.relay_outcomes.contains_key(&r.request_id))
 }
 
 /// Records a derived child task reaching a terminal state (`Done` / `Failed` / `Stopped`) and completes
-/// the parent `BotRequest` once all derived children have finished.
+/// the parent `BotRequest` once all derived children and child relays have finished.
 pub(super) fn on_child_terminal(hub: &Hub, request_id: &str, task: &Task) {
     record_child_outcome(hub, request_id, &task.id, outcome_from_task(task));
+}
+
+/// Records a derived child relay `message_bot` request reaching a terminal state and completes the parent
+/// `BotRequest` once all derived subtasks and child relays have finished.
+pub(crate) fn on_child_relay_terminal(
+    hub: &Hub,
+    parent_request_id: &str,
+    child_request_id: &str,
+    target_name: &str,
+    status: RequestStatus,
+    outcome: std::result::Result<String, String>,
+) {
+    let entry = RelayChildOutcome { target_name: target_name.to_owned(), status, outcome };
+    let completed: Option<(PendingRequest, String)> = {
+        let mut inner = hub.work.request_wait.inner.locked();
+        if let Some(p) = inner.pending.get_mut(parent_request_id) {
+            p.relay_outcomes.insert(child_request_id.to_owned(), entry);
+            if all_children_terminal(p) {
+                inner.pending.remove(parent_request_id).map(|done| {
+                    let text = aggregate_reply_with_relays(
+                        &done.main_reply,
+                        &done.children,
+                        &done.outcomes,
+                        &done.child_relays,
+                        &done.relay_outcomes,
+                    );
+                    (done, text)
+                })
+            } else {
+                None
+            }
+        } else {
+            if let Some(active) = inner.active.values_mut().find(|a| a.request_id == parent_request_id && !a.cancelled)
+            {
+                active.early_relay_outcomes.insert(child_request_id.to_owned(), entry);
+            }
+            None
+        }
+    };
+
+    if let Some((mut done, text)) = completed
+        && let Some(req) = done.request.take()
+    {
+        req.complete(Ok(text), false);
+    }
 }
 
 /// Synthesizes a `Stopped` outcome when a waiting derived child task is dropped via `drop_task`.
@@ -388,14 +552,20 @@ fn record_child_outcome(hub: &Hub, request_id: &str, task_id: &str, outcome: Chi
             p.outcomes.insert(task_id.to_owned(), outcome);
             if all_children_terminal(p) {
                 inner.pending.remove(request_id).map(|done| {
-                    let text = aggregate_reply(&done.main_reply, &done.children, &done.outcomes);
+                    let text = aggregate_reply_with_relays(
+                        &done.main_reply,
+                        &done.children,
+                        &done.outcomes,
+                        &done.child_relays,
+                        &done.relay_outcomes,
+                    );
                     (done, text)
                 })
             } else {
                 None
             }
         } else {
-            if let Some(active) = inner.active.values_mut().find(|a| a.request_id == request_id) {
+            if let Some(active) = inner.active.values_mut().find(|a| a.request_id == request_id && !a.cancelled) {
                 active.early_outcomes.insert(task_id.to_owned(), outcome);
             }
             None
@@ -409,45 +579,54 @@ fn record_child_outcome(hub: &Hub, request_id: &str, task_id: &str, outcome: Chi
     }
 }
 
-/// Cancels a parked (or active-turn) `BotRequest` by `request_id` and cascade-stops its derived children.
-///
-/// Returns `true` if a parked `PendingRequest` was settled here; returns `false` if not parked (still
-/// cascade-stopping any children already recorded on an active turn so caller stops the parent turn/task).
-pub(crate) fn cancel_request(hub: &Arc<Hub>, request_id: &str) -> bool {
-    let (parked, active_children) = {
-        let mut inner = hub.work.request_wait.inner.locked();
-        let parked = inner.pending.remove(request_id);
-        let active_children = if parked.is_none() {
-            inner.active.values_mut().find(|a| a.request_id == request_id).map(|a| {
-                a.cancelled = true;
-                (a.owner_bot.clone(), a.children.drain(..).map(|c| c.task_id).collect::<Vec<_>>())
-            })
-        } else {
-            None
-        };
-        (parked, active_children)
-    };
-
-    if let Some(mut done) = parked {
-        let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
-        stop_children(hub, &done.owner_bot, &child_ids);
-        if let Some(req) = done.request.take() {
-            req.complete(Err(no_reply::stopped()), true);
-        }
-        return true;
-    }
-
-    if let Some((owner_bot, child_ids)) = active_children
-        && !child_ids.is_empty()
-    {
-        stop_children(hub, &owner_bot, &child_ids);
-    }
-    false
+#[derive(Default)]
+pub(crate) struct CancelExtract {
+    pub(crate) owner_bot: Option<String>,
+    pub(crate) child_tasks: Vec<String>,
+    pub(crate) child_relays: Vec<String>,
+    pub(crate) parked_request: Option<BotRequest>,
 }
 
-/// Cancels all parked requests owned by `owner_bot` and cascade-stops their children (used by `stopWork` all).
+/// Atomically extracts a parked or active `BotRequest` and its child tasks/relays for cancellation,
+/// preventing any concurrent child completion callback from completing the parent as `Completed`.
+pub(crate) fn extract_for_cancel(hub: &Hub, request_id: &str) -> CancelExtract {
+    let mut inner = hub.work.request_wait.inner.locked();
+    if let Some(mut parked) = inner.pending.remove(request_id) {
+        let child_tasks = parked.children.iter().map(|c| c.task_id.clone()).collect();
+        let child_relays = parked.child_relays.iter().map(|r| r.request_id.clone()).collect();
+        let owner_bot = Some(parked.owner_bot.clone());
+        let parked_request = parked.request.take();
+        return CancelExtract { owner_bot, child_tasks, child_relays, parked_request };
+    }
+    if let Some(active) = inner.active.values_mut().find(|a| a.request_id == request_id) {
+        active.cancelled = true;
+        return CancelExtract {
+            owner_bot: Some(active.owner_bot.clone()),
+            child_tasks: active.children.drain(..).map(|c| c.task_id).collect(),
+            child_relays: active.child_relays.drain(..).map(|r| r.request_id).collect(),
+            parked_request: None,
+        };
+    }
+    CancelExtract::default()
+}
+
+pub(crate) fn stop_children_for(hub: &Arc<Hub>, owner_bot: &str, child_ids: &[String]) {
+    stop_children(hub, owner_bot, child_ids);
+}
+
+/// Cancels a parked (or active-turn) `BotRequest` by `request_id`, cascade-cancels any derived child
+/// relays, and cascade-stops its derived subtasks.
+///
+/// Returns `true` if a parked `PendingRequest` was settled here; returns `false` if not parked (still
+/// cascade-stopping any children/relays already recorded on an active turn so caller stops the parent turn/task).
+pub(crate) fn cancel_request(hub: &Arc<Hub>, request_id: &str) -> bool {
+    relay::cascade_cancel_request(hub, request_id)
+}
+
+/// Cancels all parked requests owned by `owner_bot` and cascade-stops their children and child relays
+/// (used by `stopWork` all).
 pub(crate) fn cancel_for_owner(hub: &Arc<Hub>, owner_bot: &str) {
-    let (removed_pending, active_children) = {
+    let (removed_pending, active_children, active_relays) = {
         let mut inner = hub.work.request_wait.inner.locked();
         let ids: Vec<String> =
             inner.pending.iter().filter(|(_, p)| p.owner_bot == owner_bot).map(|(id, _)| id.clone()).collect();
@@ -458,17 +637,26 @@ pub(crate) fn cancel_for_owner(hub: &Arc<Hub>, owner_bot: &str) {
             }
         }
         let mut active_kids = Vec::new();
+        let mut active_relays = Vec::new();
         for a in inner.active.values_mut().filter(|a| a.owner_bot == owner_bot) {
             a.cancelled = true;
             active_kids.extend(a.children.drain(..).map(|c| c.task_id));
+            active_relays.extend(a.child_relays.drain(..).map(|r| r.request_id));
         }
-        (removed, active_kids)
+        (removed, active_kids, active_relays)
     };
 
+    if !active_relays.is_empty() {
+        relay::cascade_cancel_children(hub, &active_relays);
+    }
     if !active_children.is_empty() {
         stop_children(hub, owner_bot, &active_children);
     }
     for mut done in removed_pending {
+        let relay_ids: Vec<String> = done.child_relays.iter().map(|r| r.request_id.clone()).collect();
+        if !relay_ids.is_empty() {
+            relay::cascade_cancel_children(hub, &relay_ids);
+        }
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
@@ -479,9 +667,17 @@ pub(crate) fn cancel_for_owner(hub: &Arc<Hub>, owner_bot: &str) {
 
 /// Cancels all parked requests owned by a deleted bot (`work::forget`) using `&Hub`.
 pub(crate) fn forget_owner(hub: &Hub, owner_bot: &str) {
-    let removed = {
+    let (removed, active_relays) = {
         let mut inner = hub.work.request_wait.inner.locked();
-        inner.active.retain(|_, a| a.owner_bot != owner_bot);
+        let mut active_relays = Vec::new();
+        inner.active.retain(|_, a| {
+            if a.owner_bot == owner_bot {
+                active_relays.extend(a.child_relays.iter().map(|r| r.request_id.clone()));
+                false
+            } else {
+                true
+            }
+        });
         let ids: Vec<String> =
             inner.pending.iter().filter(|(_, p)| p.owner_bot == owner_bot).map(|(id, _)| id.clone()).collect();
         let mut out = Vec::with_capacity(ids.len());
@@ -490,23 +686,34 @@ pub(crate) fn forget_owner(hub: &Hub, owner_bot: &str) {
                 out.push(p);
             }
         }
-        out
+        (out, active_relays)
     };
+    if !active_relays.is_empty() {
+        relay::cascade_cancel_children_via_hub(hub, &active_relays);
+    }
     for mut done in removed {
+        let relay_ids: Vec<String> = done.child_relays.iter().map(|r| r.request_id.clone()).collect();
+        if !relay_ids.is_empty() {
+            relay::cascade_cancel_children_via_hub(hub, &relay_ids);
+        }
         if let Some(req) = done.request.take() {
             req.complete(Err(no_reply::stopped()), true);
         }
     }
 }
 
-/// Cancels active/parked state for an unstarted or start-failed turn on `actor_id` and stops any children.
+/// Cancels active/parked state for an unstarted or start-failed turn on `actor_id` and stops any children/relays.
 pub(crate) fn abandon_turn_and_stop_children(hub: &Arc<Hub>, actor_id: &str) {
     let removed = hub.work.request_wait.inner.locked().active.remove(actor_id);
-    if let Some(active) = removed
-        && !active.children.is_empty()
-    {
-        let child_ids: Vec<String> = active.children.into_iter().map(|c| c.task_id).collect();
-        stop_children(hub, &active.owner_bot, &child_ids);
+    if let Some(active) = removed {
+        if !active.child_relays.is_empty() {
+            let relay_ids: Vec<String> = active.child_relays.into_iter().map(|r| r.request_id).collect();
+            relay::cascade_cancel_children(hub, &relay_ids);
+        }
+        if !active.children.is_empty() {
+            let child_ids: Vec<String> = active.children.into_iter().map(|c| c.task_id).collect();
+            stop_children(hub, &active.owner_bot, &child_ids);
+        }
     }
 }
 
@@ -557,14 +764,22 @@ pub(crate) fn on_actor_shutdown(hub: &Arc<Hub>, cfg: &BotConfig) {
         return;
     }
 
-    if let Some(active) = active
-        && !active.children.is_empty()
-    {
-        let child_ids: Vec<String> = active.children.into_iter().map(|c| c.task_id).collect();
-        stop_children(hub, &active.owner_bot, &child_ids);
+    if let Some(active) = active {
+        if !active.child_relays.is_empty() {
+            let relay_ids: Vec<String> = active.child_relays.into_iter().map(|r| r.request_id).collect();
+            relay::cascade_cancel_children(hub, &relay_ids);
+        }
+        if !active.children.is_empty() {
+            let child_ids: Vec<String> = active.children.into_iter().map(|c| c.task_id).collect();
+            stop_children(hub, &active.owner_bot, &child_ids);
+        }
     }
 
     for mut done in pending_to_finish {
+        let relay_ids: Vec<String> = done.child_relays.iter().map(|r| r.request_id.clone()).collect();
+        if !relay_ids.is_empty() {
+            relay::cascade_cancel_children(hub, &relay_ids);
+        }
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
@@ -575,7 +790,7 @@ pub(crate) fn on_actor_shutdown(hub: &Arc<Hub>, cfg: &BotConfig) {
 
 /// Cancels any active or parked requests triggered by a direct-actor Stop (`Actor::stop` on `groupchat-...`).
 pub(crate) fn cancel_direct_actor(hub: &Arc<Hub>, direct_actor_id: &str) {
-    let (removed, active_children) = {
+    let (removed, active_children, active_relays) = {
         let mut inner = hub.work.request_wait.inner.locked();
         let ids: Vec<String> = inner
             .pending
@@ -589,18 +804,32 @@ pub(crate) fn cancel_direct_actor(hub: &Arc<Hub>, direct_actor_id: &str) {
                 out.push(p);
             }
         }
-        let active_children = inner.active.get_mut(direct_actor_id).map(|a| {
+        let active = inner.active.get_mut(direct_actor_id).map(|a| {
             a.cancelled = true;
-            (a.owner_bot.clone(), a.children.drain(..).map(|c| c.task_id).collect::<Vec<_>>())
+            (
+                a.owner_bot.clone(),
+                a.children.drain(..).map(|c| c.task_id).collect::<Vec<_>>(),
+                a.child_relays.drain(..).map(|r| r.request_id).collect::<Vec<_>>(),
+            )
         });
-        (out, active_children)
+        match active {
+            Some((owner, kids, relays)) => (out, Some((owner, kids)), relays),
+            None => (out, None, Vec::new()),
+        }
     };
+    if !active_relays.is_empty() {
+        relay::cascade_cancel_children(hub, &active_relays);
+    }
     if let Some((owner_bot, child_ids)) = active_children
         && !child_ids.is_empty()
     {
         stop_children(hub, &owner_bot, &child_ids);
     }
     for mut done in removed {
+        let relay_ids: Vec<String> = done.child_relays.iter().map(|r| r.request_id.clone()).collect();
+        if !relay_ids.is_empty() {
+            relay::cascade_cancel_children(hub, &relay_ids);
+        }
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
@@ -640,10 +869,22 @@ fn outcome_from_task(task: &Task) -> ChildOutcome {
 
 /// Formats the main-turn reply together with all derived subtask results in creation order, bounded by
 /// `MAX_REPLY_BYTES`.
+#[cfg(test)]
 pub(crate) fn aggregate_reply(
     main_reply: &str,
     children: &[ChildSpec],
     outcomes: &HashMap<String, ChildOutcome>,
+) -> String {
+    aggregate_reply_with_relays(main_reply, children, outcomes, &[], &HashMap::new())
+}
+
+/// Formats the main-turn reply together with derived subtasks and relayed bot replies, bounded by `MAX_REPLY_BYTES`.
+pub(crate) fn aggregate_reply_with_relays(
+    main_reply: &str,
+    children: &[ChildSpec],
+    outcomes: &HashMap<String, ChildOutcome>,
+    child_relays: &[RelayChildSpec],
+    relay_outcomes: &HashMap<String, RelayChildOutcome>,
 ) -> String {
     let mut out = String::new();
     let main_trimmed = main_reply.trim();
@@ -651,11 +892,44 @@ pub(crate) fn aggregate_reply(
         out.push_str(main_trimmed);
         out.push_str("\n\n");
     }
-    out.push_str("[Subtask results]\n");
-    for spec in children {
-        append_child(&mut out, spec, outcomes);
+    if !children.is_empty() {
+        out.push_str("[Subtask results]\n");
+        for spec in children {
+            append_child(&mut out, spec, outcomes);
+        }
+    }
+    if !child_relays.is_empty() {
+        if !children.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[Relayed bot replies]\n");
+        for spec in child_relays {
+            append_relay(&mut out, spec, relay_outcomes);
+        }
     }
     codync_agent::acp::truncate(out.trim_end(), MAX_REPLY_BYTES)
+}
+
+fn append_relay(out: &mut String, spec: &RelayChildSpec, outcomes: &HashMap<String, RelayChildOutcome>) {
+    let entry = outcomes.get(&spec.request_id);
+    let target_name = entry.map_or(spec.target_name.as_str(), |o| o.target_name.as_str());
+    let status = match entry.map(|o| o.status) {
+        Some(RequestStatus::Completed) => "completed",
+        Some(RequestStatus::Failed) => "failed",
+        Some(RequestStatus::Cancelled) => "cancelled",
+        _ => "ended",
+    };
+    let raw_summary = match entry.map(|o| &o.outcome) {
+        Some(Ok(text)) if !text.trim().is_empty() => text.trim(),
+        Some(Ok(_)) => "Completed.",
+        Some(Err(why)) if !why.trim().is_empty() => why.trim(),
+        Some(Err(_)) | None => "Ended without a reply.",
+    };
+    let summary = codync_agent::acp::truncate(raw_summary, PER_CHILD_RESULT_BYTES);
+    let _ = writeln!(out, "- {target_name} ({}) [{status}]:", spec.request_id);
+    for line in summary.lines() {
+        let _ = writeln!(out, "  {line}");
+    }
 }
 
 fn append_child(out: &mut String, spec: &ChildSpec, outcomes: &HashMap<String, ChildOutcome>) {
@@ -1007,6 +1281,219 @@ mod tests {
             crate::agent::bot::Cmd::BotReply(reply) => {
                 assert_eq!(reply.request_id(), "req-race-2");
                 assert!(reply.outcome().is_err(), "stopWork while active must settle Cancelled");
+            }
+            _other => panic!("expected Cmd::BotReply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_request_aggregates_child_relay_reply_and_cascade_cancel_prevents_completed() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let owner: BotConfig = serde_json::from_value(json!({
+            "id": "owner-r1",
+            "name": "OwnerR1",
+            "backend": "claude",
+            "cwd": "/tmp"
+        }))
+        .unwrap();
+        hub.store.save_bot(&owner).unwrap();
+        let mut sender_rx = hub.attach_bot_for_test("sender-r1");
+        let notice = hub
+            .store
+            .insert_entry(
+                &crate::store::Lane::main("sender-r1"),
+                crate::store::EntryKind::Notice,
+                1,
+                &json!({"heading": "Messaged OwnerR1", "delegationId": "req-parent-1", "status": "sent"}),
+            )
+            .unwrap();
+        let req = BotRequest::test_local_request(&hub, "req-parent-1", "sender-r1", &notice.id, "Check", Access::Allow);
+        begin_turn(&hub, "thread-r1", "owner-r1", "req-parent-1", Access::Allow);
+        assert!(record_child_relay_for_request(&hub, "thread-r1", "req-parent-1", "req-child-1", "BotC"));
+        assert!(has_children_for_actor(&hub, "thread-r1"));
+
+        finish_or_park(&hub, "thread-r1", None, req, Ok("Delegated to BotC.".into()), false);
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 1);
+
+        on_child_relay_terminal(
+            &hub,
+            "req-parent-1",
+            "req-child-1",
+            "BotC",
+            RequestStatus::Completed,
+            Ok("BotC verified auth".into()),
+        );
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 0);
+        match sender_rx.try_recv().expect("sender receives aggregated BotReply") {
+            crate::agent::bot::Cmd::BotReply(reply) => {
+                let text = reply.outcome().expect("completed");
+                assert!(text.contains("Delegated to BotC."), "{text}");
+                assert!(text.contains("[Relayed bot replies]"), "{text}");
+                assert!(text.contains("BotC (req-child-1) [completed]:"), "{text}");
+                assert!(text.contains("BotC verified auth"), "{text}");
+            }
+            _other => panic!("expected Cmd::BotReply"),
+        }
+
+        // Now test cascade cancel on a second parked relay: late child completion must NOT turn parent into Completed.
+        let notice2 = hub
+            .store
+            .insert_entry(
+                &crate::store::Lane::main("sender-r1"),
+                crate::store::EntryKind::Notice,
+                2,
+                &json!({"heading": "Messaged OwnerR1", "delegationId": "req-parent-2", "status": "sent"}),
+            )
+            .unwrap();
+        let req2 =
+            BotRequest::test_local_request(&hub, "req-parent-2", "sender-r1", &notice2.id, "Check 2", Access::Allow);
+        begin_turn(&hub, "thread-r2", "owner-r1", "req-parent-2", Access::Allow);
+        assert!(record_child_relay_for_request(&hub, "thread-r2", "req-parent-2", "req-child-2", "BotC"));
+        finish_or_park(&hub, "thread-r2", None, req2, Ok("Waiting on BotC".into()), false);
+        assert!(cancel_request(&hub, "req-parent-2"));
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 0);
+        on_child_relay_terminal(
+            &hub,
+            "req-parent-2",
+            "req-child-2",
+            "BotC",
+            RequestStatus::Completed,
+            Ok("Too late".into()),
+        );
+        assert_eq!(hub.store.entry(&notice2.id).unwrap().data["status"], "cancelled");
+        match sender_rx.try_recv().expect("sender receives Cancelled BotReply") {
+            crate::agent::bot::Cmd::BotReply(reply) => {
+                assert_eq!(reply.request_id(), "req-parent-2");
+                assert!(reply.outcome().is_err());
+            }
+            _other => panic!("expected Cmd::BotReply"),
+        }
+        assert!(sender_rx.try_recv().is_err(), "late child completion must not emit extra reply");
+    }
+
+    #[tokio::test]
+    async fn fast_child_relay_completion_before_and_during_park_preserves_real_reply() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let owner: BotConfig = serde_json::from_value(json!({
+            "id": "owner-h1",
+            "name": "OwnerH1",
+            "backend": "claude",
+            "cwd": "/tmp"
+        }))
+        .unwrap();
+        hub.store.save_bot(&owner).unwrap();
+        let mut sender_rx = hub.attach_bot_for_test("sender-h1");
+
+        // Subcase A: fast child finishes before finish_or_park (outcome + mark_ended).
+        let notice_a = hub
+            .store
+            .insert_entry(
+                &crate::store::Lane::main("sender-h1"),
+                crate::store::EntryKind::Notice,
+                1,
+                &json!({"heading": "Messaged OwnerH1", "delegationId": "req-h1-a", "status": "sent"}),
+            )
+            .unwrap();
+        let req_a =
+            BotRequest::test_local_request(&hub, "req-h1-a", "sender-h1", &notice_a.id, "Check A", Access::Allow);
+        begin_turn(&hub, "thread-h1-a", "owner-h1", "req-h1-a", Access::Allow);
+        assert!(record_child_relay_for_request(&hub, "thread-h1-a", "req-h1-a", "child-h1-a", "BotC"));
+        hub.team.relay_tracker().register_request(
+            "child-h1-a",
+            "owner-h1",
+            relay::TrackedTarget::Local { bot_id: "bot-c".into() },
+            Some("req-h1-a"),
+        );
+        on_child_relay_terminal(
+            &hub,
+            "req-h1-a",
+            "child-h1-a",
+            "BotC",
+            RequestStatus::Completed,
+            Ok("FAST_CHILD_REPLY".into()),
+        );
+        hub.team.relay_tracker().mark_ended("child-h1-a", RequestStatus::Completed);
+        finish_or_park(&hub, "thread-h1-a", None, req_a, Ok("Main A".into()), false);
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 0);
+        match sender_rx.try_recv().expect("sender receives fast BotReply") {
+            crate::agent::bot::Cmd::BotReply(reply) => {
+                let text = reply.outcome().expect("completed");
+                assert!(text.contains("FAST_CHILD_REPLY"), "{text}");
+                assert!(!text.contains("Relayed request ended before completing"), "{text}");
+            }
+            _other => panic!("expected Cmd::BotReply"),
+        }
+
+        // Subcase B: TOCTOU window where mark_ended(..., Completed) ran before on_child_relay_terminal.
+        let notice_b = hub
+            .store
+            .insert_entry(
+                &crate::store::Lane::main("sender-h1"),
+                crate::store::EntryKind::Notice,
+                2,
+                &json!({"heading": "Messaged OwnerH1", "delegationId": "req-h1-b", "status": "sent"}),
+            )
+            .unwrap();
+        let req_b =
+            BotRequest::test_local_request(&hub, "req-h1-b", "sender-h1", &notice_b.id, "Check B", Access::Allow);
+        begin_turn(&hub, "thread-h1-b", "owner-h1", "req-h1-b", Access::Allow);
+        assert!(record_child_relay_for_request(&hub, "thread-h1-b", "req-h1-b", "child-h1-b", "BotC"));
+        hub.team.relay_tracker().register_request(
+            "child-h1-b",
+            "owner-h1",
+            relay::TrackedTarget::Local { bot_id: "bot-c".into() },
+            Some("req-h1-b"),
+        );
+        hub.team.relay_tracker().mark_ended("child-h1-b", RequestStatus::Completed);
+        finish_or_park(&hub, "thread-h1-b", None, req_b, Ok("Main B".into()), false);
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 1, "must stay parked until real outcome arrives");
+        assert!(sender_rx.try_recv().is_err(), "must not fabricate synthetic error for Completed");
+
+        on_child_relay_terminal(
+            &hub,
+            "req-h1-b",
+            "child-h1-b",
+            "BotC",
+            RequestStatus::Completed,
+            Ok("REAL_TOCTOU_REPLY".into()),
+        );
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 0);
+        match sender_rx.try_recv().expect("sender receives real BotReply") {
+            crate::agent::bot::Cmd::BotReply(reply) => {
+                let text = reply.outcome().expect("completed");
+                assert!(text.contains("REAL_TOCTOU_REPLY"), "{text}");
+                assert!(!text.contains("Relayed request ended before completing"), "{text}");
+            }
+            _other => panic!("expected Cmd::BotReply"),
+        }
+
+        // Subcase C: missing outcome for Failed/Cancelled still settles with fallback error.
+        let notice_c = hub
+            .store
+            .insert_entry(
+                &crate::store::Lane::main("sender-h1"),
+                crate::store::EntryKind::Notice,
+                3,
+                &json!({"heading": "Messaged OwnerH1", "delegationId": "req-h1-c", "status": "sent"}),
+            )
+            .unwrap();
+        let req_c =
+            BotRequest::test_local_request(&hub, "req-h1-c", "sender-h1", &notice_c.id, "Check C", Access::Allow);
+        begin_turn(&hub, "thread-h1-c", "owner-h1", "req-h1-c", Access::Allow);
+        assert!(record_child_relay_for_request(&hub, "thread-h1-c", "req-h1-c", "child-h1-c", "BotC"));
+        hub.team.relay_tracker().register_request(
+            "child-h1-c",
+            "owner-h1",
+            relay::TrackedTarget::Local { bot_id: "bot-c".into() },
+            Some("req-h1-c"),
+        );
+        hub.team.relay_tracker().mark_ended("child-h1-c", RequestStatus::Failed);
+        finish_or_park(&hub, "thread-h1-c", None, req_c, Ok("Main C".into()), false);
+        assert_eq!(hub.work.request_wait.pending_count_for_test(), 0);
+        match sender_rx.try_recv().expect("sender receives fallback Failed outcome") {
+            crate::agent::bot::Cmd::BotReply(reply) => {
+                let text = reply.outcome().expect("aggregated reply");
+                assert!(text.contains("Relayed request ended before completing."), "{text}");
             }
             _other => panic!("expected Cmd::BotReply"),
         }

@@ -28,11 +28,11 @@ impl std::error::Error for Full {}
 
 /// Nothing waits on a message, so there is no wait graph: capacity bounds what bots can start, and a chain without the
 /// user pauses near the usage limit (`limit`). Hops are counted, not capped (while `max_hops` stays for the network guard).
-pub struct Requests(pub(super) Mutex<RequestState>, AtomicU8);
+pub struct Requests(pub(super) Mutex<RequestState>, AtomicU8, pub(super) super::relay::RelayTracker);
 
 impl Default for Requests {
     fn default() -> Self {
-        Self(Mutex::default(), AtomicU8::new(DEFAULT_MAX_HOPS))
+        Self(Mutex::default(), AtomicU8::new(DEFAULT_MAX_HOPS), super::relay::RelayTracker::default())
     }
 }
 
@@ -77,8 +77,12 @@ impl Requests {
     /// its that acts as it, past none of `cap` (the sender's `limits.waitingRequests`, when on). The chain's hops so
     /// far are that turn's.
     pub(super) fn reserve_message_in(&self, from: &str, turn: &str, cap: Option<usize>) -> Result<u8> {
+        let relay_hops = self.2.active_relay_hops(turn, self.max_hops());
         let mut state = self.0.locked();
-        let hops = state.next_hop(turn)?;
+        let hops = match (state.active.get(turn), relay_hops) {
+            (Some(Turn::Request), Some((prev_hops, depth))) => prev_hops.max(depth).saturating_add(1),
+            _ => state.next_hop(turn)?,
+        };
         let count = state.messages_by_sender.entry(from.to_owned()).or_default();
         if let Some(cap) = cap.filter(|cap| *count >= *cap) {
             return Err(Full(cap).into());
@@ -86,6 +90,22 @@ impl Requests {
         *count += 1;
         state.messages += 1;
         Ok(hops)
+    }
+
+    pub fn set_active_relay(&self, actor: &str, request_id: &str, hops: u8, relay: super::relay::RelayContext) {
+        self.2.set_active_turn(actor, request_id, hops, relay);
+    }
+
+    pub fn active_relay(&self, actor: &str) -> Option<(String, super::relay::RelayContext)> {
+        self.2.active_turn(actor)
+    }
+
+    pub(crate) fn relay_tracker(&self) -> &super::relay::RelayTracker {
+        &self.2
+    }
+
+    pub(super) fn mark_request_ended(&self, request_id: &str, status: super::RequestStatus) {
+        self.2.mark_ended(request_id, status);
     }
 
     /// Takes `from`'s place again for a message the last host process admitted (`restart`): past the limits, which
@@ -108,17 +128,23 @@ impl Requests {
     }
 
     pub fn start_turn(&self, bot: &str, turn: Turn) {
+        self.2.clear_active_turn(bot);
         let mut state = self.0.locked();
         state.active.insert(bot.to_owned(), turn);
         state.paused.remove(bot);
         state.replied.remove(bot);
     }
 
-    /// The handoffs `turn`'s running turn is into its chain, when it runs in its own chat (0: the user's own turn).
+    /// The handoffs `turn`'s running turn is into its chain, when it runs in its own chat (0: the user's own turn),
+    /// or its relay depth when answering an authorized relay request.
     pub(crate) fn chain_hops(&self, turn: &str) -> Option<u8> {
-        match self.0.locked().active.get(turn) {
-            Some(&Turn::Chat(hops)) => Some(hops),
-            _ => None,
+        let active = self.0.locked().active.get(turn).copied();
+        match active {
+            Some(Turn::Chat(hops)) => Some(hops),
+            Some(Turn::Request) => {
+                self.2.active_relay_hops(turn, self.max_hops()).map(|(prev_hops, depth)| prev_hops.max(depth))
+            }
+            None => None,
         }
     }
 
@@ -139,19 +165,22 @@ impl Requests {
 
     /// `bot`'s turn ended (or it was deleted): it can't send more until its next turn.
     pub fn end_turn(&self, bot: &str) {
-        let mut state = self.0.locked();
-        // Ended once more (a thread's turn ends with its turn and again with its task): what it answered stays.
-        // ponytail: an ended request thread's id stays until the host restarts; drop it with the thread if that grows.
-        match state.active.remove(bot) {
-            Some(Turn::Request) => {
-                state.replied.insert(bot.to_owned());
+        {
+            let mut state = self.0.locked();
+            // Ended once more (a thread's turn ends with its turn and again with its task): what it answered stays.
+            // ponytail: an ended request thread's id stays until the host restarts; drop it with the thread if that grows.
+            match state.active.remove(bot) {
+                Some(Turn::Request) => {
+                    state.replied.insert(bot.to_owned());
+                }
+                Some(Turn::Chat(_)) => {
+                    state.replied.remove(bot);
+                }
+                None => {}
             }
-            Some(Turn::Chat(_)) => {
-                state.replied.remove(bot);
-            }
-            None => {}
+            state.paused.remove(bot);
         }
-        state.paused.remove(bot);
+        self.2.clear_active_turn(bot);
     }
 }
 
@@ -281,5 +310,32 @@ mod tests {
             requests.release_message("a");
         }
         assert!(requests.0.locked().messages_by_sender.is_empty());
+    }
+
+    #[test]
+    fn relay_request_reservation_preserves_monotonic_upstream_hops() {
+        let requests = Requests::default();
+        requests.start_turn("b", Turn::Request);
+        let root = super::super::relay::RelayContext::root("req-1", "a", "b", 3, codync_network::Access::Allow, 50)
+            .expect("root relay");
+        requests.set_active_relay("b", "req-1", 10, root);
+        assert_eq!(requests.chain_hops("b"), Some(10));
+        assert_eq!(requests.reserve_message("b", None).unwrap(), 11);
+
+        let deeper = super::super::relay::RelayContext {
+            root_request_id: "req-0".into(),
+            parent_request_id: "req-1".into(),
+            call_chain: vec!["a".into(), "b".into(), "c".into()],
+            depth: 2,
+            max_depth: 4,
+            access: codync_network::Access::Allow,
+        };
+        requests.set_active_relay("b", "req-2", 0, deeper);
+        assert_eq!(requests.chain_hops("b"), Some(2));
+        assert_eq!(requests.reserve_message("b", None).unwrap(), 3);
+
+        requests.release_message("b");
+        requests.release_message("b");
+        assert_eq!(requests.0.locked().messages, 0);
     }
 }

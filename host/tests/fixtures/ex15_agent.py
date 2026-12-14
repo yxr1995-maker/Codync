@@ -1,6 +1,7 @@
-"""Deterministic ACP fixture for EX-15 (BotRequest waiting on derived add_task subtasks)."""
+"""Deterministic ACP fixture for EX-15 (BotRequest waiting on derived add_task subtasks) and W8-09 relay."""
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -24,12 +25,40 @@ def update(value):
     send({"method": "session/update", "params": {"sessionId": "session", "update": value}})
 
 
+def mcp_env(server):
+    env = os.environ.copy()
+    for item in server.get("env", []):
+        env[item["name"]] = item["value"]
+    return env
+
+
+def mcp_list_tools(server_name):
+    server = next(s for s in servers if s["name"] == server_name)
+    with subprocess.Popen(
+        [server["command"], *server["args"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=mcp_env(server),
+        encoding="utf-8",
+    ) as mcp:
+        def rpc(identifier, method, params):
+            mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params}) + "\n")
+            mcp.stdin.flush()
+            return json.loads(mcp.stdout.readline())
+
+        rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
+        response = rpc(2, "tools/list", {})
+        mcp.stdin.close()
+        return [tool["name"] for tool in response["result"]["tools"]]
+
+
 def mcp_call(server_name, tool, arguments):
     server = next(s for s in servers if s["name"] == server_name)
     with subprocess.Popen(
         [server["command"], *server["args"]],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        env=mcp_env(server),
         encoding="utf-8",
     ) as mcp:
         def rpc(identifier, method, params):
@@ -69,9 +98,44 @@ def prompt(request):
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
 
+    if text.startswith("DELEGATE_RELAY "):
+        _, max_depth, target, payload = text.split("\n", 1)[0].split(" ", 3)
+        response = mcp_call(
+            "team",
+            "message_bot",
+            {"botId": target, "message": payload, "maxRelayDepth": int(max_depth)},
+        )
+        assert not response.get("isError"), response
+        result = json.loads(response["content"][0]["text"])
+        assert result["status"] == "queued" and "reply" not in result
+        update(
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"Relay queued:{result['requestId']}"},
+            }
+        )
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+
     if "Your final reply goes back to" in text:
-        body = text.split("say so in your reply.\n\n", 1)[-1].split("\n\n")[0].strip()
-        if body.startswith("EX15_SINGLE "):
+        after_header = text.split("Your final reply goes back to", 1)[1]
+        body = after_header.split("\n\n", 1)[1].split("\n\n")[0].strip()
+        if body.startswith("EX15_CHECK_TOOLS "):
+            gate = body.split(" ", 1)[1].strip()
+            req_tools = mcp_list_tools("chat")
+            assert "add_task" in req_tools, f"add_task missing from request thread tools/list: {req_tools}"
+            assert "send_message" not in req_tools, f"send_message leaked to request thread: {req_tools}"
+            res = mcp_call(
+                "chat",
+                "add_task",
+                {
+                    "title": "Verify child tools",
+                    "brief": f"CHECK_NO_ADD_TASK:{gate}",
+                },
+            )
+            assert not res.get("isError"), res
+            reply = "Request thread listed add_task."
+        elif body.startswith("EX15_SINGLE "):
             gate = body.split(" ", 1)[1].strip()
             res = mcp_call(
                 "chat",
@@ -116,10 +180,61 @@ def prompt(request):
             )
             assert not res.get("isError"), res
             reply = "Waiting on cancellable child."
+        elif body.startswith("RELAY_TO "):
+            _, target, payload = body.split(" ", 2)
+            res = mcp_call("team", "message_bot", {"botId": target, "message": payload})
+            assert not res.get("isError"), res
+            child = json.loads(res["content"][0]["text"])
+            reply = f"Relayed to {target} ({child['requestId']})."
+        elif body.startswith("RELAY_TRY "):
+            _, target, payload = body.split(" ", 2)
+            res = mcp_call("team", "message_bot", {"botId": target, "message": payload})
+            if res.get("isError"):
+                reply = f"RELAY_REFUSED:{res['content'][0]['text']}"
+            else:
+                reply = f"RELAY_UNEXPECTED_OK:{res['content'][0]['text']}"
+        elif body.startswith("RELAY_EXPAND "):
+            _, depth, target, payload = body.split(" ", 3)
+            res = mcp_call(
+                "team",
+                "message_bot",
+                {"botId": target, "message": payload, "maxRelayDepth": int(depth)},
+            )
+            if res.get("isError"):
+                reply = f"RELAY_REFUSED:{res['content'][0]['text']}"
+            else:
+                reply = f"RELAY_UNEXPECTED_OK:{res['content'][0]['text']}"
+        elif body.startswith("RELAY_BLOCK "):
+            _, gate, answer = body.split(" ", 2)
+            gate_path = pathlib.Path(gate)
+            pathlib.Path(f"{gate}.started").write_text("started", encoding="utf-8")
+            while not gate_path.exists() and not cancel.wait(0.02):
+                pass
+            if cancel.is_set():
+                send({"id": request["id"], "result": {"stopReason": "cancelled"}})
+                return
+            reply = answer
+        elif body.startswith("RELAY_LEAF "):
+            reply = body.split(" ", 1)[1]
         else:
             reply = f"Plain direct reply: {body}"
 
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+
+    if "CHECK_NO_ADD_TASK:" in text:
+        m = re.search(r"CHECK_NO_ADD_TASK:(\S+)", text)
+        gate_path = pathlib.Path(m.group(1))
+        child_tools = mcp_list_tools("chat")
+        assert "add_task" not in child_tools, f"normal subtask thread must not list add_task: {child_tools}"
+        assert "ask_chat" in child_tools, f"normal subtask thread missing ask_chat: {child_tools}"
+        while not gate_path.exists() and not cancel.wait(0.02):
+            pass
+        if cancel.is_set():
+            send({"id": request["id"], "result": {"stopReason": "cancelled"}})
+            return
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CHILD_TOOLS_VERIFIED"}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
 

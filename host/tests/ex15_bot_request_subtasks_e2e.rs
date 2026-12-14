@@ -282,3 +282,42 @@ async fn ordinary_bot_request_without_subtasks_keeps_exact_plain_reply() {
     assert_eq!(text, "Relayed:\nPlain direct reply: PLAIN_HELLO");
     assert!(!text.contains("[Subtask results]"));
 }
+
+#[tokio::test]
+async fn request_thread_tools_list_exposes_add_task_while_normal_subtask_thread_hides_it() {
+    if common::python_missing() {
+        return;
+    }
+    let host = Host::start().await;
+    let sender = host.bot("lead", 2).await;
+    let receiver = host.bot("worker", 1).await;
+    let gate = host.home.join("gate-tools-list");
+
+    host.call(
+        "send",
+        json!({"botId": sender, "text": format!("DELEGATE {receiver} EX15_CHECK_TOOLS {}", gate.display())}),
+    )
+    .await;
+
+    host.wait_until("child subtask verifies tools/list hides add_task", |sync| {
+        sync["bots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["id"] == receiver.as_str())
+            .and_then(|b| b["work"].as_array())
+            .is_some_and(|work| work.iter().any(|t| t["title"] == "Verify child tools" && t["status"] == "working"))
+    })
+    .await;
+
+    std::fs::write(&gate, "go").unwrap();
+    let relayed = host
+        .wait_for(&sender, |e| {
+            e["kind"] == "agent" && e["data"]["final"] == true && e["data"]["text"] != "Message queued"
+        })
+        .await;
+    let text = relayed["data"]["text"].as_str().unwrap();
+    assert!(text.contains("Request thread listed add_task."), "{text}");
+    assert!(text.contains("Verify child tools"), "{text}");
+    assert!(text.contains("CHILD_TOOLS_VERIFIED"), "{text}");
+}

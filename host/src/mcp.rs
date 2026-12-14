@@ -155,7 +155,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
             let chat = ChatOf::of(&bot);
             let told = match chat {
                 ChatOf::Bot | ChatOf::Group => crate::chat::outbox::BOT_SERVER.to_owned(),
-                ChatOf::Thread => crate::chat::outbox::instructions(true),
+                ChatOf::Thread | ChatOf::RequestThread => crate::chat::outbox::instructions(true),
                 ChatOf::Plan => crate::chat::work::plan::PROMPT.to_owned(),
             };
             let mut tools = chat_tools(chat);
@@ -291,6 +291,8 @@ pub(crate) enum ChatOf {
     Bot,
     /// A thread of the bot's box.
     Thread,
+    /// A thread of the bot's box serving a `BotRequest` (`--request-thread`): lists `add_task`.
+    RequestThread,
     /// The bot's chat in a group (`chat::group::chats`): another chat of the bot's, with its tools.
     Group,
     /// A plan thread (`chat::work::plan`): its plan tools and what reads, nothing else.
@@ -301,12 +303,16 @@ pub(crate) enum ChatOf {
 static PLAN_CHAT: OnceLock<bool> = OnceLock::new();
 /// Set as a `chat` server starts for the lead bot (`--lead`): it lists `open_plan`.
 static LEAD_CHAT: OnceLock<bool> = OnceLock::new();
+/// Set as a `chat` server starts for a boxed `BotRequest` thread (`--request-thread`): it lists `add_task`.
+static REQUEST_THREAD_CHAT: OnceLock<bool> = OnceLock::new();
 
-/// Serves the `chat` server for `bot`, a plan thread's when `plan`, the lead bot's when `lead`.
-pub async fn serve_chat(bot: String, port: u16, plan: bool, lead: bool) -> Result<()> {
+/// Serves the `chat` server for `bot`, a plan thread's when `plan`, the lead bot's when `lead`,
+/// or a request thread's when `request_thread`.
+pub async fn serve_chat(bot: String, port: u16, plan: bool, lead: bool, request_thread: bool) -> Result<()> {
     // Set once, as the process starts: there is no earlier value to keep.
     let _ = PLAN_CHAT.set(plan);
     let _ = LEAD_CHAT.set(lead);
+    let _ = REQUEST_THREAD_CHAT.set(request_thread);
     serve(bot, port, Server::Chat).await
 }
 
@@ -322,7 +328,7 @@ impl ChatOf {
         } else if crate::store::is_group_chat_id(bot) {
             Self::Group
         } else if crate::store::is_side_id(bot) {
-            Self::Thread
+            if REQUEST_THREAD_CHAT.get() == Some(&true) { Self::RequestThread } else { Self::Thread }
         } else {
             Self::Bot
         }
@@ -343,7 +349,7 @@ pub(crate) fn chat_tools(chat: ChatOf) -> Value {
         list.extend(crate::chat::work::tools());
         list.extend(crate::chat::work::plan::tools::tools());
         list.retain(|tool| crate::chat::work::thread_may(chat, tool["name"].as_str().unwrap_or_default()));
-        if chat == ChatOf::Thread {
+        if matches!(chat, ChatOf::Thread | ChatOf::RequestThread) {
             list.push(crate::chat::work::ask_chat::tool());
         }
     }
@@ -722,6 +728,7 @@ pub(crate) mod tests {
             ("routines", crate::routines::tools()),
             ("chat/bot", chat_tools(ChatOf::Bot)),
             ("chat/thread", chat_tools(ChatOf::Thread)),
+            ("chat/request-thread", chat_tools(ChatOf::RequestThread)),
             ("chat/group", chat_tools(ChatOf::Group)),
             ("manage", crate::chat::manage::tools()),
             ("team", crate::chat::team::tools()),
@@ -793,6 +800,38 @@ pub(crate) mod tests {
         // refused there by `work::acting_as`).
         assert_eq!(group, chat);
         assert_eq!(ChatOf::of("groupchat-g.b"), ChatOf::Group);
+    }
+
+    #[test]
+    fn a_request_threads_chat_server_lists_add_task_while_normal_threads_do_not() {
+        let names = |chat: ChatOf| -> Vec<String> {
+            let tools = chat_tools(chat);
+            tools.as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+        };
+        let thread = names(ChatOf::Thread);
+        let request_thread = names(ChatOf::RequestThread);
+        assert!(!thread.iter().any(|n| n == "add_task"), "normal thread must not list add_task: {thread:?}");
+        assert!(
+            request_thread.iter().any(|n| n == "add_task"),
+            "request thread must list add_task: {request_thread:?}"
+        );
+        for kept in
+            ["request_decision", "send_file", "publish_artifact", "list_artifacts", "start_dev_server", "ask_chat"]
+        {
+            assert!(request_thread.iter().any(|n| n == kept), "{kept} missing from {request_thread:?}");
+        }
+        for gone in [
+            "send_message",
+            "react",
+            "save_skill",
+            "steer_task",
+            "tell_thread",
+            "answer_thread",
+            "set_name",
+            "set_fallbacks",
+        ] {
+            assert!(!request_thread.iter().any(|n| n == gone), "{gone} offered to request thread");
+        }
     }
 
     #[test]

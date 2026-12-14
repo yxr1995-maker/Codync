@@ -6,7 +6,7 @@
 
 use super::{
     Back, BotReply, Exchange, MAX_MESSAGE_BYTES, MessageLifetime, NOTICE_REPLY_BYTES, REQUEST_QUOTE_BYTES,
-    RequestStatus, STOPPED, check_request, finish_entry, request_prompt, visible_bot,
+    RequestStatus, STOPPED, check_request, finish_entry, request_prompt_with_relay, visible_bot,
 };
 use crate::LockExt;
 use crate::agent::bot::{Cmd, NoticeStyle};
@@ -168,6 +168,8 @@ struct OutboxRow {
     created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requester_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<super::relay::RelayContext>,
 }
 
 fn outbox_key(reply_to: &str) -> String {
@@ -208,6 +210,14 @@ pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
         let Some(id) = key.strip_prefix(WAITING_REMOTE) else { continue };
         let Some(raw) = hub.store.kv_get(&key) else { continue };
         let Ok(saved) = serde_json::from_str::<RemoteWaiter>(&raw) else { continue };
+        let row = load_request(&hub.store, id);
+        let is_child_relay = row.as_ref().and_then(|r| r.relay.as_ref()).is_some_and(|r| r.depth > 1);
+        if is_child_relay {
+            let _ = hub.store.kv_delete(&key);
+            update_request(&hub.store, id, RequestStatus::Failed, OutboxStatus::Dead);
+            finish_entry(hub, &saved.entry_id, RequestStatus::Failed, crate::store::INTERRUPTED, None, None);
+            continue;
+        }
         if saved.until.is_some_and(|until| until <= now) || now - saved.created_at > SESSION_WAIT_MS {
             let _ = hub.store.kv_delete(&key);
             continue;
@@ -225,8 +235,7 @@ pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
                 stage_seq: 0,
                 last_heartbeat_ms: None,
                 requester_id: Some(saved.sender_bot_id.clone()),
-                remote_route: load_request(&hub.store, id)
-                    .and_then(|row| row.to.parse::<Address>().ok().map(|to| (row.network, row.from, to))),
+                remote_route: row.and_then(|r| r.to.parse::<Address>().ok().map(|to| (r.network, r.from, to))),
                 cancel_requested: false,
             },
         );
@@ -247,10 +256,16 @@ fn request_key(id: &str) -> String {
 
 #[cfg(test)]
 fn record_request(store: &Store, network: &str, letter: &Letter) -> Result<()> {
-    record_request_for(store, network, letter, None)
+    record_request_for(store, network, letter, None, None)
 }
 
-fn record_request_for(store: &Store, network: &str, letter: &Letter, requester_id: Option<&str>) -> Result<()> {
+fn record_request_for(
+    store: &Store,
+    network: &str,
+    letter: &Letter,
+    requester_id: Option<&str>,
+    relay: Option<&super::relay::RelayContext>,
+) -> Result<()> {
     let now = now_ms();
     store.kv_set(
         &request_key(&letter.id),
@@ -268,6 +283,7 @@ fn record_request_for(store: &Store, network: &str, letter: &Letter, requester_i
             next_at_ms: now,
             created_at: now,
             requester_id: requester_id.map(str::to_owned),
+            relay: relay.cloned(),
         })?,
     )
 }
@@ -323,6 +339,7 @@ fn record_reply(store: &Store, to: &Return, body: &str, status: RequestStatus, h
             next_at_ms: now,
             created_at: now,
             requester_id: None,
+            relay: None,
         },
     )?;
     Ok(true)
@@ -373,7 +390,7 @@ fn request_letter_for(row: &OutboxRow) -> Letter {
     let mut letter = Letter::new(row.from.clone(), to, row.body.clone()).hops(row.hops);
     letter.id.clone_from(&row.letter_id);
     letter.reply_to = None;
-    letter.meta = None;
+    letter.meta = row.relay.as_ref().map(|relay| json!({"codync": {"ack": 1, "relay": relay}}));
     letter
 }
 
@@ -453,7 +470,10 @@ pub(super) async fn pump(hub: &Arc<Hub>) {
     for key in hub.store.kv_prefix(REQUEST_OUTBOX) {
         let Some(id) = key.strip_prefix(REQUEST_OUTBOX) else { continue };
         let Some(row) = claim_request(&hub.store, id) else { continue };
-        if now - row.created_at > SESSION_WAIT_MS || row.to.parse::<Address>().is_err() {
+        if row.relay.as_ref().is_some_and(|r| r.depth > 1)
+            || now - row.created_at > SESSION_WAIT_MS
+            || row.to.parse::<Address>().is_err()
+        {
             mark_request_dead(&hub.store, id);
             continue;
         }
@@ -592,6 +612,8 @@ pub(crate) const SESSION_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 enum ReplyTo {
     /// One of this computer's bots, with its exchange notice.
     Bot { id: String, entry: String },
+    /// A child relay spawned from an active `BotRequest` turn on this computer.
+    Relay { sender: String, entry: String, parent_request_id: String },
     /// A remote member's turn in a group chat on this computer.
     Group {
         member_id: String,
@@ -766,7 +788,7 @@ impl Waiting {
         }
         w.last_heartbeat_ms = Some(hb.at_ms.unwrap_or_else(now_ms));
         let (entry, replies) = match &w.to {
-            ReplyTo::Bot { entry, .. } => (Some(entry.clone()), false),
+            ReplyTo::Bot { entry, .. } | ReplyTo::Relay { entry, .. } => (Some(entry.clone()), false),
             ReplyTo::Replies => (None, true),
             ReplyTo::Group { .. } => (None, false),
         };
@@ -876,7 +898,7 @@ impl Waiting {
 impl Waiter {
     fn requester_owner(&self) -> Option<&str> {
         self.requester_id.as_deref().or(match &self.to {
-            ReplyTo::Bot { id, .. } => Some(id.as_str()),
+            ReplyTo::Bot { id, .. } | ReplyTo::Relay { sender: id, .. } => Some(id.as_str()),
             ReplyTo::Group { .. } | ReplyTo::Replies => None,
         })
     }
@@ -1168,6 +1190,7 @@ fn peer_name(hub: &Hub, network: &str, address: &Address) -> String {
 }
 
 /// One of this computer's bots asks a bot on another computer.
+#[cfg(test)]
 pub(super) async fn message(
     hub: &Arc<Hub>,
     source: &BotConfig,
@@ -1175,35 +1198,187 @@ pub(super) async fn message(
     to: &Target,
     message: &str,
 ) -> Result<Value> {
+    message_with_relay(hub, source, turn, to, message, None).await
+}
+
+fn align_outbound_relay(
+    hub: &Hub,
+    source_id: &str,
+    sender_addr: &str,
+    mut relay: super::relay::RelayContext,
+) -> super::relay::RelayContext {
+    let sender_aliases = super::local_bot_aliases(hub, source_id);
+    let sender_norm = super::relay::normalize_bot_id(sender_addr);
+    if !sender_norm.is_empty() && !relay.call_chain.is_empty() {
+        let prev_len = relay.call_chain.len() - 1;
+        let last_is_self = sender_aliases.iter().any(|alias| alias == &relay.call_chain[prev_len]);
+        let norm_in_prev = relay.call_chain[..prev_len].iter().any(|entry| entry == &sender_norm);
+        if last_is_self && !norm_in_prev {
+            relay.call_chain[prev_len] = sender_norm;
+        }
+    }
+    relay
+}
+
+fn cancel_unsent_request(hub: &Hub, id: &str, entry: &str) {
+    update_request(&hub.store, id, RequestStatus::Cancelled, OutboxStatus::Dead);
+    if matches!(hub.waiting.take_remote_terminal(id, RequestStatus::Cancelled), TerminalTake::NotFound) {
+        hub.waiting.take(id);
+    }
+    let _ = hub.store.kv_delete(&waiting_remote_key(id));
+    finish_entry(hub, entry, RequestStatus::Cancelled, "Cancelled before execution.", None, None);
+}
+
+pub(super) async fn message_with_relay(
+    hub: &Arc<Hub>,
+    source: &BotConfig,
+    turn: &str,
+    to: &Target,
+    message: &str,
+    max_relay_depth: Option<u8>,
+) -> Result<Value> {
     check_request(hub, turn, message)?;
     let node = hub.network.slot(Some(&to.network))?.node;
     let from = hub.network.handle_of(&source.id).ok_or_else(|| anyhow!("this bot isn't on the network"))?;
+    let sender_addr = node.name().map_or_else(|| from.clone(), |comp| format!("{from}@{comp}"));
+    let target_addr = to.address.to_string();
     // Chains on this computer have no hop limit, but between computers the network keeps one: refused here, before
     // a request is opened that sending would fail.
     let max_hops = hub.team.max_hops();
+    if hub.team.answering(turn) {
+        let Some((parent_id, parent_relay)) = hub.team.active_relay(turn) else {
+            let _ = super::reserve(hub, source, turn, None)?;
+            bail!("message_bot isn't available while answering another bot's request");
+        };
+        if parent_relay.contains_bot(&target_addr) {
+            bail!(
+                "relay cycle detected: {target_addr} is already in call chain [{}]",
+                parent_relay.call_chain.join(" -> ")
+            );
+        }
+        let aligned_parent = align_outbound_relay(hub, &source.id, &sender_addr, parent_relay);
+        let next_relay = aligned_parent.advance_for_request(
+            &parent_id,
+            &target_addr,
+            codync_network::Access::Allow,
+            max_hops,
+            max_relay_depth,
+        )?;
+        if super::limit::hops(hub, turn) >= max_hops {
+            bail!(
+                "this chain already had {max_hops} handoffs, the most one can have between computers: tell your user where things stand and end your turn"
+            );
+        }
+        if crate::chat::work::request_wait::active_for_actor(hub, turn).is_none_or(|(id, ..)| id != parent_id) {
+            bail!("parent bot request already ended or was cancelled");
+        }
+        let hops = super::reserve(hub, source, turn, None)?;
+        let letter = Letter::new(from, to.address.clone(), message)
+            .hops(hops)
+            .meta(json!({"codync": {"ack": 1, "relay": &next_relay}}));
+        let result = send_with_relay(hub, &node, source, to, letter, Some(&next_relay), Some((turn, &parent_id))).await;
+        hub.team.release_message(&source.id);
+        return result;
+    }
+
     if super::limit::hops(hub, turn) >= max_hops {
         bail!(
-            "this chain already had {} handoffs, the most one can have between computers: tell your user where things stand and end your turn",
-            max_hops
+            "this chain already had {max_hops} handoffs, the most one can have between computers: tell your user where things stand and end your turn"
         );
     }
-    let hops = super::reserve(hub, source, turn, None)?;
+    let requested_depth = max_relay_depth.unwrap_or(0);
+    if requested_depth > super::relay::MAX_RELAY_DEPTH {
+        bail!("maxRelayDepth {requested_depth} exceeds hard limit {}", super::relay::MAX_RELAY_DEPTH);
+    }
+    let mut letter = Letter::new(from, to.address.clone(), message);
+    let root_relay = if requested_depth > 0 {
+        Some(super::relay::RelayContext::root(
+            &letter.id,
+            &sender_addr,
+            &target_addr,
+            requested_depth,
+            codync_network::Access::Allow,
+            max_hops,
+        )?)
+    } else {
+        None
+    };
+    letter.meta = Some(match &root_relay {
+        Some(ctx) => json!({"codync": {"ack": 1, "relay": ctx}}),
+        None => json!({"codync": {"ack": 1}}),
+    });
     // ponytail: the slot covers sending only; the other computer bounds the work it takes on.
-    let letter = Letter::new(from, to.address.clone(), message).hops(hops).meta(json!({"codync": {"ack": 1}}));
-    let result = send(hub, &node, source, to, letter).await;
+    let hops = super::reserve(hub, source, turn, None)?;
+    letter = letter.hops(hops);
+    let result = send_with_relay(hub, &node, source, to, letter, root_relay.as_ref(), None).await;
     hub.team.release_message(&source.id);
     result
 }
 
-async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, letter: Letter) -> Result<Value> {
+fn track_outbound_relay(
+    hub: &Hub,
+    source_id: &str,
+    id: &str,
+    entry: &str,
+    peer: &str,
+    relay_turn: Option<(&str, &str)>,
+) -> Result<()> {
+    if let Some((turn, parent_id)) = relay_turn {
+        if !crate::chat::work::request_wait::record_child_relay_for_request(hub, turn, parent_id, id, peer) {
+            cancel_unsent_request(hub, id, entry);
+            bail!("parent bot request already ended or was cancelled");
+        }
+        hub.team.relay_tracker().register_request(
+            id,
+            source_id,
+            super::relay::TrackedTarget::Remote { sender_bot_id: source_id.to_owned() },
+            Some(parent_id),
+        );
+        let parent_gone = crate::chat::work::request_wait::active_for_actor(hub, turn)
+            .is_none_or(|(active_id, ..)| active_id != parent_id);
+        let cancel_requested = hub.waiting.all.locked().get(id).is_none_or(|w| w.cancel_requested);
+        if parent_gone || cancel_requested {
+            crate::chat::work::request_wait::rollback_child_relay(hub, turn, parent_id, id);
+            hub.team.relay_tracker().unregister_request(id);
+            cancel_unsent_request(hub, id, entry);
+            bail!("parent bot request already ended or was cancelled");
+        }
+    } else {
+        hub.team.relay_tracker().register_request(
+            id,
+            source_id,
+            super::relay::TrackedTarget::Remote { sender_bot_id: source_id.to_owned() },
+            None,
+        );
+    }
+    Ok(())
+}
+
+async fn send_with_relay(
+    hub: &Arc<Hub>,
+    node: &Node,
+    source: &BotConfig,
+    to: &Target,
+    letter: Letter,
+    relay: Option<&super::relay::RelayContext>,
+    relay_turn: Option<(&str, &str)>,
+) -> Result<Value> {
     let (id, address, computer) = (letter.id.clone(), hub.network.address_text(to), letter.to.computer.clone());
     let peer = peer_name(hub, &to.network, &letter.to);
+    let relay_parent = relay_turn.map(|(_, parent_id)| parent_id);
     expire(hub);
-    record_request_for(&hub.store, &to.network, &letter, Some(&source.id))?;
+    record_request_for(&hub.store, &to.network, &letter, Some(&source.id), relay)?;
     let route = Some((to.network.clone(), letter.from.clone(), letter.to.clone()));
-    let (entry, heading) = open_request(hub, source, &id, &address, &peer, &letter.body, None, route)?;
+    let (entry, heading) =
+        match open_request(hub, source, &id, &address, &peer, &letter.body, None, route, relay, relay_parent) {
+            Ok(opened) => opened,
+            Err(error) => {
+                update_request(&hub.store, &id, RequestStatus::Failed, OutboxStatus::Dead);
+                return Err(error);
+            }
+        };
     hub.waiting.wait_until(&id, wait_until(hub, to));
-    if hub.store.kv_get("outbox.disabled").as_deref() != Some("1") {
+    if relay_parent.is_none() && hub.store.kv_get("outbox.disabled").as_deref() != Some("1") {
         let saved = RemoteWaiter {
             sender_bot_id: source.id.clone(),
             entry_id: entry.clone(),
@@ -1217,6 +1392,7 @@ async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, lett
             tracing::warn!(request = %id, error = format!("{error:#}"), "couldn't persist a remote waiter");
         });
     }
+    track_outbound_relay(hub, &source.id, &id, &entry, &peer, relay_turn)?;
     let said = match node.send(letter).await {
         Ok(Sent::Delivered) => {
             update_request(&hub.store, &id, RequestStatus::Sent, OutboxStatus::Sent);
@@ -1230,20 +1406,39 @@ async fn send(hub: &Arc<Hub>, node: &Node, source: &BotConfig, to: &Target, lett
             away
         }
         Err(error) => {
+            if let Some((turn, parent_id)) = relay_turn {
+                crate::chat::work::request_wait::rollback_child_relay(hub, turn, parent_id, &id);
+            }
+            hub.team.relay_tracker().unregister_request(&id);
             update_request(&hub.store, &id, RequestStatus::Failed, OutboxStatus::Dead);
             crate::analytics::network_failed(hub, NetworkStage::Send);
             return Err(fail_request(hub, &id, &entry, error));
         }
     };
+    if let Some((turn, parent_id)) = relay_turn
+        && crate::chat::work::request_wait::active_for_actor(hub, turn)
+            .is_none_or(|(active_id, ..)| active_id != parent_id)
+    {
+        crate::chat::work::request_wait::rollback_child_relay(hub, turn, parent_id, &id);
+        let _ = cancel_request(hub, CancelCaller::Bot(&source.id), Some(&source.id), &id).await;
+        bail!("parent bot request already ended or was cancelled");
+    }
+    let note = if relay_parent.is_some() {
+        format!(
+            "{said} Relayed. The reply will be awaited and aggregated automatically before your request reply returns."
+        )
+    } else {
+        format!("{said} The reply comes back to you as a new turn in your chat: don't wait or poll for it.")
+    };
     Ok(json!({
         "requestId": id, "botId": address, "name": peer, "status": RequestStatus::Queued,
-        "note": format!("{said} The reply comes back to you as a new turn in your chat: don't wait or poll for it."),
+        "note": note,
     }))
 }
 
 /// Opens `source`'s request `id` to `peer` (at `address`): its exchange notice, and the waiter its
 /// answer ends. Returns the notice and its heading.
-#[expect(clippy::too_many_arguments, reason = "distinct request identity, route, and target session fields")]
+#[expect(clippy::too_many_arguments, reason = "distinct request identity, route, relay, and target session fields")]
 fn open_request(
     hub: &Hub,
     source: &BotConfig,
@@ -1253,12 +1448,19 @@ fn open_request(
     body: &str,
     session: Option<(&Session, u8, String)>,
     remote_route: Option<(String, String, Address)>,
+    relay: Option<&super::relay::RelayContext>,
+    relay_parent: Option<&str>,
 ) -> Result<(String, String)> {
     let heading = format!("Messaged {peer}: {body}");
     let exchange =
         Exchange { request: id, source: &source.id, target: address, text: body, peer_name: Some(peer), hops: None };
-    let entry = exchange.notice(hub, &source.id, &heading, false)?;
-    let to = ReplyTo::Bot { id: source.id.clone(), entry: entry.clone() };
+    let entry = exchange.notice_with_relay(hub, &source.id, &heading, false, relay)?;
+    let to = match relay_parent {
+        Some(parent_id) => {
+            ReplyTo::Relay { sender: source.id.clone(), entry: entry.clone(), parent_request_id: parent_id.to_owned() }
+        }
+        None => ReplyTo::Bot { id: source.id.clone(), entry: entry.clone() },
+    };
     let (session, hops) =
         session.map_or((None, 0), |(to, hops, signed)| (Some((to.key.clone(), signed, to.kind)), hops));
     // A session may never answer: its request stops waiting after a while.
@@ -1312,8 +1514,8 @@ pub(super) fn to_local_session(
     let session = Some((to, hops, from.clone()));
     // Either failure is the store refusing a write: one category, `ask_failed`.
     let failed = || crate::analytics::network_session(hub, crate::analytics::SessionAction::AskFailed, to.kind);
-    let (entry, heading) =
-        open_request(hub, source, &id, &to.address, &to.address, message, session, None).inspect_err(|_| failed())?;
+    let (entry, heading) = open_request(hub, source, &id, &to.address, &to.address, message, session, None, None, None)
+        .inspect_err(|_| failed())?;
     if let Err(error) = super::mailbox::post(hub, to, Mail::new(Some(&id), &from, message, None)) {
         failed();
         return Err(fail_request(hub, &id, &entry, error));
@@ -1848,6 +2050,36 @@ fn requested(
 ) -> Result<()> {
     let peer = peer_name(hub, network, &m.from);
     let from = m.from.to_string();
+    let max_hops = hub.team.max_hops();
+    let relay_result = (|| -> Result<(codync_network::Access, Option<super::relay::RelayContext>)> {
+        let raw_relay = m
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("codync"))
+            .and_then(|codync| codync.get("relay"))
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value::<super::relay::RelayContext>(value.clone()).context("invalid relay context")
+            })
+            .transpose()?;
+        match raw_relay {
+            Some(ctx) => {
+                let local_aliases = super::local_bot_aliases(hub, &target.id);
+                let validated =
+                    super::relay::validate_inbound_remote(ctx, &from, &target.id, &local_aliases, access, max_hops)?;
+                Ok((validated.access, Some(validated)))
+            }
+            None => Ok((access, None)),
+        }
+    })();
+    let (effective_access, relay_ctx) = match relay_result {
+        Ok(pair) => pair,
+        Err(error) => {
+            send_back(hub, &back, format!("Couldn't take it: {error:#}"), RequestStatus::Failed, m.hops);
+            mark_seen(&hub.store, &m.id);
+            return Err(error);
+        }
+    };
     let ack = back.ack.then(|| (back.clone(), m.hops, target.name.clone()));
     let mut lifetime = MessageLifetime::new(hub, &m.id, &m.body, Back::Remote(back), &target.name, m.hops);
     let exchange = Exchange {
@@ -1858,10 +2090,17 @@ fn requested(
         peer_name: Some(&peer),
         hops: None,
     };
-    lifetime.entries.push(exchange.notice(hub, &target.id, &format!("Message from {peer}: {}", m.body), true)?);
+    lifetime.entries.push(exchange.notice_with_relay(
+        hub,
+        &target.id,
+        &format!("Message from {peer}: {}", m.body),
+        true,
+        relay_ctx.as_ref(),
+    )?);
     let who = format!("{peer}, an agent on another of the user's computers,");
     hub.waiting.register_inbound(&m.id, network, &m.from, &target.id, &target.id);
-    if let Err(error) = lifetime.deliver(&target.id, access, request_prompt(&who, &peer, access, &m.body)) {
+    let prompt = request_prompt_with_relay(&who, &peer, effective_access, &m.body, relay_ctx.as_ref(), max_hops);
+    if let Err(error) = lifetime.deliver_with_relay(&target.id, effective_access, prompt, relay_ctx) {
         hub.waiting.remove_inbound(&m.id);
         return Err(error);
     }
@@ -1877,7 +2116,7 @@ enum CancelPlan {
     AlreadyTerminal { status: RequestStatus },
 }
 
-fn authorize_cancel(
+pub(super) fn authorize_cancel(
     actor: CancelCaller<'_>,
     expected_bot: Option<&str>,
     owner: Option<&str>,
@@ -1912,7 +2151,7 @@ fn prepare_cancel(
     actor: CancelCaller<'_>,
     expected_bot: Option<&str>,
     request_id: &str,
-) -> Result<CancelPlan> {
+) -> Result<Option<CancelPlan>> {
     {
         let mut all = hub.waiting.all.locked();
         if let Some(w) = all.get_mut(request_id) {
@@ -1928,7 +2167,7 @@ fn prepare_cancel(
                 "request {request_id} is to a local coding agent session, not a remote computer"
             );
             if w.cancel_requested {
-                return Ok(CancelPlan::AlreadyCancelling);
+                return Ok(Some(CancelPlan::AlreadyCancelling));
             }
             let route = w.remote_route.clone().or_else(|| {
                 load_request(&hub.store, request_id)
@@ -1936,34 +2175,34 @@ fn prepare_cancel(
             });
             let (network, from, to) = route.ok_or_else(|| anyhow!("missing network route for request {request_id}"))?;
             let entry = match &w.to {
-                ReplyTo::Bot { entry, .. } => Some(entry.clone()),
+                ReplyTo::Bot { entry, .. } | ReplyTo::Relay { entry, .. } => Some(entry.clone()),
                 ReplyTo::Group { .. } | ReplyTo::Replies => None,
             };
             let peer = w.peer.clone();
             w.cancel_requested = true;
-            return Ok(CancelPlan::Send { network, from, to, entry, peer, rollback_waiter: true });
+            return Ok(Some(CancelPlan::Send { network, from, to, entry, peer, rollback_waiter: true }));
         }
         if let Some(ended) = hub.waiting.remote_ended.locked().iter().find(|e| e.id == request_id) {
             authorize_cancel(actor, expected_bot, ended.requester_id.as_deref(), false, request_id)?;
-            return Ok(CancelPlan::AlreadyTerminal { status: ended.status });
+            return Ok(Some(CancelPlan::AlreadyTerminal { status: ended.status }));
         }
     }
     if let Some(row) = load_request(&hub.store, request_id) {
         authorize_cancel(actor, expected_bot, row.requester_id.as_deref(), false, request_id)?;
         if is_terminal(row.outcome) {
-            return Ok(CancelPlan::AlreadyTerminal { status: row.outcome });
+            return Ok(Some(CancelPlan::AlreadyTerminal { status: row.outcome }));
         }
         let to = row.to.parse::<Address>().context("invalid target address in request ledger")?;
-        return Ok(CancelPlan::Send {
+        return Ok(Some(CancelPlan::Send {
             network: row.network,
             from: row.from,
             to: to.clone(),
             entry: None,
             peer: to.to_string(),
             rollback_waiter: false,
-        });
+        }));
     }
-    anyhow::bail!("unknown or inactive request {request_id}")
+    Ok(None)
 }
 
 fn clear_cancel_requested(hub: &Hub, request_id: &str) {
@@ -1972,9 +2211,9 @@ fn clear_cancel_requested(hub: &Hub, request_id: &str) {
     }
 }
 
-/// Explicitly cancels an in-flight cross-computer `message_bot` request from the original requester
-/// or local user, rejecting unauthorized callers before any letter leaves the host and smoothly
-/// ignoring requests that already reached a terminal state or already have a cancel in flight.
+/// Explicitly cancels an in-flight local or cross-computer `message_bot` request from the original requester
+/// or local user, rejecting unauthorized callers before any action and smoothly ignoring requests that already
+/// reached a terminal state or already have a cancel in flight.
 pub(crate) async fn cancel_request(
     hub: &Arc<Hub>,
     actor: CancelCaller<'_>,
@@ -1983,7 +2222,12 @@ pub(crate) async fn cancel_request(
 ) -> Result<Value> {
     let request_id = request_id.trim();
     anyhow::ensure!(!request_id.is_empty(), "requestId is required");
-    let plan = prepare_cancel(hub, actor, expected_bot, request_id)?;
+    let Some(plan) = prepare_cancel(hub, actor, expected_bot, request_id)? else {
+        if let Some(local) = super::relay::cancel_local_request(hub, actor, expected_bot, request_id)? {
+            return Ok(local);
+        }
+        anyhow::bail!("unknown or inactive request {request_id}");
+    };
     match plan {
         CancelPlan::AlreadyTerminal { status } => Ok(json!({
             "requestId": request_id,
@@ -2237,8 +2481,9 @@ fn replied(
     let _ = hub.store.kv_delete(&waiting_remote_key(id));
     let final_status = status.unwrap_or(RequestStatus::Completed);
     update_request(&hub.store, id, final_status, OutboxStatus::Sent);
-    let (sender, entry) = match waiter.to {
-        ReplyTo::Bot { id: sender, entry } => (sender, entry),
+    let (sender, entry, relay_parent) = match waiter.to {
+        ReplyTo::Bot { id: sender, entry } => (sender, entry, None),
+        ReplyTo::Relay { sender, entry, parent_request_id } => (sender, entry, Some(parent_request_id)),
         ReplyTo::Replies => {
             match status {
                 Some(RequestStatus::Cancelled) => super::assistant::cancelled(hub, id),
@@ -2303,6 +2548,19 @@ fn replied(
             Ok(truncate(body, MAX_MESSAGE_BYTES))
         }
     };
+    if let Some(parent_request_id) = relay_parent {
+        crate::chat::work::request_wait::on_child_relay_terminal(
+            hub,
+            &parent_request_id,
+            id,
+            peer,
+            final_status,
+            outcome,
+        );
+        hub.team.mark_request_ended(id, final_status);
+        return;
+    }
+    hub.team.mark_request_ended(id, final_status);
     let reply = BotReply {
         request_id: id.to_owned(),
         quote: waiter.quote,
@@ -2573,10 +2831,21 @@ mod waiting_tests {
             .hops(1)
             .meta(json!({"codync": {"ack": 1}}));
         letter.id = id.to_owned();
-        record_request_for(&hub.store, "home", &letter, Some(&source.id)).unwrap();
+        record_request_for(&hub.store, "home", &letter, Some(&source.id), None).unwrap();
         let route = Some(("home".to_owned(), "mika".to_owned(), "reviewer@desk".parse().unwrap()));
-        let (entry, _) =
-            open_request(hub, source, id, "reviewer@desk", "Reviewer on desk", "please review", None, route).unwrap();
+        let (entry, _) = open_request(
+            hub,
+            source,
+            id,
+            "reviewer@desk",
+            "Reviewer on desk",
+            "please review",
+            None,
+            route,
+            None,
+            None,
+        )
+        .unwrap();
         entry
     }
 
@@ -3381,7 +3650,7 @@ all done",
         let replay_id = "req-replay-1";
         let mut replay_letter = Letter::new("mika", "reviewer@laptop".parse().unwrap(), "please review").hops(2);
         replay_letter.id = replay_id.into();
-        record_request_for(&hub2.store, "home", &replay_letter, Some(&bot2.id)).unwrap();
+        record_request_for(&hub2.store, "home", &replay_letter, Some(&bot2.id), None).unwrap();
         let route = Some(("home".into(), "mika".into(), "reviewer@laptop".parse().unwrap()));
         let (entry_id, _) = open_request(
             &hub2,
@@ -3392,6 +3661,8 @@ all done",
             "please review",
             None,
             route,
+            None,
+            None,
         )
         .unwrap();
         save_remote_waiter(
@@ -3534,6 +3805,341 @@ all done",
         laptop_slot.node.shutdown().await;
         desk_slot.node.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn inbound_remote_rejects_multi_network_alias_cycle_and_preserves_a_b_c_chain_order() {
+        let dir = std::env::temp_dir().join(format!("codync-h2-multi-net-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("codync.db")).unwrap();
+        let alpha = crate::chat::calls::context::tests::bot("alpha", "alpha", "/tmp");
+        let bot_b = crate::chat::calls::context::tests::bot("bot-b", "b", "/tmp");
+        store.save_bot(&alpha).unwrap();
+        store.save_bot(&bot_b).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "tok".into(), 0);
+
+        let (node1, _inbox1) = Node::start(&dir.join("net1"), &codync_network::Connector::Private).await.unwrap();
+        node1.create("lap").unwrap();
+        let (node2, _inbox2) = Node::start(&dir.join("net2"), &codync_network::Connector::Private).await.unwrap();
+        node2.create("macbook").unwrap();
+
+        let slot1 = crate::network::attach_test_node(&hub, "net1", "net1", node1);
+        let slot2 = crate::network::attach_test_node(&hub, "net2", "net2", node2);
+        let mut alpha_rx = hub.attach_bot_for_test("alpha");
+
+        let aliases = crate::chat::team::local_bot_aliases(&hub, "alpha");
+        assert!(aliases.iter().any(|a| a == "alpha@lap"), "{aliases:?}");
+        assert!(aliases.iter().any(|a| a == "alpha@macbook"), "{aliases:?}");
+
+        // Inbound relay with alpha@lap already in chain arriving on net2 (alpha@macbook) must be blocked as a cycle.
+        let alias_cycle = super::super::relay::RelayContext {
+            root_request_id: "root-alias-1".into(),
+            parent_request_id: "parent-alias-1".into(),
+            call_chain: vec!["alpha@lap".into(), "beta@desk".into(), "alpha@macbook".into()],
+            depth: 2,
+            max_depth: 4,
+            access: codync_network::Access::Allow,
+        };
+        let inbound_msg = Message {
+            id: "msg-alias-cycle".into(),
+            from: "beta@desk".parse().unwrap(),
+            to: "alpha".into(),
+            body: "loop back".into(),
+            wake: true,
+            reply_to: None,
+            hops: 2,
+            meta: Some(json!({"codync": {"ack": 1, "relay": alias_cycle}})),
+            access: codync_network::Access::Allow,
+        };
+        let err = take(&hub, "net2", &inbound_msg).expect_err("multi-network alias cycle must fail");
+        assert!(err.to_string().contains("relay cycle detected"), "{err}");
+        assert!(already_seen(&hub.store, "msg-alias-cycle"), "rejected inbound letter must be marked seen");
+        assert_eq!(load_outbox(&hub.store, "msg-alias-cycle").unwrap().outcome, RequestStatus::Failed);
+        assert!(alpha_rx.try_recv().is_err(), "cycle must not deliver Cmd::BotRequest");
+
+        // Local A -> Local B -> Remote C aligns B to b@lap and preserves exact order ["a", "b@lap", "c@desk"].
+        let local_ab =
+            super::super::relay::RelayContext::root("req-root-abc", "a", "bot-b", 3, codync_network::Access::Allow, 50)
+                .unwrap();
+        let aligned = align_outbound_relay(&hub, "bot-b", "b@lap", local_ab);
+        let outbound_bc =
+            aligned.advance_for_request("req-parent-b", "c@desk", codync_network::Access::Allow, 50, None).unwrap();
+        assert_eq!(outbound_bc.call_chain, ["a", "b@lap", "c@desk"]);
+        let validated_on_c = super::super::relay::validate_inbound_remote(
+            outbound_bc,
+            "b@lap",
+            "uuid-c",
+            &["c@desk".into()],
+            codync_network::Access::Allow,
+            50,
+        )
+        .unwrap();
+        assert_eq!(validated_on_c.call_chain, ["a", "b@lap", "c@desk"]);
+
+        slot1.node.shutdown().await;
+        slot2.node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_relay_parent_cancel_before_send_aborts_without_orphan() {
+        let dir = std::env::temp_dir().join(format!("codync-h3-remote-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("laptop.db")).unwrap();
+        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        store.save_bot(&mika).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);
+
+        let (desk_node, mut desk_inbox) =
+            Node::start(&dir.join("desk-net"), &codync_network::Connector::Private).await.unwrap();
+        desk_node.create("desk").unwrap();
+        let reviewer = codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        };
+        desk_node.set_agents([(reviewer, codync_network::Reach::App)]);
+        let invite = desk_node.invite().unwrap();
+        let (laptop_node, _laptop_inbox) =
+            Node::start(&dir.join("laptop-net"), &codync_network::Connector::Private).await.unwrap();
+        laptop_node.join(&invite, "laptop").await.unwrap();
+        let slot = crate::network::attach_test_node(&hub, "home", "home", laptop_node);
+
+        let to = Target { network: "home".into(), address: "reviewer@desk".parse().unwrap() };
+        let parent_relay = super::super::relay::RelayContext::root(
+            "req-parent-h3",
+            "asker",
+            "mika",
+            3,
+            codync_network::Access::Allow,
+            50,
+        )
+        .unwrap();
+        let child_relay = parent_relay
+            .advance_for_request("req-parent-h3", "reviewer@desk", codync_network::Access::Allow, 50, None)
+            .unwrap();
+
+        // Pre-send parent cancel: open_request + wait_until + record_child_relay reject before node.send().
+        hub.team.start_turn("mika", crate::chat::team::Turn::Request);
+        hub.team.set_active_relay("mika", "req-parent-h3", 0, parent_relay);
+        crate::chat::work::request_wait::begin_turn(
+            &hub,
+            "mika",
+            "mika",
+            "req-parent-h3",
+            codync_network::Access::Allow,
+        );
+        crate::chat::work::request_wait::cancel_request(&hub, "req-parent-h3");
+
+        let letter = Letter::new("mika", to.address.clone(), "should not send")
+            .hops(2)
+            .meta(json!({"codync": {"ack": 1, "relay": &child_relay}}));
+        let letter_id = letter.id.clone();
+        let err =
+            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "req-parent-h3")))
+                .await
+                .expect_err("cancelled parent must abort send_with_relay before sending letter");
+        assert!(err.to_string().contains("already ended or was cancelled"), "{err}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(desk_inbox.try_recv().is_err(), "no letter may be transmitted to desk");
+        let row = load_request(&hub.store, &letter_id).unwrap();
+        assert_eq!(row.outcome, RequestStatus::Cancelled);
+        assert_eq!(row.status, OutboxStatus::Dead);
+        assert!(hub.waiting.all.locked().is_empty());
+        assert!(matches!(
+            hub.team.relay_tracker().lookup_for_cancel(&letter_id),
+            super::super::relay::LocalCancelLookup::NotFound
+        ));
+
+        // After open_request + register_request, prepare_cancel finds the remote waiter (never returns Ok(None)).
+        let req_registered = "req-h3-registered";
+        let _entry = seed_remote_request(&hub, &mika, req_registered);
+        hub.team.relay_tracker().register_request(
+            req_registered,
+            "mika",
+            super::super::relay::TrackedTarget::Remote { sender_bot_id: "mika".into() },
+            None,
+        );
+        let plan = prepare_cancel(&hub, CancelCaller::Bot("mika"), Some("mika"), req_registered)
+            .expect("prepare_cancel succeeds");
+        assert!(matches!(plan, Some(CancelPlan::Send { .. })), "remote request must yield CancelPlan::Send");
+
+        slot.node.shutdown().await;
+        desk_node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn child_relay_remote_waiter_cleanup_and_restart_settlement() {
+        let dir = std::env::temp_dir().join(format!("codync-m1-remote-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("codync.db")).unwrap();
+        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        store.save_bot(&mika).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);
+
+        // Subcase A: legacy upgrade with depth=2 RemoteWaiter settles notice to Failed + INTERRUPTED and deletes KV.
+        let legacy_id = "req-m1-legacy";
+        let depth2_ctx = super::super::relay::RelayContext {
+            root_request_id: "root-m1".into(),
+            parent_request_id: "parent-m1".into(),
+            call_chain: vec!["a".into(), "mika@laptop".into(), "reviewer@desk".into()],
+            depth: 2,
+            max_depth: 4,
+            access: codync_network::Access::Allow,
+        };
+        let mut legacy_letter = Letter::new("mika", "reviewer@desk".parse().unwrap(), "subtask").hops(2);
+        legacy_letter.id = legacy_id.into();
+        record_request_for(&hub.store, "home", &legacy_letter, Some("mika"), Some(&depth2_ctx)).unwrap();
+        let legacy_notice = hub
+            .store
+            .insert_entry(
+                &Lane::main("mika"),
+                EntryKind::Notice,
+                1,
+                &json!({
+                    "heading": "Messaged Reviewer",
+                    "delegationId": legacy_id,
+                    "status": "sent",
+                    "relayDepth": 2,
+                    "relayParentRequestId": "parent-m1",
+                    "botMessage": {
+                        "sourceBotId": "mika",
+                        "targetBotId": "reviewer@desk",
+                        "peerName": "Reviewer on desk",
+                        "text": "subtask"
+                    }
+                }),
+            )
+            .unwrap();
+        save_remote_waiter(
+            &hub.store,
+            legacy_id,
+            &RemoteWaiter {
+                sender_bot_id: "mika".into(),
+                entry_id: legacy_notice.id.clone(),
+                peer: "Reviewer on desk".into(),
+                quote: "subtask".into(),
+                hops: 2,
+                created_at: now_ms(),
+                until: None,
+            },
+        )
+        .unwrap();
+        let _ = hub.store.expire_pending().unwrap();
+        assert_eq!(
+            hub.store.entry(&legacy_notice.id).unwrap().data["status"],
+            "sent",
+            "legacy KV still shields before restore"
+        );
+        restore_remote_waiters(&hub);
+        assert!(load_remote_waiter(&hub.store, legacy_id).is_none(), "legacy child-relay waiter KV deleted");
+        assert!(hub.waiting.take_for(legacy_id, None).is_none(), "child relay waiter not restored in memory");
+        let after_row = load_request(&hub.store, legacy_id).unwrap();
+        assert_eq!(after_row.outcome, RequestStatus::Failed);
+        assert_eq!(after_row.status, OutboxStatus::Dead);
+        let after_notice = hub.store.entry(&legacy_notice.id).unwrap();
+        assert_eq!(after_notice.data["status"], "failed");
+        assert!(after_notice.data["text"].as_str().unwrap().contains(crate::store::INTERRUPTED));
+        assert_eq!(after_notice.data["botMessage"]["detail"], crate::store::INTERRUPTED);
+
+        // Subcase B: new depth=2 child relay send does NOT persist waiting.remote.<id>, so expire_pending closes it.
+        let (desk_node, _desk_inbox) =
+            Node::start(&dir.join("desk-net"), &codync_network::Connector::Private).await.unwrap();
+        desk_node.create("desk").unwrap();
+        let reviewer = codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        };
+        desk_node.set_agents([(reviewer, codync_network::Reach::App)]);
+        let invite = desk_node.invite().unwrap();
+        let (laptop_node, _laptop_inbox) =
+            Node::start(&dir.join("laptop-net"), &codync_network::Connector::Private).await.unwrap();
+        laptop_node.join(&invite, "laptop").await.unwrap();
+        let slot = crate::network::attach_test_node(&hub, "home", "home", laptop_node);
+
+        let to = Target { network: "home".into(), address: "reviewer@desk".parse().unwrap() };
+        let parent_relay = super::super::relay::RelayContext::root(
+            "parent-m1-new",
+            "asker",
+            "mika@laptop",
+            3,
+            codync_network::Access::Allow,
+            50,
+        )
+        .unwrap();
+        let child_relay = parent_relay
+            .advance_for_request("parent-m1-new", "reviewer@desk", codync_network::Access::Allow, 50, None)
+            .unwrap();
+        hub.team.start_turn("mika", crate::chat::team::Turn::Request);
+        hub.team.set_active_relay("mika", "parent-m1-new", 0, parent_relay);
+        crate::chat::work::request_wait::begin_turn(
+            &hub,
+            "mika",
+            "mika",
+            "parent-m1-new",
+            codync_network::Access::Allow,
+        );
+
+        let letter = Letter::new("mika", to.address.clone(), "new child relay")
+            .hops(2)
+            .meta(json!({"codync": {"ack": 1, "relay": &child_relay}}));
+        let sent =
+            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "parent-m1-new")))
+                .await
+                .unwrap();
+        let new_id = sent["requestId"].as_str().unwrap();
+        assert!(load_remote_waiter(&hub.store, new_id).is_none(), "depth>1 relay must not persist RemoteWaiter");
+        assert_eq!(hub.store.expire_pending().unwrap().closed, 1, "expire_pending must close depth>1 child relay");
+        let closed_notice = hub
+            .store
+            .history("mika", i64::MAX, 50)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["delegationId"] == new_id)
+            .unwrap();
+        assert_eq!(closed_notice.data["status"], "failed");
+        assert!(closed_notice.data["text"].as_str().unwrap().contains(crate::store::INTERRUPTED));
+
+        slot.node.shutdown().await;
+        desk_node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_root_relay_validation_error_does_not_leak_sender_quota() {
+        let dir = std::env::temp_dir().join(format!("codync-m2-remote-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("codync.db")).unwrap();
+        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        store.save_bot(&mika).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);
+
+        let (laptop_node, _inbox) = Node::start(&dir.join("net"), &codync_network::Connector::Private).await.unwrap();
+        laptop_node.create("laptop").unwrap();
+        let slot = crate::network::attach_test_node(&hub, "home", "home", laptop_node);
+        hub.team.start_turn("mika", crate::chat::team::Turn::Chat(0));
+
+        let to = Target { network: "home".into(), address: "mika@laptop".parse().unwrap() };
+        let err = message_with_relay(&hub, &mika, "mika", &to, "self relay", Some(2))
+            .await
+            .expect_err("self-addressed RelayContext::root must reject before reserving quota");
+        assert!(err.to_string().contains("relay cycle detected"), "{err}");
+        {
+            let state = hub.team.0.locked();
+            assert_eq!(state.messages, 0);
+            assert!(state.messages_by_sender.is_empty());
+        }
+
+        slot.node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

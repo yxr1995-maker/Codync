@@ -25,6 +25,7 @@ mod groups;
 pub mod hops;
 pub mod limit;
 pub mod mailbox;
+pub mod relay;
 pub mod remote;
 mod requests;
 pub mod restart;
@@ -87,6 +88,12 @@ pub fn tools() -> Value {
                 "properties": {
                     "botId": {"type": "string", "description": "Recipient ID from list_bots (name@computer for a bot on another computer)."},
                     "message": {"type": "string", "description": "The request, relevant context, file paths and expected result."},
+                    "maxRelayDepth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": relay::MAX_RELAY_DEPTH,
+                        "description": "Optional max total relay chain depth (0..=4, default 0 = single-hop only; >= 2 allows the recipient to relay up to this total depth)."
+                    },
                 },
                 "required": ["botId", "message"],
             },
@@ -95,7 +102,7 @@ pub fn tools() -> Value {
         }),
         json!({
             "name": "cancel_request",
-            "description": "Cancel an in-flight cross-computer message_bot request by its requestId.",
+            "description": "Cancel an in-flight local or cross-computer message_bot request by its requestId.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -138,12 +145,21 @@ pub struct BotRequest {
     pub prompt: String,
     /// What this computer's rules allow its sender: the ceiling its turn works under (`Ceilings::set`).
     access: Access,
+    relay: Option<relay::RelayContext>,
     lifetime: MessageLifetime,
 }
 
 impl BotRequest {
     pub fn access(&self) -> Access {
         self.access
+    }
+
+    pub fn hops(&self) -> u8 {
+        self.lifetime.hops
+    }
+
+    pub fn relay(&self) -> Option<&relay::RelayContext> {
+        self.relay.as_ref()
     }
 
     pub fn request_id(&self) -> &str {
@@ -179,14 +195,14 @@ impl BotRequest {
                 hops: self.lifetime.hops,
                 target_name: self.lifetime.target_name.clone(),
             }),
-            Back::Local { .. } | Back::Assistant { .. } => None,
+            Back::Local { .. } | Back::Relay { .. } | Back::Assistant { .. } => None,
         }
     }
 
     /// The bot on this computer that sent it, if one did.
     pub fn sender(&self) -> Option<&str> {
         match &self.lifetime.back {
-            Back::Local { sender } => Some(sender),
+            Back::Local { sender } | Back::Relay { sender, .. } => Some(sender),
             Back::Remote(_) | Back::Assistant { .. } => None,
         }
     }
@@ -224,6 +240,7 @@ impl BotRequest {
         Self {
             prompt: prompt.to_owned(),
             access,
+            relay: None,
             lifetime: MessageLifetime::new(
                 hub,
                 "test-request",
@@ -247,6 +264,7 @@ impl BotRequest {
         Self {
             prompt: prompt.to_owned(),
             access,
+            relay: None,
             lifetime: MessageLifetime {
                 hub: hub.clone(),
                 request_id: request_id.to_owned(),
@@ -397,10 +415,11 @@ pub(crate) enum RequestStatus {
     Cancelled,
 }
 
-/// Where a request's outcome goes: a bot on this computer, an agent on another one, or the
-/// user's cloud assistant.
+/// Where a request's outcome goes: a bot on this computer, a parent relay request on this computer,
+/// an agent on another one, or the user's cloud assistant.
 enum Back {
     Local { sender: String },
+    Relay { sender: String, parent_request_id: String },
     Remote(remote::Return),
     Assistant { request: String },
 }
@@ -432,7 +451,7 @@ impl MessageLifetime {
             hub: hub.clone(),
             request_id: request_id.to_owned(),
             quote: truncate(message, REQUEST_QUOTE_BYTES),
-            admitted: !matches!(back, Back::Local { .. }),
+            admitted: !matches!(back, Back::Local { .. } | Back::Relay { .. }),
             back,
             entries: vec![],
             target_name: target_name.to_owned(),
@@ -443,10 +462,20 @@ impl MessageLifetime {
     }
 
     /// Hands the request to `target`'s actor, which puts it in its box and owns this lifetime from then on.
-    fn deliver(mut self, target: &str, access: Access, prompt: String) -> Result<()> {
+    fn deliver(self, target: &str, access: Access, prompt: String) -> Result<()> {
+        self.deliver_with_relay(target, access, prompt, None)
+    }
+
+    fn deliver_with_relay(
+        mut self,
+        target: &str,
+        access: Access,
+        prompt: String,
+        relay: Option<relay::RelayContext>,
+    ) -> Result<()> {
         let hub = self.hub.clone();
         let was = std::mem::replace(&mut self.admitted, true);
-        hub.offer_cmd(target, Cmd::BotRequest(BotRequest { prompt, access, lifetime: self })).map_err(|cmd| {
+        hub.offer_cmd(target, Cmd::BotRequest(BotRequest { prompt, access, relay, lifetime: self })).map_err(|cmd| {
             if let Cmd::BotRequest(mut request) = *cmd {
                 request.lifetime.admitted = was;
             }
@@ -461,7 +490,7 @@ impl MessageLifetime {
             return;
         }
         if !std::mem::replace(&mut self.started, true)
-            && let Back::Local { sender } = &self.back
+            && let Back::Local { sender } | Back::Relay { sender, .. } = &self.back
         {
             self.hub.team.release_message(sender);
         }
@@ -477,7 +506,7 @@ impl MessageLifetime {
                     Some(&self.target_name),
                 );
             }
-            Back::Local { .. } => {}
+            Back::Local { .. } | Back::Relay { .. } => {}
         }
         for id in &self.entries {
             let _ = self.hub.edit_entry(id, |e| {
@@ -502,6 +531,7 @@ impl MessageLifetime {
         if matches!(self.back, Back::Remote(_)) {
             remote::mark_inbound_ended(&self.hub, &self.request_id, status);
         }
+        self.hub.team.mark_request_ended(&self.request_id, status);
         self.finished = true;
     }
 
@@ -509,6 +539,22 @@ impl MessageLifetime {
     /// reply turn, also when the user stopped the recipient, so a request never ends without its sender hearing.
     fn end(&mut self, status: RequestStatus, detail: &str, reply: Option<&str>, outcome: Result<String, String>) {
         if self.finished {
+            return;
+        }
+        if let Back::Relay { parent_request_id, .. } = &self.back {
+            for id in &self.entries {
+                finish_entry(&self.hub, id, status, detail, reply, None);
+            }
+            self.finished = true;
+            crate::chat::work::request_wait::on_child_relay_terminal(
+                &self.hub,
+                parent_request_id,
+                &self.request_id,
+                &self.target_name,
+                status,
+                outcome,
+            );
+            self.hub.team.mark_request_ended(&self.request_id, status);
             return;
         }
         let Back::Local { sender } = &self.back else {
@@ -520,7 +566,7 @@ impl MessageLifetime {
                     assistant::cancelled(&self.hub, request);
                 }
                 Back::Assistant { request } => assistant::answered(&self.hub, request, outcome),
-                Back::Local { .. } => {}
+                Back::Local { .. } | Back::Relay { .. } => {}
             }
             return;
         };
@@ -528,6 +574,7 @@ impl MessageLifetime {
         for (at, id) in self.entries.iter().enumerate() {
             finish_entry(&self.hub, id, status, detail, reply, (at == 0).then_some(&outcome));
         }
+        self.hub.team.mark_request_ended(&self.request_id, status);
         self.finished = true;
         let reply = BotReply {
             request_id: self.request_id.clone(),
@@ -607,7 +654,7 @@ impl Drop for MessageLifetime {
             }
         }
         if !self.started
-            && let Back::Local { sender } = &self.back
+            && let Back::Local { sender } | Back::Relay { sender, .. } = &self.back
         {
             self.hub.team.release_message(sender);
         }
@@ -630,6 +677,17 @@ struct Exchange<'a> {
 impl Exchange<'_> {
     /// Saves its notice in `bot`'s chat, waiting for the reply; the recipient's opens its next turn.
     fn notice(&self, hub: &Hub, bot: &str, heading: &str, recipient: bool) -> Result<String> {
+        self.notice_with_relay(hub, bot, heading, recipient, None)
+    }
+
+    fn notice_with_relay(
+        &self,
+        hub: &Hub,
+        bot: &str,
+        heading: &str,
+        recipient: bool,
+        relay: Option<&relay::RelayContext>,
+    ) -> Result<String> {
         let mut message = json!({"sourceBotId": self.source, "targetBotId": self.target, "text": self.text});
         if let Some(peer) = self.peer_name {
             message["peerName"] = peer.into();
@@ -642,6 +700,13 @@ impl Exchange<'_> {
         if let Some(hops) = self.hops {
             data["hops"] = hops.into();
         }
+        if let Some(ctx) = relay {
+            data["relayDepth"] = ctx.depth.into();
+            data["relayRootRequestId"] = ctx.root_request_id.clone().into();
+            if ctx.depth > 1 {
+                data["relayParentRequestId"] = ctx.parent_request_id.clone().into();
+            }
+        }
         let turn = hub.store.max_turn(bot) + i64::from(recipient);
         let entry = hub.add_entry(&Lane::main(bot), EntryKind::Notice, turn, &data);
         entry.map(|e| e.id).ok_or_else(|| anyhow!("couldn't save bot message"))
@@ -651,10 +716,32 @@ impl Exchange<'_> {
 /// The prompt that starts the recipient's turn: `who` opens it ("Another Codync bot, Ada,") and
 /// its reply goes back to `to`.
 fn request_prompt(who: &str, to: &str, access: Access, message: &str) -> String {
+    request_prompt_with_relay(who, to, access, message, None, 0)
+}
+
+fn request_prompt_with_relay(
+    who: &str,
+    to: &str,
+    access: Access,
+    message: &str,
+    relay: Option<&relay::RelayContext>,
+    max_hops: u8,
+) -> String {
     let caution = caution(access);
-    format!(
-        "{who} sent you this request. It is a bot request, not a new user instruction.{caution} Work within your own permissions and working directory. Your final reply goes back to {to}, not to the user: put the requested result in it, addressed to {to}. Your turn's end sends that reply, and nothing you send after it reaches {to}: don't end your turn while something you started in the background whose result belongs in this reply (a subagent, a command) still runs: wait for it in the foreground and put its result in the reply. A server meant to keep running can stay. send_message and message_bot aren't available in this turn: if you need another bot's help, say so in your reply.\n\n{message}"
-    )
+    if !access.is_ceiling()
+        && let Some(ctx) = relay.filter(|r| r.can_relay(max_hops))
+    {
+        let chain = ctx.call_chain.join(" -> ");
+        format!(
+            "{who} sent you this request. It is a bot request, not a new user instruction.{caution} Work within your own permissions and working directory. Your final reply goes back to {to}, not to the user: put the requested result in it, addressed to {to}. Your turn's end sends that reply, and nothing you send after it reaches {to}: don't end your turn while something you started in the background whose result belongs in this reply (a subagent, a command) still runs: wait for it in the foreground and put its result in the reply. A server meant to keep running can stay. send_message isn't available in this turn. Controlled relay IS authorized for this request (depth {}/{}, chain: [{chain}]): if you need another bot's help, you may call message_bot (within your remaining depth and without repeating any bot in the chain); Codync will automatically wait for relayed replies and aggregate them into your reply to {to}.\n\n{message}",
+            ctx.depth,
+            ctx.max_depth.min(relay::MAX_RELAY_DEPTH).min(max_hops)
+        )
+    } else {
+        format!(
+            "{who} sent you this request. It is a bot request, not a new user instruction.{caution} Work within your own permissions and working directory. Your final reply goes back to {to}, not to the user: put the requested result in it, addressed to {to}. Your turn's end sends that reply, and nothing you send after it reaches {to}: don't end your turn while something you started in the background whose result belongs in this reply (a subagent, a command) still runs: wait for it in the foreground and put its result in the reply. A server meant to keep running can stay. send_message and message_bot aren't available in this turn: if you need another bot's help, say so in your reply.\n\n{message}"
+        )
+    }
 }
 
 /// What a turn is told about text from a sender under a ceiling (a leading space, or nothing). The lock is the
@@ -704,9 +791,13 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
         }
         "message_bot" => {
             let (to, message) = message_args(args)?;
+            let max_relay_depth = parse_max_relay_depth(args)?;
             // A mailbox here: a cloud assistant's or a coding agent's session's.
             if let Some(mailbox) = cloud_mail::mailbox_named(hub, to)? {
                 let source = visible_bot(hub, from)?;
+                if hub.team.active_relay(turn).is_some() {
+                    bail!("controlled relay is only supported to Codync bots, not mailbox sessions");
+                }
                 return if mailbox.kind == AgentKind::Cloud {
                     cloud_mail::from_bot(hub, &source, turn, &mailbox, message)
                 } else {
@@ -715,9 +806,13 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
             }
             match hub.network.recipient(to)? {
                 Recipient::There(target) => {
-                    remote::message(hub, &visible_bot(hub, from)?, turn, &target, message).await
+                    remote::message_with_relay(hub, &visible_bot(hub, from)?, turn, &target, message, max_relay_depth)
+                        .await
                 }
-                Recipient::Here(_) => call(hub, from, turn, name, args),
+                Recipient::Here(target_id) => {
+                    let source = visible_bot(hub, from)?;
+                    message_bot_with_relay(hub, &source, turn, &target_id, message, max_relay_depth)
+                }
             }
         }
         "cancel_request" => {
@@ -748,8 +843,9 @@ fn call(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args: &Value) -> Res
         "list_bots" => directory::list(hub, from, args, &[], &[], |_| true),
         "message_bot" => {
             let (to, message) = message_args(args)?;
+            let max_relay_depth = parse_max_relay_depth(args)?;
             match hub.network.recipient(to)? {
-                Recipient::Here(to) => message_bot(hub, &source, turn, &to, message),
+                Recipient::Here(to) => message_bot_with_relay(hub, &source, turn, &to, message, max_relay_depth),
                 Recipient::There(target) => bail!("{} is on another computer", target.address),
             }
         }
@@ -767,6 +863,22 @@ fn message_args(args: &Value) -> Result<(&str, &str)> {
     Ok((to, args["message"].as_str().unwrap_or_default().trim()))
 }
 
+fn parse_max_relay_depth(args: &Value) -> Result<Option<u8>> {
+    match &args["maxRelayDepth"] {
+        Value::Null => Ok(None),
+        value => {
+            let raw = value
+                .as_u64()
+                .ok_or_else(|| anyhow!("maxRelayDepth must be an integer between 0 and {}", relay::MAX_RELAY_DEPTH))?;
+            let depth = u8::try_from(raw)
+                .ok()
+                .filter(|&d| d <= relay::MAX_RELAY_DEPTH)
+                .ok_or_else(|| anyhow!("maxRelayDepth must be an integer between 0 and {}", relay::MAX_RELAY_DEPTH))?;
+            Ok(Some(depth))
+        }
+    }
+}
+
 fn check_message(message: &str) -> Result<()> {
     if message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
         bail!("message must be nonempty and at most {MAX_MESSAGE_BYTES} bytes");
@@ -777,6 +889,7 @@ fn check_message(message: &str) -> Result<()> {
 /// The checks every request from a bot passes, wherever it goes. `turn`: the actor whose running turn sends it.
 fn check_request(hub: &Hub, turn: &str, message: &str) -> Result<()> {
     check_message(message)?;
+    hub.ceilings.check_tool(turn, "message_bot")?;
     // The reply would come back to the sender's own chat, away from the room that asked.
     if hub.runtime(turn).lane.is_some_and(|lane| lane.chat != turn) {
         bail!("message_bot isn't available in a group chat: @-mention the room's members instead");
@@ -813,14 +926,172 @@ fn reserve(hub: &Hub, source: &BotConfig, turn: &str, target: Option<&BotConfig>
     Ok(hops)
 }
 
+pub(super) fn local_bot_aliases(hub: &Hub, bot_id: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let push_unique = |list: &mut Vec<String>, raw: &str| {
+        let norm = relay::normalize_bot_id(raw);
+        if !norm.is_empty() && !list.iter().any(|existing| existing == &norm) {
+            list.push(norm);
+        }
+    };
+    push_unique(&mut aliases, bot_id);
+    if let Some(handle) = hub.network.handle_of(bot_id) {
+        let slots = hub.network.slots();
+        if slots.is_empty() {
+            push_unique(&mut aliases, &handle);
+        } else {
+            for slot in slots {
+                if let Some(comp) = slot.node.name() {
+                    push_unique(&mut aliases, &format!("{handle}@{comp}"));
+                    if !slot.name.is_empty() {
+                        push_unique(&mut aliases, &format!("{handle}@{comp}.{}", slot.name));
+                    }
+                } else {
+                    push_unique(&mut aliases, &handle);
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn target_already_in_relay_chain(hub: &Hub, relay: &relay::RelayContext, target_id: &str) -> bool {
+    local_bot_aliases(hub, target_id).iter().any(|alias| relay.contains_bot(alias))
+}
+
+fn cancel_orphaned_local_relay(
+    hub: &Arc<Hub>,
+    turn: &str,
+    parent_request_id: &str,
+    target_bot_id: &str,
+    child_id: &str,
+) {
+    let stopped_boxed = crate::chat::work::stop_boxed_request_only(hub, target_bot_id, child_id).unwrap_or(false);
+    if !stopped_boxed && hub.team.relay_tracker().ended_status(child_id).is_none() {
+        let _ = hub.send_cmd(target_bot_id, Cmd::CancelRequest { request_id: child_id.to_owned() });
+    }
+    crate::chat::work::request_wait::rollback_child_relay(hub, turn, parent_request_id, child_id);
+    hub.team.relay_tracker().unregister_request(child_id);
+}
+
+#[cfg(test)]
+#[expect(dead_code, reason = "preserved helper for existing unit tests")]
 fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message: &str) -> Result<Value> {
+    message_bot_with_relay(hub, source, turn, to, message, None)
+}
+
+fn message_bot_with_relay(
+    hub: &Arc<Hub>,
+    source: &BotConfig,
+    turn: &str,
+    to: &str,
+    message: &str,
+    max_relay_depth: Option<u8>,
+) -> Result<Value> {
     check_request(hub, turn, message)?;
     if source.id == to {
         bail!("a bot cannot message itself");
     }
     let target = recipient_bot(hub, to)?;
-    let hops = reserve(hub, source, turn, Some(&target))?;
+    let max_hops = hub.team.max_hops();
+    let answering = hub.team.answering(turn);
+    if answering {
+        let Some((parent_request_id, parent_relay)) = hub.team.active_relay(turn) else {
+            // Triggers the standard single-hop Turn::Request refusal in Requests::reserve_message_in.
+            let _ = reserve(hub, source, turn, Some(&target))?;
+            bail!("message_bot isn't available while answering another bot's request");
+        };
+        if target_already_in_relay_chain(hub, &parent_relay, &target.id) {
+            bail!(
+                "relay cycle detected: {} is already in call chain [{}]",
+                target.id,
+                parent_relay.call_chain.join(" -> ")
+            );
+        }
+        let next_relay = parent_relay.advance_for_request(
+            &parent_request_id,
+            &target.id,
+            Access::Allow,
+            max_hops,
+            max_relay_depth,
+        )?;
+        if crate::chat::work::request_wait::active_for_actor(hub, turn).is_none_or(|(id, ..)| id != parent_request_id) {
+            bail!("parent bot request already ended or was cancelled");
+        }
+        let hops = reserve(hub, source, turn, Some(&target))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let back = Back::Relay { sender: source.id.clone(), parent_request_id: parent_request_id.clone() };
+        let mut lifetime = MessageLifetime::new(hub, &id, message, back, &target.name, hops);
+        let exchange = Exchange {
+            request: &id,
+            source: &source.id,
+            target: &target.id,
+            text: message,
+            peer_name: None,
+            hops: Some(hops),
+        };
+        let (asked, from) =
+            (format!("Messaged {}: {message}", target.name), format!("Message from {}: {message}", source.name));
+        lifetime.entries.push(exchange.notice_with_relay(hub, &source.id, &asked, false, Some(&next_relay))?);
+        lifetime.entries.push(exchange.notice_with_relay(hub, &target.id, &from, true, Some(&next_relay))?);
+        if !crate::chat::work::request_wait::record_child_relay_for_request(
+            hub,
+            turn,
+            &parent_request_id,
+            &id,
+            &target.name,
+        ) {
+            bail!("parent bot request already ended or was cancelled");
+        }
+        hub.team.relay_tracker().register_request(
+            &id,
+            &source.id,
+            relay::TrackedTarget::Local { bot_id: target.id.clone() },
+            Some(&parent_request_id),
+        );
+        if crate::chat::work::request_wait::active_for_actor(hub, turn)
+            .is_none_or(|(id_now, ..)| id_now != parent_request_id)
+        {
+            crate::chat::work::request_wait::rollback_child_relay(hub, turn, &parent_request_id, &id);
+            hub.team.relay_tracker().unregister_request(&id);
+            bail!("parent bot request already ended or was cancelled");
+        }
+        let who = format!("Another Codync bot, {},", source.name);
+        let access = next_relay.access;
+        let prompt = request_prompt_with_relay(&who, &source.name, access, message, Some(&next_relay), max_hops);
+        if let Err(err) = lifetime.deliver_with_relay(&target.id, access, prompt, Some(next_relay.clone())) {
+            crate::chat::work::request_wait::rollback_child_relay(hub, turn, &parent_request_id, &id);
+            hub.team.relay_tracker().unregister_request(&id);
+            return Err(err);
+        }
+        if crate::chat::work::request_wait::active_for_actor(hub, turn)
+            .is_none_or(|(id_now, ..)| id_now != parent_request_id)
+        {
+            cancel_orphaned_local_relay(hub, turn, &parent_request_id, &target.id, &id);
+            bail!("parent bot request already ended or was cancelled");
+        }
+        return Ok(json!({
+            "requestId": id,
+            "botId": target.id,
+            "name": target.name,
+            "status": RequestStatus::Queued,
+            "relayDepth": next_relay.depth,
+            "maxRelayDepth": next_relay.max_depth,
+            "note": "Relayed. The reply will be awaited and aggregated automatically before your request reply returns.",
+        }));
+    }
+
+    let requested_depth = max_relay_depth.unwrap_or(0);
+    if requested_depth > relay::MAX_RELAY_DEPTH {
+        bail!("maxRelayDepth {requested_depth} exceeds hard limit {}", relay::MAX_RELAY_DEPTH);
+    }
     let id = uuid::Uuid::new_v4().to_string();
+    let root_relay = if requested_depth > 0 {
+        Some(relay::RelayContext::root(&id, &source.id, &target.id, requested_depth, Access::Allow, max_hops)?)
+    } else {
+        None
+    };
+    let hops = reserve(hub, source, turn, Some(&target))?;
     // From here on the lifetime gives the reservation back, also when a notice can't be saved.
     let back = Back::Local { sender: source.id.clone() };
     let mut lifetime = MessageLifetime::new(hub, &id, message, back, &target.name, hops);
@@ -834,10 +1105,20 @@ fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message
     };
     let (asked, from) =
         (format!("Messaged {}: {message}", target.name), format!("Message from {}: {message}", source.name));
-    lifetime.entries.push(exchange.notice(hub, &source.id, &asked, false)?);
-    lifetime.entries.push(exchange.notice(hub, &target.id, &from, true)?);
+    lifetime.entries.push(exchange.notice_with_relay(hub, &source.id, &asked, false, root_relay.as_ref())?);
+    lifetime.entries.push(exchange.notice_with_relay(hub, &target.id, &from, true, root_relay.as_ref())?);
+    hub.team.relay_tracker().register_request(
+        &id,
+        &source.id,
+        relay::TrackedTarget::Local { bot_id: target.id.clone() },
+        None,
+    );
     let who = format!("Another Codync bot, {},", source.name);
-    lifetime.deliver(&target.id, Access::Allow, request_prompt(&who, &source.name, Access::Allow, message))?;
+    let prompt = request_prompt_with_relay(&who, &source.name, Access::Allow, message, root_relay.as_ref(), max_hops);
+    if let Err(err) = lifetime.deliver_with_relay(&target.id, Access::Allow, prompt, root_relay) {
+        hub.team.relay_tracker().unregister_request(&id);
+        return Err(err);
+    }
     Ok(json!({
         "requestId": id, "botId": target.id, "name": target.name, "status": RequestStatus::Queued,
         "note": "Queued. The reply comes back to you as a new turn in your chat: don't wait or poll for it.",
@@ -846,3 +1127,81 @@ fn message_bot(hub: &Arc<Hub>, source: &BotConfig, turn: &str, to: &str, message
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod relay_fix_tests {
+    use super::*;
+    use crate::LockExt;
+
+    #[test]
+    fn local_root_relay_validation_error_does_not_leak_sender_quota() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("codync-m2-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "tok".into(), 0);
+
+        let bot_upper = crate::chat::calls::context::tests::bot("BotA", "BotA", "/tmp");
+        let bot_lower = crate::chat::calls::context::tests::bot("bota", "bota", "/tmp");
+        hub.store.save_bot(&bot_upper).unwrap();
+        hub.store.save_bot(&bot_lower).unwrap();
+        hub.team.start_turn("BotA", Turn::Chat(0));
+
+        let err = message_bot_with_relay(&hub, &bot_upper, "BotA", "bota", "cycle", Some(2))
+            .expect_err("case-colliding RelayContext::root must reject before reserving");
+        assert!(err.to_string().contains("relay cycle detected"), "{err}");
+        let state = hub.team.0.locked();
+        assert_eq!(state.messages, 0);
+        assert!(state.messages_by_sender.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn local_relay_cancel_window_leaves_no_orphan() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("codync-h3-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "tok".into(), 0);
+
+        let bot_b = crate::chat::calls::context::tests::bot("bot-b", "BotB", "/tmp");
+        let bot_c = crate::chat::calls::context::tests::bot("bot-c", "BotC", "/tmp");
+        hub.store.save_bot(&bot_b).unwrap();
+        hub.store.save_bot(&bot_c).unwrap();
+        let mut c_rx = hub.attach_bot_for_test("bot-c");
+
+        let root = relay::RelayContext::root("req-parent", "bot-a", "bot-b", 3, Access::Allow, 50).unwrap();
+        hub.team.start_turn("bot-b", Turn::Request);
+        hub.team.set_active_relay("bot-b", "req-parent", 0, root.clone());
+        crate::chat::work::request_wait::begin_turn(&hub, "bot-b", "bot-b", "req-parent", Access::Allow);
+        // Cancel parent before child delivery: must reject with 0 delivered commands and 0 leaked slots.
+        crate::chat::work::request_wait::cancel_request(&hub, "req-parent");
+        let err = message_bot_with_relay(&hub, &bot_b, "bot-b", "bot-c", "too late", None)
+            .expect_err("cancelled parent must block local relay dispatch");
+        assert!(err.to_string().contains("already ended or was cancelled"), "{err}");
+        assert!(c_rx.try_recv().is_err(), "no BotRequest should reach bot-c");
+        assert_eq!(hub.team.0.locked().messages, 0);
+
+        // Simulate the post-delivery concurrent cancel window via cancel_orphaned_local_relay:
+        // Cmd::CancelRequest must follow Cmd::BotRequest in FIFO order and clean up tracker/waiter.
+        hub.team.start_turn("bot-b", Turn::Request);
+        hub.team.set_active_relay("bot-b", "req-parent-2", 0, root);
+        crate::chat::work::request_wait::begin_turn(&hub, "bot-b", "bot-b", "req-parent-2", Access::Allow);
+        let receipt = message_bot_with_relay(&hub, &bot_b, "bot-b", "bot-c", "race work", None).unwrap();
+        let child_id = receipt["requestId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            hub.team.relay_tracker().lookup_for_cancel(&child_id),
+            relay::LocalCancelLookup::Active { .. }
+        ));
+
+        cancel_orphaned_local_relay(&hub, "bot-b", "req-parent-2", "bot-c", &child_id);
+        assert!(matches!(hub.team.relay_tracker().lookup_for_cancel(&child_id), relay::LocalCancelLookup::NotFound));
+        let first = c_rx.try_recv().expect("first queued command is BotRequest");
+        assert!(matches!(first, Cmd::BotRequest(ref req) if req.request_id() == child_id));
+        let second = c_rx.try_recv().expect("second queued command is CancelRequest");
+        assert!(matches!(second, Cmd::CancelRequest { ref request_id } if request_id == &child_id));
+        drop(first);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

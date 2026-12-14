@@ -43,13 +43,20 @@ pub fn access_of(hub: &Hub, cfg: &BotConfig) -> Access {
     }
 }
 
-/// Returns `(request_id, task_id, access)` if `cfg` is a request thread whose boxed `BotRequest` is still live.
-pub(crate) fn request_for_thread(hub: &Hub, cfg: &BotConfig) -> Option<(String, String, Access)> {
+/// Returns `(request_id, task_id, access, hops, relay)` if `cfg` is a request thread whose boxed `BotRequest` is still live.
+pub(crate) fn request_for_thread(
+    hub: &Hub,
+    cfg: &BotConfig,
+) -> Option<(String, String, Access, u8, Option<crate::chat::team::relay::RelayContext>)> {
     let task = super::task_of(&hub.store, cfg)?;
     if !matches!(task.source, Source::Request { .. }) {
         return None;
     }
-    hub.work.requests.locked().get(&task.id).map(|req| (req.request_id().to_owned(), task.id.clone(), req.access()))
+    hub.work
+        .requests
+        .locked()
+        .get(&task.id)
+        .map(|req| (req.request_id().to_owned(), task.id.clone(), req.access(), req.hops(), req.relay().cloned()))
 }
 
 /// `work_added` for a task that came from `source`.
@@ -206,11 +213,8 @@ pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
     dispatch(hub, bot);
 }
 
-/// Finds the live request `request_id` (parked on derived subtasks or still in `bot`'s box) and stops it.
-pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
-    if super::request_wait::cancel_request(hub, request_id) {
-        return Ok(true);
-    }
+/// Stops only the boxed `BotRequest` `request_id` in `bot`'s box (without re-entering `request_wait::cancel_request`).
+pub(crate) fn stop_boxed_request_only(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
     let task_id = {
         let requests = hub.work.requests.locked();
         requests.iter().find(|(_, req)| req.request_id() == request_id).map(|(task_id, _)| task_id.clone())
@@ -223,6 +227,14 @@ pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool>
         Err(err) if err.to_string().contains("already ended") => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// Finds the live request `request_id` (parked on derived subtasks/relays or still in `bot`'s box) and stops it.
+pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
+    if super::request_wait::cancel_request(hub, request_id) {
+        return Ok(true);
+    }
+    stop_boxed_request_only(hub, bot, request_id)
 }
 
 /// A row's title from `text`: its first line, as long as a title may be.

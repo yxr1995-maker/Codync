@@ -96,6 +96,7 @@ pub fn thread_may(chat: ChatOf, name: &str) -> bool {
         // The bot's chats with the user (only the lead bot's call to open a plan goes through).
         ChatOf::Bot | ChatOf::Group => true,
         _ if name == OPEN => false,
+        ChatOf::RequestThread => name == ADD || !chat_only(name),
         ChatOf::Thread => !chat_only(name),
     }
 }
@@ -978,9 +979,15 @@ mod tests {
         // Replace active turn with a newer request_id so req-m2 is no longer active.
         super::super::request_wait::begin_turn(&hub, "thread-req", "owner", "req-other", codync_network::Access::Allow);
 
-        let (reason, err) =
-            record_or_rollback_request_child(&hub, "thread-req", "owner", Some("req-m2"), "orphan-task-1", "Race child")
-                .expect_err("stale parent request must roll back child task");
+        let (reason, err) = record_or_rollback_request_child(
+            &hub,
+            "thread-req",
+            "owner",
+            Some("req-m2"),
+            "orphan-task-1",
+            "Race child",
+        )
+        .expect_err("stale parent request must roll back child task");
         assert_eq!(reason, Admission::Failed);
         assert!(err.to_string().contains("parent bot request already ended or was cancelled"), "{err}");
         assert!(tasks::load(&hub.store, "owner").is_empty(), "orphan child must be removed from box");

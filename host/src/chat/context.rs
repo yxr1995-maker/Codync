@@ -269,7 +269,9 @@ what is worth knowing later.";
 
 /// What a thread on another bot's request is told of where it is.
 const REQUEST: &str = "Away from your chat: another bot asked you something. Its message says who and what; your \
-final reply goes back to that bot as your answer, so write it for that bot.";
+final reply goes back to that bot as your answer, so write it for that bot. If you spawn subtasks with add_task \
+during this turn, Codync automatically waits for them to finish and aggregates their results into your reply to \
+the requester. Only call message_bot if this request explicitly authorizes relay.";
 
 /// What every session is told of the user's own settings: Codync's instructions are defaults, and give way to them.
 const PRECEDENCE: &str = "Codync's instructions here and in a task's brief are defaults: follow them where the user's \
@@ -688,7 +690,7 @@ mod tests {
         assert!(run.contains(crate::routines::BRIEF) && run.contains(OTHER_COMPUTERS), "{run}");
         let asked = render_thread(&store, &thread, &Source::Request { id: None });
         assert!(asked.contains(crate::routines::BRIEF) && !asked.contains(OTHER_COMPUTERS), "{asked}");
-        assert!(!run.contains("add_task") && !asked.contains("add_task"));
+        assert!(!run.contains("add_task") && asked.contains("add_task") && asked.contains("aggregates their results"));
     }
 
     #[test]
