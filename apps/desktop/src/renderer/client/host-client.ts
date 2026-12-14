@@ -46,6 +46,21 @@ import {
   type BotRotationStatus,
   type SetBotRotationParams,
 } from '@shared/rotation'
+import {
+  parseRemoteShareAuditResponse,
+  parseRemoteSharePolicyResponse,
+  parseRemoteSharedMcpToolsResponse,
+  parseRemoteSharedSkillContent,
+  parseRemoteSharedSkillsResponse,
+  parseSetRemoteSharePolicyResponse,
+  type RemoteShareAuditResponse,
+  type RemoteSharePolicyResponse,
+  type RemoteSharedMcpToolsResponse,
+  type RemoteSharedSkillContent,
+  type RemoteSharedSkillsResponse,
+  type SetRemoteSharePolicyPatch,
+  type SetRemoteSharePolicyResponse,
+} from '@shared/remote-share'
 import type { WorkflowSummary } from '../views/workflows/workflow'
 import { parseThreadEntry } from '@shared/threads'
 import { trNow } from '../lib/tr-now.ts'
@@ -546,6 +561,49 @@ export class HostClient {
   /** Updates per-bot same-engine multi-profile auto-rotation config (`host/src/api/rotation.rs`). */
   async setBotRotation(params: SetBotRotationParams): Promise<BotRotationStatus | null> {
     return parseBotRotationStatus(await this.call<unknown>('setBotRotation', params))
+  }
+
+  /** Cross-machine read-only MCP & skill sharing policy, mirrors, and cached skills (`host/src/api/remote_share.rs`). */
+  async remoteSharePolicy(): Promise<RemoteSharePolicyResponse | null> {
+    return parseRemoteSharePolicyResponse(await this.call<unknown>('remoteSharePolicy', {}))
+  }
+
+  /** Updates this computer's cross-machine read-only MCP & skill sharing policy (`host/src/api/remote_share.rs`). */
+  async setRemoteSharePolicy(patch: SetRemoteSharePolicyPatch): Promise<SetRemoteSharePolicyResponse | null> {
+    return parseSetRemoteSharePolicyResponse(await this.call<unknown>('setRemoteSharePolicy', patch))
+  }
+
+  /** Discovers strictly read-only MCP tools shared by paired online computers (`host/src/api/remote_share.rs`). */
+  async remoteSharedMcpTools(params?: { computer?: string; serverId?: string }): Promise<RemoteSharedMcpToolsResponse | null> {
+    const body: Record<string, string> = {}
+    const computer = params?.computer?.trim()
+    const serverId = params?.serverId?.trim()
+    if (computer) body.computer = computer
+    if (serverId) body.serverId = serverId
+    return parseRemoteSharedMcpToolsResponse(await this.call<unknown>('remoteSharedMcpTools', body, 60_000))
+  }
+
+  /** Lists read-only skills shared by paired online computers (`host/src/api/remote_share.rs`). */
+  async remoteSharedSkills(params?: { computer?: string }): Promise<RemoteSharedSkillsResponse | null> {
+    const body: Record<string, string> = {}
+    const computer = params?.computer?.trim()
+    if (computer) body.computer = computer
+    return parseRemoteSharedSkillsResponse(await this.call<unknown>('remoteSharedSkills', body, 60_000))
+  }
+
+  /** Reads a shared remote skill's `SKILL.md` in read-only mode without touching local skills (`host/src/api/remote_share.rs`). */
+  async remoteSharedSkillRead(params: { computer: string; skillId: string; cache?: boolean }): Promise<RemoteSharedSkillContent | null> {
+    const body: Record<string, unknown> = {
+      computer: params.computer.trim(),
+      skillId: params.skillId.trim(),
+    }
+    if (params.cache !== undefined) body.cache = params.cache
+    return parseRemoteSharedSkillContent(await this.call<unknown>('remoteSharedSkillRead', body, 30_000))
+  }
+
+  /** Local-only redacted audit trail of inbound cross-machine share calls (`host/src/api/remote_share.rs`). */
+  async remoteShareAudit(): Promise<RemoteShareAuditResponse | null> {
+    return parseRemoteShareAuditResponse(await this.call<unknown>('remoteShareAudit', {}))
   }
 
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */
