@@ -99,3 +99,18 @@ test('side ask quotes are recognised by flag, author and id', () => {
   assert.equal(isSideAskQuote({ id: 'side-ask:legacy', author: 'Side question', text: 'x' }), true)
   assert.equal(isSideAskQuote({ id: 'e1', author: 'user', text: 'x' }), false)
 })
+
+test('HostClient.sideAsk forwards optional quote anchor and omits it when absent', async () => {
+  const sent: unknown[] = []
+  const transport: HostTransport = {
+    call: (method, body) => { sent.push([method, body]); return Promise.resolve({ answer: 'ok' }) },
+    stream: () => () => {},
+  }
+  const client = new HostClient(transport)
+  await client.sideAsk('b', 'why?', [{ who: 'User', text: 'hi' }], [], { id: 'e1', author: 'Bot', text: 'quoted' })
+  await client.sideAsk('b', 'why?', [{ who: 'User', text: 'hi' }], [], null)
+  assert.deepEqual(sent, [
+    ['sideAsk', { botId: 'b', question: 'why?', context: [{ who: 'User', text: 'hi' }], history: [], quote: { id: 'e1', author: 'Bot', text: 'quoted' } }],
+    ['sideAsk', { botId: 'b', question: 'why?', context: [{ who: 'User', text: 'hi' }], history: [] }],
+  ])
+})

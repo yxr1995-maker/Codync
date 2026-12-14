@@ -17,6 +17,15 @@ test('side ask has no bottom bring-back control; the main-chat back button owns 
   assert.match(e2e, /getByRole\('button', \{ name: 'Bring conclusion to chat' \}\)\)\.toHaveCount\(0\)/)
 })
 
+test('side ask has no manual bottom clear control while keeping quote clear, retry and auto-clear', () => {
+  assert.doesNotMatch(panel, /side-ask-clear|side-ask-actions|\bonClear\b/)
+  assert.match(panel, /onClearQuote\?: \(\) => void/)
+  assert.match(panel, /<IconButton title=\{tr\('Clear'\)\} icon="xmark" size=\{20\} onClick=\{\(\) => onClearQuote\?\.\(\)\} \/>/)
+  assert.match(panel, /className="side-ask-retry press"[\s\S]*?session\.ask\(turn\.question\)/)
+  assert.doesNotMatch(chat, /onClear=\{sideAsk\.clear\}/)
+  assert.match(e2e, /getByRole\('button', \{ name: 'Clear', exact: true \}\)\)\.toHaveCount\(0\)/)
+})
+
 test('back attaches the raw conclusion as an explicit side-ask reply quote', () => {
   assert.match(chat, /function conclusionQuote\(conclusion: string\): ReplyQuote/)
   assert.match(chat, /id: `side-ask:\$\{crypto\.randomUUID\(\)\}`/)
@@ -38,6 +47,13 @@ test('a quote alone sends, carrying replyTo and clearing the quote bar', () => {
 test('historical side conclusions are labelled locally and cannot jump to a missing message', () => {
   assert.match(rows, /isSideAskQuote\(quote\) \? `\$\{tr\('Side question'\)\}: `/)
   assert.match(rows, /<QuoteRow quote=\{entry\.data\.replyTo\} jumps=\{!isSideAskQuote\(entry\.data\.replyTo\)\} \/>/)
+})
+
+test('closing side ask and switching quotes expand and clear stale side conversation history', () => {
+  assert.match(chat, /const closeSideAsk = useCallback\(\(\) => \{\s*sideAsk\.clear\(\)/)
+  assert.match(chat, /const expanded = expandSideQuote\(quote, chatEntries\)/)
+  assert.match(chat, /if \(!floatingSideAsk \|\| !sameSideQuote\(sideQuote, expanded\)/)
+  assert.match(chat, /sideAsk\.ask\(question, expanded, \{ supersede: true \}\)/)
 })
 
 const LANGUAGES = ['de', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-Hans', 'zh-Hant']

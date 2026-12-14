@@ -30,7 +30,7 @@ import { WorkCapsule } from './WorkCapsule'
 import { GroupTurnBanner } from './GroupTurnBanner'
 import { fill } from '@shared/fill'
 import { outsideQueue, waitingMessages } from './queued-messages'
-import { sideContext } from '@shared/side-ask'
+import { expandSideQuote, sideContext } from '@shared/side-ask'
 import { useSidePanelWidth } from './ChatSidePanel'
 import { CONVERSATION_MIN } from './side-panel-width'
 import { WindowBarSlots } from '../WindowBar'
@@ -109,6 +109,10 @@ import { RewindDialog, type RewindTarget } from './RewindDialog'
 import './chat.css'
 import './composer.css'
 import './chat-controls.css'
+
+function sameSideQuote(a: ReplyQuote | null, b: ReplyQuote | null): boolean {
+  return (a?.id ?? '') === (b?.id ?? '') && (a?.text ?? '') === (b?.text ?? '') && !!a?.part === !!b?.part
+}
 
 function conclusionQuote(conclusion: string): ReplyQuote {
   return {
@@ -215,22 +219,39 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
   const sideAsk = useSideAsk(botId, sideContextLines, group)
   // Every way into a side question — a message's action, the `/` menu, a typed `/side …` — opens this one window,
   // carrying the quoted message when there is one and asking at once when the typed command had a question.
-  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string) => {
-    setSideQuote(quote)
+  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string): boolean => {
+    const expanded = expandSideQuote(quote, chatEntries)
+    if (!floatingSideAsk || !sameSideQuote(sideQuote, expanded) || (!!question && !expanded && sideAsk.turns.length > 0)) {
+      sideAsk.clear()
+    }
     setFloatingSideAsk(true)
     setSideFocus((focus) => focus + 1)
-    if (question) void sideAsk.ask(question, quote)
-  }, [sideAsk])
-  const startSideQuestion = useCallback((quote: ReplyQuote) => showSideAsk(quote), [showSideAsk])
+    if (question) {
+      if (sideAsk.ask(question, expanded, { supersede: true })) {
+        setSideQuote(null)
+        return true
+      }
+      setSideQuote(expanded)
+      return false
+    }
+    setSideQuote(expanded)
+    return true
+  }, [chatEntries, floatingSideAsk, sideAsk, sideQuote])
+  const startSideQuestion = useCallback((quote: ReplyQuote) => { showSideAsk(quote) }, [showSideAsk])
   const openSideAsk = useCallback((question?: string, quote?: ReplyQuote | null) => showSideAsk(quote ?? null, question), [showSideAsk])
   const closeSideAsk = useCallback(() => {
+    sideAsk.clear()
     setFloatingSideAsk(false)
     setSideQuote(null)
-  }, [])
+  }, [sideAsk])
   const toggleSideAsk = useCallback(() => {
     if (floatingSideAsk) closeSideAsk()
-    else setFloatingSideAsk(true)
-  }, [floatingSideAsk, closeSideAsk])
+    else showSideAsk(null)
+  }, [floatingSideAsk, closeSideAsk, showSideAsk])
+  useEffect(() => {
+    setFloatingSideAsk(false)
+    setSideQuote(null)
+  }, [botId])
   const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, setComposerFocus)
   // Read only while the conversation shows.
   useReading(store, botId, !covered)
@@ -1018,7 +1039,6 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           quote={sideQuote}
           onClearQuote={() => setSideQuote(null)}
           focusRequest={sideFocus}
-          onClear={sideAsk.clear}
         />
       </FloatingSideAskWindow>
       <RewindDialog target={rewinding} onClose={() => setRewinding(null)} />
@@ -1096,18 +1116,35 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact?
   const sideContextLines = useMemo(() => sideContext(chatEntries, bot?.name ?? ''), [botId, bot?.name, chatEntries])
   const sideAsk = useSideAsk(botId, sideContextLines, group)
   const allowSideQuestion = !store.mismatch && !!bot
-  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string) => {
-    setSideQuote(quote)
+  const showSideAsk = useCallback((quote: ReplyQuote | null, question?: string): boolean => {
+    const expanded = expandSideQuote(quote, chatEntries)
+    if (!floatingSideAsk || !sameSideQuote(sideQuote, expanded) || (!!question && !expanded && sideAsk.turns.length > 0)) {
+      sideAsk.clear()
+    }
     setFloatingSideAsk(true)
     setSideFocus((focus) => focus + 1)
-    if (question) void sideAsk.ask(question, quote)
-  }, [sideAsk])
-  const startSideQuestion = useCallback((quote: ReplyQuote) => showSideAsk(quote), [showSideAsk])
+    if (question) {
+      if (sideAsk.ask(question, expanded, { supersede: true })) {
+        setSideQuote(null)
+        return true
+      }
+      setSideQuote(expanded)
+      return false
+    }
+    setSideQuote(expanded)
+    return true
+  }, [chatEntries, floatingSideAsk, sideAsk, sideQuote])
+  const startSideQuestion = useCallback((quote: ReplyQuote) => { showSideAsk(quote) }, [showSideAsk])
   const openSideAsk = useCallback((question?: string, quote?: ReplyQuote | null) => showSideAsk(quote ?? null, question), [showSideAsk])
   const closeSideAsk = useCallback(() => {
+    sideAsk.clear()
     setFloatingSideAsk(false)
     setSideQuote(null)
-  }, [])
+  }, [sideAsk])
+  useEffect(() => {
+    setFloatingSideAsk(false)
+    setSideQuote(null)
+  }, [botId])
   const bringSideAskBack = useSideAskBack(closeSideAsk, sideAsk, setReplyTo, null)
   const [trace, setTrace] = useState(false)
   const [line, setLine] = useState<string | null>(null)
@@ -1141,7 +1178,6 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact?
           quote={sideQuote}
           onClearQuote={() => setSideQuote(null)}
           focusRequest={sideFocus}
-          onClear={sideAsk.clear}
         />
       </FloatingSideAskWindow>
       <Sheet open={trace} onClose={() => setTrace(false)} width={620} height={560}><TraceView botId={botId} /></Sheet>

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { fill } from '@shared/fill'
 import type { ReplyQuote } from '@shared/models'
-import { sideActionsShown, type SideAskFailure } from '@shared/side-ask'
+import type { SideAskFailure } from '@shared/side-ask'
 import { IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
@@ -12,15 +12,13 @@ import './side-ask.css'
 /**
  * The side conversation: a title, what it is reading, its own turns and message box, and the action that puts its
  * newest conclusion back into the main composer through the window's back button. In the floating window the window's
- * own bar carries the title and the back action, the panel keeps only the conversation, and its actions appear once
- * there is an answer.
+ * own bar carries the title and the back action, so the panel keeps only the conversation.
  */
-export function SideAskPanel({ name, contextCount, session, onClose, onClear, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
+export function SideAskPanel({ name, contextCount, session, onClose, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
   name: string
   contextCount: number
   session: SideAskSession
   onClose: () => void
-  onClear: () => void
   /** The message this question quotes, shown above the box until it is asked or cleared. */
   quote?: ReplyQuote | null
   onClearQuote?: () => void
@@ -77,18 +75,23 @@ export function SideAskPanel({ name, contextCount, session, onClose, onClear, qu
               </div>
             ) : (
               <div className="side-ask-bubble answer error">
-                <p className="side-ask-text">{failureText(turn.error, tr)}</p>
+                <p className="side-ask-text">{failureText(turn.error, turn.detail, tr)}</p>
+                <button
+                  className="side-ask-retry press"
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    session.ask(turn.question)
+                  }}
+                >
+                  {tr('Try again')}
+                </button>
               </div>
             )}
           </div>
         ))}
       </div>
       <footer className="side-ask-footer">
-        <ComposerReveal open={sideActionsShown(session.turns.length)}>
-          <div className="side-ask-actions">
-            <button className="side-ask-clear press" onClick={onClear} disabled={!session.turns.length && !session.draft}>{tr('Clear')}</button>
-          </div>
-        </ComposerReveal>
         <ComposerReveal open={!!quote}>
           <div className="side-ask-quote">
             <span className="side-ask-quote-text">{quote?.text ?? ''}</span>
@@ -97,7 +100,7 @@ export function SideAskPanel({ name, contextCount, session, onClose, onClear, qu
         </ComposerReveal>
         <form className="side-ask-composer" onSubmit={(event) => {
           event.preventDefault()
-          void session.ask(undefined, quote)
+          if (session.ask(undefined, quote)) onClearQuote?.()
         }}>
           <input
             ref={input}
@@ -117,7 +120,7 @@ export function SideAskPanel({ name, contextCount, session, onClose, onClear, qu
   )
 }
 
-function failureText(failure: SideAskFailure, tr: (text: string) => string): string {
+function failureText(failure: SideAskFailure, detail: string | undefined, tr: (text: string) => string): string {
   switch (failure) {
     case 'group':
       return tr('The side question failed. Try again.')
@@ -125,7 +128,17 @@ function failureText(failure: SideAskFailure, tr: (text: string) => string): str
       return tr("This computer doesn't support side questions yet. Update Codync and try again.")
     case 'unsupported-agent':
       return tr('Side question needs a tool-free endpoint. Start Magpie or set CODYNC_SIDE_FALLBACK_URL.')
+    case 'timeout':
+      return `${tr('Connection timed out')} · ${tr('The side question failed. Try again.')}`
+    case 'unreachable':
+      return `${tr("Can't reach")} · ${tr('The side question failed. Try again.')}`
+    case 'http-error':
+      return detail ? `${tr('The side question failed. Try again.')} (${detail})` : tr('The side question failed. Try again.')
     case 'failed':
       return tr('The side question failed. Try again.')
+    default: {
+      const _exhaustive: never = failure
+      return _exhaustive
+    }
   }
 }

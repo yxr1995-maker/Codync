@@ -263,48 +263,22 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     await expect(transcript).not.toContainText('TRY_ECHO')
     expect(await mainMessages.count()).toBe(beforeMessages)
 
-    // No second bring-back control in the footer; the top-left button carries that action.
+    // No second bring-back control or manual Clear button in the footer; the top-left button carries bring-back.
     await expect(panel.getByRole('button', { name: 'Bring conclusion to chat' })).toHaveCount(0)
+    await expect(panel.getByRole('button', { name: 'Clear', exact: true })).toHaveCount(0)
+    await expect(panel.locator('.side-ask-clear')).toHaveCount(0)
+    await expect(panel.locator('.side-ask-actions')).toHaveCount(0)
 
-    await panel.locator('.side-ask-input').fill('draft kept')
-    const turns = await panel.locator('.side-ask-turn').count()
+    await panel.locator('.side-ask-input').fill('draft cleared on close')
     await back.click()
     await expect(panel).toHaveCount(0)
     await expect(page.locator('.composer-reply-quote')).toContainText(`Side question: “${conclusion}”`)
     await expect(draft).toHaveAttribute('data-value', '')
     expect(await mainMessages.count()).toBe(beforeMessages)
-    await page.locator('.composer-reply').getByRole('button', { name: 'Cancel reply' }).click()
-    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
-
-    await draft.fill('/side')
-    await draft.press('Enter')
-    await expect(panel).toBeVisible()
-    await expect(panel.locator('.side-ask-input')).toHaveValue('draft kept')
-    await expect(panel.locator('.side-ask-turn')).toHaveCount(turns)
-    // The top-right × closes without bringing anything back, even with a conclusion available.
-    await panel.getByRole('button', { name: 'Close side question' }).click()
-    await expect(panel).toHaveCount(0)
-    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
-
-    await draft.fill('/side')
-    await draft.press('Enter')
-    await expect(panel).toBeVisible()
-    // A composing IME keeps its own Escape; a normal Escape closes without a quote.
-    await page.evaluate(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, keyCode: 229, bubbles: true }))
-    })
-    await expect(panel).toBeVisible()
-    await page.keyboard.press('Escape')
-    await expect(panel).toHaveCount(0)
-    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
-
-    await draft.fill('/side')
-    await draft.press('Enter')
-    await expect(panel).toBeVisible()
-    await back.click()
-    await expect(panel).toHaveCount(0)
-    await expect(page.locator('.composer-reply-quote')).toContainText(`Side question: “${conclusion}”`)
-    // Empty body with only the quote bar: send carries the conclusion to the host and clears the bar.
+    // Empty body with only the quote bar: Send button is enabled and carries the conclusion to the host.
+    const sendButton = page.locator('.composer .composer-send')
+    await expect(sendButton).toHaveAttribute('aria-label', 'Send')
+    await expect(sendButton).toBeEnabled()
     await draft.press('Enter')
     await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
     await expect(transcript.locator('.bubble.user').last()).toContainText(`Side question: “${conclusion}”`)
@@ -315,12 +289,41 @@ test('side ask has a back entry, eight resizable edges, hairline feedback and sa
     expect(stored?.sideAsk).toBe(true)
     expect(stored?.text).toContain('Question: TRY_ECHO second?')
 
-    // No answer yet: the top-left button only closes, with no quote, draft injection or transcript change.
+    // Reopening via `/side` after close/bring-back starts with a cleared session.
     await draft.fill('/side')
     await draft.press('Enter')
     await expect(panel).toBeVisible()
-    await panel.getByRole('button', { name: 'Clear', exact: true }).click()
+    await expect(panel.locator('.side-ask-turn')).toHaveCount(0)
+    await expect(panel.locator('.side-ask-input')).toHaveValue('')
+
+    // Ask, verify history stays while open without a Clear button, close with ×, and verify history clears on next open.
+    await panel.locator('.side-ask-input').fill('TRY_ECHO close-x?')
+    await panel.locator('.side-ask-send').click()
+    await expect(panel.locator('.side-ask-bubble.answer').first()).toContainText('Question: TRY_ECHO close-x?')
+    await expect(panel.getByRole('button', { name: 'Clear', exact: true })).toHaveCount(0)
+    await panel.getByRole('button', { name: 'Close side question' }).click()
+    await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
+
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
+    await expect(panel.locator('.side-ask-turn')).toHaveCount(0)
+    // A composing IME keeps its own Escape; a normal Escape closes without a quote.
+    await page.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, keyCode: 229, bubbles: true }))
+    })
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(panel).toHaveCount(0)
+    await expect(page.locator('.composer-reply-quote')).toHaveCount(0)
+
+    // Reopen after Escape (history cleared automatically), verify no Clear button, and confirm top-left Back with no answer closes cleanly.
+    await draft.fill('/side')
+    await draft.press('Enter')
+    await expect(panel).toBeVisible()
     await expect(panel.locator('.side-ask-bubble')).toHaveCount(0)
+    await expect(panel.getByRole('button', { name: 'Clear', exact: true })).toHaveCount(0)
     await back.click()
     await expect(panel).toHaveCount(0)
     await expect(page.locator('.composer-reply-quote')).toHaveCount(0)

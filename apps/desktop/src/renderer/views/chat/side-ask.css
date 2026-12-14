@@ -143,37 +143,26 @@
   white-space: pre-wrap;
 }
 
+.side-ask-retry {
+  margin-top: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.side-ask-retry:disabled {
+  opacity: 0.4;
+}
+
 .side-ask-footer {
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 8px 16px 16px;
-}
-
-.side-ask-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-/* Clear is a secondary action: light, at the weight of the text it acts on. */
-.side-ask-clear {
-  height: var(--control-height);
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-body);
-  font-weight: 500;
-  color: var(--tertiary);
-}
-
-.side-ask-clear:hover {
-  color: var(--text);
-}
-
-.side-ask-clear:disabled {
-  opacity: 0.4;
 }
 
 .side-ask-composer {

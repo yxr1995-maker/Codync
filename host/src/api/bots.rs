@@ -800,7 +800,17 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                     })
                 })
                 .collect();
-            let answer = crate::chat::side::ask_read_only(hub, bot, question, &context, &history).await?;
+            let quote = b["quote"].as_object().and_then(|obj| {
+                let text = obj.get("text")?.as_str()?.trim();
+                (!text.is_empty()).then(|| crate::chat::side::SideQuote {
+                    id: obj.get("id").and_then(Value::as_str).map(str::to_owned),
+                    author: obj.get("author").and_then(Value::as_str).map(str::to_owned),
+                    text: text.to_owned(),
+                    part: obj.get("part").and_then(Value::as_bool).unwrap_or(false),
+                })
+            });
+            let answer =
+                crate::chat::side::ask_read_only(hub, bot, question, &context, &history, quote.as_ref()).await?;
             json!({"answer": answer})
         }
         // A voice call is on (its audio flows): the lead speaks first.
@@ -1185,6 +1195,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn side_ask_rpc_validates_anchors_quote_and_writes_no_entries() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let dir = std::env::temp_dir().join(format!("codync-api-side-ask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/team_agent.py");
+        let bot: crate::store::BotConfig = serde_json::from_value(json!({
+            "id": "b1",
+            "name": "Tester",
+            "backend": "fixture",
+            "cwd": &dir,
+            "command": codync_agent::shell::python(&agent),
+            "notify": false,
+        }))
+        .unwrap();
+        hub.store.save_bot(&bot).unwrap();
+        let empty_q = call(&hub, &Caller::Local, "sideAsk", json!({"botId": "b1", "question": "   "})).await;
+        assert!(empty_q.is_err(), "empty question must fail");
+
+        let res = call(
+            &hub,
+            &Caller::Local,
+            "sideAsk",
+            json!({
+                "botId": "b1",
+                "question": "TRY_ECHO why?",
+                "context": [{"who": "User", "text": "ship it"}],
+                "history": [{"question": "first?", "answer": "yes"}],
+                "quote": {"id": "e1", "author": "Tester", "text": "Xingchi: loop detected\nline two", "part": false},
+            }),
+        )
+        .await
+        .unwrap();
+        let answered = match res {
+            ControlFlow::Break(value) => value,
+            ControlFlow::Continue(_) => panic!("sideAsk handled"),
+        };
+        let answer = answered["answer"].as_str().unwrap();
+        assert!(
+            answer.starts_with(r#"<side_ask_focus kind="quoted_message" author="Tester" message_id="e1">"#),
+            "{answer}"
+        );
+        assert!(answer.contains("Xingchi: loop detected\nline two"), "{answer}");
+        assert!(answer.contains("</side_ask_focus>"), "{answer}");
+        assert!(answer.contains("User: ship it"), "{answer}");
+        assert!(answer.contains("Q: first?\nA: yes"), "{answer}");
+        assert!(answer.contains("Question: TRY_ECHO why?"), "{answer}");
+        assert!(hub.store.history("b1", i64::MAX, 100).unwrap().is_empty(), "sideAsk writes no entries");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn preview_attachment_supports_pdf_markdown_csv_and_xlsx() {
         let fixture = Fixture::new();
         let pdf = fixture.read(&fixture.upload("report.pdf", b"%PDF-1.4\n%%EOF\n")).await.unwrap();
@@ -1318,7 +1379,8 @@ mod tests {
         assert_eq!(docx["kind"], "docx");
         assert_eq!(docx["encoding"], "base64");
 
-        let html = fixture.read(&fixture.upload("chart.html", b"<html><body><h1>Chart</h1></body></html>")).await.unwrap();
+        let html =
+            fixture.read(&fixture.upload("chart.html", b"<html><body><h1>Chart</h1></body></html>")).await.unwrap();
         assert_eq!(html["kind"], "html");
         assert!(html["content"].as_str().unwrap().contains("<h1>Chart</h1>"));
 
