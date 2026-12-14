@@ -19,6 +19,7 @@ import { useModeMenu } from './mode-menu'
 import { loginSeats } from './seats'
 import { AgentStepBanner, FallbacksRow } from './Fallbacks'
 import { AgentStepRow } from './AgentStepRow'
+import { BotRotationSection, useBotRotation } from './BotRotationSection'
 import { errorText, isValid, lastPathComponent, normalized, useFollowSaved, usePlugins, type Plugins } from './drafts'
 import { FormSheet } from '../marketplace/pieces'
 import { SkillSheet, type SkillRef } from '../marketplace/SkillSheet'
@@ -231,6 +232,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
   const models = useAgentModels(draft.backend, draft.loginProfile, draft.id ?? remote?.botId ?? null)
   const modes = useModeMenu(draft.mode ?? null, models, (mode) => set('mode', mode))
   const saved = !remote && draft.id ? (store.bots.get(draft.id) ?? null) : null
+  const rotation = useBotRotation(!remote ? saved : null, draft.backend, draft.loginProfile ?? null)
   const remoteSourceMeta = remote ? resolveBotSourceMeta({ id: draft.id ?? remote.botId }, store, { computer: remote.targetHost, network: remote.network }) : null
 
   const backends = store.hello?.backends ?? []
@@ -344,6 +346,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, r
           {step}
           {agent}
           {fallbacks}
+          {rotation.mode !== 'hidden' && rotation.status ? <BotRotationSection key="rotation" rotation={rotation} /> : null}
           {threadSettings}
         </CardSection>
         <CardSection title="Profile" fold="bot.profile">

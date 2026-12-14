@@ -472,3 +472,52 @@ button.member-row:hover {
 .project-file-row {
   padding-left: 12px;
 }
+
+/* Same-engine profile rotation controls (BotRotationSection.tsx). */
+.bot-rotation-section {
+  width: 100%;
+  min-width: 0;
+}
+.bot-rotation-group {
+  width: 100%;
+  min-width: 0;
+  padding-top: 2px;
+}
+.bot-rotation-row {
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+}
+.bot-rotation-row.unavailable {
+  opacity: 0.72;
+}
+.bot-rotation-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  white-space: nowrap;
+}
+.bot-rotation-badge.attention {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+}
+.bot-rotation-reset {
+  min-height: calc(24px * var(--scale));
+  padding: 0 10px;
+  font-size: var(--text-caption);
+}
+.bot-rotation-action {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+}
+.bot-rotation-status-row {
+  min-height: 22px;
+  padding: 0 2px;
+}
+.bot-rotation-control-disabled {
+  display: inline-flex;
+  opacity: 0.4;
+  pointer-events: none;
+}

@@ -12,9 +12,12 @@ use crate::store::{BotConfig, Fallback, Store};
 use codync_agent::backends::agent_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+pub const MIN_COOLDOWN_MS: i64 = 60_000;
+pub const MAX_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+pub const MAX_ROTATION_PROFILES: usize = 32;
 
 fn yes() -> bool {
     true
@@ -36,8 +39,125 @@ pub struct RotationConfig {
     pub cooldown_ms: i64,
 }
 
+impl Default for RotationConfig {
+    fn default() -> Self {
+        Self { enabled: true, profiles: Vec::new(), cooldown_ms: DEFAULT_COOLDOWN_MS }
+    }
+}
+
+/// Sanitized login profile metadata returned by `botRotationStatus` (never carries secrets).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub signed_in: bool,
+    pub delegated: bool,
+    pub usable: bool,
+}
+
 pub fn rotation_key(bot: &str) -> String {
     format!("rotate.{bot}")
+}
+
+/// Reads `rotate.<bot>` directly without thread-owner fallback.
+pub fn own_rotation_config(store: &Store, bot_id: &str) -> Option<RotationConfig> {
+    let raw = store.kv_get(&rotation_key(bot_id))?;
+    serde_json::from_str::<RotationConfig>(&raw).ok()
+}
+
+/// Validates a per-bot rotation cooldown duration in milliseconds (`60_000..=86_400_000`).
+pub fn validate_cooldown_ms(ms: i64) -> anyhow::Result<i64> {
+    if !(MIN_COOLDOWN_MS..=MAX_COOLDOWN_MS).contains(&ms) {
+        anyhow::bail!("`cooldownMs` must be between {MIN_COOLDOWN_MS} and {MAX_COOLDOWN_MS} ms");
+    }
+    Ok(ms)
+}
+
+/// Validates and deduplicates rotation profile IDs for `backend` (`""` stands for the engine's default login).
+pub fn validate_and_dedup_profiles(store: &Store, backend: &str, profiles: &[String]) -> anyhow::Result<Vec<String>> {
+    if profiles.len() > MAX_ROTATION_PROFILES {
+        anyhow::bail!("`profiles` accepts at most {MAX_ROTATION_PROFILES} entries");
+    }
+    let target_agent = agent_id(backend);
+    let saved_agents: HashMap<String, String> =
+        login_profiles::all(store).into_iter().map(|p| (p.account.id, p.account.agent)).collect();
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(profiles.len());
+    for entry in profiles {
+        if entry.is_empty() {
+            if seen.insert(String::new()) {
+                deduped.push(String::new());
+            }
+            continue;
+        }
+        if entry.trim().is_empty() {
+            anyhow::bail!("invalid login profile id");
+        }
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
+        let Some(agent) = saved_agents.get(entry) else {
+            anyhow::bail!("That login profile was removed from this computer.");
+        };
+        if agent != target_agent {
+            anyhow::bail!("login profile `{entry}` belongs to `{agent}`, not `{target_agent}`");
+        }
+        deduped.push(entry.clone());
+    }
+    Ok(deduped)
+}
+
+/// Validates and persists `config` under `kv` key `rotate.<bot_id>`.
+pub fn save_rotation_config(store: &Store, bot_id: &str, config: &RotationConfig) -> anyhow::Result<()> {
+    if config.profiles.len() > MAX_ROTATION_PROFILES {
+        anyhow::bail!("`profiles` accepts at most {MAX_ROTATION_PROFILES} entries");
+    }
+    validate_cooldown_ms(config.cooldown_ms)?;
+    let raw = serde_json::to_string(config)?;
+    store.kv_set(&rotation_key(bot_id), &raw)
+}
+
+/// Lists all same-engine login slots (default login if applicable + saved profiles) with usability flags.
+pub fn available_profiles(store: &Store, cfg: &BotConfig) -> Vec<AvailableProfile> {
+    let target_agent = agent_id(&cfg.backend);
+    let mut out = Vec::new();
+    let custom_command = cfg.backend == "custom" || cfg.command.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if !custom_command {
+        let name = login_profiles::usage_rows(store, target_agent).0.unwrap_or_else(|| "Default".to_owned());
+        let signed_in =
+            codync_agent::backends::apply_prompt_refusal(target_agent, codync_agent::backends::signed_in(target_agent))
+                .unwrap_or(true);
+        out.push(AvailableProfile {
+            id: String::new(),
+            name,
+            kind: "default",
+            signed_in,
+            delegated: false,
+            usable: signed_in,
+        });
+    }
+    for p in login_profiles::all(store) {
+        if p.account.agent != target_agent {
+            continue;
+        }
+        let kind = match p.kind {
+            login_profiles::Kind::Account => "account",
+            login_profiles::Kind::ApiKey => "apiKey",
+        };
+        let signed_in = login_profiles::is_usable(&p);
+        let delegated = crate::agent::profile_sync::is_delegated(store, &p.account.id);
+        out.push(AvailableProfile {
+            id: p.account.id.clone(),
+            name: p.called(),
+            kind,
+            signed_in,
+            delegated,
+            usable: signed_in && !delegated,
+        });
+    }
+    out
 }
 
 /// Reads `rotate.<bot>`, or for a thread whose backend matches its owner bot, falls back to `rotate.<owner>`.
@@ -199,20 +319,12 @@ mod tests {
         login_profiles::note_signed_in(&store, "other", true);
         // Empty API key (should be skipped) vs populated API key (should be included)
         let _empty_key = login_profiles::add(&store, "claude", Kind::ApiKey).await.unwrap();
-        let ready_key = login_profiles::add(&store, "claude", Kind::ApiKey).await.unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let ready_key =
+            login_profiles::add(&store, "claude", Kind::ApiKey).await.unwrap()["id"].as_str().unwrap().to_owned();
         let vars = json!({"ANTHROPIC_API_KEY": "sk-test-ready"});
-        login_profiles::keys::set(&store, &ready_key, vars.as_object().unwrap(), &[])
-            .await
-            .unwrap();
+        login_profiles::keys::set(&store, &ready_key, vars.as_object().unwrap(), &[]).await.unwrap();
 
-        let cfg = bot_cfg(
-            "claude",
-            None,
-            vec![Fallback { backend: "codex".into(), ..Fallback::default() }],
-        );
+        let cfg = bot_cfg("claude", None, vec![Fallback { backend: "codex".into(), ..Fallback::default() }]);
         let chain = chain_after_zero(&store, &cfg);
         let labels: Vec<_> = chain.iter().map(|f| (f.backend.as_str(), f.login_profile.as_deref())).collect();
         assert_eq!(
@@ -240,30 +352,91 @@ mod tests {
                 &json!({"enabled": true, "profiles": ["p1", "p2", "p3", ""], "cooldownMs": 30000}).to_string(),
             )
             .unwrap();
-        let cfg = bot_cfg(
-            "antigravity",
-            Some("p2"),
-            vec![Fallback { backend: "codex".into(), ..Fallback::default() }],
-        );
+        let cfg = bot_cfg("antigravity", Some("p2"), vec![Fallback { backend: "codex".into(), ..Fallback::default() }]);
         let chain = chain_after_zero(&store, &cfg);
         let order: Vec<_> = chain.iter().map(|f| (f.backend.as_str(), f.login_profile.as_deref())).collect();
         assert_eq!(
             order,
-            [
-                ("antigravity", Some("p3")),
-                ("antigravity", None),
-                ("antigravity", Some("p1")),
-                ("codex", None),
-            ]
+            [("antigravity", Some("p3")), ("antigravity", None), ("antigravity", Some("p1")), ("codex", None),]
         );
         assert_eq!(cooldown_ms(&store, &cfg), Some(30_000));
 
         // Explicit opt-out disables same-engine auto-rotation even when multiple signed-in profiles exist.
-        store
-            .kv_set("rotate.b1", &json!({"enabled": false, "profiles": ["p1", "p2"]}).to_string())
-            .unwrap();
+        store.kv_set("rotate.b1", &json!({"enabled": false, "profiles": ["p1", "p2"]}).to_string()).unwrap();
         let disabled = chain_after_zero(&store, &cfg);
         let order: Vec<_> = disabled.iter().map(|f| (f.backend.as_str(), f.login_profile.as_deref())).collect();
         assert_eq!(order, [("codex", None)]);
+    }
+
+    #[test]
+    fn validate_cooldown_ms_enforces_bounds() {
+        assert!(validate_cooldown_ms(-1).is_err());
+        assert!(validate_cooldown_ms(0).is_err());
+        assert!(validate_cooldown_ms(MIN_COOLDOWN_MS - 1).is_err());
+        assert_eq!(validate_cooldown_ms(MIN_COOLDOWN_MS).unwrap(), MIN_COOLDOWN_MS);
+        assert_eq!(validate_cooldown_ms(MAX_COOLDOWN_MS).unwrap(), MAX_COOLDOWN_MS);
+        assert!(validate_cooldown_ms(MAX_COOLDOWN_MS + 1).is_err());
+    }
+
+    #[test]
+    fn validate_and_dedup_profiles_checks_engine_and_preserves_order() {
+        let store = Store::open(Path::new(":memory:")).expect("store");
+        login_profiles::tests::insert(&store, &[("p1", "claude"), ("p2", "claude"), ("other", "codex")]);
+
+        let valid = validate_and_dedup_profiles(
+            &store,
+            "claude",
+            &["p2".into(), "".into(), "p1".into(), "p2".into(), "".into()],
+        )
+        .expect("valid list");
+        assert_eq!(valid, vec!["p2".to_owned(), String::new(), "p1".to_owned()]);
+
+        assert!(validate_and_dedup_profiles(&store, "claude", &["   ".into()]).is_err());
+        assert!(validate_and_dedup_profiles(&store, "claude", &["missing".into()]).is_err());
+        assert!(validate_and_dedup_profiles(&store, "claude", &["other".into()]).is_err());
+
+        let at_limit = vec!["p1".to_owned(); MAX_ROTATION_PROFILES];
+        assert_eq!(validate_and_dedup_profiles(&store, "claude", &at_limit).unwrap(), vec!["p1".to_owned()]);
+        let over_limit = vec!["p1".to_owned(); MAX_ROTATION_PROFILES + 1];
+        assert!(validate_and_dedup_profiles(&store, "claude", &over_limit).is_err());
+        let oversized_cfg = RotationConfig { enabled: true, profiles: over_limit, cooldown_ms: DEFAULT_COOLDOWN_MS };
+        assert!(save_rotation_config(&store, "b1", &oversized_cfg).is_err());
+        assert!(own_rotation_config(&store, "b1").is_none());
+    }
+
+    #[tokio::test]
+    async fn available_profiles_reports_usability_and_skips_custom_default() {
+        let store = Store::open(Path::new(":memory:")).expect("store");
+        *store.secret_key.locked() = Some(zeroize::Zeroizing::new(vec![9; 32]));
+        login_profiles::tests::insert(
+            &store,
+            &[("signed-out", "claude"), ("signed-in", "claude"), ("codex-1", "codex")],
+        );
+        login_profiles::note_signed_in(&store, "signed-in", true);
+
+        let empty_key =
+            login_profiles::add(&store, "claude", Kind::ApiKey).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let ready_key =
+            login_profiles::add(&store, "claude", Kind::ApiKey).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let vars = json!({"ANTHROPIC_API_KEY": "sk-test-available"});
+        login_profiles::keys::set(&store, &ready_key, vars.as_object().unwrap(), &[]).await.unwrap();
+
+        let cfg = bot_cfg("claude", None, Vec::new());
+        let list = available_profiles(&store, &cfg);
+        assert_eq!(list[0].id, "");
+        assert_eq!(list[0].kind, "default");
+        assert!(list[0].usable);
+
+        let by_id = |id: &str| list.iter().find(|p| p.id == id).expect(id);
+        assert!(!by_id("signed-out").usable);
+        assert!(!by_id("signed-out").signed_in);
+        assert!(by_id("signed-in").usable);
+        assert!(!by_id(&empty_key).usable);
+        assert!(by_id(&ready_key).usable);
+        assert!(list.iter().all(|p| p.id != "codex-1"));
+
+        let mut custom = bot_cfg("custom", None, Vec::new());
+        custom.command = Some("my-agent --acp".into());
+        assert!(available_profiles(&store, &custom).is_empty());
     }
 }

@@ -41,6 +41,11 @@ import type {
   SetOAuthLoginProfileOwnershipResult,
   SyncLoginProfilesEnvResult,
 } from '@shared/profile-sync'
+import {
+  parseBotRotationStatus,
+  type BotRotationStatus,
+  type SetBotRotationParams,
+} from '@shared/rotation'
 import type { WorkflowSummary } from '../views/workflows/workflow'
 import { parseThreadEntry } from '@shared/threads'
 import { trNow } from '../lib/tr-now.ts'
@@ -531,6 +536,16 @@ export class HostClient {
     clearRemote?: boolean
   }): Promise<SetOAuthLoginProfileOwnershipResult> {
     return this.call('setOAuthLoginProfileOwnership', body, 60_000)
+  }
+
+  /** Same-engine multi-profile auto-rotation status for a bot (`host/src/api/rotation.rs`). */
+  async botRotationStatus(botId: string): Promise<BotRotationStatus | null> {
+    return parseBotRotationStatus(await this.call<unknown>('botRotationStatus', { botId }))
+  }
+
+  /** Updates per-bot same-engine multi-profile auto-rotation config (`host/src/api/rotation.rs`). */
+  async setBotRotation(params: SetBotRotationParams): Promise<BotRotationStatus | null> {
+    return parseBotRotationStatus(await this.call<unknown>('setBotRotation', params))
   }
 
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */

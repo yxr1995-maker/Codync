@@ -20,6 +20,7 @@ mod plugins;
 mod profile_sync;
 mod remote;
 mod remote_share;
+mod rotation;
 mod workflows;
 mod workspace;
 
@@ -156,6 +157,9 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         return Ok(result);
     }
     if let Some(result) = remote_share::call(hub, caller, method, &b).await? {
+        return Ok(result);
+    }
+    if let Some(result) = rotation::call(hub, caller, method, &b)? {
         return Ok(result);
     }
     // Each method group answers its own methods and hands the body back otherwise.
