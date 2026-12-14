@@ -410,6 +410,18 @@ impl BotReply {
         self.entry = Some(entry);
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = request_id.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_outcome(mut self, outcome: std::result::Result<String, String>) -> Self {
+        self.outcome = outcome;
+        self
+    }
 }
 
 /// Hands `reply` to `sender` where it asked: its chat in the conversation `origin`, while it is still in it, else its
@@ -656,7 +668,9 @@ impl MessageLifetime {
         }
         self.finished = true;
         let (status, detail, outcome) = match end {
-            End::Replied { text, .. } => (RequestStatus::Completed, "Completed.", Ok(truncate(text, MAX_MESSAGE_BYTES))),
+            End::Replied { text, .. } => {
+                (RequestStatus::Completed, "Completed.", Ok(truncate(text, MAX_MESSAGE_BYTES)))
+            }
             End::Failed(why) => (RequestStatus::Failed, *why, Err((*why).to_owned())),
             End::Cancelled(why) => (RequestStatus::Cancelled, *why, Err((*why).to_owned())),
         };
@@ -1065,7 +1079,10 @@ fn check_request(hub: &Hub, turn: &str, message: &str) -> Result<()> {
     check_message(message)?;
     hub.ceilings.check_tool(turn, "message_bot")?;
     // The reply would come back to the sender's own chat, away from the user group that asked.
-    if hub.runtime(turn).lane.is_some_and(|lane| lane.chat != turn && conversation::get(&hub.store, &lane.chat).is_none())
+    if hub
+        .runtime(turn)
+        .lane
+        .is_some_and(|lane| lane.chat != turn && conversation::get(&hub.store, &lane.chat).is_none())
     {
         bail!("message_bot isn't available in a group chat: @-mention the room's members instead");
     }
@@ -1255,7 +1272,9 @@ fn message_bot_with_relay(
             Some(&next_relay),
             max_hops,
         );
-        if let Err(err) = lifetime.deliver_with_relay(&target.id, &conversation.id, access, prompt, Some(next_relay.clone())) {
+        if let Err(err) =
+            lifetime.deliver_with_relay(&target.id, &conversation.id, access, prompt, Some(next_relay.clone()))
+        {
             crate::chat::work::request_wait::rollback_child_relay(hub, turn, &parent_request_id, &id);
             hub.team.relay_tracker().unregister_request(&id);
             return Err(err);
@@ -1312,7 +1331,16 @@ fn message_bot_with_relay(
         None,
     );
     let who = format!("Another Codync bot, {},", source.name);
-    let prompt = request_prompt_with_relay(&who, &source.name, &source.id, &id, Access::Allow, message, root_relay.as_ref(), max_hops);
+    let prompt = request_prompt_with_relay(
+        &who,
+        &source.name,
+        &source.id,
+        &id,
+        Access::Allow,
+        message,
+        root_relay.as_ref(),
+        max_hops,
+    );
     if let Err(err) = lifetime.deliver_with_relay(&target.id, &conversation.id, Access::Allow, prompt, root_relay) {
         hub.team.relay_tracker().unregister_request(&id);
         return Err(err);

@@ -553,15 +553,29 @@ impl Actor {
         if !self.joined && (!sent.is_empty() || !matches!(reacted, Reacted::No)) {
             self.last_text = None;
         }
+        let mut suppressed_pass = false;
+        let exact_reply = self.in_request()
+            || self.active_workflow.is_some()
+            || self.active_group.as_ref().is_some_and(|g| g.asked.kind == crate::chat::group::TurnKind::Request);
         if let Some(id) = self.last_text.take().filter(|_| !stopped)
             && let Some(mut e) = self.hub.store.entry(&id)
         {
-            let text = e.data["text"].as_str().map(str::to_owned);
+            let mut text = e.data["text"].as_str().map(str::to_owned);
+            // Outside routines and exact-reply turns (bot requests, workflow steps, conversation requests),
+            // an answer with a parting pass is shown without it.
+            if !exact_reply
+                && !self.in_routine()
+                && let Some(kept) = text.as_deref().and_then(crate::chat::group::without_parting_pass)
+            {
+                e.data["text"] = kept.clone().into();
+                self.hub.set_entry(&id, &e.data);
+                text = Some(kept);
+            }
             // A pass stays in the trace: neither a room nor the user sees it. A routine's pass may follow a line of
-            // text and the run still says nothing.
+            // text and the run still says nothing. Exact-reply turns keep their payload verbatim.
             let pass: fn(&str) -> bool =
                 if self.in_routine() { crate::chat::group::ends_in_pass } else { crate::chat::group::is_pass };
-            if self.in_request() || !text.as_deref().is_none_or(pass) {
+            if exact_reply || !text.as_deref().is_none_or(pass) {
                 if !delegated {
                     e.data["final"] = true.into();
                     if !self.in_request() {
@@ -573,6 +587,8 @@ impl Actor {
                     self.hub.set_entry(&id, &e.data);
                 }
                 final_text = e.data["text"].as_str().map(str::to_owned).or(text);
+            } else if text.is_some() {
+                suppressed_pass = true;
             }
         }
         if final_text.is_none() {
@@ -684,6 +700,7 @@ impl Actor {
         if self.cfg.is_thread() {
             tracing::info!(bot_id = %self.cfg.id, turn = ?prompt_turn, "thread prompt turn ended");
         }
+        let bot_reply = self.reply_hops.is_some();
         self.reply_hops = None;
         let host_turn = self.end_host_turn(done.is_ok() && !stopped && stop_reason == "end_turn");
         self.set_inflight(false);
@@ -741,8 +758,9 @@ impl Actor {
         let more = self.queue.iter().any(|q| matches!(q, Queued::User { .. }));
         // It held back its only answer, a reaction: it said nothing, so there is nothing to tell either.
         let held_back = final_text.is_none() && matches!(reacted, Reacted::Refused);
-        // A turn the host started that found nothing worth saying (a follow-up's `(pass)`): the same.
-        let passed = final_text.is_none() && host_turn.is_some();
+        // A turn the host started, a bot-reply turn, or a direct pass (`(pass)` / `[PASS]`) that found nothing
+        // worth saying stays silent without pushing a generic "Finished." alert.
+        let passed = final_text.is_none() && (host_turn.is_some() || bot_reply || suppressed_pass);
         // Its card already said the user is needed, so the turn that asked doesn't also say it is done.
         if !self.stop_requested
             && !delegated
@@ -1203,5 +1221,319 @@ mod tests {
         context::invalidate(&hub.store, "b1").unwrap();
         let fresh = context::resolve(&hub.store, &bot, "s1").unwrap();
         assert!(fresh.told.is_empty() && fresh.system.contains(crate::routines::BRIEF));
+    }
+
+    fn run_finish_turn(
+        bot_id: &str,
+        reply_text: Option<&str>,
+        bot_reply: bool,
+        routine: bool,
+        sent: Vec<String>,
+        joined: bool,
+    ) -> (Option<Entry>, Vec<Value>) {
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = crate::chat::calls::context::tests::bot(bot_id, "TestBot", "/tmp");
+        if routine {
+            cfg.thread_of = Some("parent-bot".into());
+        }
+        hub.store.save_bot(&cfg).expect("save bot");
+        let mut rx = hub.events.subscribe();
+        let mut actor = super::super::fallback::tests::actor_with(cfg, hub.clone());
+        let lane = Lane::main(bot_id);
+        let entry_id = reply_text.map(|text| {
+            hub.store.insert_entry(&lane, EntryKind::Agent, 1, &json!({"text": text})).expect("insert agent entry").id
+        });
+        actor.turn = Some(1);
+        actor.last_text = entry_id.clone();
+        if bot_reply {
+            actor.reply_hops = Some(0);
+        }
+        if routine {
+            actor.task_source = Source::Routine { id: "r1".into(), run: "run1".into() };
+        }
+        actor.sent = sent;
+        actor.joined = joined;
+
+        let done = Ok(json!({"stopReason": "end_turn"}));
+        let _ = actor.finish_turn(&done, None);
+
+        let entry = entry_id.and_then(|id| hub.store.entry(&id));
+        let mut alerts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "alert" {
+                alerts.push(ev);
+            }
+        }
+        (entry, alerts)
+    }
+
+    #[tokio::test]
+    async fn finish_turn_silences_pass_markers_without_swallowing_real_content() {
+        for (idx, text) in ["[PASS]", "(pass)", "  [pass]  ", "pass"].into_iter().enumerate() {
+            let (entry, alerts) =
+                run_finish_turn(&format!("b-pass-main-{idx}"), Some(text), false, false, vec![], false);
+            let entry = entry.expect("trace entry exists");
+            assert_ne!(entry.data["final"], json!(true), "{text:?} must stay non-final in main chat");
+            assert!(alerts.is_empty(), "{text:?} must not push a Finished alert");
+
+            let (reply_entry, reply_alerts) =
+                run_finish_turn(&format!("b-pass-reply-{idx}"), Some(text), true, false, vec![], false);
+            let reply_entry = reply_entry.expect("reply trace entry exists");
+            assert_ne!(reply_entry.data["final"], json!(true), "{text:?} must stay non-final in BotReply turn");
+            assert!(reply_alerts.is_empty(), "{text:?} must not push an alert in BotReply turn");
+        }
+
+        // Parting pass is stripped cleanly from shown replies.
+        for (idx, (raw, want)) in
+            [("Saved to memory. [PASS]", "Saved to memory."), ("**Done. (pass)**", "**Done.**")].into_iter().enumerate()
+        {
+            let (entry, alerts) = run_finish_turn(&format!("b-parting-{idx}"), Some(raw), false, false, vec![], false);
+            let entry = entry.expect("entry exists");
+            assert_eq!(entry.data["final"], json!(true));
+            assert_eq!(entry.data["text"], json!(want));
+            assert_eq!(alerts.len(), 1, "stripped answer still alerts normally");
+        }
+
+        // Real answers mentioning pass markers are never swallowed or altered.
+        for (idx, real_text) in
+            ["Done. Result: [PASS]", "Use (pass) when silent.", "The test got [PASS] on CI"].into_iter().enumerate()
+        {
+            let (entry, alerts) =
+                run_finish_turn(&format!("b-keep-{idx}"), Some(real_text), false, false, vec![], false);
+            let entry = entry.expect("entry exists");
+            assert_eq!(entry.data["final"], json!(true), "{real_text:?} must stay visible");
+            assert_eq!(entry.data["text"], json!(real_text), "{real_text:?} must stay verbatim");
+            assert_eq!(alerts.len(), 1);
+        }
+
+        // Routine turn ending in [PASS] stays silent.
+        let (routine_entry, _) =
+            run_finish_turn("b-routine-pass", Some("All quiet. [PASS]"), false, true, vec![], false);
+        assert_ne!(routine_entry.expect("routine trace").data["final"], json!(true));
+
+        // Explicit send_message keeps its sent content even if trailing text was [PASS].
+        let (joined_entry, alerts) =
+            run_finish_turn("b-send-pass", Some("[PASS]"), false, false, vec!["Status delivered.".into()], true);
+        assert_ne!(joined_entry.expect("joined trace").data["final"], json!(true));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["alert"]["body"], json!("Status delivered."));
+
+        // TaskReport and FollowUp host turns still silence [PASS] without alerting.
+        for (idx, host_turn) in [HostTurn::TaskReport, HostTurn::FollowUp].into_iter().enumerate() {
+            let hub = crate::chat::calls::context::tests::hub();
+            let bot_id = format!("b-host-pass-{idx}");
+            let cfg = crate::chat::calls::context::tests::bot(&bot_id, "HostPassBot", "/tmp");
+            hub.store.save_bot(&cfg).expect("save bot");
+            let mut rx = hub.events.subscribe();
+            let mut actor = super::super::fallback::tests::actor_with(cfg, hub.clone());
+            let lane = Lane::main(&bot_id);
+            let entry_id =
+                hub.store.insert_entry(&lane, EntryKind::Agent, 1, &json!({"text": "[PASS]"})).expect("insert").id;
+            actor.turn = Some(1);
+            actor.last_text = Some(entry_id.clone());
+            actor.host_turn = Some(host_turn);
+            let _ = actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            assert_ne!(hub.store.entry(&entry_id).expect("entry").data["final"], json!(true));
+            let mut alerts = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if ev["type"] == "alert" {
+                    alerts.push(ev);
+                }
+            }
+            assert!(alerts.is_empty(), "silent host turn must not alert");
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_turn_preserves_exact_reply_for_bot_request_workflow_step_and_group_request() {
+        for (idx, raw) in ["[PASS]", "Checks.\n[PASS]"].into_iter().enumerate() {
+            // 1. Delegated BotRequest (active_request): no entry rewrite, verbatim BotReply delivered.
+            let hub = crate::chat::calls::context::tests::hub();
+            let sender = crate::chat::calls::context::tests::bot("sender", "Sender", "/tmp");
+            let target = crate::chat::calls::context::tests::bot("target", "Target", "/tmp");
+            hub.store.save_bot(&sender).expect("save sender");
+            hub.store.save_bot(&target).expect("save target");
+            let mut sender_rx = hub.attach_bot_for_test("sender");
+            let notice = hub
+                .store
+                .insert_entry(&Lane::main("sender"), EntryKind::Agent, 1, &json!({"text": "req"}))
+                .expect("notice");
+            let mut actor = super::super::fallback::tests::actor_with(target.clone(), hub.clone());
+            let entry = hub
+                .store
+                .insert_entry(&Lane::main(&target.id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("insert reply entry");
+            let rev_before = entry.rev;
+            let req_id = format!("req-delegated-{idx}");
+            let request = crate::chat::team::BotRequest::test_local_request(
+                &hub,
+                &req_id,
+                "sender",
+                &notice.id,
+                "run checks",
+                codync_network::Access::Allow,
+            );
+            work::request_wait::begin_turn(&hub, &target.id, target.owner(), &req_id, codync_network::Access::Allow);
+            actor.turn = Some(1);
+            actor.last_text = Some(entry.id.clone());
+            actor.active_request = Some(request);
+            let _ = actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let after_entry = hub.store.entry(&entry.id).expect("entry present");
+            assert_eq!(after_entry.rev, rev_before, "delegated BotRequest must not call set_entry on {raw:?}");
+            assert_eq!(after_entry.data["text"], json!(raw));
+            match sender_rx.try_recv().expect("sender receives BotReply") {
+                super::super::Cmd::BotReply(reply) => {
+                    assert_eq!(reply.request_id(), req_id);
+                    assert_eq!(reply.outcome(), Ok(raw));
+                }
+                _other => panic!("expected Cmd::BotReply"),
+            }
+
+            // 2. Boxed BotRequest thread (task_source = Source::Request): verbatim final text.
+            let thread_id = format!("req-thread-{idx}");
+            let mut thread_cfg = crate::chat::calls::context::tests::bot(&thread_id, "ReqThread", "/tmp");
+            thread_cfg.thread_of = Some("target".into());
+            hub.store.save_bot(&thread_cfg).expect("save thread bot");
+            let mut thread_actor = super::super::fallback::tests::actor_with(thread_cfg, hub.clone());
+            let thread_entry = hub
+                .store
+                .insert_entry(&Lane::main(&thread_id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("thread entry");
+            thread_actor.turn = Some(1);
+            thread_actor.last_text = Some(thread_entry.id.clone());
+            thread_actor.task_source = Source::Request { id: Some(format!("req-box-{idx}")) };
+            let _ = thread_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let saved_thread = hub.store.entry(&thread_entry.id).expect("thread entry after");
+            assert_eq!(saved_thread.data["final"], json!(true));
+            assert_eq!(saved_thread.data["text"], json!(raw));
+
+            // 3. WorkflowStep: verbatim final text and non-empty workflow_steps.output.
+            let wf_bot_id = format!("wf-bot-{idx}");
+            let wf_bot = crate::chat::calls::context::tests::bot(&wf_bot_id, "WfBot", "/tmp");
+            hub.store.save_bot(&wf_bot).expect("save wf bot");
+            let _wf_rx = hub.attach_bot_for_test(&wf_bot_id);
+            let graph: crate::workflows::Graph = serde_json::from_value(json!({
+                "nodes": [
+                    {"id": "n1", "kind": "trigger", "at": {"x": 0.0, "y": 0.0}, "fields": {"trigger": "manual"}},
+                    {"id": "n2", "kind": "agent", "at": {"x": 100.0, "y": 0.0}, "fields": {"botId": wf_bot_id, "task": "Check"}}
+                ],
+                "edges": [{"id": "e1", "from": "n1", "to": "n2", "type": "text"}],
+                "strokes": []
+            }))
+            .expect("valid graph");
+            let created = hub
+                .workflows
+                .create(&hub, &format!("ExactWf-{idx}"), Some(graph), None, None, None)
+                .expect("create wf");
+            let wf_id = created["workflow"]["id"].as_str().expect("wf id").to_owned();
+            let run =
+                crate::workflows::start_run(&hub, &wf_id, &format!("req-wf-{idx}"), None, "go").expect("start run");
+            let step_id = run["run"]["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|s| s["kind"] == "agent"))
+                .and_then(|s| s["id"].as_str())
+                .expect("agent step id")
+                .to_owned();
+            let mut wf_actor = super::super::fallback::tests::actor_with(wf_bot, hub.clone());
+            let wf_entry = hub
+                .store
+                .insert_entry(&Lane::main(&wf_bot_id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("wf entry");
+            wf_actor.turn = Some(1);
+            wf_actor.last_text = Some(wf_entry.id.clone());
+            wf_actor.active_workflow = Some(step_id.clone());
+            let _ = wf_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let saved_wf = hub.store.entry(&wf_entry.id).expect("wf entry after");
+            assert_eq!(saved_wf.data["final"], json!(true));
+            assert_eq!(saved_wf.data["text"], json!(raw));
+            let step_output: Option<String> = hub
+                .store
+                .with_immediate(|tx| {
+                    Ok(tx.query_row("SELECT output FROM workflow_steps WHERE id = ?1", [&step_id], |r| r.get(0))?)
+                })
+                .expect("query step output");
+            assert_eq!(step_output.as_deref(), Some(raw));
+
+            // 4. Two-bot conversation TurnKind::Request: exact Some(raw), never None / no_text.
+            let conv_bot_id = format!("conv-req-{idx}");
+            let conv_bot = crate::chat::calls::context::tests::bot(&conv_bot_id, "ConvBot", "/tmp");
+            hub.store.save_bot(&conv_bot).expect("save conv bot");
+            let conv_lane = Lane::main(&format!("conv-{idx}"));
+            let epoch = hub.groups.start_test_epoch(&conv_lane);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut conv_actor = super::super::fallback::tests::actor_with(conv_bot, hub.clone());
+            let conv_entry =
+                hub.store.insert_entry(&conv_lane, EntryKind::Agent, 1, &json!({"text": raw})).expect("conv entry");
+            conv_actor.lane = conv_lane.clone();
+            conv_actor.turn = Some(1);
+            conv_actor.last_text = Some(conv_entry.id.clone());
+            conv_actor.active_group = Some(crate::chat::group::GroupTurn {
+                lane: conv_lane,
+                asked: crate::chat::group::Asked {
+                    kind: crate::chat::group::TurnKind::Request,
+                    lead: None,
+                    hops: 0,
+                    access: codync_network::Access::Allow,
+                    fallback: None,
+                    request: None,
+                    delivers: None,
+                },
+                prompt: "request".into(),
+                shown: 0,
+                epoch,
+                member_gen: 0,
+                fresh: false,
+                reply: tx,
+                answers: Vec::new(),
+                since: None,
+                after_seq: None,
+                remote_workspace: None,
+            });
+            let _ = conv_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let reply_out = rx.await.expect("group turn reply sent").expect("turn succeeded");
+            assert_eq!(reply_out.as_deref(), Some(raw));
+            let saved_conv = hub.store.entry(&conv_entry.id).expect("conv entry after");
+            assert_eq!(saved_conv.data["final"], json!(true));
+            assert_eq!(saved_conv.data["text"], json!(raw));
+        }
+
+        // Contrast: TurnKind::Room replying [PASS] still passes silently (Ok(None)).
+        let hub = crate::chat::calls::context::tests::hub();
+        let room_bot = crate::chat::calls::context::tests::bot("room-pass-bot", "RoomBot", "/tmp");
+        hub.store.save_bot(&room_bot).expect("save room bot");
+        let room_lane = Lane::main("room-pass");
+        let epoch = hub.groups.start_test_epoch(&room_lane);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut room_actor = super::super::fallback::tests::actor_with(room_bot, hub.clone());
+        let room_entry =
+            hub.store.insert_entry(&room_lane, EntryKind::Agent, 1, &json!({"text": "[PASS]"})).expect("room entry");
+        room_actor.lane = room_lane.clone();
+        room_actor.turn = Some(1);
+        room_actor.last_text = Some(room_entry.id.clone());
+        room_actor.active_group = Some(crate::chat::group::GroupTurn {
+            lane: room_lane,
+            asked: crate::chat::group::Asked {
+                kind: crate::chat::group::TurnKind::Room,
+                lead: None,
+                hops: 0,
+                access: codync_network::Access::Allow,
+                fallback: None,
+                request: None,
+                delivers: None,
+            },
+            prompt: "room".into(),
+            shown: 0,
+            epoch,
+            member_gen: 0,
+            fresh: false,
+            reply: tx,
+            answers: Vec::new(),
+            since: None,
+            after_seq: None,
+            remote_workspace: None,
+        });
+        let _ = room_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+        assert_eq!(rx.await.expect("room turn reply").expect("room succeeded"), None);
+        assert_ne!(hub.store.entry(&room_entry.id).expect("room entry").data["final"], json!(true));
     }
 }

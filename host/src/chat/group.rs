@@ -60,6 +60,10 @@ const LINE_CHARS: usize = 2000;
 const HOOK_META_CHARS: usize = 280;
 const HOOK_META_RECENT: usize = 12;
 const PASS: &str = "(pass)";
+const BRACKET_PASS: &str = "[pass]";
+const PASS_TOKENS: [&str; 2] = [PASS, BRACKET_PASS];
+/// Edge wrapping/punctuation tolerated around a standalone silent pass marker in [`is_pass`].
+const PASS_EDGE: &[char] = &['"', '\'', '*', '.', '。'];
 const WATCHDOG_PAUSE_NOTICE: &str = "⚠️ [Watchdog] 群聊检测到无意义循环或协作停滞，已自动暂停。发送新消息即可恢复。";
 const BUILTIN_REPEAT_WINDOW: usize = 3;
 const BUILTIN_REPEAT_SIMILARITY: f64 = 0.85;
@@ -913,9 +917,14 @@ pub fn steer(hub: &Arc<Hub>, group: &BotConfig, entry_id: &str) -> Result<()> {
     let targets = resolve_steer_targets(&group_members, &meta.admin_id, &entry);
     let after_seq = hub.store.messages_after(&lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq));
     let trigger_seq = after_seq.unwrap_or(entry.seq);
-    let Some((spawn_epoch, dropped, _)) =
-        hub.groups.steer_entry_targeted(&lane, entry_id, &targets, after_seq, trigger_seq, group.conversation.is_some())
-    else {
+    let Some((spawn_epoch, dropped, _)) = hub.groups.steer_entry_targeted(
+        &lane,
+        entry_id,
+        &targets,
+        after_seq,
+        trigger_seq,
+        group.conversation.is_some(),
+    ) else {
         anyhow::bail!("that message isn't waiting any more");
     };
     speak::dropped(hub, &group.id, dropped);
@@ -1127,13 +1136,12 @@ fn promote_next_queued_into_asks(
             let _ = hub.groups.claim_queued_entry(group_id, epoch, &candidate_id);
             continue;
         };
-        let targets: Vec<String> =
-            responders(members, std::slice::from_ref(&entry), meta.reply_policy, &meta.admin_id)
-                .into_iter()
-                .map(|m| m.id.clone())
-                .collect();
-        let can_start = targets.is_empty()
-            || targets.iter().any(|t| !active.contains(t) && !pending_members.contains(t));
+        let targets: Vec<String> = responders(members, std::slice::from_ref(&entry), meta.reply_policy, &meta.admin_id)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        let can_start =
+            targets.is_empty() || targets.iter().any(|t| !active.contains(t) && !pending_members.contains(t));
         if !can_start {
             continue;
         }
@@ -1225,8 +1233,7 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let Some(member) = group_members.iter().find(|m| m.id == ask.member_id).cloned() else {
                 continue;
             };
-            let budget =
-                budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
+            let budget = budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
             let since_user = since_for_ask(hub, lane, &ask)?;
             let gate = Arc::new(DispatchGate::default());
             let _ = gate.baseline_kanban_rev.set(budget.baseline_kanban_rev);
@@ -1270,15 +1277,8 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let active_keys: HashSet<String> = active.keys().cloned().collect();
             let next_ask = if let Some(ask) = hub.groups.pop_ready_ask(group_id, epoch, &active_keys, true) {
                 Some(ask)
-            } else if promote_next_queued_into_asks(
-                hub,
-                lane,
-                epoch,
-                &group_members,
-                &meta,
-                &active_keys,
-                &mut budgets,
-            ) {
+            } else if promote_next_queued_into_asks(hub, lane, epoch, &group_members, &meta, &active_keys, &mut budgets)
+            {
                 continue;
             } else {
                 hub.groups.pop_ready_ask(group_id, epoch, &active_keys, false)
@@ -1302,8 +1302,7 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             {
                 continue;
             }
-            let budget =
-                budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
+            let budget = budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
             if budget.replies >= MAX_SAFETY_CEILING
                 || max_replies.is_some_and(|max| budget.replies >= max)
                 || max_rounds.is_some_and(|max| ask.round >= max)
@@ -1656,7 +1655,9 @@ pub(super) async fn ask_member(
                         trip_room(hub, &group.id, lane, Some(epoch), &reason);
                         return Ok(Answer::Tripped);
                     }
-                    other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other),
+                    other => {
+                        crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_ON_GROUP_TURN, &other);
+                    }
                 }
             }
             let (prompt, shown) =
@@ -1664,7 +1665,8 @@ pub(super) async fn ask_member(
             asked.insert(member.id.clone(), shown);
             let (reply, answer) = oneshot::channel();
             local_meta = Some((chat.clone(), cfg.backend.clone()));
-            let answers = if kind == TurnKind::Room { answers(&since_last_user_message(hub, lane)?) } else { Vec::new() };
+            let answers =
+                if kind == TurnKind::Room { answers(&since_last_user_message(hub, lane)?) } else { Vec::new() };
             let remote_workspace = hub.remote_workspace_for(&chat);
             let group_turn = GroupTurn {
                 lane: lane.clone(),
@@ -1746,8 +1748,10 @@ pub(super) async fn ask_member(
                     }),
                 };
                 tokio::spawn(async move {
-                    let verdict =
-                        after_hub.plugins.invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx).await;
+                    let verdict = after_hub
+                        .plugins
+                        .invoke_hook(Some(&after_hub), crate::plugins::EVENT_AFTER_REPLY, &after_ctx)
+                        .await;
                     crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_AFTER_REPLY, &verdict);
                 });
             }
@@ -1940,11 +1944,7 @@ pub(super) fn limited(hub: &Hub, group_id: &str, lane: &Lane, limit: LimitKey, a
     let data = serde_json::json!({"text": text, "style": NoticeStyle::Info});
     hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
     let properties = serde_json::json!({"limit": limit, "at": at});
-    analytics::capture(
-        hub,
-        Event::GroupTurnLimited,
-        properties.as_object().cloned().unwrap_or_default(),
-    );
+    analytics::capture(hub, Event::GroupTurnLimited, properties.as_object().cloned().unwrap_or_default());
 }
 
 /// Desensitized `on_group_turn` meta: truncated recent utterances + user goal for L2 watchdogs.
@@ -2086,8 +2086,7 @@ async fn answered_late(
     answer: oneshot::Receiver<Result<Option<String>>>,
 ) {
     let Ok(Ok(Some(text))) = answer.await else { return };
-    if !hub.groups.is_member_current(&lane, epoch, &member_id, member_gen)
-        || stored_meta(&hub, &lane.chat).chat_paused
+    if !hub.groups.is_member_current(&lane, epoch, &member_id, member_gen) || stored_meta(&hub, &lane.chat).chat_paused
     {
         return;
     }
@@ -2712,11 +2711,17 @@ fn line(hub: &Hub, group: &BotConfig, members: &[GroupMember], e: &Entry, me: &G
     message.attr("from", from).data(&format!("{text}{reacted}"))
 }
 
-/// A member's final text is a pass (the room doesn't see it). The clients' step filters mirror this exact set
-/// (`Entry+WorkingSteps.swift`, `trace-turns.ts`), so it stays narrower than a routine's [`ends_in_pass`].
+/// A member's or bot's final text is solely a silent pass marker (neither the room nor the user sees it).
+/// Accepts `(pass)`, `[PASS]`/`[pass]`, and bare `pass` (case-insensitive, tolerating surrounding whitespace
+/// and minor edge punctuation such as quotes, emphasis, or a trailing period), while never matching
+/// punctuation-only replies (`"..."`, `"***"`) or normal text that mentions/quotes the marker.
 pub fn is_pass(text: &str) -> bool {
-    let t = text.trim().trim_matches(|c: char| c == '"' || c == '.' || c == '*').to_lowercase();
-    t.is_empty() || t == PASS || t == "pass"
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed.trim_matches(PASS_EDGE).trim().to_ascii_lowercase();
+    normalized == PASS || normalized == BRACKET_PASS || normalized == "pass"
 }
 
 /// What may close or wrap a routine's pass: quotes, markdown emphasis, a full stop (`**(pass)**`, `(pass)。`).
@@ -2724,24 +2729,87 @@ const PASS_WRAP: &[char] = &['"', '\'', '*', '.', '!', '?', '。', '！', '？']
 /// What a parting pass may follow on its line: the end of a sentence, never a word or a list marker.
 const SENTENCE_END: &[char] = &['.', '!', '?', '…', '。', '！', '？'];
 
-/// A routine's final text is a pass when its last non-blank line is one, or ends a sentence with one: the prompt
-/// asks for `(pass)` alone, and a quiet run that wrote a reason first ("Product newsletter, doesn't qualify. (pass)")
-/// still says nothing. What came before stays in the run's trace. A status line that ends in the token
-/// ("- lint (pass)") is a report, not a pass.
-pub fn ends_in_pass(text: &str) -> bool {
-    is_pass(text) || last_line_ends_in_pass(text)
+fn ends_with_sentence_end(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '*')).ends_with(SENTENCE_END)
 }
 
-fn last_line_ends_in_pass(text: &str) -> bool {
-    let Some(line) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    let line = line.trim_end_matches(|c: char| c.is_whitespace() || PASS_WRAP.contains(&c)).to_lowercase();
-    let Some(before) = line.strip_suffix(PASS) else {
-        return false;
-    };
-    let before = before.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '*'));
-    before.is_empty() || before.ends_with(SENTENCE_END)
+/// Parses a single line ending with a parting `(pass)` or `[PASS]` token at a sentence boundary
+/// (or as the whole line), returning the kept prefix with token-wrapping marks removed and the reply's
+/// own closing punctuation/emphasis preserved. Returns `None` for non-pass text or status lines such as
+/// `Done. Result: [PASS]` or `- lint [PASS]`.
+fn parse_parting_pass(line: &str) -> Option<String> {
+    let trimmed = line.trim_end();
+    let token_end = trimmed.trim_end_matches(|c: char| c.is_whitespace() || PASS_WRAP.contains(&c)).len();
+    let before_wrap = &trimmed[..token_end];
+    let after_token = &trimmed[token_end..];
+    let token_len = PASS_TOKENS.iter().find_map(|token| {
+        let start = before_wrap.len().checked_sub(token.len())?;
+        (before_wrap.is_char_boundary(start) && before_wrap[start..].eq_ignore_ascii_case(token)).then_some(token.len())
+    })?;
+    let before_token = &before_wrap[..before_wrap.len() - token_len];
+    let sentence_check = before_token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '*'));
+    if !sentence_check.is_empty() && !sentence_check.ends_with(SENTENCE_END) {
+        return None;
+    }
+    let open_start = before_token.trim_end_matches(['"', '\'', '*']).len();
+    let prefix = &before_token[..open_start];
+    if prefix.trim().is_empty() {
+        return Some(String::new());
+    }
+    let mut left_marks: Vec<char> = before_token[open_start..].chars().collect();
+    let mut right_marks: std::collections::VecDeque<char> =
+        after_token.chars().filter(|c| matches!(c, '"' | '\'' | '*')).collect();
+    while left_marks.last().is_some() && left_marks.last() == right_marks.front() {
+        left_marks.pop();
+        right_marks.pop_front();
+    }
+    let mut kept = prefix.to_owned();
+    kept.extend(left_marks);
+    let kept_len = kept.trim_end().len();
+    kept.truncate(kept_len);
+    kept.extend(right_marks);
+    Some(kept)
+}
+
+/// Splits a parting `(pass)` / `[PASS]` marker off the last non-blank line when valid:
+/// - Same-line parting marker (`"Done. [PASS]"`) requires a sentence end before the marker.
+/// - Standalone tail-line marker (`"Shipped.\n[PASS]"`) with non-blank preceding lines requires the
+///   last non-blank line before it to end with [`SENTENCE_END`], rejecting reports like
+///   `"Test 1: OK\n[PASS]"`, `"Result:\n[PASS]"`, or `"- lint: ok\n[PASS]"`.
+fn split_parting_pass(text: &str) -> Option<String> {
+    let end = text.trim_end().len();
+    if end == 0 {
+        return None;
+    }
+    let (head, line) = text[..end].rsplit_once('\n').map_or(("", &text[..end]), |(h, l)| (h, l));
+    let kept = parse_parting_pass(line)?;
+    if kept.is_empty() {
+        return match head.lines().rev().find(|l| !l.trim().is_empty()) {
+            Some(prev) if !ends_with_sentence_end(prev) => None,
+            Some(_) => Some(head.trim_end().to_owned()),
+            None => Some(String::new()),
+        };
+    }
+    if head.is_empty() { Some(kept) } else { Some(format!("{head}\n{kept}")) }
+}
+
+/// A routine's final text is a pass when its last non-blank line is one, or ends a sentence with one: the prompt
+/// asks for `(pass)` / `[PASS]` alone, and a quiet run that wrote a reason first ("Product newsletter, doesn't
+/// qualify. (pass)") still says nothing. What came before stays in the run's trace. A status line that ends in
+/// the token ("- lint (pass)", "Done. Result: [PASS]", "Test 1: OK\n[PASS]") is a report, not a pass.
+pub fn ends_in_pass(text: &str) -> bool {
+    is_pass(text) || split_parting_pass(text).is_some()
+}
+
+/// A shown reply that ends a sentence (or trailing line) with a parting `(pass)` or `[PASS]` marker,
+/// with that marker removed: `"Added it to the list. (pass)"` -> `"Added it to the list."`,
+/// `"Shipped.\n[PASS]"` -> `"Shipped."`. Returns `None` when nothing parts (no pass, invalid context such as
+/// `"Done. Result: [PASS]"` / `"Test 1: OK\n[PASS]"`, or the reply is solely a silent pass per [`is_pass`]).
+pub fn without_parting_pass(text: &str) -> Option<String> {
+    if is_pass(text) {
+        return None;
+    }
+    split_parting_pass(text).filter(|out| !out.trim().is_empty())
 }
 
 fn kanban_revision(hub: &Hub, group_id: &str) -> Option<u64> {

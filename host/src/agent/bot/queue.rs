@@ -474,6 +474,23 @@ impl Actor {
             // another computer's text. Don't retire a process here before the item's own access is known (a
             // restricted Group, a BotReply or a thread sets it below, before its turns starts).
             self.hub.ceilings.set(&self.cfg.id, Access::Allow);
+            // User messages strictly take priority over background bot replies, task reports, follow-ups, etc.
+            // (a due compaction still keeps its place at the front).
+            if let Some((lane, batch)) = pop_priority_user_batch(&mut self.queue) {
+                let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+                let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+                // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
+                // for a turn that couldn't start.
+                if lane == main {
+                    self.handoff = self.take_handoff().or_else(|| self.handoff.take());
+                }
+                if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await
+                    && self.start_error(e, done_tx).await
+                {
+                    break;
+                }
+                continue;
+            }
             match self.queue.front() {
                 Some(Queued::WorkflowStep(_)) => {
                     let Some(Queued::WorkflowStep(id)) = self.queue.pop_front() else {
@@ -502,7 +519,6 @@ impl Actor {
                             self.active_workflow = None;
                         }
                     }
-                    continue;
                 }
                 Some(Queued::BotReply(_)) => {
                     // Replies that came in while the bot worked are one turn, as the user's messages are, those a
@@ -536,7 +552,6 @@ impl Actor {
                     if stop_queue {
                         break;
                     }
-                    continue;
                 }
                 Some(Queued::TaskReport(_)) => {
                     // Reports that came in while the bot worked are one turn, as replies are.
@@ -559,7 +574,6 @@ impl Actor {
                             }
                         }
                     }
-                    continue;
                 }
                 Some(Queued::Watchdog(_)) => {
                     let Some(Queued::Watchdog(stuck)) = self.queue.pop_front() else {
@@ -577,7 +591,6 @@ impl Actor {
                             }
                         }
                     }
-                    continue;
                 }
                 Some(Queued::TaskAnswer { .. }) => {
                     let Some(Queued::TaskAnswer { prompt, hops }) = self.queue.pop_front() else {
@@ -593,7 +606,6 @@ impl Actor {
                             }
                         }
                     }
-                    continue;
                 }
                 Some(Queued::Prompt { .. }) => {
                     let Some(Queued::Prompt { text, call }) = self.queue.pop_front() else {
@@ -606,7 +618,6 @@ impl Actor {
                     {
                         break;
                     }
-                    continue;
                 }
                 Some(Queued::FollowUp(_)) => {
                     let Some(Queued::FollowUp(id)) = self.queue.pop_front() else {
@@ -627,7 +638,6 @@ impl Actor {
                             tracing::error!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't begin a follow-up");
                         }
                     }
-                    continue;
                 }
                 Some(Queued::Group(_)) => {
                     let Some(Queued::Group(mut turn)) = self.queue.pop_front() else {
@@ -698,7 +708,6 @@ impl Actor {
                             }
                         }
                     }
-                    continue;
                 }
                 Some(Queued::BotRequest(_)) => {
                     let Some(Queued::BotRequest(mut request)) = self.queue.pop_front() else {
@@ -720,40 +729,14 @@ impl Actor {
                     {
                         break;
                     }
-                    continue;
                 }
                 Some(Queued::Compact { .. }) => {
                     let Some(Queued::Compact { idle }) = self.queue.pop_front() else {
                         unreachable!("front is a compaction")
                     };
                     self.start_compaction(idle, done_tx).await;
-                    continue;
                 }
-                _ => {}
-            }
-            // Messages sent while the agent worked go out together as its next turn
-            // without crossing a bot request or reply or another lane: each gets its own reply.
-            let Some(Queued::User { lane, .. }) = self.queue.front() else { continue };
-            let lane = lane.clone();
-            let mut batch = Vec::new();
-            while let Some(Queued::User { lane: l, .. }) = self.queue.front()
-                && *l == lane
-            {
-                if let Some(Queued::User { entry_id, text, .. }) = self.queue.pop_front() {
-                    batch.push((entry_id, text));
-                }
-            }
-            let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
-            let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
-            // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
-            // for a turn that couldn't start.
-            if lane == main {
-                self.handoff = self.take_handoff().or_else(|| self.handoff.take());
-            }
-            if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await
-                && self.start_error(e, done_tx).await
-            {
-                break;
+                Some(Queued::User { .. }) | None => {}
             }
         }
     }
@@ -1069,11 +1052,49 @@ impl Actor {
     }
 }
 
+/// Extracts the next user-message batch ahead of lower-priority background turns
+/// (`BotReply`, `TaskReport`, `TaskAnswer`, `Watchdog`, `FollowUp`, `WorkflowStep`, `Group`, etc.).
+///
+/// - Any `Queued::Compact` acts as a barrier: a compaction that is due runs before any user messages
+///   queued behind it (matching `steer::put_first`).
+/// - Otherwise, if any `Queued::User` waits before the first `Queued::Compact` in `queue`, takes the
+///   first `Queued::User`'s lane and drains every `Queued::User` in that lane up to the first
+///   `Queued::Compact` or `Queued::User` of a different lane, preserving strict FIFO order among user
+///   messages and strict FIFO order among all remaining non-user items without ever mixing user input
+///   with `BotReply` or other background turns.
+fn pop_priority_user_batch(queue: &mut std::collections::VecDeque<Queued>) -> Option<(Lane, Vec<(String, String)>)> {
+    let first_user_lane = queue.iter().take_while(|q| !matches!(q, Queued::Compact { .. })).find_map(|q| match q {
+        Queued::User { lane, .. } => Some(lane.clone()),
+        _ => None,
+    })?;
+    let mut batch = Vec::new();
+    let mut rest = std::collections::VecDeque::with_capacity(queue.len());
+    let mut stopped = false;
+    while let Some(item) = queue.pop_front() {
+        match item {
+            Queued::Compact { .. } => {
+                stopped = true;
+                rest.push_back(item);
+            }
+            Queued::User { lane, entry_id, text } if !stopped && lane == first_user_lane => {
+                batch.push((entry_id, text));
+            }
+            Queued::User { lane, entry_id, text } => {
+                stopped = true;
+                rest.push_back(Queued::User { lane, entry_id, text });
+            }
+            other => rest.push_back(other),
+        }
+    }
+    *queue = rest;
+    Some((first_user_lane, batch))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::bot::{synthetic_antigravity_quota_end, synthetic_cursor_end};
     use crate::agent::bot::{BotHandle, Reacted, Seg, launch};
+    use crate::agent::bot::{synthetic_antigravity_quota_end, synthetic_cursor_end};
     use crate::chat::calls::context::tests::{bot, hub};
     use serde_json::json;
 
@@ -1103,19 +1124,15 @@ mod tests {
         let third_party = "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 7h30m50s.\n";
         let individual = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m52s.\n";
 
-        for (text, expected_ms) in [
-            (third_party, (7 * 3_600 + 30 * 60 + 50) * 1_000),
-            (individual, (3 * 3_600 + 41 * 60 + 52) * 1_000),
-        ] {
+        for (text, expected_ms) in
+            [(third_party, (7 * 3_600 + 30 * 60 + 50) * 1_000), (individual, (3 * 3_600 + 41 * 60 + 52) * 1_000)]
+        {
             let error = synthetic_antigravity_quota_end(&done, false, "antigravity", false, Some(text))
                 .expect("antigravity quota end_turn warning must route to fallback");
             let rpc = error.downcast_ref::<codync_agent::acp::RpcError>().expect("rpc error");
             assert_eq!(rpc.code, codync_agent::acp::INTERNAL_ERROR);
             assert_eq!(rpc.kind.as_deref(), Some("usage_limit_exceeded"));
-            assert_eq!(
-                crate::agent::fallback::reason::of(&error),
-                Some(crate::agent::fallback::Reason::UsageLimit)
-            );
+            assert_eq!(crate::agent::fallback::reason::of(&error), Some(crate::agent::fallback::Reason::UsageLimit));
             assert_eq!(
                 crate::agent::fallback::reason::parse_resets_at(&error.to_string(), 1_000),
                 Some(1_000 + expected_ms)
@@ -1967,6 +1984,175 @@ for line in sys.stdin:
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn test_reply_item(id: &str, text: &str) -> Queued {
+        Queued::BotReply(
+            crate::chat::team::BotReply::test_reply(Access::Allow)
+                .with_request_id(id)
+                .with_outcome(Ok(text.to_owned())),
+        )
+    }
+
+    fn test_report_item(task_id: &str) -> Queued {
+        Queued::TaskReport(work::Report {
+            task: task_id.to_owned(),
+            title: format!("Title {task_id}"),
+            outcome: Ok("done".to_owned()),
+            hops: 0,
+            worktree: None,
+            told: Vec::new(),
+        })
+    }
+
+    fn test_user_item(lane: &Lane, id: &str, text: &str) -> Queued {
+        Queued::User { lane: lane.clone(), entry_id: id.to_owned(), text: text.to_owned() }
+    }
+
+    fn queued_tag(item: &Queued) -> String {
+        match item {
+            Queued::User { entry_id, .. } => format!("user:{entry_id}"),
+            Queued::BotReply(r) => format!("reply:{}", r.request_id()),
+            Queued::TaskReport(r) => format!("report:{}", r.task),
+            Queued::FollowUp(id) => format!("followup:{id}"),
+            Queued::Compact { idle } => format!("compact:{idle}"),
+            _ => "other".to_owned(),
+        }
+    }
+
+    #[test]
+    fn priority_dequeue_puts_user_ahead_of_bot_reply_and_background_turns() {
+        let main = Lane::main("b-prio");
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(test_reply_item("r1", "reply payload 1"));
+        queue.push_back(test_report_item("t1"));
+        queue.push_back(Queued::FollowUp("f1".to_owned()));
+        queue.push_back(test_user_item(&main, "u1", "user first"));
+
+        let (lane, batch) = pop_priority_user_batch(&mut queue).expect("user batch extracted ahead of bot reply");
+        assert_eq!(lane, main);
+        assert_eq!(batch, vec![("u1".to_owned(), "user first".to_owned())]);
+
+        let remaining: Vec<String> = queue.iter().map(queued_tag).collect();
+        assert_eq!(remaining, vec!["reply:r1", "report:t1", "followup:f1"]);
+        match queue.front() {
+            Some(Queued::BotReply(reply)) => {
+                assert_eq!(reply.request_id(), "r1");
+                assert_eq!(reply.outcome(), Ok("reply payload 1"));
+            }
+            _ => panic!("expected intact BotReply r1 at front after user extraction"),
+        }
+        assert!(pop_priority_user_batch(&mut queue).is_none());
+    }
+
+    #[test]
+    fn priority_dequeue_batches_interleaved_user_messages_and_preserves_fifo_order() {
+        let main = Lane::main("b-interleave");
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(test_reply_item("r1", "reply 1"));
+        queue.push_back(test_user_item(&main, "u1", "user 1"));
+        queue.push_back(test_reply_item("r2", "reply 2"));
+        queue.push_back(test_user_item(&main, "u2", "user 2"));
+        queue.push_back(test_report_item("t1"));
+        queue.push_back(test_user_item(&main, "u3", "user 3"));
+        queue.push_back(test_reply_item("r3", "reply 3"));
+
+        let (lane, batch) = pop_priority_user_batch(&mut queue).expect("all same-lane user messages batched");
+        assert_eq!(lane, main);
+        assert_eq!(
+            batch,
+            vec![
+                ("u1".to_owned(), "user 1".to_owned()),
+                ("u2".to_owned(), "user 2".to_owned()),
+                ("u3".to_owned(), "user 3".to_owned()),
+            ]
+        );
+        let remaining: Vec<String> = queue.iter().map(queued_tag).collect();
+        assert_eq!(remaining, vec!["reply:r1", "reply:r2", "report:t1", "reply:r3"]);
+        assert!(pop_priority_user_batch(&mut queue).is_none());
+
+        // Cross-lane boundary keeps strict FIFO order across user lanes while still preempting BotReply.
+        let l1 = Lane::main("l1");
+        let l2 = Lane::main("l2");
+        let mut multi_lane = std::collections::VecDeque::from([
+            test_reply_item("r1", "reply 1"),
+            test_user_item(&l1, "u1", "l1 first"),
+            test_user_item(&l2, "u2", "l2 second"),
+            test_user_item(&l1, "u3", "l1 third"),
+        ]);
+        let (first_lane, first_batch) = pop_priority_user_batch(&mut multi_lane).expect("l1 first");
+        assert_eq!(first_lane, l1);
+        assert_eq!(first_batch, vec![("u1".to_owned(), "l1 first".to_owned())]);
+        let (second_lane, second_batch) = pop_priority_user_batch(&mut multi_lane).expect("l2 second");
+        assert_eq!(second_lane, l2);
+        assert_eq!(second_batch, vec![("u2".to_owned(), "l2 second".to_owned())]);
+        let (third_lane, third_batch) = pop_priority_user_batch(&mut multi_lane).expect("l1 third");
+        assert_eq!(third_lane, l1);
+        assert_eq!(third_batch, vec![("u3".to_owned(), "l1 third".to_owned())]);
+        assert_eq!(multi_lane.iter().map(queued_tag).collect::<Vec<_>>(), vec!["reply:r1"]);
+    }
+
+    #[test]
+    fn priority_dequeue_returns_none_without_user_messages_and_respects_leading_compact() {
+        let mut bg_only = std::collections::VecDeque::from([
+            test_reply_item("r1", "reply 1"),
+            test_report_item("t1"),
+            test_reply_item("r2", "reply 2"),
+        ]);
+        assert!(pop_priority_user_batch(&mut bg_only).is_none());
+        assert_eq!(bg_only.iter().map(queued_tag).collect::<Vec<_>>(), vec!["reply:r1", "report:t1", "reply:r2"]);
+
+        let main = Lane::main("b-compact");
+        let mut compact_first = std::collections::VecDeque::from([
+            Queued::Compact { idle: false },
+            test_reply_item("r1", "reply 1"),
+            test_user_item(&main, "u1", "user 1"),
+        ]);
+        assert!(pop_priority_user_batch(&mut compact_first).is_none(), "leading Compact keeps its front slot");
+        let _ = compact_first.pop_front();
+        let (_, batch) = pop_priority_user_batch(&mut compact_first).expect("user extracted once Compact runs");
+        assert_eq!(batch, vec![("u1".to_owned(), "user 1".to_owned())]);
+        assert_eq!(compact_first.iter().map(queued_tag).collect::<Vec<_>>(), vec!["reply:r1"]);
+    }
+
+    #[test]
+    fn priority_dequeue_respects_non_front_compact_barrier() {
+        let main = Lane::main("b-compact-barrier");
+
+        // Case 1: [BotReply, Compact, User] -> User cannot leapfrog Compact barrier.
+        let mut behind_compact = std::collections::VecDeque::from([
+            test_reply_item("r1", "reply 1"),
+            Queued::Compact { idle: false },
+            test_user_item(&main, "u1", "user behind compact"),
+        ]);
+        assert!(
+            pop_priority_user_batch(&mut behind_compact).is_none(),
+            "user behind non-front Compact must not bypass Compact"
+        );
+        assert_eq!(
+            behind_compact.iter().map(queued_tag).collect::<Vec<_>>(),
+            vec!["reply:r1", "compact:false", "user:u1"]
+        );
+        // Drain BotReply and Compact in FIFO order; then User drains cleanly.
+        let _ = behind_compact.pop_front();
+        assert!(pop_priority_user_batch(&mut behind_compact).is_none());
+        let _ = behind_compact.pop_front();
+        let (_, batch) = pop_priority_user_batch(&mut behind_compact).expect("user drains after Compact");
+        assert_eq!(batch, vec![("u1".to_owned(), "user behind compact".to_owned())]);
+
+        // Case 2: [BotReply, User(u1), Compact, User(u2)] -> only u1 (ahead of Compact) is batched.
+        let mut split_by_compact = std::collections::VecDeque::from([
+            test_reply_item("r1", "reply 1"),
+            test_user_item(&main, "u1", "before compact"),
+            Queued::Compact { idle: false },
+            test_user_item(&main, "u2", "after compact"),
+        ]);
+        let (_, batch) = pop_priority_user_batch(&mut split_by_compact).expect("u1 ahead of Compact extracted");
+        assert_eq!(batch, vec![("u1".to_owned(), "before compact".to_owned())]);
+        assert_eq!(
+            split_by_compact.iter().map(queued_tag).collect::<Vec<_>>(),
+            vec!["reply:r1", "compact:false", "user:u2"]
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2460,5 +2646,120 @@ mod turbo_tests {
         assert_eq!(events[0]["properties"]["turbo"], false);
         assert_eq!(events[0]["properties"]["turbo_requested"], true);
         assert_eq!(events[0]["properties"]["ceiling"], "ask");
+    }
+
+    #[tokio::test]
+    async fn actor_next_in_queue_prioritizes_user_messages_ahead_of_bot_replies_without_loss() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("prio-actor");
+        let cfg = turbo_cfg("prio-actor", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        fixture.actor.hub.store.save_bot(&fixture.actor.cfg).expect("save bot");
+
+        let lane = Lane::main(&fixture.actor.cfg.id);
+        let u1 = fixture
+            .actor
+            .hub
+            .store
+            .insert_entry(&lane, crate::store::EntryKind::User, 1, &json!({"text": "user-msg-1", "status": "queued"}))
+            .expect("insert u1");
+        let u2 = fixture
+            .actor
+            .hub
+            .store
+            .insert_entry(&lane, crate::store::EntryKind::User, 2, &json!({"text": "user-msg-2", "status": "queued"}))
+            .expect("insert u2");
+
+        fixture.actor.queue.push_back(Queued::BotReply(
+            crate::chat::team::BotReply::test_reply(Access::Allow)
+                .with_request_id("req-1")
+                .with_outcome(Ok("bot-reply-1".into())),
+        ));
+        fixture.actor.queue.push_back(Queued::User {
+            lane: lane.clone(),
+            entry_id: u1.id.clone(),
+            text: "user-msg-1".into(),
+        });
+        fixture.actor.queue.push_back(Queued::BotReply(
+            crate::chat::team::BotReply::test_reply(Access::Allow)
+                .with_request_id("req-2")
+                .with_outcome(Ok("bot-reply-2".into())),
+        ));
+        fixture.actor.queue.push_back(Queued::User {
+            lane: lane.clone(),
+            entry_id: u2.id.clone(),
+            text: "user-msg-2".into(),
+        });
+
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        fixture.actor.next_in_queue(&done_tx).await;
+
+        let done1 = tokio::time::timeout(PROCESS_EXIT, done_rx.recv())
+            .await
+            .expect("first turn finishes")
+            .expect("done1 payload");
+        let prompts1 = wait_for_prompts(&fixture.log, 1, "user priority turn").await;
+        let p1 = prompts1.iter().filter(|c| c["method"] == "session/prompt").collect::<Vec<_>>();
+        assert_eq!(p1.len(), 1, "only user batch ran first");
+        let p1_text = p1[0]["params"]["prompt"][0]["text"].as_str().expect("p1 text");
+        let pos_u1 = p1_text.find("user-msg-1").expect("user-msg-1 present in prompt 1");
+        let pos_u2 = p1_text.find("user-msg-2").expect("user-msg-2 present in prompt 1");
+        assert!(pos_u1 < pos_u2, "user messages stay FIFO: {p1_text}");
+        assert!(!p1_text.contains("bot-reply-1"), "BotReply must not mix into user turn: {p1_text}");
+        assert!(!p1_text.contains("bot-reply-2"), "BotReply must not mix into user turn: {p1_text}");
+
+        fixture.actor.on_turn_done(done1, &done_tx).await;
+        let done2 = tokio::time::timeout(PROCESS_EXIT, done_rx.recv())
+            .await
+            .expect("second turn finishes")
+            .expect("done2 payload");
+        fixture.actor.on_turn_done(done2, &done_tx).await;
+
+        let prompts2 = wait_for_prompts(&fixture.log, 2, "queued BotReply turn").await;
+        let p2: Vec<_> = prompts2.iter().filter(|c| c["method"] == "session/prompt").collect();
+        assert_eq!(p2.len(), 2, "queued BotReply items ran immediately after user turn");
+        let p2_text = p2[1]["params"]["prompt"][0]["text"].as_str().expect("p2 text");
+        let pos_r1 = p2_text.find("bot-reply-1").expect("bot-reply-1 delivered");
+        let pos_r2 = p2_text.find("bot-reply-2").expect("bot-reply-2 delivered");
+        assert!(pos_r1 < pos_r2, "BotReply items stay FIFO: {p2_text}");
+        assert!(fixture.actor.queue.is_empty(), "all queued turns drained without starvation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn actor_next_in_queue_drains_bot_replies_in_fifo_when_no_user_messages_wait() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("bot-only-fifo");
+        let cfg = turbo_cfg("bot-only-fifo", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        fixture.actor.hub.store.save_bot(&fixture.actor.cfg).expect("save bot");
+
+        fixture.actor.queue.push_back(Queued::BotReply(
+            crate::chat::team::BotReply::test_reply(Access::Allow)
+                .with_request_id("only-1")
+                .with_outcome(Ok("only-bot-1".into())),
+        ));
+        fixture.actor.queue.push_back(Queued::BotReply(
+            crate::chat::team::BotReply::test_reply(Access::Allow)
+                .with_request_id("only-2")
+                .with_outcome(Ok("only-bot-2".into())),
+        ));
+
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        fixture.actor.next_in_queue(&done_tx).await;
+        let done = tokio::time::timeout(PROCESS_EXIT, done_rx.recv())
+            .await
+            .expect("bot reply turn finishes")
+            .expect("done payload");
+        fixture.actor.on_turn_done(done, &done_tx).await;
+
+        let prompts = wait_for_prompts(&fixture.log, 1, "bot-only reply turn").await;
+        let p = prompts.iter().find(|c| c["method"] == "session/prompt").expect("prompt");
+        let p_text = p["params"]["prompt"][0]["text"].as_str().expect("prompt text");
+        let pos_1 = p_text.find("only-bot-1").expect("only-bot-1 present");
+        let pos_2 = p_text.find("only-bot-2").expect("only-bot-2 present");
+        assert!(pos_1 < pos_2, "FIFO order preserved: {p_text}");
+        assert!(fixture.actor.queue.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

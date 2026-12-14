@@ -359,8 +359,10 @@ async fn a_side_question_conclusion_reaches_the_room_without_an_entry() {
     room.settle().await;
     let prompts = |id: &str| std::fs::read_to_string(room.dir.join(id).join("prompts.jsonl")).unwrap();
     assert!(
-        prompts("a")
-            .contains(&room_line("user", "<replying_to>\nBrought back from a side question:\nUse plan B\n</replying_to>")),
+        prompts("a").contains(&room_line(
+            "user",
+            "<replying_to>\nBrought back from a side question:\nUse plan B\n</replying_to>"
+        )),
         "the room line carries the side conclusion: {}",
         prompts("a")
     );
@@ -634,23 +636,121 @@ async fn losing_member_dispatch_keeps_the_existing_flight() {
 
 #[test]
 fn pass_is_recognized_loosely() {
-    for t in ["(pass)", " (pass) ", "\"(pass)\"", "pass.", ""] {
+    for t in [
+        "(pass)",
+        " (pass) ",
+        "\"(pass)\"",
+        "[PASS]",
+        "[pass]",
+        "  [PASS]  ",
+        "\n\n[PASS]\n",
+        "[PASS].",
+        "[PASS]。",
+        "**[PASS]**",
+        "**(pass)**",
+        "pass",
+        "PASS",
+        "pass.",
+        "",
+        "   ",
+    ] {
         assert!(is_pass(t), "{t:?}");
     }
-    assert!(!is_pass("I'll pass this to Bob"));
+    for t in [
+        "I'll pass this to Bob",
+        "Done. Result: [PASS]",
+        "Use (pass) when silent.",
+        "The test got [PASS] on CI",
+        "- [PASS]",
+        "...",
+        "***",
+        "pass?",
+    ] {
+        assert!(!is_pass(t), "{t:?}");
+    }
+}
+
+#[test]
+fn a_shown_reply_loses_its_parting_pass() {
+    for (t, want) in [
+        (
+            "Added heavy cream to **Need to buy**. Anything else? (pass)",
+            "Added heavy cream to **Need to buy**. Anything else?",
+        ),
+        (
+            "Added heavy cream to **Need to buy**. Anything else? [PASS]",
+            "Added heavy cream to **Need to buy**. Anything else?",
+        ),
+        ("Saved, so you won't have to tell me again. (pass)", "Saved, so you won't have to tell me again."),
+        ("**Nothing new in the inbox.**\n\n(pass)", "**Nothing new in the inbox.**"),
+        ("**Nothing new in the inbox.**\n\n[PASS]", "**Nothing new in the inbox.**"),
+        ("Shipped.\n[PASS]", "Shipped."),
+        ("已处理。\n(pass)", "已处理。"),
+        ("Shipped.\n(pass).", "Shipped."),
+        ("Shipped.\n[pass].", "Shipped."),
+        ("Done. **(PASS)**", "Done."),
+        ("Done. **[PASS]**", "Done."),
+        ("沒有新郵件。(pass)。", "沒有新郵件。"),
+        ("沒有新郵件。[PASS]。", "沒有新郵件。"),
+    ] {
+        assert_eq!(without_parting_pass(t).as_deref(), Some(want), "{t:?}");
+    }
+    // A reply's own closing marks stay; only those wrapping the token go.
+    for (t, want) in [
+        ("**Nothing new in the inbox.** (pass)", "**Nothing new in the inbox.**"),
+        ("*Done.* [PASS]", "*Done.*"),
+        ("**Done. (pass)**", "**Done.**"),
+        ("*Done. [PASS]*", "*Done.*"),
+        ("**Done.**(pass)", "**Done.**"),
+        ("He said \"ok.\" (pass)", "He said \"ok.\""),
+        ("He said \"ok. [PASS]\"", "He said \"ok.\""),
+    ] {
+        assert_eq!(without_parting_pass(t).as_deref(), Some(want), "{t:?}");
+    }
+    for t in [
+        "(pass)",
+        "[PASS]",
+        "\n\n[PASS]\n",
+        "",
+        "Done. Result: [PASS]",
+        "Use (pass) when silent.",
+        "The test got [PASS] on CI",
+        "Test 1: OK\n[PASS]",
+        "Result:\n[PASS]",
+        "- lint: ok\n[PASS]",
+        "Nightly checks:\n- build (fail)\n- lint (pass)",
+        "Nightly checks:\n- build [FAIL]\n- lint [PASS]",
+        "I'll pass this to Bob",
+        "條件(pass)",
+        "條件[PASS]",
+    ] {
+        assert_eq!(without_parting_pass(t), None, "{t:?}");
+    }
 }
 
 #[test]
 fn a_routine_that_ends_in_a_pass_says_nothing() {
     for t in [
         "(pass)",
+        "[PASS]",
+        "[pass]",
+        "  [PASS]  ",
+        "\n\n[PASS]\n",
         "Product newsletter, doesn't qualify. (pass)",
+        "Product newsletter, doesn't qualify. [PASS]",
         "**Nothing new in the inbox.**\n\n(pass)",
+        "**Nothing new in the inbox.**\n\n[PASS]",
         "All quiet.\n  (pass)  \n",
+        "All quiet.\n  [pass]  \n",
+        "Shipped.\n[PASS]",
+        "已处理。\n(pass)",
         "Shipped.\n(pass).",
+        "Shipped.\n[PASS].",
         "**(pass)**",
+        "**[PASS]**",
         "產品電子報，不符合條件。(pass)",
         "沒有新郵件。(pass)。",
+        "沒有新郵件。[PASS]。",
         "",
     ] {
         assert!(ends_in_pass(t), "{t:?}");
@@ -658,12 +758,22 @@ fn a_routine_that_ends_in_a_pass_says_nothing() {
     for t in [
         "I'll pass this to Bob",
         "Nothing to pass.",
+        "All tests pass.",
         "Something to report.",
         "Build failed.\n***",
         "The (pass) line was empty.\nso nothing ran",
+        "Done. Result: [PASS]",
+        "Use (pass) when silent.",
+        "The test got [PASS] on CI",
+        "Test 1: OK\n[PASS]",
+        "Result:\n[PASS]",
+        "- lint: ok\n[PASS]",
         "Nightly checks:\n- build (fail)\n- lint (pass)",
+        "Nightly checks:\n- build [FAIL]\n- lint [PASS]",
         "- (pass)",
+        "- [PASS]",
         "條件(pass)",
+        "條件[PASS]",
     ] {
         assert!(!ends_in_pass(t), "{t:?}");
     }
@@ -1598,10 +1708,7 @@ impl Room {
 async fn rule_d_idle_target_with_free_slot_sends_immediately_and_busy_target_queues() {
     let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
-    room.hub
-        .store
-        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
-        .unwrap();
+    room.hub.store.kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string()).unwrap();
 
     let first = room.send("@a BLOCK first", None).await;
     assert_eq!(first.data["status"], "sent");
@@ -1633,10 +1740,7 @@ async fn rule_d_idle_target_with_free_slot_sends_immediately_and_busy_target_que
     room.settle_members(&["a", "b", "c"]).await;
 
     assert_eq!(room.hub.store.entry(&third.id).unwrap().data["status"], "sent");
-    assert_eq!(
-        std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(),
-        2
-    );
+    assert_eq!(std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(), 2);
     room.shutdown().await;
 }
 
@@ -1644,10 +1748,7 @@ async fn rule_d_idle_target_with_free_slot_sends_immediately_and_busy_target_que
 async fn rule_c_freed_slot_immediately_backfills_idle_queued_target_without_waiting_for_slow_member() {
     let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
-    room.hub
-        .store
-        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
-        .unwrap();
+    room.hub.store.kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string()).unwrap();
 
     let m_a = room.send("@a BLOCK fast_a", None).await;
     let m_c = room.send("@c BLOCK slow_c", None).await;
@@ -1692,10 +1793,7 @@ async fn rule_c_freed_slot_immediately_backfills_idle_queued_target_without_wait
 #[tokio::test]
 async fn rule_c_round_two_mention_starts_immediately_when_slot_frees_without_waiting_for_slow_peer() {
     let room = Room::with(&["a", "b", "c"]);
-    room.hub
-        .store
-        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
-        .unwrap();
+    room.hub.store.kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string()).unwrap();
 
     // Allow `a` and `b` not to block on the historical `BLOCK` keyword from `c`'s prompt.
     std::fs::write(room.dir.join("a/release"), "go").unwrap();
@@ -1724,8 +1822,13 @@ async fn rule_c_round_two_mention_starts_immediately_when_slot_frees_without_wai
 fn rule_b_steer_target_priority_follows_admin_lead_mention_first_and_never_broadcasts() {
     let mut lead_bot = bot("b", "Bob");
     lead_bot.lead = true;
-    let with_lead = [GroupMember::local(bot("a", "Alice")), GroupMember::local(lead_bot), GroupMember::local(bot("c", "Cara"))];
-    let without_lead = [GroupMember::local(bot("a", "Alice")), GroupMember::local(bot("b", "Bob")), GroupMember::local(bot("c", "Cara"))];
+    let with_lead =
+        [GroupMember::local(bot("a", "Alice")), GroupMember::local(lead_bot), GroupMember::local(bot("c", "Cara"))];
+    let without_lead = [
+        GroupMember::local(bot("a", "Alice")),
+        GroupMember::local(bot("b", "Bob")),
+        GroupMember::local(bot("c", "Cara")),
+    ];
 
     // 1. Configured admin wins over lead and @mentions.
     assert_eq!(resolve_steer_targets(&with_lead, "c", &said("@alice hurry")), ["c"]);
@@ -1749,10 +1852,7 @@ async fn rule_b_steer_cancels_only_configured_admin_and_leaves_non_admin_running
     let main = Lane::main(&room.group);
     room.hub
         .store
-        .kv_set(
-            &format!("group_meta:{}", room.group),
-            &json!({"adminId": "b", "maxConcurrency": 2}).to_string(),
-        )
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"adminId": "b", "maxConcurrency": 2}).to_string())
         .unwrap();
 
     room.send("@a BLOCK work_a", None).await;
@@ -1782,14 +1882,12 @@ async fn rule_b_steer_cancels_only_configured_admin_and_leaves_non_admin_running
     )
     .await;
     assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "non-admin a stays Working");
-    assert_eq!(
-        std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(),
-        1
-    );
+    assert_eq!(std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(), 1);
     assert!(!room.asked("c"), "c was not dispatched because admin b took the steer");
 
     std::fs::write(room.dir.join("b/release"), "go").unwrap();
-    room.until(|| room.replies(&main) == [("b".to_owned(), "reply: group".to_owned())], "b finishes steered reply").await;
+    room.until(|| room.replies(&main) == [("b".to_owned(), "reply: group".to_owned())], "b finishes steered reply")
+        .await;
     assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working, "a still untouched after b finishes");
 
     std::fs::write(room.dir.join("a/release"), "go").unwrap();
@@ -1805,10 +1903,7 @@ async fn rule_b_steer_cancels_only_configured_admin_and_leaves_non_admin_running
 async fn explicit_stop_cancels_all_concurrent_members_and_clears_all_queued_entries() {
     let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
-    room.hub
-        .store
-        .kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string())
-        .unwrap();
+    room.hub.store.kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string()).unwrap();
 
     room.send("@a BLOCK hold_a", None).await;
     room.send("@b BLOCK hold_b", None).await;
