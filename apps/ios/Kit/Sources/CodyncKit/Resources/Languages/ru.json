@@ -3481,5 +3481,7 @@
   "Value is too long.": "Значение слишком длинное.",
   "Value cannot contain path separators or '..'.": "Не может содержать разделители пути или '..'.",
   "Value contains invalid characters.": "Содержит недопустимые символы.",
-  "Maximum limit reached.": "Достигнут максимальный предел."
+  "Maximum limit reached.": "Достигнут максимальный предел.",
+  "Selected bots": "Выбранные боты",
+  "Only sent to selected bots": "Отправить только выбранным ботам"
 }

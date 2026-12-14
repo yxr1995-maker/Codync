@@ -19,6 +19,17 @@ export type AtSuggestion =
   | { kind: 'member'; member: Bot }
   | { kind: 'file'; file: PreviewFile }
 
+export interface GroupMentionChip {
+  readonly member: Bot
+  readonly handle: string
+}
+
+export interface GroupMentionState {
+  readonly chips: readonly GroupMentionChip[]
+  readonly mentions: string[]
+  readonly directed: boolean
+}
+
 /** How picking `member` writes its `@` token: `@name` unless another member shares the name and it has a remote address. */
 export function mentionToken(member: Bot, members: Bot[] = []): string {
   const lower = member.name.trim().toLowerCase()
@@ -230,34 +241,231 @@ export function returnAtSuggestion(_picked: AtSuggestion, draftPrefix: string): 
   return !/(^|\s)@(all|everyone)\s*$/i.test(draftPrefix)
 }
 
-function handles(name: string): string[] {
-  const lower = name.trim().toLowerCase()
-  const out = [lower, lower.replace(/\s+/g, '')]
-  const first = lower.split(/\s+/)[0]
-  if (first) out.push(first)
-  return [...new Set(out.filter(Boolean))]
-}
-
-function mentionsHandle(text: string, handle: string, bareOnly = false): boolean {
-  if (!handle) return false
+function findHandleSpans(text: string, handle: string, bareOnly = false): Array<{ start: number; end: number }> {
+  if (!handle) return []
   const lower = text.toLowerCase()
   const needle = `@${handle.toLowerCase()}`
   const hasAt = handle.includes('@')
+  const spans: Array<{ start: number; end: number }> = []
   let from = 0
   while (from <= lower.length - needle.length) {
     const i = lower.indexOf(needle, from)
-    if (i < 0) return false
+    if (i < 0) break
     const prev = i > 0 ? lower[i - 1]! : ''
     const after = lower.slice(i + needle.length)
     const next = after[0] ?? ''
-    const boundaryBefore = i === 0 || !/[a-z0-9_.]/i.test(prev)
-    const memberBoundary = next === '' || (hasAt ? !/[a-z0-9_.]/i.test(next) : !/[a-z0-9_@]/i.test(next))
-    // A path or extension after the handle is a file reference, not a member mention.
-    const fileBoundary = next !== '/' && next !== '\\' && !(next === '.' && /^[a-z0-9]/i.test(after[1] ?? ''))
-    if (boundaryBefore && memberBoundary && fileBoundary && (!bareOnly || !hasAt)) return true
+    const boundaryBefore = i === 0 || !/[a-z0-9_.\-/\\]/i.test(prev)
+    const memberBoundary = next === '' || (hasAt ? !/[a-z0-9_.-]/i.test(next) : !/[a-z0-9_@-]/i.test(next))
+    // A path, extension, or hyphenated token after the handle is not a member mention.
+    const fileBoundary = next !== '/' && next !== '\\' && next !== '-' && !(next === '.' && /^[a-z0-9_/-]/i.test(after[1] ?? ''))
+    if (boundaryBefore && memberBoundary && fileBoundary && (!bareOnly || !hasAt)) {
+      spans.push({ start: i, end: i + needle.length })
+    }
     from = i + needle.length
   }
-  return false
+  return spans
+}
+
+interface HandleCandidate {
+  readonly kind: 'broadcast' | 'member'
+  readonly handle: string
+  readonly bareOnly: boolean
+  readonly priority: number
+  readonly member?: Bot
+  readonly order: number
+}
+
+interface RawMatchedSpan {
+  readonly kind: 'broadcast' | 'member'
+  readonly start: number
+  readonly end: number
+  readonly length: number
+  readonly priority: number
+  readonly member?: Bot
+  readonly order: number
+}
+
+interface AcceptedMentionSpan {
+  readonly kind: 'broadcast' | 'member'
+  readonly start: number
+  readonly end: number
+  readonly priority: number
+  readonly memberIds: Set<string>
+  readonly members: Array<{ member: Bot; order: number }>
+}
+
+function memberCandidates(member: Bot, order: number): HandleCandidate[] {
+  const remote = parseRemoteAddress(member.id)
+  const lower = member.name.trim().toLowerCase()
+  const spaceless = lower.replace(/\s+/g, '')
+  const first = lower.split(/\s+/)[0] ?? ''
+  const raw: Array<{ handle: string; bareOnly: boolean; priority: number }> = remote
+    ? [
+        { handle: member.id, bareOnly: false, priority: 0 },
+        { handle: lower, bareOnly: true, priority: 1 },
+        { handle: spaceless, bareOnly: true, priority: 1 },
+        { handle: remote.agent, bareOnly: true, priority: 2 },
+        { handle: first, bareOnly: true, priority: 2 },
+      ]
+    : [
+        { handle: lower, bareOnly: false, priority: 1 },
+        { handle: spaceless, bareOnly: false, priority: 1 },
+        { handle: first, bareOnly: false, priority: 2 },
+      ]
+
+  const best = new Map<string, { handle: string; bareOnly: boolean; priority: number }>()
+  for (const item of raw) {
+    if (!item.handle) continue
+    const key = `${item.handle.toLowerCase()}::${item.bareOnly ? '1' : '0'}`
+    const prev = best.get(key)
+    if (!prev || item.priority < prev.priority) {
+      best.set(key, item)
+    }
+  }
+  return [...best.values()].map((item) => ({
+    kind: 'member',
+    handle: item.handle,
+    bareOnly: item.bareOnly,
+    priority: item.priority,
+    member,
+    order,
+  }))
+}
+
+function resolveOwnedMentionSpans(text: string, members: readonly Bot[]): AcceptedMentionSpan[] {
+  if (!text.trim()) return []
+  const candidates: HandleCandidate[] = [
+    { kind: 'broadcast', handle: 'all', bareOnly: false, priority: 0, order: -2 },
+    { kind: 'broadcast', handle: 'everyone', bareOnly: false, priority: 0, order: -1 },
+  ]
+  const seenIds = new Set<string>()
+  for (let order = 0; order < members.length; order++) {
+    const member = members[order]!
+    if (seenIds.has(member.id)) continue
+    seenIds.add(member.id)
+    candidates.push(...memberCandidates(member, order))
+  }
+
+  const rawMatches: RawMatchedSpan[] = []
+  for (const candidate of candidates) {
+    for (const span of findHandleSpans(text, candidate.handle, candidate.bareOnly)) {
+      rawMatches.push({
+        kind: candidate.kind,
+        start: span.start,
+        end: span.end,
+        length: span.end - span.start,
+        priority: candidate.priority,
+        member: candidate.member,
+        order: candidate.order,
+      })
+    }
+  }
+
+  rawMatches.sort((a, b) => {
+    if (b.length !== a.length) return b.length - a.length
+    if (a.priority !== b.priority) return a.priority - b.priority
+    if (a.start !== b.start) return a.start - b.start
+    if (a.kind !== b.kind) return a.kind === 'broadcast' ? -1 : 1
+    return a.order - b.order
+  })
+
+  const accepted: AcceptedMentionSpan[] = []
+  for (const match of rawMatches) {
+    let blocked = false
+    for (const existing of accepted) {
+      if (existing.start === match.start && existing.end === match.end) {
+        if (
+          existing.kind === 'member' &&
+          match.kind === 'member' &&
+          existing.priority === match.priority &&
+          match.member
+        ) {
+          if (!existing.memberIds.has(match.member.id)) {
+            existing.memberIds.add(match.member.id)
+            existing.members.push({ member: match.member, order: match.order })
+          }
+        }
+        blocked = true
+        break
+      }
+      if (existing.start < match.end && existing.end > match.start) {
+        blocked = true
+        break
+      }
+    }
+    if (blocked) continue
+    accepted.push({
+      kind: match.kind,
+      start: match.start,
+      end: match.end,
+      priority: match.priority,
+      memberIds: match.member ? new Set([match.member.id]) : new Set(),
+      members: match.member ? [{ member: match.member, order: match.order }] : [],
+    })
+  }
+
+  accepted.sort((a, b) => a.start - b.start)
+  return accepted
+}
+
+/**
+ * Resolves explicit `@Bot` chips and host routing (`mentions` + `directed`) from a group message draft.
+ * `@all` / `@everyone` and plain drafts always yield empty chips and `directed: false`.
+ */
+export function resolveGroupMentionState(text: string, members: readonly Bot[]): GroupMentionState {
+  if (!text.trim() || members.length === 0) return { chips: [], mentions: [], directed: false }
+  const accepted = resolveOwnedMentionSpans(text, members)
+  if (accepted.some((span) => span.kind === 'broadcast')) {
+    return { chips: [], mentions: [], directed: false }
+  }
+  const memberList = [...members]
+  const seenIds = new Set<string>()
+  const matchedMembers: Bot[] = []
+  for (const span of accepted) {
+    if (span.kind !== 'member') continue
+    const sortedMembers = [...span.members].sort((a, b) => a.order - b.order)
+    for (const entry of sortedMembers) {
+      if (seenIds.has(entry.member.id)) continue
+      seenIds.add(entry.member.id)
+      matchedMembers.push(entry.member)
+    }
+  }
+  if (matchedMembers.length === 0) return { chips: [], mentions: [], directed: false }
+  const chips: GroupMentionChip[] = matchedMembers.map((member) => ({
+    member,
+    handle: mentionToken(member, memberList),
+  }))
+  const mentions = chips.map((chip) => chip.member.id)
+  return { chips, mentions, directed: true }
+}
+
+/**
+ * Removes all explicit `@mention` spans owned by `member` from `draft` while preserving surrounding spacing,
+ * newlines, other members' mentions (including longer prefix-sharing handles), and workspace file `@path` references.
+ */
+export function removeMemberMention(draft: string, member: Bot, members: readonly Bot[] = [member]): string {
+  const effectiveMembers = members.some((m) => m.id === member.id) ? members : [...members, member]
+  const spans = resolveOwnedMentionSpans(draft, effectiveMembers).filter(
+    (span) => span.kind === 'member' && span.memberIds.has(member.id),
+  )
+  if (spans.length === 0) return draft
+  let next = draft
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const { start, end } = spans[i]!
+    const prev = start > 0 ? next[start - 1]! : ''
+    const after = next[end] ?? ''
+    let cutStart = start
+    let cutEnd = end
+    if (prev === ' ' && after === ' ') {
+      cutEnd += 1
+    } else if (after === ' ' && (start === 0 || prev === '\n')) {
+      cutEnd += 1
+    } else if (prev === ' ' && (end === next.length || after === '\n' || /^[,.;:!?，。；：！？]/.test(after))) {
+      cutStart -= 1
+    }
+    next = `${next.slice(0, cutStart)}${next.slice(cutEnd)}`
+  }
+  return next
 }
 
 /**
@@ -265,21 +473,6 @@ function mentionsHandle(text: string, handle: string, bareOnly = false): boolean
  * leaving `@all` / `@everyone` and plain messages undirected.
  */
 export function extractMentions(text: string, members: Bot[]): { mentions: string[]; directed: boolean } {
-  if (!text.trim() || members.length === 0) return { mentions: [], directed: false }
-  if (mentionsHandle(text, 'all') || mentionsHandle(text, 'everyone')) {
-    return { mentions: [], directed: false }
-  }
-  const mentions: string[] = []
-  for (const member of members) {
-    const remote = parseRemoteAddress(member.id)
-    const matched = remote
-      ? mentionsHandle(text, member.id)
-        || mentionsHandle(text, remote.agent, true)
-        || handles(member.name).some((h) => mentionsHandle(text, h, true))
-      : handles(member.name).some((h) => mentionsHandle(text, h))
-    if (matched && !mentions.includes(member.id)) {
-      mentions.push(member.id)
-    }
-  }
-  return mentions.length > 0 ? { mentions, directed: true } : { mentions: [], directed: false }
+  const { mentions, directed } = resolveGroupMentionState(text, members)
+  return { mentions, directed }
 }

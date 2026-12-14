@@ -3481,5 +3481,7 @@
   "Value is too long.": "內容長度超出上限。",
   "Value cannot contain path separators or '..'.": "不能包含路徑分隔符或 '..'。",
   "Value contains invalid characters.": "包含不允許的特殊字元或控制字元。",
-  "Maximum limit reached.": "已達到數量上限。"
+  "Maximum limit reached.": "已達到數量上限。",
+  "Selected bots": "已選 Bot",
+  "Only sent to selected bots": "僅傳送給選取的 Bot"
 }

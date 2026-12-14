@@ -20,6 +20,11 @@
       "event": "after_reply",
       "mode": "readonly",
       "timeoutMs": 1500
+    },
+    {
+      "event": "on_group_idle",
+      "mode": "readonly",
+      "timeoutMs": 1500
     }
   ]
 }

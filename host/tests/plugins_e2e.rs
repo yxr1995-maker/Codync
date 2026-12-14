@@ -111,9 +111,16 @@ async fn get_plugins(host: &common::host::Host) -> (reqwest::StatusCode, Option<
     (status, etag, body)
 }
 
+async fn start_isolated_host(extra_env: &[(&str, &std::ffi::OsStr)]) -> common::host::Host {
+    let mut env = Vec::with_capacity(extra_env.len() + 1);
+    env.push(("CODYNC_BUNDLED_PLUGINS", std::ffi::OsStr::new("off")));
+    env.extend_from_slice(extra_env);
+    common::host::Host::start_with(&env).await
+}
+
 #[tokio::test]
 async fn unauthenticated_plugin_routes_return_401() {
-    let host = common::host::Host::start().await;
+    let host = start_isolated_host(&[]).await;
     let client = reqwest::Client::new();
 
     for (method, path) in [
@@ -143,7 +150,7 @@ async fn snapshot_since_rev_304_sse_events_ui_confinement_and_corrupt_plugin_iso
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start_with(&[
+    let mut host = start_isolated_host(&[
         ("ANTHROPIC_API_KEY", std::ffi::OsStr::new("sk-ant-simulated-secret")),
         ("OPENAI_API_KEY", std::ffi::OsStr::new("sk-openai-simulated-secret")),
         ("AWS_SECRET_ACCESS_KEY", std::ffi::OsStr::new("aws-simulated-secret")),
@@ -302,7 +309,7 @@ async fn reload_refreshes_ui_hash_and_kills_stubborn_process_group_then_uninstal
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_fixture_plugin(
             home,
@@ -391,7 +398,7 @@ async fn three_consecutive_crashes_degrade_and_reload_recovers() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_fixture_plugin(
             home,
@@ -453,7 +460,7 @@ async fn l2_hooks_live_chain_timeout_fail_open_and_group_skip() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_fixture_plugin(
             home,
@@ -605,7 +612,7 @@ async fn channel_paired_device_reads_plugins_and_refuses_local_only_403() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_fixture_plugin(home, "mobile-ui", &json!([]), Some("<h1>Mobile UI</h1>"), None);
     })
@@ -682,7 +689,7 @@ async fn w3_bounded_concurrent_hooks_complete_under_700ms_and_fuse_overrides() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         for (idx, hook_mode) in [(1, "modify"), (2, "defer"), (3, "allow")] {
             install_scoped_plugin(
@@ -724,7 +731,7 @@ async fn bridge_token_isolation_sanitization_storage_quotas_and_revocation() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_scoped_plugin(
             home,
@@ -1137,7 +1144,7 @@ async fn l4_plugin_mcp_tools_forwarding_stdio_fail_open_and_timeout() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_scoped_plugin_with_tools(
             home,
@@ -1283,7 +1290,7 @@ async fn l4_workspace_bridge_scopes_traversal_symlinks_and_plugin_rpc() {
     if common::python_missing() {
         return;
     }
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     host.restart(|home| {
         install_scoped_plugin(
             home,
@@ -1458,7 +1465,7 @@ async fn l4_workspace_bridge_scopes_traversal_symlinks_and_plugin_rpc() {
 
 #[tokio::test]
 async fn v2_bundle_preview_install_expands_plugin_dir_and_uninstalls() {
-    let host = common::host::Host::start().await;
+    let host = start_isolated_host(&[]).await;
     let client = reqwest::Client::new();
     let src_dir = host.home.join("bundle-src");
     std::fs::create_dir_all(src_dir.join("skills/e2e-bundle-skill")).unwrap();
@@ -1613,7 +1620,7 @@ async fn portable_bundles_expose_compatible_metadata_and_implicit_skills() {
     let before: Vec<_> =
         cases.iter().map(|(id, _)| (id.to_string(), portable_bundle_snapshot(&bundles_dir.join(id)))).collect();
 
-    let mut host = common::host::Host::start().await;
+    let mut host = start_isolated_host(&[]).await;
     let client = reqwest::Client::new();
     for (id, expected_skills) in cases {
         let source = bundles_dir.join(id);

@@ -340,3 +340,61 @@
 @media (prefers-reduced-motion: reduce) {
   .composer-recall-flash { animation: none; }
 }
+
+/* Explicit @Bot recipient chips in group chats to prevent accidental room-wide sends. */
+.mention-chips-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+.mention-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 4px 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+}
+.mention-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.mention-chip-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.mention-chip-remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  color: var(--secondary);
+  cursor: pointer;
+}
+.mention-chip-remove:hover {
+  background: var(--field);
+  color: var(--text);
+}
+.mention-chips-hint {
+  font-size: 12px;
+  color: var(--secondary);
+  white-space: nowrap;
+}

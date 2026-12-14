@@ -3481,5 +3481,7 @@
   "Value is too long.": "값이 너무 깁니다.",
   "Value cannot contain path separators or '..'.": "경로 구분 기호나 '..'를 포함할 수 없습니다.",
   "Value contains invalid characters.": "잘못된 문자가 포함되어 있습니다.",
-  "Maximum limit reached.": "최대 한도에 도달했습니다."
+  "Maximum limit reached.": "최대 한도에 도달했습니다.",
+  "Selected bots": "선택한 봇",
+  "Only sent to selected bots": "선택한 봇에게만 전송"
 }

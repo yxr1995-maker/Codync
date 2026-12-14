@@ -3481,5 +3481,7 @@
   "Value is too long.": "値が長すぎます。",
   "Value cannot contain path separators or '..'.": "パス区切り文字や '..' は含められません。",
   "Value contains invalid characters.": "無効な文字が含まれています。",
-  "Maximum limit reached.": "上限に達しました。"
+  "Maximum limit reached.": "上限に達しました。",
+  "Selected bots": "選択したボット",
+  "Only sent to selected bots": "選択したボットのみに送信"
 }

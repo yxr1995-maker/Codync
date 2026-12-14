@@ -40,6 +40,7 @@ use std::time::Duration;
 pub const EVENT_BEFORE_TURN: &str = "before_turn";
 pub const EVENT_ON_GROUP_TURN: &str = "on_group_turn";
 pub const EVENT_AFTER_REPLY: &str = "after_reply";
+pub const EVENT_ON_GROUP_IDLE: &str = "on_group_idle";
 
 /// Maximum number of plugin `hook/invoke` RPC calls executed concurrently per hook dispatch (`W-3`).
 pub const MAX_HOOK_CONCURRENCY: usize = 8;
@@ -166,6 +167,31 @@ fn classify_rpc_error(err: &anyhow::Error) -> PluginHookFailReason {
     }
 }
 
+fn attach_unfinished_tasks(hub: Option<&Hub>, event: &str, context: &HookContext, ctx_value: &mut Value) {
+    if !matches!(event, EVENT_ON_GROUP_TURN | EVENT_AFTER_REPLY | EVENT_ON_GROUP_IDLE) {
+        return;
+    }
+    let (Some(hub), Some(group_id)) = (hub, context.group_id.as_deref()) else {
+        return;
+    };
+    let Some(summary) = super::bundled::group_unfinished_summary(hub, group_id) else {
+        return;
+    };
+    let Ok(summary_val) = serde_json::to_value(summary) else {
+        return;
+    };
+    let Some(ctx_obj) = ctx_value.as_object_mut() else {
+        return;
+    };
+    let meta = ctx_obj.entry("meta").or_insert_with(|| serde_json::json!({}));
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    if let Some(meta_obj) = meta.as_object_mut() {
+        meta_obj.insert("unfinishedTasks".to_owned(), summary_val);
+    }
+}
+
 /// Invokes all `Running` plugins subscribed to `event` concurrently (bounded by [`MAX_HOOK_CONCURRENCY`]).
 /// Any failure, timeout, or invalid output fails open (`Allow`).
 pub async fn dispatch(manager: &PluginManager, hub: Option<&Hub>, event: &str, context: &HookContext) -> HookVerdict {
@@ -173,9 +199,10 @@ pub async fn dispatch(manager: &PluginManager, hub: Option<&Hub>, event: &str, c
     if subscribers.is_empty() {
         return HookVerdict::Allow;
     }
-    let Ok(ctx_value) = serde_json::to_value(context) else {
+    let Ok(mut ctx_value) = serde_json::to_value(context) else {
         return HookVerdict::Allow;
     };
+    attach_unfinished_tasks(hub, event, context, &mut ctx_value);
     let params = serde_json::json!({
         "event": event,
         "context": ctx_value,

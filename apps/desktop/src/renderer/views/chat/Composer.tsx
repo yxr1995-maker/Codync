@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { artifactDraftKey, artifactQuote, type Artifact } from '@shared/artifacts'
-import { isGroup, isWorkingIn, type ReplyQuote } from '@shared/models'
+import { isGroup, isWorkingIn, type Bot, type ReplyQuote } from '@shared/models'
+import { fill } from '@shared/fill'
 import { Icon } from '../../components/Icon'
 import { IconButton } from '../../components/Controls'
 import { AnchoredMenu, type MenuItem } from '../../components/Menu'
@@ -9,6 +10,7 @@ import { Sheet, usePresence } from '../../components/Overlay'
 import { VoiceChatSettingsView } from '../settings/VoiceChatSettingsView'
 import { HStack, VStack } from '../../components/Stack'
 import { useModel } from '../../lib/observable'
+import { avatarColor } from '../../lib/theme'
 import type { OutgoingFile } from '../../store/outgoing-files'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
@@ -30,13 +32,15 @@ import { DictationEngineMenu } from './DictationEngineMenu'
 import {
   atSuggestionsForTrigger,
   atTrigger,
-  extractMentions,
   fileMentionInsert,
   memberMentionInsert,
+  removeMemberMention,
+  resolveGroupMentionState,
   returnAtSuggestion,
   withAtSuggestion,
   type AtSuggestion,
   type AtTrigger,
+  type GroupMentionChip,
 } from './mentions'
 import { workspaceFilesCache, workspaceFilesScopeKey } from './workspace-files-cache'
 import { builtInCommand, capsules as capsulesOf, chatCommands, matching, offeredAt, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, type SlashCommand } from './slash-commands'
@@ -143,6 +147,16 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
   const canSend = !empty && !starting && (store.connection.kind === 'online' || (!thread && store.canQueue && !files.length && !reviewNotes.some((note) => note.attachments.length > 0)))
 
   const members = bot && isGroup(bot) ? store.members(bot) : []
+  const isGroupComposer = !!bot && isGroup(bot) && !thread
+  const mentionState = isGroupComposer
+    ? resolveGroupMentionState(draft, members)
+    : { chips: [], mentions: [], directed: false }
+
+  const removeMention = (member: Bot) => {
+    const next = removeMemberMention(draft, member, members)
+    if (next !== draft) setDraft(next)
+    field.current?.focus()
+  }
 
   const name = bot?.name ?? ''
   const placeholder = thread
@@ -345,7 +359,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
     }
     const allPasted = [...store.takeRecalledPasted(draftKey), ...pasted.current]
     if (!thread) {
-      const targeting = bot && isGroup(bot) ? extractMentions(draft, members) : undefined
+      const targeting = mentionState
       const lines = reviewNotes.map((note) => note.markdown)
       const message = lines.length
         ? [draft.trimEnd(), '请在当前工作区的预览中处理以下修改意见：', ...lines].filter(Boolean).join('\n\n')
@@ -357,7 +371,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
         files: [...files, ...(noteFiles.ok ? noteFiles.files.map((file) => ({ id: crypto.randomUUID(), name: file.name, data: file.data })) : [])],
         pasted: allPasted,
         replyTo: reply ?? (about && artifactQuote(about)),
-        ...(targeting?.mentions.length ? targeting : {}),
+        ...(targeting.mentions.length ? { mentions: targeting.mentions, directed: targeting.directed } : {}),
       })
     }
     const waits = thread?.send(draft, files)
@@ -395,6 +409,7 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
             ) : null}
           </ComposerReveal>
           <RecallFlash draftKey={draftKey} />
+          {isGroupComposer ? <ComposerGroupMentions chips={mentionState.chips} onRemove={removeMention} /> : null}
           <ComposerReviewNotes botId={botId} notes={reviewNotes} />
           <ComposerFiles files={files} remove={attach.remove} />
           <div className="composer-box">
@@ -502,6 +517,39 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
         <VoiceChatSettingsView />
       </Sheet>
     </VStack>
+  )
+}
+
+/** Explicit `@Bot` recipient chips shown above the group composer field to prevent accidental room-wide sends. */
+function ComposerGroupMentions({ chips, onRemove }: { chips: readonly GroupMentionChip[]; onRemove: (member: Bot) => void }) {
+  const tr = useTr()
+  return (
+    <ComposerReveal open={chips.length > 0}>
+      <div className="mention-chips-bar" aria-label={tr('Selected bots')}>
+        <div className="mention-chips">
+          {chips.map((chip) => {
+            const label = `@${chip.handle}`
+            const removeLabel = fill(tr('Remove {name}'), { name: label })
+            return (
+              <span key={chip.member.id} className="mention-chip" title={chip.member.name}>
+                <span className="mention-chip-dot" style={{ background: avatarColor(chip.member.avatarColor) }} aria-hidden />
+                <span className="mention-chip-label">{label}</span>
+                <button
+                  type="button"
+                  className="mention-chip-remove"
+                  aria-label={removeLabel}
+                  title={removeLabel}
+                  onClick={() => onRemove(chip.member)}
+                >
+                  <Icon name="xmark" size={10} weight="medium" color="currentColor" />
+                </button>
+              </span>
+            )
+          })}
+        </div>
+        <span className="mention-chips-hint">{tr('Only sent to selected bots')}</span>
+      </div>
+    </ComposerReveal>
   )
 }
 

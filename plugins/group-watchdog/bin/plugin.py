@@ -15,7 +15,9 @@ import queue
 import re
 import signal
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +26,18 @@ REPEAT_SIMILARITY = 0.80
 PERIODIC_EVERY = 12
 ONESHOT_COOLDOWN = 4
 HOST_ONESHOT = "host/chat.oneshot"
+HOST_GENTLE_NUDGE = "host/group.gentle_nudge"
 DEFAULT_ONESHOT_TIMEOUT_MS = 1200
+MAX_TRACKED_GROUPS = 200
+GENTLE_NUDGE_AFTER_REPLIES = 6
+GENTLE_NUDGE_COOLDOWN_REPLIES = 6
+GENTLE_NUDGE_COOLDOWN_SECS = 600.0
+GENTLE_NUDGE_PAUSED_DELAY_SECS = 300.0
+ALLOWED_NUDGE_KINDS = frozenset({"stalled", "paused"})
+NUDGE_TEMPLATES = {
+    "paused": "💡 [Watchdog] 群聊当前已暂停讨论，仍有 {count} 项未完成任务。如需继续推进，请恢复群聊或发送新消息。",
+    "stalled": "💡 [Watchdog] 群聊推进趋缓，当前仍有 {count} 项未完成任务待处理。可聚焦未完成项继续推进。",
+}
 
 EVAL_SYSTEM = (
     "You are a semantic watchdog for a multi-bot group chat. Decide whether the bots are still making "
@@ -50,6 +63,8 @@ _pending: dict[Any, threading.Event] = {}
 _pending_result: dict[Any, Any] = {}
 _stdout_lock = threading.Lock()
 _inbound: queue.Queue[Any] = queue.Queue()
+_nudge_lock = threading.Lock()
+_nudge_in_flight: set[str] = set()
 
 
 def data_dir() -> Path:
@@ -77,20 +92,86 @@ def load_mode() -> dict[str, Any]:
         return {}
 
 
+def default_state() -> dict[str, Any]:
+    return {"lastOneshotAtReplies": -999, "clearedUntilReplies": -1, "groups": {}}
+
+
+def default_group_state() -> dict[str, Any]:
+    return {
+        "lastKanbanRev": None,
+        "lastTurn": None,
+        "stalledReplies": 0,
+        "lastObservedReplies": 0,
+        "lastNudgeAtTs": 0.0,
+        "lastNudgeAtReplies": -999,
+        "pausedSinceTs": None,
+        "nudgedDuringPause": False,
+        "lastActiveTs": 0.0,
+    }
+
+
+def prune_group_states(state: dict[str, Any], limit: int = MAX_TRACKED_GROUPS) -> bool:
+    """Trim tracked group states to at most `limit` most recently active entries."""
+    groups = state.get("groups")
+    if not isinstance(groups, dict) or limit < 0 or len(groups) <= limit:
+        return False
+    ranked = sorted(
+        groups.items(),
+        key=lambda item: float(
+            (item[1].get("lastActiveTs") if isinstance(item[1], dict) else None)
+            or (item[1].get("lastNudgeAtTs") if isinstance(item[1], dict) else None)
+            or 0.0
+        ),
+        reverse=True,
+    )
+    state["groups"] = dict(ranked[:limit])
+    return True
+
+
 def load_state() -> dict[str, Any]:
     path = state_path()
     if not path.exists():
-        return {"lastOneshotAtReplies": -999, "clearedUntilReplies": -1}
+        return default_state()
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_state()
+        raw.setdefault("lastOneshotAtReplies", -999)
+        raw.setdefault("clearedUntilReplies", -1)
+        if not isinstance(raw.get("groups"), dict):
+            raw["groups"] = {}
+        return raw
     except Exception:
-        return {"lastOneshotAtReplies": -999, "clearedUntilReplies": -1}
+        return default_state()
 
 
 def save_state(state: dict[str, Any]) -> None:
+    prune_group_states(state)
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state), encoding="utf-8")
+    payload = json.dumps(state)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
 
 
 def reply(req_id: Any, result: Any = None, error: Any = None) -> None:
@@ -325,8 +406,6 @@ def on_group_turn(ctx: dict[str, Any]) -> dict[str, Any]:
     if force == "allow":
         return {"verdict": "allow"}
     if force == "sleep":
-        import time
-
         time.sleep(float(mode.get("sleepSecs") or 2.0))
         return {"verdict": "allow"}
     if force == "crash":
@@ -337,10 +416,23 @@ def on_group_turn(ctx: dict[str, Any]) -> dict[str, Any]:
     meta = ctx.get("meta") or {}
     recent = meta.get("recent") or []
     replies = int(meta.get("replies") or 0)
+    group_id = str(ctx.get("groupId") or meta.get("groupId") or "").strip()
     state = load_state()
 
+    turn = ctx.get("turn")
     if replies == 0 and int(meta.get("round") or 0) == 0:
-        state = {"lastOneshotAtReplies": -999, "clearedUntilReplies": -1}
+        groups = state.get("groups") if isinstance(state.get("groups"), dict) else {}
+        state = {"lastOneshotAtReplies": -999, "clearedUntilReplies": -1, "groups": groups}
+        if group_id:
+            evaluate_gentle_nudge(
+                group_id,
+                "on_group_turn",
+                replies,
+                meta.get("unfinishedTasks"),
+                state,
+                mode,
+                turn=turn,
+            )
         save_state(state)
 
     signal = tier1_signal(recent, replies, state, mode)
@@ -356,8 +448,277 @@ def on_group_turn(ctx: dict[str, Any]) -> dict[str, Any]:
     return verdict
 
 
-def after_reply(_ctx: dict[str, Any]) -> dict[str, Any]:
+def _non_neg_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return default
+
+
+def sanitize_unfinished_summary(raw: Any) -> dict[str, Any]:
+    """Validate and keep strictly numeric/boolean task counters (never free-form chat/card text)."""
+    if not isinstance(raw, dict):
+        return {
+            "kanbanTodo": 0,
+            "kanbanChecklist": 0,
+            "activeWork": 0,
+            "total": 0,
+            "kanbanRevision": 0,
+            "chatPaused": False,
+            "tripped": False,
+        }
+    kanban_todo = _non_neg_int(raw.get("kanbanTodo"), 0)
+    kanban_checklist = _non_neg_int(raw.get("kanbanChecklist"), 0)
+    active_work = _non_neg_int(raw.get("activeWork"), 0)
+    kanban_revision = _non_neg_int(raw.get("kanbanRevision"), 0)
+    has_components = any(k in raw for k in ("kanbanTodo", "kanbanChecklist", "activeWork"))
+    total = (kanban_todo + kanban_checklist + active_work) if has_components else _non_neg_int(raw.get("total"), 0)
+    return {
+        "kanbanTodo": kanban_todo,
+        "kanbanChecklist": kanban_checklist,
+        "activeWork": active_work,
+        "total": total,
+        "kanbanRevision": kanban_revision,
+        "chatPaused": raw.get("chatPaused") is True,
+        "tripped": raw.get("tripped") is True,
+    }
+
+
+def format_gentle_nudge(kind: str, unfinished_count: int) -> str | None:
+    """Format a gentle nudge strictly from fixed controlled templates."""
+    if kind not in ALLOWED_NUDGE_KINDS:
+        return None
+    if not isinstance(unfinished_count, int) or isinstance(unfinished_count, bool) or unfinished_count <= 0:
+        return None
+    return NUDGE_TEMPLATES[kind].format(count=unfinished_count)
+
+
+def evaluate_gentle_nudge(
+    group_id: str,
+    event: str,
+    replies: int,
+    raw_summary: Any,
+    state: dict[str, Any],
+    mode: dict[str, Any] | None = None,
+    now: float | None = None,
+    turn: int | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Pure gentle-nudge decision machine. Only nudges when unfinished tasks exist and cooldown cleared."""
+    mode = mode or {}
+    if mode.get("gentleNudgeEnabled") is False:
+        return None, False
+    gid = (group_id or "").strip()
+    if not gid:
+        return None, False
+
+    ts = time.time() if now is None else float(now)
+    groups = state.setdefault("groups", {})
+    if not isinstance(groups, dict):
+        groups = {}
+        state["groups"] = groups
+    existing = groups.get(gid)
+    if not isinstance(existing, dict):
+        g = default_group_state()
+        groups[gid] = g
+        changed = True
+    else:
+        g = existing
+        for k, v in default_group_state().items():
+            g.setdefault(k, v)
+        changed = False
+    if float(g.get("lastActiveTs") or 0.0) != ts:
+        g["lastActiveTs"] = ts
+        changed = True
+    if prune_group_states(state):
+        changed = True
+
+    summary = sanitize_unfinished_summary(raw_summary)
+    total = summary["total"]
+    chat_paused = summary["chatPaused"]
+    tripped = summary["tripped"]
+    kanban_rev = summary["kanbanRevision"]
+
+    if event == "on_group_turn":
+        if g.get("pausedSinceTs") is not None or g.get("nudgedDuringPause") is not False:
+            g["pausedSinceTs"] = None
+            g["nudgedDuringPause"] = False
+            changed = True
+        return None, changed
+
+    if total <= 0:
+        if (
+            g.get("stalledReplies", 0) != 0
+            or g.get("pausedSinceTs") is not None
+            or g.get("nudgedDuringPause") is not False
+            or g.get("lastKanbanRev") != kanban_rev
+        ):
+            g["stalledReplies"] = 0
+            g["pausedSinceTs"] = None
+            g["nudgedDuringPause"] = False
+            g["lastKanbanRev"] = kanban_rev
+            changed = True
+        return None, changed
+
+    prev_rev = g.get("lastKanbanRev")
+    if prev_rev is None:
+        g["lastKanbanRev"] = kanban_rev
+        changed = True
+    elif kanban_rev != prev_rev:
+        g["stalledReplies"] = 0
+        g["lastKanbanRev"] = kanban_rev
+        changed = True
+
+    cooldown_secs = float(
+        mode["gentleNudgeCooldownSecs"]
+        if mode.get("gentleNudgeCooldownSecs") is not None
+        else GENTLE_NUDGE_COOLDOWN_SECS
+    )
+
+    if event == "on_group_idle":
+        if not (chat_paused or tripped):
+            if g.get("pausedSinceTs") is not None or g.get("nudgedDuringPause") is not False:
+                g["pausedSinceTs"] = None
+                g["nudgedDuringPause"] = False
+                changed = True
+            return None, changed
+        if g.get("pausedSinceTs") is None:
+            g["pausedSinceTs"] = ts
+            changed = True
+        if g.get("nudgedDuringPause") is True:
+            return None, changed
+        paused_delay = float(
+            mode["gentleNudgePausedDelaySecs"]
+            if mode.get("gentleNudgePausedDelaySecs") is not None
+            else GENTLE_NUDGE_PAUSED_DELAY_SECS
+        )
+        paused_elapsed = ts - float(g["pausedSinceTs"])
+        cooldown_elapsed = ts - float(g.get("lastNudgeAtTs") or 0.0)
+        if paused_elapsed >= paused_delay and cooldown_elapsed >= cooldown_secs:
+            text = format_gentle_nudge("paused", total)
+            if text:
+                return {"groupId": gid, "kind": "paused", "unfinishedCount": total, "text": text}, True
+        return None, changed
+
+    if event == "after_reply":
+        if g.get("pausedSinceTs") is not None or g.get("nudgedDuringPause") is not False:
+            g["pausedSinceTs"] = None
+            g["nudgedDuringPause"] = False
+            changed = True
+        turn_val = turn if isinstance(turn, int) and not isinstance(turn, bool) else None
+        last_obs = int(g.get("lastObservedReplies") or 0)
+        if (turn_val is not None and g.get("lastTurn") != turn_val) or replies < last_obs:
+            if turn_val is not None:
+                g["lastTurn"] = turn_val
+            g["lastObservedReplies"] = 0
+            g["lastNudgeAtReplies"] = -999
+            last_obs = 0
+            changed = True
+        if replies > last_obs:
+            g["stalledReplies"] = int(g.get("stalledReplies") or 0) + 1
+            g["lastObservedReplies"] = replies
+            changed = True
+        after_replies = int(
+            mode["gentleNudgeAfterReplies"]
+            if mode.get("gentleNudgeAfterReplies") is not None
+            else GENTLE_NUDGE_AFTER_REPLIES
+        )
+        cooldown_replies = int(
+            mode["gentleNudgeCooldownReplies"]
+            if mode.get("gentleNudgeCooldownReplies") is not None
+            else GENTLE_NUDGE_COOLDOWN_REPLIES
+        )
+        cooldown_elapsed = ts - float(g.get("lastNudgeAtTs") or 0.0)
+        last_nudge_replies = int(g.get("lastNudgeAtReplies") or -999)
+        replies_ok = last_nudge_replies < 0 or (replies - last_nudge_replies) >= cooldown_replies
+        if (
+            after_replies > 0
+            and int(g.get("stalledReplies") or 0) >= after_replies
+            and cooldown_elapsed >= cooldown_secs
+            and replies_ok
+        ):
+            text = format_gentle_nudge("stalled", total)
+            if text:
+                return {"groupId": gid, "kind": "stalled", "unfinishedCount": total, "text": text}, True
+        return None, changed
+
+    return None, changed
+
+
+def dispatch_gentle_nudge(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    replies: int,
+    now: float | None = None,
+) -> bool:
+    """Invoke controlled host RPC with single-group re-entrancy guard. Fail-open on all errors."""
+    gid = str(plan.get("groupId") or "").strip()
+    kind = str(plan.get("kind") or "")
+    count = plan.get("unfinishedCount")
+    if not gid or format_gentle_nudge(kind, count) is None:
+        return False
+
+    with _nudge_lock:
+        if gid in _nudge_in_flight:
+            return False
+        _nudge_in_flight.add(gid)
+
+    ts = time.time() if now is None else float(now)
+    try:
+        res = host_request(
+            HOST_GENTLE_NUDGE,
+            {"groupId": gid, "kind": kind, "unfinishedCount": count},
+            timeout_s=1.0,
+        )
+        sent = isinstance(res, dict) and res.get("sent") is True
+        reason = res.get("reason") if isinstance(res, dict) else None
+        if sent or reason == "cooldown":
+            g = state.setdefault("groups", {}).setdefault(gid, default_group_state())
+            g["lastActiveTs"] = ts
+            g["lastNudgeAtTs"] = ts
+            g["lastNudgeAtReplies"] = replies
+            g["stalledReplies"] = 0
+            if kind == "paused":
+                g["nudgedDuringPause"] = True
+            save_state(state)
+        return sent
+    except Exception:
+        return False
+    finally:
+        with _nudge_lock:
+            _nudge_in_flight.discard(gid)
+
+
+def _handle_gentle_nudge_hook(event: str, ctx: dict[str, Any]) -> dict[str, Any]:
+    mode = load_mode()
+    if mode.get("hookMode") == "allow":
+        return {"verdict": "allow"}
+    meta = ctx.get("meta") or {}
+    group_id = str(ctx.get("groupId") or meta.get("groupId") or "").strip()
+    if not group_id:
+        return {"verdict": "allow"}
+    replies = int(meta.get("replies") or 0)
+    state = load_state()
+    plan, changed = evaluate_gentle_nudge(
+        group_id,
+        event,
+        replies,
+        meta.get("unfinishedTasks"),
+        state,
+        mode,
+        turn=ctx.get("turn"),
+    )
+    if changed:
+        save_state(state)
+    if plan is not None:
+        dispatch_gentle_nudge(plan, state, replies)
     return {"verdict": "allow"}
+
+
+def after_reply(ctx: dict[str, Any]) -> dict[str, Any]:
+    return _handle_gentle_nudge_hook("after_reply", ctx)
+
+
+def on_group_idle(ctx: dict[str, Any]) -> dict[str, Any]:
+    return _handle_gentle_nudge_hook("on_group_idle", ctx)
 
 
 def handle_host_response(msg: dict[str, Any]) -> bool:
@@ -417,6 +778,8 @@ def dispatch(msg: dict[str, Any]) -> None:
                 reply(req_id, on_group_turn(ctx))
             elif event == "after_reply":
                 reply(req_id, after_reply(ctx))
+            elif event == "on_group_idle":
+                reply(req_id, on_group_idle(ctx))
             else:
                 reply(req_id, {"verdict": "allow"})
         else:

@@ -3481,5 +3481,7 @@
   "Value is too long.": "Wert ist zu lang.",
   "Value cannot contain path separators or '..'.": "Darf keine Pfadtrennzeichen oder '..' enthalten.",
   "Value contains invalid characters.": "Enthält ungültige Zeichen.",
-  "Maximum limit reached.": "Maximale Anzahl erreicht."
+  "Maximum limit reached.": "Maximale Anzahl erreicht.",
+  "Selected bots": "Ausgewählte Bots",
+  "Only sent to selected bots": "Nur an ausgewählte Bots senden"
 }
