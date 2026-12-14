@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "変更なしの {count} 行を非表示",
   "Showing first {shown} diff lines ({omitted} more omitted).": "最初の {shown} 行の差分を表示しています（残り {omitted} 行は省略）。",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差分プレビューを利用できません：このメモは大きすぎるため行単位で比較できません（{current} 行 vs {target} 行）。",
-  "Couldn't load version history.": "バージョン履歴を読み込めませんでした。"
+  "Couldn't load version history.": "バージョン履歴を読み込めませんでした。",
+  "Isolated browser": "分離ブラウザー",
+  "Local preview": "ローカルプレビュー",
+  "Take over to sign in": "引き継いでログイン",
+  "Done, hand back to bot": "完了してボットに戻す",
+  "You have control": "操作を引き継ぎ中",
+  "Bot is using the browser": "ボットがブラウザーを使用中",
+  "Starting isolated browser…": "分離ブラウザーを起動中…",
+  "Browser session ended": "ブラウザーセッションが終了しました",
+  "Isolated browser could not connect": "分離ブラウザーに接続できませんでした",
+  "Only http, https, or about:blank addresses are allowed": "http、https、または about:blank のアドレスのみ使用できます",
+  "Keyboard for the isolated browser": "分離ブラウザー用のキーボード"
 }

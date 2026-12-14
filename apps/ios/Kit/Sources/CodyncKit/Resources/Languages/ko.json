@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "변경되지 않은 {count}줄 숨김",
   "Showing first {shown} diff lines ({omitted} more omitted).": "처음 {shown}개 차이 줄을 표시합니다({omitted}줄 생략됨).",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "차이 미리보기를 사용할 수 없습니다. 이 메모가 너무 커서 줄 단위로 비교할 수 없습니다({current}줄 대 {target}줄).",
-  "Couldn't load version history.": "버전 기록을 불러올 수 없습니다."
+  "Couldn't load version history.": "버전 기록을 불러올 수 없습니다.",
+  "Isolated browser": "격리 브라우저",
+  "Local preview": "로컬 미리보기",
+  "Take over to sign in": "제어권 가져와 로그인",
+  "Done, hand back to bot": "완료, 봇에게 넘기기",
+  "You have control": "직접 제어 중",
+  "Bot is using the browser": "봇이 브라우저를 사용 중",
+  "Starting isolated browser…": "격리 브라우저 시작 중…",
+  "Browser session ended": "브라우저 세션이 종료됨",
+  "Isolated browser could not connect": "격리 브라우저에 연결할 수 없음",
+  "Only http, https, or about:blank addresses are allowed": "http, https 또는 about:blank 주소만 허용됩니다",
+  "Keyboard for the isolated browser": "격리 브라우저용 키보드"
 }

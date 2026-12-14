@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "{count} unveränderte Zeilen ausgeblendet",
   "Showing first {shown} diff lines ({omitted} more omitted).": "Es werden die ersten {shown} Diff-Zeilen angezeigt ({omitted} weitere ausgelassen).",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "Diff-Vorschau nicht verfügbar: Diese Notiz ist für einen zeilenweisen Vergleich zu groß ({current} vs. {target} Zeilen).",
-  "Couldn't load version history.": "Versionsverlauf konnte nicht geladen werden."
+  "Couldn't load version history.": "Versionsverlauf konnte nicht geladen werden.",
+  "Isolated browser": "Isolierter Browser",
+  "Local preview": "Lokale Vorschau",
+  "Take over to sign in": "Zum Anmelden übernehmen",
+  "Done, hand back to bot": "Fertig, an Bot zurückgeben",
+  "You have control": "Du hast die Steuerung",
+  "Bot is using the browser": "Der Bot nutzt den Browser",
+  "Starting isolated browser…": "Isolierter Browser wird gestartet…",
+  "Browser session ended": "Browsersitzung beendet",
+  "Isolated browser could not connect": "Verbindung zum isolierten Browser fehlgeschlagen",
+  "Only http, https, or about:blank addresses are allowed": "Es sind nur http-, https- oder about:blank-Adressen zulässig",
+  "Keyboard for the isolated browser": "Tastatur für den isolierten Browser"
 }

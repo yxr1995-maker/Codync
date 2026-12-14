@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "已折疊 {count} 行未變更內容",
   "Showing first {shown} diff lines ({omitted} more omitted).": "僅顯示前 {shown} 行差異（已省略其餘 {omitted} 行）。",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差異預覽無法使用：該筆記過大，無法逐行比對（目前 {current} 行，目標 {target} 行）。",
-  "Couldn't load version history.": "無法載入版本歷史。"
+  "Couldn't load version history.": "無法載入版本歷史。",
+  "Isolated browser": "隔離瀏覽器",
+  "Local preview": "本機預覽",
+  "Take over to sign in": "接管登入",
+  "Done, hand back to bot": "登入完成，交還 Bot",
+  "You have control": "已由你接管",
+  "Bot is using the browser": "Bot 正在使用瀏覽器",
+  "Starting isolated browser…": "正在啟動隔離瀏覽器…",
+  "Browser session ended": "瀏覽器工作階段已結束",
+  "Isolated browser could not connect": "無法連線至隔離瀏覽器",
+  "Only http, https, or about:blank addresses are allowed": "僅支援 http、https 或 about:blank 網址",
+  "Keyboard for the isolated browser": "隔離瀏覽器的鍵盤輸入"
 }

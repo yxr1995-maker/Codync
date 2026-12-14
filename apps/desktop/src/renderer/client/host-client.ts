@@ -62,6 +62,30 @@ import {
   type SetRemoteSharePolicyResponse,
 } from '@shared/remote-share'
 import type { WorkflowSummary } from '../views/workflows/workflow'
+import {
+  isValidBrowserSessionId,
+  parseBrowserCloseResponse,
+  parseBrowserFrameAckResponse,
+  parseBrowserInputResponse,
+  parseBrowserNavigateResponse,
+  parseBrowserOpenResponse,
+  parseBrowserResizeResponse,
+  parseBrowserStatusResponse,
+  parseBrowserStreamLine,
+  parseBrowserTakeoverResponse,
+  type BrowserCloseParams,
+  type BrowserEmptyResponse,
+  type BrowserInputEvent,
+  type BrowserNavigateParams,
+  type BrowserNavigateResponse,
+  type BrowserOpenParams,
+  type BrowserOpenResponse,
+  type BrowserResizeResponse,
+  type BrowserStatusResponse,
+  type BrowserStreamEvent,
+  type BrowserTakeoverParams,
+  type BrowserTakeoverResponse,
+} from '@shared/bot-browser'
 import { parseThreadEntry } from '@shared/threads'
 import { trNow } from '../lib/tr-now.ts'
 
@@ -604,6 +628,86 @@ export class HostClient {
   /** Local-only redacted audit trail of inbound cross-machine share calls (`host/src/api/remote_share.rs`). */
   async remoteShareAudit(): Promise<RemoteShareAuditResponse | null> {
     return parseRemoteShareAuditResponse(await this.call<unknown>('remoteShareAudit', {}))
+  }
+
+  /** Probes whether an isolated remote browser is available and its current session status for `botId`. */
+  async browserStatus(botId: string): Promise<BrowserStatusResponse | null> {
+    return parseBrowserStatusResponse(await this.call<unknown>('browserStatus', { botId }))
+  }
+
+  /** Opens or attaches to an isolated remote browser session for `botId`. */
+  async browserOpen(params: BrowserOpenParams): Promise<BrowserOpenResponse | null> {
+    const body: Record<string, unknown> = { botId: params.botId }
+    if (params.url !== undefined) body.url = params.url
+    if (params.width !== undefined) body.width = params.width
+    if (params.height !== undefined) body.height = params.height
+    return parseBrowserOpenResponse(await this.call<unknown>('browserOpen', body, 60_000))
+  }
+
+  /** Navigates an isolated remote browser session to a URL or runs a history/reload action. */
+  async browserNavigate(params: BrowserNavigateParams): Promise<BrowserNavigateResponse | null> {
+    const body: Record<string, unknown> = { sessionId: params.sessionId }
+    if (params.url !== undefined) body.url = params.url
+    if (params.action !== undefined) body.action = params.action
+    return parseBrowserNavigateResponse(await this.call<unknown>('browserNavigate', body, 30_000))
+  }
+
+  /** Sends a mouse, wheel, key, text, or paste input event to an isolated remote browser session. */
+  async browserInput(sessionId: string, event: BrowserInputEvent): Promise<BrowserEmptyResponse | null> {
+    return parseBrowserInputResponse(await this.call<unknown>('browserInput', { sessionId, event }, 10_000))
+  }
+
+  /** Resizes the isolated remote browser viewport. */
+  async browserResize(sessionId: string, width: number, height: number): Promise<BrowserResizeResponse | null> {
+    return parseBrowserResizeResponse(await this.call<unknown>('browserResize', { sessionId, width, height }, 10_000))
+  }
+
+  /** Acknowledges receipt/rendering of a frame sequence number for backend flow control. */
+  async browserFrameAck(sessionId: string, seq: number): Promise<BrowserEmptyResponse | null> {
+    return parseBrowserFrameAckResponse(await this.call<unknown>('browserFrameAck', { sessionId, seq }, 10_000))
+  }
+
+  /** Starts or ends human takeover of an isolated remote browser session, optionally resuming the bot. */
+  async browserTakeover(params: BrowserTakeoverParams): Promise<BrowserTakeoverResponse | null> {
+    const body: Record<string, unknown> = {
+      botId: params.botId,
+      sessionId: params.sessionId,
+      on: params.on,
+    }
+    if (params.resumeBot !== undefined) body.resumeBot = params.resumeBot
+    return parseBrowserTakeoverResponse(await this.call<unknown>('browserTakeover', body, 20_000))
+  }
+
+  /** Closes an isolated remote browser session (and optionally stops the browser process). */
+  async browserClose(params: BrowserCloseParams): Promise<BrowserEmptyResponse | null> {
+    const body: Record<string, unknown> = { sessionId: params.sessionId }
+    if (params.stopBrowser !== undefined) body.stopBrowser = params.stopBrowser
+    return parseBrowserCloseResponse(await this.call<unknown>('browserClose', body, 15_000))
+  }
+
+  /** Subscribes to `/browser/{sessionId}` frames, metadata updates, and closed notifications. */
+  browserStream(
+    sessionId: string,
+    onEvent: (event: BrowserStreamEvent) => void,
+    onEnd: (error: HostError | null) => void,
+  ): () => void {
+    if (!isValidBrowserSessionId(sessionId)) {
+      let stopped = false
+      queueMicrotask(() => {
+        if (!stopped) onEnd(new HostError(400, 'Invalid browser session id'))
+      })
+      return () => {
+        stopped = true
+      }
+    }
+    return this.transport.stream(
+      `/browser/${encodeURIComponent(sessionId)}`,
+      (line) => {
+        const event = parseBrowserStreamLine(line)
+        if (event) onEvent(event)
+      },
+      onEnd,
+    )
   }
 
   /** `hostVersion`: the host's version, once `hello` said it; a new connection to the same computer starts from the last one's. */

@@ -3,6 +3,7 @@ import { appHeader } from '../../shared/compat'
 import type { AccountService } from '../account'
 import { isAttended, onAttention, onWake } from '../attention'
 import { identity, signatureHeader } from '../cloud'
+import { isValidBrowserSessionId } from '../../shared/bot-browser.ts'
 import { unb64url } from './crypto.ts'
 import { RelayChannel, unreachable, type ChannelError, type Socket } from './relay-channel.ts'
 
@@ -51,12 +52,35 @@ async function channelFor(account: AccountService, computerId: string, signKey: 
   return channel
 }
 
-/** `/events?since&client` and `/term/{id}`, the loopback stream paths, as channel subscriptions (§6.5). */
-function subscription(path: string): { sub: 'events' | 'term'; body: unknown } | null {
-  const url = new URL(path, 'http://host')
+/** `/events?since&client`, `/term/{id}`, and `/browser/{sessionId}`, the loopback stream paths, as channel subscriptions (§6.5). */
+export function subscription(path: string): { sub: 'events' | 'term' | 'browser'; body: unknown } | null {
+  let url: URL
+  try {
+    url = new URL(path, 'http://host')
+  } catch {
+    return null
+  }
   if (url.pathname === '/events') return { sub: 'events', body: { since: Number(url.searchParams.get('since') ?? 0), client: url.searchParams.get('client') ?? 'desktop' } }
   const term = /^\/term\/([^/]+)$/.exec(url.pathname)
-  return term ? { sub: 'term', body: { term: decodeURIComponent(term[1]!) } } : null
+  if (term) {
+    try {
+      return { sub: 'term', body: { term: decodeURIComponent(term[1]!) } }
+    } catch {
+      return null
+    }
+  }
+  const browser = /^\/browser\/([^/]+)$/.exec(url.pathname)
+  if (browser) {
+    let sessionId: string
+    try {
+      sessionId = decodeURIComponent(browser[1]!)
+    } catch {
+      return null
+    }
+    if (!isValidBrowserSessionId(sessionId)) return null
+    return { sub: 'browser', body: { sessionId } }
+  }
+  return null
 }
 
 function openStream(account: AccountService, sender: WebContents, id: string, computerId: string, signKey: string, path: string) {

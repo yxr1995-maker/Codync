@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "已折叠 {count} 行未变更内容",
   "Showing first {shown} diff lines ({omitted} more omitted).": "仅显示前 {shown} 行差异（已省略其余 {omitted} 行）。",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差异预览不可用：该笔记过大，无法逐行对比（当前 {current} 行，目标 {target} 行）。",
-  "Couldn't load version history.": "无法加载版本历史。"
+  "Couldn't load version history.": "无法加载版本历史。",
+  "Isolated browser": "隔离浏览器",
+  "Local preview": "本地预览",
+  "Take over to sign in": "接管登录",
+  "Done, hand back to bot": "登录完成，交还 Bot",
+  "You have control": "已由你接管",
+  "Bot is using the browser": "Bot 正在使用浏览器",
+  "Starting isolated browser…": "正在启动隔离浏览器…",
+  "Browser session ended": "浏览器会话已结束",
+  "Isolated browser could not connect": "无法连接隔离浏览器",
+  "Only http, https, or about:blank addresses are allowed": "仅支持 http、https 或 about:blank 网址",
+  "Keyboard for the isolated browser": "隔离浏览器的键盘输入"
 }

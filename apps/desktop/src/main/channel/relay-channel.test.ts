@@ -4,6 +4,8 @@ import { mock, test } from 'node:test'
 import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js'
 import { b64url, computerIdRaw, FrameCodec, privateKey, rawPublic, unb64url } from './crypto.ts'
 import type { RelayPresence } from '../../shared/ipc'
+import { isValidBrowserSessionId } from '../../shared/bot-browser.ts'
+import { loadMainModule } from '../../shared/test-support/main-module.ts'
 import { RelayChannel, type Socket } from './relay-channel.ts'
 
 const hostKey = privateKey(Buffer.alloc(32, 1))
@@ -394,4 +396,55 @@ test('unattended grace does not abort an in-flight call at 90s and closes once i
   } finally {
     mock.timers.reset()
   }
+})
+
+test('browser subscription streams frames/meta/closed over RelayChannel and cancels cleanly', async () => {
+  const { ch, relays } = channel()
+  const events: unknown[] = []
+  let ended: unknown = 'open'
+  const stop = ch.subscribe('browser', { sessionId: 'sess-1' }, (e) => events.push(e), (e) => (ended = e))
+  const relay = relays[0]!
+  relay.push({ t: 'presence', online: true })
+  await tick()
+  assert.deepEqual(relay.sent.at(-1), { id: 1, sub: 'browser', b: { sessionId: 'sess-1' } })
+
+  const frame = { type: 'frame', seq: 1, mime: 'image/jpeg', data: '/9j/4AAQ', w: 1280, h: 800, ts: 10 }
+  const meta = { type: 'meta', url: 'https://example.com', title: 'Ex', loading: false, canGoBack: false, canGoForward: false, state: 'botActive' }
+  const closed = { type: 'closed', reason: 'done' }
+  relay.answer({ id: 1, ev: frame })
+  relay.answer({ id: 1, ev: meta })
+  relay.answer({ id: 1, ev: closed })
+  assert.deepEqual(events, [frame, meta, closed])
+
+  stop()
+  assert.deepEqual(relay.sent.at(-1), { id: 1, cancel: true })
+  assert.equal(ended, 'open')
+  ch.close()
+})
+
+test('channel subscription maps /browser/{sessionId} strictly and rejects invalid session ids', () => {
+  const noop = () => () => {}
+  const channelMod = loadMainModule<typeof import('./index.ts')>(
+    'channel/index',
+    {
+      electron: { app: { getVersion: () => '2.63.0', once: noop }, BrowserWindow: { getAllWindows: () => [] }, ipcMain: { handle: noop, on: noop } },
+      '../../shared/compat': { appHeader: () => 'Codync/2.63.0' },
+      '../attention': { isAttended: () => true, onAttention: noop, onWake: noop },
+      '../cloud': { identity: async () => ({}), signatureHeader: () => '' },
+      '../../shared/bot-browser.ts': { isValidBrowserSessionId },
+      './crypto.ts': { unb64url },
+      './relay-channel.ts': { RelayChannel, unreachable: () => ({ status: 0, message: 'unreachable' }) },
+    },
+    { URL },
+  )
+
+  assert.deepEqual(structuredClone(channelMod.subscription('/browser/sess-1')), { sub: 'browser', body: { sessionId: 'sess-1' } })
+  assert.deepEqual(structuredClone(channelMod.subscription('/browser/sess%20id')), { sub: 'browser', body: { sessionId: 'sess id' } })
+  assert.equal(channelMod.subscription('/browser/'), null)
+  assert.equal(channelMod.subscription('/browser/a/b'), null)
+  assert.equal(channelMod.subscription('/browser/abc/'), null)
+  assert.equal(channelMod.subscription('/browser/a%2Fb'), null)
+  assert.equal(channelMod.subscription('/browser/%20'), null)
+  assert.equal(channelMod.subscription('/browser/..'), null)
+  assert.equal(channelMod.subscription('/browser/%ZZ'), null)
 })

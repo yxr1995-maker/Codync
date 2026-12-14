@@ -3497,5 +3497,16 @@
   "{count} unchanged lines hidden": "Скрыто неизменённых строк: {count}",
   "Showing first {shown} diff lines ({omitted} more omitted).": "Показаны первые {shown} строк изменений (пропущено ещё {omitted}).",
   "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "Предпросмотр изменений недоступен: заметка слишком велика для построчного сравнения ({current} против {target} строк).",
-  "Couldn't load version history.": "Не удалось загрузить историю версий."
+  "Couldn't load version history.": "Не удалось загрузить историю версий.",
+  "Isolated browser": "Изолированный браузер",
+  "Local preview": "Локальный предпросмотр",
+  "Take over to sign in": "Перехватить для входа",
+  "Done, hand back to bot": "Готово, вернуть боту",
+  "You have control": "Управление у вас",
+  "Bot is using the browser": "Бот использует браузер",
+  "Starting isolated browser…": "Запуск изолированного браузера…",
+  "Browser session ended": "Сеанс браузера завершён",
+  "Isolated browser could not connect": "Не удалось подключиться к изолированному браузеру",
+  "Only http, https, or about:blank addresses are allowed": "Разрешены только адреса http, https или about:blank",
+  "Keyboard for the isolated browser": "Клавиатура для изолированного браузера"
 }

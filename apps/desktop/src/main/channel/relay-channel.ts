@@ -44,7 +44,7 @@ interface Call {
 }
 
 interface Sub {
-  sub: 'events' | 'term'
+  sub: 'events' | 'term' | 'browser'
   body: unknown
   id: number | null
   onEvent: (event: unknown) => void
@@ -135,7 +135,7 @@ export class RelayChannel {
     })
   }
 
-  /** An `events` or `term` subscription; the returned function stops it. It ends when the channel drops. */
+  /** An `events`, `term`, or `browser` subscription; the returned function stops it. It ends when the channel drops. */
   subscribe(sub: Sub['sub'], body: unknown, onEvent: (event: unknown) => void, onEnd: (error: ChannelError | null) => void): () => void {
     const s: Sub = { sub, body, id: null, onEvent, onEnd }
     if (this.refusal) {
