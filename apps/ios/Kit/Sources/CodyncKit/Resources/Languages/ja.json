@@ -3508,5 +3508,9 @@
   "Browser session ended": "ブラウザーセッションが終了しました",
   "Isolated browser could not connect": "分離ブラウザーに接続できませんでした",
   "Only http, https, or about:blank addresses are allowed": "http、https、または about:blank のアドレスのみ使用できます",
-  "Keyboard for the isolated browser": "分離ブラウザー用のキーボード"
+  "Keyboard for the isolated browser": "分離ブラウザー用のキーボード",
+  "Choose a PNG, JPEG, or WebP image.": "PNG、JPEG、または WebP 画像を選択してください。",
+  "Group avatar": "グループのアバター",
+  "PNG, JPEG, or WebP up to 5 MiB.": "PNG、JPEG、または WebP（最大 5 MiB）。",
+  "Your avatar": "自分のアバター"
 }

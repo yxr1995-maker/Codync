@@ -3508,5 +3508,9 @@
   "Browser session ended": "瀏覽器工作階段已結束",
   "Isolated browser could not connect": "無法連線至隔離瀏覽器",
   "Only http, https, or about:blank addresses are allowed": "僅支援 http、https 或 about:blank 網址",
-  "Keyboard for the isolated browser": "隔離瀏覽器的鍵盤輸入"
+  "Keyboard for the isolated browser": "隔離瀏覽器的鍵盤輸入",
+  "Choose a PNG, JPEG, or WebP image.": "請選擇 PNG、JPEG 或 WebP 圖片。",
+  "Group avatar": "群組頭像",
+  "PNG, JPEG, or WebP up to 5 MiB.": "支援 PNG、JPEG 或 WebP，最大 5 MiB。",
+  "Your avatar": "我的頭像"
 }

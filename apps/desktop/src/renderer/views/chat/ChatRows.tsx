@@ -1,6 +1,6 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
-import { memo, useContext, useMemo, useRef, useState } from 'react'
+import { memo, useContext, useMemo, useRef, useState, type FocusEvent, type SyntheticEvent } from 'react'
 import { groupBotReactions, isGroup, isReplyable, isSideAskQuote, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
 import {
   detectMcpAppsUiResource,
@@ -14,6 +14,7 @@ import {
 } from '@shared/plugin-slots'
 import { canOpenAttachmentPreview } from '@shared/plugin-slots'
 import { BotAvatar } from '../../components/Avatar'
+import { UserAvatarImage, useUserAvatarSrc } from '../ProfileAvatar'
 import { Button, IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { AnchoredMenu, useContextMenu, type MenuItem, type ReactionPick } from '../../components/Menu'
@@ -153,11 +154,19 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   switch (entry.kind) {
     case 'user':
       return (
-        <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} rewind={onRewind && rewindable(entry) ? () => onRewind(entry) : undefined} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
-          {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
-          <ReactionsRow entry={entry} />
-        </VStack>
+        <UserChatRow
+          entry={entry}
+          groupStart={groupStart}
+          onPointerDownCapture={selected.keep}
+          onFocus={selected.keepFocused}
+          reply={reply}
+          sideQuestion={sideQuestion}
+          rewind={onRewind && rewindable(entry) ? () => onRewind(entry) : undefined}
+          openPreview={openPreview}
+          previewTargets={previewTargets}
+          openAttachmentPreview={openAttachmentPreview}
+          pluginMenuItems={pluginMenuItems}
+        />
       )
     case 'agent':
       return (
@@ -314,7 +323,42 @@ function SessionDivider({ text }: { text: string }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentPreview, pluginMenuItems }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; rewind?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
+function UserChatRow({ entry, groupStart, onPointerDownCapture, onFocus, reply, sideQuestion, rewind, openPreview, previewTargets, openAttachmentPreview, pluginMenuItems }: {
+  entry: Entry
+  groupStart: boolean
+  onPointerDownCapture: (e: SyntheticEvent<HTMLElement>) => void
+  onFocus: (e: FocusEvent<HTMLElement>) => void
+  reply?: () => void
+  sideQuestion?: () => void
+  rewind?: () => void
+  openPreview?: (path: string) => void
+  previewTargets: { target: string; label: string }[]
+  openAttachmentPreview?: (target: AttachmentPreviewTarget) => void
+  pluginMenuItems: () => MenuItem[]
+}) {
+  const store = useStore()
+  const userAvatarSrc = useUserAvatarSrc(store)
+  const indentClass = userAvatarSrc ? 'chat-row-user-indent' : undefined
+  return (
+    <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={onPointerDownCapture} onFocus={onFocus}>
+      <UserBubble entry={entry} groupStart={groupStart} avatarSrc={userAvatarSrc} reply={reply} sideQuestion={sideQuestion} rewind={rewind} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
+      {openPreview && previewTargets.length ? (
+        <div className={indentClass ? `chat-preview-links ${indentClass}` : 'chat-preview-links'}>
+          {previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}
+        </div>
+      ) : null}
+      {indentClass ? (
+        <div className={indentClass}>
+          <ReactionsRow entry={entry} />
+        </div>
+      ) : (
+        <ReactionsRow entry={entry} />
+      )}
+    </VStack>
+  )
+}
+
+export function UserBubble({ entry, groupStart = true, avatarSrc = null, reply, sideQuestion, rewind, openAttachmentPreview, pluginMenuItems }: { entry: Entry; groupStart?: boolean; avatarSrc?: string | null; reply?: () => void; sideQuestion?: () => void; rewind?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
@@ -326,31 +370,41 @@ export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentP
     ],
     reactions: reactionPick(store, entry),
   }
+  const body = (
+    <div className="message-body">
+      {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} onPreview={openAttachmentPreview ? (file) => openAttachmentPreview({ botId: entry.botId, uploadId: file.id, name: file.name, entryId: entry.id, source: 'uploads' }) : undefined} /> : null}
+      {entry.data.text || entry.data.replyTo ? (
+        <Bubble
+          className="bubble user selectable"
+          reactions={reactionPick(store, entry)}
+          items={(selection) => [
+            textCopyItem(entry.data.text, selection),
+            ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+            ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
+            ...(pluginMenuItems?.() ?? []),
+            ...(rewind ? [rewindItem(rewind)] : []),
+          ]}
+        >
+          {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps={!isSideAskQuote(entry.data.replyTo)} /> : null}
+          <SentText entry={entry} />
+        </Bubble>
+      ) : null}
+      <PluginMessageCard entry={entry} />
+      {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}
+      {/* Beside the bubble, inside its hover region: showing them never changes the height. */}
+      <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} rewind={rewind} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
+    </div>
+  )
   return (
-    <div className="message user" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
-      <div className="message-body">
-          {entry.data.attachments?.length ? <AttachmentList attachments={entry.data.attachments} botId={entry.botId} menu={menu} onPreview={openAttachmentPreview ? (file) => openAttachmentPreview({ botId: entry.botId, uploadId: file.id, name: file.name, entryId: entry.id, source: 'uploads' }) : undefined} /> : null}
-        {entry.data.text || entry.data.replyTo ? (
-          <Bubble
-            className="bubble user selectable"
-            reactions={reactionPick(store, entry)}
-            items={(selection) => [
-              textCopyItem(entry.data.text, selection),
-              ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
-              ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
-              ...(pluginMenuItems?.() ?? []),
-              ...(rewind ? [rewindItem(rewind)] : []),
-            ]}
-          >
-            {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps={!isSideAskQuote(entry.data.replyTo)} /> : null}
-            <SentText entry={entry} />
-          </Bubble>
-        ) : null}
-        <PluginMessageCard entry={entry} />
-        {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}
-        {/* Beside the bubble, inside its hover region: showing them never changes the height. */}
-        <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} rewind={rewind} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
-      </div>
+    <div className={avatarSrc ? 'message user with-avatar' : 'message user'} title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
+      {avatarSrc ? (
+        <div className="message-user-row">
+          {body}
+          <div className="message-user-avatar">
+            {groupStart ? <UserAvatarImage src={avatarSrc} size={26} /> : null}
+          </div>
+        </div>
+      ) : body}
     </div>
   )
 }

@@ -1,8 +1,8 @@
 import { memo, useContext } from 'react'
-import { runningAgent } from '@shared/fallbacks'
 import { folderName, isGroup, type Bot } from '@shared/models'
 import { rosterLine } from '@shared/work'
-import { AvatarWithStatus, type AvatarFace } from '../components/Avatar'
+import { AvatarWithStatus } from '../components/Avatar'
+import { rowFace } from './bot-row-face'
 import { Icon } from '../components/Icon'
 import { HStack, VStack } from '../components/Stack'
 import { Text } from '../components/Text'
@@ -100,7 +100,7 @@ export const BotRow = memo(function BotRow({
   const sourceMeta = resolveBotSourceMeta(bot, store, source, onThisComputer)
   return (
     <HStack gap={10} className="bot-row">
-      <AvatarWithStatus bot={bot} members={members} size={30} face={rowFace(bot, members, store, agent, portrait)} />
+      <AvatarWithStatus bot={bot} members={members} size={30} face={rowFace(bot, members, (backend) => store.agentRegistry(backend), agent, portrait)} />
       <VStack gap={2} className="bot-row-text">
         <HStack align="center" gap={4} shrink>
           {bot.pinned ? <Icon name="pin.fill" size={10} color="var(--tertiary)" /> : null}
@@ -144,11 +144,4 @@ function Preview({ bot, store }: { bot: Bot; store: BotStore }) {
   if (line) return <Text size="callout" tone="secondary" truncate>{line.text}</Text>
   if (bot.status === 'failed') return <Text size="callout" tone="danger" truncate>{messagePreview(bot.lastMessage ?? tr(`Something went wrong`))}</Text>
   return <Text size="callout" tone="secondary" truncate>{messagePreview(bot.lastMessage ?? (isGroup(bot) ? `${bot.members.length} bots` : `${store.backendName(bot.backend)} · ${place}`))}</Text>
-}
-
-/** The row's avatar face: the agent's picture with `portrait`, its logo as a badge otherwise, or the character. */
-function rowFace(bot: Bot, members: Bot[], store: BotStore, agent: string | null, portrait: boolean): AvatarFace {
-  if (portrait && isGroup(bot)) return { kind: 'groupPictures', registries: members.map((member) => store.agentRegistry(runningAgent(member))) }
-  if (!agent) return { kind: 'character' }
-  return { kind: portrait ? 'picture' : 'badge', registry: store.agentRegistry(agent) }
 }

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState } from 'react'
+import { USER_ICON_TARGET } from '@shared/custom-icons'
 import type { Screen } from '@shared/analytics'
 import { APPEARANCES, type Appearance } from '@shared/appearance'
 import { DEVICE_LEVELS, type DeviceLevel } from '@shared/alerts'
@@ -15,8 +16,10 @@ import { DEFAULT_TEXT_SIZE, prefs, TEXT_SIZES, usePref } from '../../lib/prefs'
 import { useAccount } from '../../store/account'
 import { analytics, openLink, useScreenViewed } from '../../store/analytics'
 import { StoreContext, useApp } from '../../store/context'
+import { CustomIconEditor } from '../bots/CustomIconEditor'
 import { SwitchRow } from '../bots/parts'
 import { ComputerBadge } from '../ComputerBadge'
+import { UserAvatar, userAvatarStoreOf } from '../ProfileAvatar'
 import { UpdateButton, useUpdates } from '../UpdateButton'
 import { appUpdateDetail } from '../../lib/host-update'
 import { ComputersView } from './ComputersView'
@@ -128,6 +131,8 @@ function PageContent({ page }: { page: SettingsPage }) {
 /** Account, window and app preferences. */
 function GeneralSettings() {
   const account = useAccount()
+  const app = useApp()
+  const avatarStore = useModel(userAvatarStoreOf(app))
   const [appearance, setAppearance] = useState<Appearance>('system')
   useEffect(() => void window.codync.app.appearance().then(setAppearance), [])
   const [textSize, setTextSize] = usePref(prefs.textSize)
@@ -155,7 +160,7 @@ function GeneralSettings() {
     <CardForm>
       <CardSection title="Account" footer={account.errorMessage}>
         <div className="settings-row">
-          <Icon name="person.crop.circle" size={26} color="var(--secondary)" />
+          <UserAvatar size={36} store={avatarStore} />
           <VStack grow className="settings-stack">
             <Text truncate>
               {account.isSignedIn ? (account.user?.email ?? tr(`Signed in`)) : tr(`Not signed in`)}
@@ -182,6 +187,11 @@ function GeneralSettings() {
             </>
           )}
         </div>
+        {avatarStore?.hello?.icons ? (
+          <StoreContext.Provider value={avatarStore}>
+            <CustomIconEditor target={USER_ICON_TARGET} title="Your avatar" allowTint={false} showPreview={false} align="start" />
+          </StoreContext.Provider>
+        ) : null}
       </CardSection>
       <CardSection title="Appearance">
         <ValueRow label="Theme">

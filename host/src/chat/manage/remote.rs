@@ -7,8 +7,8 @@
 
 use super::{
     APPROVAL_TIMEOUT, FIELDS, MAX_CARD_DETAIL, MAX_CONNECTORS, MAX_SKILLS, Manager, Refused, agent_bot, approve,
-    check_created, check_model_options, describe, is_member, model_after, notice, optional_reason, parse_bool_opt,
-    parse_id_list, routines, save_routines, setup, setup_patch, text, writes,
+    check_created, check_model_options, describe_with_avatar, is_member, model_after, notice, optional_reason,
+    parse_bool_opt, parse_id_list, routines, save_routines, setup, setup_patch, text, writes,
 };
 use crate::agent::bot::Cmd;
 use crate::chat::own_action::OwnAction;
@@ -149,6 +149,13 @@ fn copy_opt(src: &Value, dst: &mut Map<String, Value>, key: &str) {
     }
 }
 
+fn avatar_wire_value(change: &crate::icons::AvatarChange) -> Value {
+    match change {
+        crate::icons::AvatarChange::Set { png } => Value::String(crate::icons::png_data_url(png)),
+        crate::icons::AvatarChange::Remove => Value::String(String::new()),
+    }
+}
+
 fn sanitize_create_args(args: &Value) -> Value {
     let mut out = Map::new();
     for key in [
@@ -160,6 +167,7 @@ fn sanitize_create_args(args: &Value) -> Value {
         "fallbacks",
         "avatarColor",
         "avatarShape",
+        "avatarImage",
         "folder",
         "routines",
         "computer",
@@ -182,6 +190,7 @@ fn sanitize_update_args(args: &Value) -> Value {
         "fallbacks",
         "avatarColor",
         "avatarShape",
+        "avatarImage",
         "hidden",
         "routines",
     ] {
@@ -261,14 +270,42 @@ pub(super) async fn call_remote(
                     }
                 }
             }
+            let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+                match crate::icons::parse_avatar_image(&args["avatarImage"], false).await? {
+                    Some(change @ crate::icons::AvatarChange::Set { .. }) => Some(change),
+                    Some(crate::icons::AvatarChange::Remove) | None => None,
+                }
+            } else {
+                None
+            };
             let _ = parse_id_list(args, "skills", MAX_SKILLS)?;
             let (_, lines) = remote_routines_preview(args)?;
             let bot_name = fields.get("name").and_then(Value::as_str).unwrap_or("bot").to_owned();
-            let detail = format!("Target host: {computer}\n{}", describe(&hub.store, &fields, &lines));
-            approve(hub, &manager.caller, OwnAction::Team, format!("Create bot {bot_name} on {computer}"), detail, deadline).await?;
+            let detail = format!(
+                "Target host: {computer}\n{}",
+                describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref())
+            );
+            approve(
+                hub,
+                &manager.caller,
+                OwnAction::Team,
+                format!("Create bot {bot_name} on {computer}"),
+                detail,
+                deadline,
+            )
+            .await?;
+            let mut sanitized = sanitize_create_args(args);
+            match &avatar_change {
+                Some(change) => sanitized["avatarImage"] = avatar_wire_value(change),
+                None => {
+                    if let Some(obj) = sanitized.as_object_mut() {
+                        obj.remove("avatarImage");
+                    }
+                }
+            }
             let payload = json!({
                 "op": "create_bot",
-                "args": sanitize_create_args(args),
+                "args": sanitized,
             });
             let mut res = slot.node.manage_call(computer, &from, payload, REMOTE_CALL_TIMEOUT).await?;
             res["targetHost"] = computer.into();
@@ -284,16 +321,35 @@ pub(super) async fn call_remote(
                 fields
                     .insert("hidden".into(), args["hidden"].as_bool().context("hidden must be true or false")?.into());
             }
+            let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+                crate::icons::parse_avatar_image(&args["avatarImage"], true).await?
+            } else {
+                None
+            };
             let (routine_list, lines) = remote_routines_preview(args)?;
-            if fields.is_empty() && routine_list.is_empty() {
+            if fields.is_empty() && routine_list.is_empty() && avatar_change.is_none() {
                 bail!("nothing to change");
             }
-            let detail =
-                format!("Target host: {computer}\nBot ID: {bot_id}\n{}", describe(&hub.store, &fields, &lines));
-            approve(hub, &manager.caller, OwnAction::Team, format!("Change bot {bot_id} on {computer}"), detail, deadline).await?;
+            let detail = format!(
+                "Target host: {computer}\nBot ID: {bot_id}\n{}",
+                describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref())
+            );
+            approve(
+                hub,
+                &manager.caller,
+                OwnAction::Team,
+                format!("Change bot {bot_id} on {computer}"),
+                detail,
+                deadline,
+            )
+            .await?;
+            let mut sanitized = sanitize_update_args(args);
+            if let Some(change) = &avatar_change {
+                sanitized["avatarImage"] = avatar_wire_value(change);
+            }
             let payload = json!({
                 "op": "update_bot",
-                "args": sanitize_update_args(args),
+                "args": sanitized,
             });
             let mut res = slot.node.manage_call(computer, &from, payload, REMOTE_CALL_TIMEOUT).await?;
             res["targetHost"] = computer.into();
@@ -309,7 +365,15 @@ pub(super) async fn call_remote(
             if let Some(r) = &reason {
                 let _ = write!(detail, "\nReason: {r}");
             }
-            approve(hub, &manager.caller, OwnAction::Team, format!("Delete bot {bot_id} on {computer}"), detail, deadline).await?;
+            approve(
+                hub,
+                &manager.caller,
+                OwnAction::Team,
+                format!("Delete bot {bot_id} on {computer}"),
+                detail,
+                deadline,
+            )
+            .await?;
             let payload = json!({
                 "op": "delete_bot",
                 "callerBotId": manager.bot.id,
@@ -332,7 +396,8 @@ fn client_fallbacks(value: &Value) -> Option<Value> {
     let mapped: Vec<Value> = items
         .iter()
         .filter_map(|item| {
-            let agent = item["agent"].as_str().or_else(|| item["backend"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+            let agent =
+                item["agent"].as_str().or_else(|| item["backend"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
             let model = item["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
             Some(json!({"agent": agent, "model": model}))
         })
@@ -371,6 +436,12 @@ pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: 
             args.insert(to_key.into(), val.clone());
         }
     }
+    if body.as_object().is_some_and(|o| o.contains_key("avatarImage"))
+        && let Some(change @ crate::icons::AvatarChange::Set { .. }) =
+            crate::icons::parse_avatar_image(&body["avatarImage"], false).await?
+    {
+        args.insert("avatarImage".into(), avatar_wire_value(&change));
+    }
     // Cross-computer client creation enforces minimal safe connectors set (never copies local 1password/credentials)
     // and safe defaults (`skills: []`, `computer: false`).
     args.insert("connectors".into(), json!([]));
@@ -382,7 +453,7 @@ pub async fn remote_create_from_client(hub: &Arc<Hub>, target_host: &str, body: 
         "args": Value::Object(args),
     });
     let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
-    Ok(Some(json!({"bot": res["bot"], "targetHost": computer})))
+    Ok(Some(json!({"bot": res["bot"], "avatarImage": res["bot"]["avatarImage"], "targetHost": computer})))
 }
 
 /// Lists bots on a remote Codync Network node for Desktop client inspection/editing.
@@ -436,12 +507,23 @@ pub async fn remote_update_from_client(hub: &Arc<Hub>, target_host: &str, body: 
             args.insert(key.into(), val.clone());
         }
     }
+    if body.as_object().is_some_and(|o| o.contains_key("avatarImage"))
+        && let Some(change) = crate::icons::parse_avatar_image(&body["avatarImage"], true).await?
+    {
+        args.insert("avatarImage".into(), avatar_wire_value(&change));
+    }
     let payload = json!({
         "op": "update_bot",
         "args": sanitize_update_args(&Value::Object(args)),
     });
     let res = slot.node.manage_call_client(&computer, payload, REMOTE_CALL_TIMEOUT).await?;
-    Ok(Some(json!({"bot": res["bot"], "handle": res["handle"], "routines": res["routines"], "targetHost": computer})))
+    Ok(Some(json!({
+        "bot": res["bot"],
+        "avatarImage": res["bot"]["avatarImage"],
+        "handle": res["handle"],
+        "routines": res["routines"],
+        "targetHost": computer,
+    })))
 }
 
 /// Routes a Desktop/client `deleteBot` / `deleteRemoteBot` call when `targetHost` resolves to a remote node.
@@ -569,6 +651,14 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     check_remote_connectors(&hub.store, &connectors)?;
     let skills = parse_id_list(args, "skills", MAX_SKILLS)?.unwrap_or_default();
     check_remote_skills(&hub.store, &skills)?;
+    let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+        match crate::icons::parse_avatar_image(&args["avatarImage"], false).await? {
+            Some(change @ crate::icons::AvatarChange::Set { .. }) => Some(change),
+            Some(crate::icons::AvatarChange::Remove) | None => None,
+        }
+    } else {
+        None
+    };
     let (routines, lines) = routines(hub, "", args, &approver)?;
 
     fields.insert("mode".into(), codync_agent::modes::AUTO.into());
@@ -591,7 +681,11 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     let name = cfg.name.clone();
     let seen = writes::roster(&hub.store)?;
     if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) || computer_access {
-        let mut detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
+        let mut detail = format!(
+            "Requested by: {}\n{}",
+            origin_label(req),
+            describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref())
+        );
         if computer_access {
             detail.push_str("\nComputer access: true");
         }
@@ -616,6 +710,9 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
         })
         .await??
     };
+    if let Some(change) = avatar_change {
+        crate::icons::apply_avatar_change(hub, &format!("bot:{created_id}"), change).await?;
+    }
     notice(hub, &approver.id, &format!("Created bot {name} (requested by {})", origin_label(req)));
     Ok(json!({"bot": setup(hub, &agent_bot(hub, &created_id)?), "routines": saved}))
 }
@@ -630,16 +727,25 @@ async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
     if !args["hidden"].is_null() {
         fields.insert("hidden".into(), args["hidden"].as_bool().context("hidden must be true or false")?.into());
     }
+    let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+        crate::icons::parse_avatar_image(&args["avatarImage"], true).await?
+    } else {
+        None
+    };
     let approver = approver_bot(hub)?;
     let (routines, lines) = routines(hub, &id, args, &approver)?;
-    if fields.is_empty() && routines.is_empty() {
+    if fields.is_empty() && routines.is_empty() && avatar_change.is_none() {
         bail!("nothing to change");
     }
     let model = model_after(&fields, target.model.as_deref());
     check_model_options(hub, &target.backend, target.login_profile.as_deref(), model, &fields, deadline).await?;
     let seen = writes::Seen::of(hub, &target);
     if req.access.is_ceiling() || !hub.ceilings.approves_by_itself(&approver) {
-        let detail = format!("Requested by: {}\n{}", origin_label(req), describe(&hub.store, &fields, &lines));
+        let detail = format!(
+            "Requested by: {}\n{}",
+            origin_label(req),
+            describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref())
+        );
         approve_remote(hub, &approver, format!("Remote change bot {}", target.name), detail, deadline).await?;
     }
 
@@ -663,6 +769,10 @@ async fn handle_remote_update(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
         })
         .await??
     };
+    if let Some(change) = avatar_change {
+        crate::icons::apply_avatar_change(hub, &format!("bot:{id}"), change).await?;
+        changed.push("avatar image".into());
+    }
     if saved.iter().any(|r| r["error"].is_null()) {
         changed.push("routines".into());
     }

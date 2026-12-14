@@ -20,7 +20,10 @@ use tokio::time::Instant;
 
 mod remote;
 mod writes;
-pub use remote::{handle_remote, remote_create_from_client, remote_delete_from_client, remote_list_from_client, remote_update_from_client};
+pub use remote::{
+    handle_remote, remote_create_from_client, remote_delete_from_client, remote_list_from_client,
+    remote_update_from_client,
+};
 pub use writes::Writes;
 
 pub(super) const MAX_CONNECTORS: usize = 32;
@@ -91,6 +94,10 @@ pub fn tools() -> Value {
         "fallbacks": {"type": "array", "items": {"type": "object", "properties": {"agent": {"type": "string"}, "model": {"type": "string"}}, "required": ["agent"]}, "description": "Up to 3 agents, in order, that carry on when the bot's own can't answer (out of usage, rate limited, signed out); an agent comes again, the bot's own included, only on another model. Replaces the list; empty removes it."},
         "avatarColor": {"type": "string", "enum": AVATAR_COLORS},
         "avatarShape": {"type": "string", "enum": AVATAR_SHAPES},
+        "avatarImage": {
+            "type": ["string", "null"],
+            "description": "Custom avatar image as a base64 data URL (data:image/png|jpeg|webp;base64,...) or base64-encoded PNG/JPEG/WebP bytes (up to 5 MiB). Pass an empty string or null to clear it."
+        },
         "routines": {"type": "array", "items": {"type": "object"}, "description": "Routines to save for the bot, each as save_routine takes it (name, instruction, triggers, optionally enabled and timeoutSeconds). One with an id from list_team replaces that routine."},
     });
     let mut create = setup.clone();
@@ -276,6 +283,14 @@ async fn create(hub: &Arc<Hub>, manager: &Manager, args: &Value) -> Result<Value
         }
         None => source.skills.clone(),
     };
+    let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+        match crate::icons::parse_avatar_image(&args["avatarImage"], false).await? {
+            Some(change @ crate::icons::AvatarChange::Set { .. }) => Some(change),
+            Some(crate::icons::AvatarChange::Remove) | None => None,
+        }
+    } else {
+        None
+    };
     let (routines, lines) = routines(hub, "", args, source)?;
     // A bot's bots act as freely as it does, no more: they manage the team too, in its mode, and they reach only the
     // connectors and skills it does.
@@ -304,7 +319,7 @@ async fn create(hub: &Arc<Hub>, manager: &Manager, args: &Value) -> Result<Value
     fields.insert("backend".into(), cfg.backend.clone().into());
     let name = cfg.name.clone();
     let seen = writes::roster(&hub.store)?;
-    let detail = describe(&hub.store, &fields, &lines);
+    let detail = describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref());
     approve(hub, &manager.caller, OwnAction::Team, format!("Create bot {name}"), detail, deadline).await?;
     let who = crate::chat::work::session_name(&hub.store, &manager.caller);
     let (created, saved) = {
@@ -322,6 +337,9 @@ async fn create(hub: &Arc<Hub>, manager: &Manager, args: &Value) -> Result<Value
         })
         .await??
     };
+    if let Some(change) = avatar_change {
+        crate::icons::apply_avatar_change(hub, &format!("bot:{created}"), change).await?;
+    }
     notice(hub, &manager.caller.id, &format!("Created bot {name}"));
     Ok(json!({"bot": setup(hub, &agent_bot(hub, &created)?), "routines": saved}))
 }
@@ -337,14 +355,19 @@ async fn update(hub: &Arc<Hub>, manager: &Manager, args: &Value) -> Result<Value
     if !args["hidden"].is_null() {
         fields.insert("hidden".into(), args["hidden"].as_bool().context("hidden must be true or false")?.into());
     }
+    let avatar_change = if args.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+        crate::icons::parse_avatar_image(&args["avatarImage"], true).await?
+    } else {
+        None
+    };
     let (routines, lines) = routines(hub, &id, args, &manager.bot)?;
-    if fields.is_empty() && routines.is_empty() {
+    if fields.is_empty() && routines.is_empty() && avatar_change.is_none() {
         bail!("nothing to change");
     }
     let model = model_after(&fields, target.model.as_deref());
     check_model_options(hub, &target.backend, target.login_profile.as_deref(), model, &fields, deadline).await?;
     let seen = writes::Seen::of(hub, &target);
-    let detail = describe(&hub.store, &fields, &lines);
+    let detail = describe_with_avatar(&hub.store, &fields, &lines, avatar_change.as_ref());
     let title = format!("Change bot {}", target.name);
     approve(hub, &manager.caller, OwnAction::Team, title, detail, deadline).await?;
     let mut changed: Vec<String> =
@@ -369,6 +392,10 @@ async fn update(hub: &Arc<Hub>, manager: &Manager, args: &Value) -> Result<Value
         })
         .await??
     };
+    if let Some(change) = avatar_change {
+        crate::icons::apply_avatar_change(hub, &format!("bot:{id}"), change).await?;
+        changed.push("avatar image".into());
+    }
     if saved.iter().any(|r| r["error"].is_null()) {
         changed.push("routines".into());
     }
@@ -430,6 +457,7 @@ fn agent_bot(hub: &Hub, id: &str) -> Result<BotConfig> {
 /// A bot's setup and routines, as `list_team` and the changes return it.
 fn setup(hub: &Hub, cfg: &BotConfig) -> Value {
     let mut setup = fields(cfg);
+    setup["avatarImage"] = crate::icons::get_data_url(&hub.store, &format!("bot:{}", cfg.id)).ok().flatten().into();
     setup["routines"] = hub.routines.list(&cfg.id)["routines"].clone();
     setup
 }
@@ -591,6 +619,27 @@ fn routines(hub: &Hub, bot: &str, args: &Value, manager: &BotConfig) -> Result<(
         })
         .collect::<Result<_>>()?;
     Ok((list, lines))
+}
+
+/// Appends a non-secret avatar image summary line for approval cards (never raw base64).
+pub(super) fn describe_with_avatar(
+    store: &crate::store::Store,
+    fields: &Map<String, Value>,
+    routines: &[String],
+    avatar: Option<&crate::icons::AvatarChange>,
+) -> String {
+    let mut summary = describe(store, fields, routines);
+    if let Some(change) = avatar {
+        let line = match change {
+            crate::icons::AvatarChange::Set { .. } => "Avatar image: custom image",
+            crate::icons::AvatarChange::Remove => "Avatar image: default",
+        };
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str(line);
+    }
+    summary
 }
 
 /// What a change sets, for its approval card: a line per field, then the routines and the instructions in full.

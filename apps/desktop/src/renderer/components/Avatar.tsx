@@ -298,7 +298,7 @@ export function GroupAvatar({ members, size = 40, animated = true }: { members: 
 export function BotOrGroupAvatar({ bot, members = [], size = 44, animated = true }: { bot: Bot; members?: Bot[]; size?: number; animated?: boolean }) {
   if (isGroup(bot)) {
     return bot.customIcon
-      ? <CustomIcon icon={bot.customIcon} size={size} color={avatarColor(bot.avatarColor)} fallback={<GroupAvatar members={members} size={size} animated={animated} />} />
+      ? <CustomIcon icon={bot.customIcon} size={size} rounded color={avatarColor(bot.avatarColor)} fallback={<GroupAvatar members={members} size={size} animated={animated} />} />
       : <GroupAvatar members={members} size={size} animated={animated} />
   }
   return <BotAvatar bot={bot} size={size} animated={animated} />

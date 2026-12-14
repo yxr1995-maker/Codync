@@ -3508,5 +3508,9 @@
   "Browser session ended": "브라우저 세션이 종료됨",
   "Isolated browser could not connect": "격리 브라우저에 연결할 수 없음",
   "Only http, https, or about:blank addresses are allowed": "http, https 또는 about:blank 주소만 허용됩니다",
-  "Keyboard for the isolated browser": "격리 브라우저용 키보드"
+  "Keyboard for the isolated browser": "격리 브라우저용 키보드",
+  "Choose a PNG, JPEG, or WebP image.": "PNG, JPEG 또는 WebP 이미지를 선택하세요.",
+  "Group avatar": "그룹 아바타",
+  "PNG, JPEG, or WebP up to 5 MiB.": "PNG, JPEG 또는 WebP, 최대 5 MiB.",
+  "Your avatar": "내 아바타"
 }

@@ -3508,5 +3508,9 @@
   "Browser session ended": "浏览器会话已结束",
   "Isolated browser could not connect": "无法连接隔离浏览器",
   "Only http, https, or about:blank addresses are allowed": "仅支持 http、https 或 about:blank 网址",
-  "Keyboard for the isolated browser": "隔离浏览器的键盘输入"
+  "Keyboard for the isolated browser": "隔离浏览器的键盘输入",
+  "Choose a PNG, JPEG, or WebP image.": "请选择 PNG、JPEG 或 WebP 图片。",
+  "Group avatar": "群头像",
+  "PNG, JPEG, or WebP up to 5 MiB.": "支持 PNG、JPEG 或 WebP，最大 5 MiB。",
+  "Your avatar": "我的头像"
 }

@@ -3508,5 +3508,9 @@
   "Browser session ended": "Browsersitzung beendet",
   "Isolated browser could not connect": "Verbindung zum isolierten Browser fehlgeschlagen",
   "Only http, https, or about:blank addresses are allowed": "Es sind nur http-, https- oder about:blank-Adressen zulässig",
-  "Keyboard for the isolated browser": "Tastatur für den isolierten Browser"
+  "Keyboard for the isolated browser": "Tastatur für den isolierten Browser",
+  "Choose a PNG, JPEG, or WebP image.": "Wähle ein PNG-, JPEG- oder WebP-Bild.",
+  "Group avatar": "Gruppenavatar",
+  "PNG, JPEG, or WebP up to 5 MiB.": "PNG, JPEG oder WebP bis zu 5 MiB.",
+  "Your avatar": "Dein Avatar"
 }

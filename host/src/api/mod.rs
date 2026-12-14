@@ -140,6 +140,12 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
     if method == "icons" {
         return Ok(serde_json::to_value(crate::icons::snapshot(&hub.store)?)?);
     }
+    if method == "userAvatar" {
+        return crate::icons::user_avatar(&hub.store);
+    }
+    if method == "setUserAvatar" {
+        return crate::icons::set_user_avatar(hub, &b).await;
+    }
     if method.contains("onnector")
         || method.starts_with("composio")
         || method == "setComposioKey"

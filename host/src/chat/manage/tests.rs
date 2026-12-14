@@ -1,10 +1,10 @@
 use super::*;
 use crate::LockExt;
 use crate::agent::bot::Cmd;
-use std::time::Duration;
 use crate::remote::identity::Identity;
 use crate::store::Store;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 fn hub(dir: &std::path::Path) -> Arc<Hub> {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
@@ -550,6 +550,12 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
     assert!(!wire_dump.contains("secret-token") && !wire_dump.contains("ghp_secret"));
 
     // 2. Cross-computer create_bot defaults to minimal safe connectors ([]), NEVER auto-attaching 1password/github!
+    let tiny_png_data_url = {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut out = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgba8(4, 4).write_to(&mut out, ::image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", STANDARD.encode(out.into_inner()))
+    };
     let made = call(
         &hub_a,
         "lead-a",
@@ -558,13 +564,33 @@ async fn cross_computer_manage_lifecycle_and_guardrails_over_real_quic() {
             "targetHost": "sj-node",
             "name": "Remote Analyst",
             "instructions": "Inspect remote build logs.",
-            "agent": "claude"
+            "agent": "claude",
+            "avatarImage": tiny_png_data_url
         }),
     )
     .await
     .unwrap();
     assert_eq!(made["targetHost"], json!("sj-node"));
     let created_id = made["bot"]["id"].as_str().unwrap().to_owned();
+    assert!(made["bot"]["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(
+        crate::icons::get_data_url(&hub_b.store, &format!("bot:{created_id}")).unwrap().as_deref(),
+        made["bot"]["avatarImage"].as_str()
+    );
+    let remote_after_create = call(&hub_a, "lead-a", "list_team", &json!({"targetHost": "sj-node"})).await.unwrap();
+    let remote_created_entry =
+        remote_after_create["bots"].as_array().unwrap().iter().find(|b| b["id"] == created_id).unwrap();
+    assert_eq!(remote_created_entry["avatarImage"], made["bot"]["avatarImage"]);
+    let cleared_remote_avatar = call(
+        &hub_a,
+        "lead-a",
+        "update_bot",
+        &json!({"targetHost": "sj-node", "botId": created_id, "avatarImage": Value::Null}),
+    )
+    .await
+    .unwrap();
+    assert!(cleared_remote_avatar["bot"]["avatarImage"].is_null());
+    assert!(crate::icons::get_data_url(&hub_b.store, &format!("bot:{created_id}")).unwrap().is_none());
     let created_cfg = hub_b.store.bot(&created_id).unwrap().unwrap().config;
     assert_eq!(created_cfg.name, "Remote Analyst");
     assert_eq!(created_cfg.connectors, Vec::<String>::new(), "must default to empty safe connectors");
@@ -945,18 +971,15 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
     assert_eq!(updated["bot"]["name"].as_str(), Some("UI Renamed"));
     assert_eq!(hub_b.store.bot(&ui_id).unwrap().unwrap().config.description, "Updated instructions");
 
-    let lead_del_err = remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": "lead-b"}))
-        .await
-        .unwrap_err()
-        .to_string();
+    let lead_del_err =
+        remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": "lead-b"})).await.unwrap_err().to_string();
     assert!(lead_del_err.contains("cannot delete the lead bot"), "{lead_del_err}");
 
     let hub_b_del_deny = hub_b.clone();
-    let responder_del_deny = tokio::spawn(async move { answer_next_permission(&hub_b_del_deny, "lead-b", "deny").await });
-    let del_denied = remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": ui_id}))
-        .await
-        .unwrap_err()
-        .to_string();
+    let responder_del_deny =
+        tokio::spawn(async move { answer_next_permission(&hub_b_del_deny, "lead-b", "deny").await });
+    let del_denied =
+        remote_delete_from_client(&hub_a, "sj-node", &json!({"botId": ui_id})).await.unwrap_err().to_string();
     let _ = responder_del_deny.await.unwrap();
     assert!(del_denied.contains("didn't allow"), "{del_denied}");
     assert!(hub_b.store.bot(&ui_id).unwrap().is_some_and(|r| !r.deleted));
@@ -1069,4 +1092,91 @@ async fn cross_computer_manage_security_prevents_spoofing_and_privilege_escalati
     slot_a.node.shutdown().await;
     slot_b.node.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn manage_avatar_image_create_update_clear_and_validation() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = std::env::temp_dir().join(format!("codync-manage-avatar-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+
+    let encode = |fmt: ::image::ImageFormat| -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgb8(6, 6).write_to(&mut out, fmt).unwrap();
+        out.into_inner()
+    };
+    let png_b64 = STANDARD.encode(encode(::image::ImageFormat::Png));
+    let jpg_b64 = STANDARD.encode(encode(::image::ImageFormat::Jpeg));
+    let webp_b64 = STANDARD.encode(encode(::image::ImageFormat::WebP));
+
+    // create_bot with PNG data URL stores normalized PNG and includes avatarImage in create_bot & list_team.
+    let created = call(
+        &hub,
+        "lead",
+        "create_bot",
+        &json!({"name": "Artisan", "avatarImage": format!("data:image/png;base64,{png_b64}")}),
+    )
+    .await
+    .unwrap();
+    let bot_id = created["bot"]["id"].as_str().unwrap().to_owned();
+    let first_url = created["bot"]["avatarImage"].as_str().expect("created avatarImage").to_owned();
+    assert!(first_url.starts_with("data:image/png;base64,"));
+    let team = call(&hub, "lead", "list_team", &json!({})).await.unwrap();
+    let listed = team["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot_id).unwrap();
+    assert_eq!(listed["avatarImage"], first_url);
+
+    // Approval card detail summarizes avatar change without leaking raw base64.
+    let card = describe_with_avatar(
+        &hub.store,
+        &Map::new(),
+        &[],
+        Some(&crate::icons::AvatarChange::Set { png: vec![1, 2, 3] }),
+    );
+    assert_eq!(card, "Avatar image: custom image");
+    assert!(!card.contains(&png_b64));
+
+    // update_bot with only avatarImage (JPEG data URL, then raw WebP base64) updates cleanly.
+    let updated_jpg = call(
+        &hub,
+        "lead",
+        "update_bot",
+        &json!({"botId": bot_id, "avatarImage": format!("data:image/jpeg;base64,{jpg_b64}")}),
+    )
+    .await
+    .unwrap();
+    assert!(updated_jpg["bot"]["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    let updated_webp =
+        call(&hub, "lead", "update_bot", &json!({"botId": bot_id, "avatarImage": webp_b64})).await.unwrap();
+    let webp_url = updated_webp["bot"]["avatarImage"].as_str().unwrap().to_owned();
+    assert!(webp_url.starts_with("data:image/png;base64,"));
+
+    // Clearing with "" and null removes the icon.
+    let cleared_empty = call(&hub, "lead", "update_bot", &json!({"botId": bot_id, "avatarImage": ""})).await.unwrap();
+    assert!(cleared_empty["bot"]["avatarImage"].is_null());
+    assert!(crate::icons::get_data_url(&hub.store, &format!("bot:{bot_id}")).unwrap().is_none());
+
+    call(&hub, "lead", "update_bot", &json!({"botId": bot_id, "avatarImage": png_b64})).await.unwrap();
+    let cleared_null =
+        call(&hub, "lead", "update_bot", &json!({"botId": bot_id, "avatarImage": Value::Null})).await.unwrap();
+    assert!(cleared_null["bot"]["avatarImage"].is_null());
+
+    // Reject SVG, HTML, MIME spoofing, path traversal strings, and oversized input before mutating state.
+    let svg_b64 = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#);
+    let html_b64 = STANDARD.encode(b"<!DOCTYPE html><script>alert(1)</script>");
+    for bad in [
+        json!(format!("data:image/svg+xml;base64,{svg_b64}")),
+        json!(svg_b64),
+        json!(format!("data:text/html;base64,{html_b64}")),
+        json!(format!("data:image/png;base64,{jpg_b64}")),
+        json!("../../../etc/passwd"),
+        json!("A".repeat(crate::icons::image::MAX_INPUT.div_ceil(3) * 4 + 4)),
+    ] {
+        assert!(call(&hub, "lead", "create_bot", &json!({"name": "Rejected", "avatarImage": bad})).await.is_err());
+        assert!(call(&hub, "lead", "update_bot", &json!({"botId": bot_id, "avatarImage": bad})).await.is_err());
+    }
+    assert!(!hub.store.bots().unwrap().iter().any(|r| r.config.name == "Rejected"));
+    assert!(crate::icons::get_data_url(&hub.store, &format!("bot:{bot_id}")).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

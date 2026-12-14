@@ -3508,5 +3508,9 @@
   "Browser session ended": "Сеанс браузера завершён",
   "Isolated browser could not connect": "Не удалось подключиться к изолированному браузеру",
   "Only http, https, or about:blank addresses are allowed": "Разрешены только адреса http, https или about:blank",
-  "Keyboard for the isolated browser": "Клавиатура для изолированного браузера"
+  "Keyboard for the isolated browser": "Клавиатура для изолированного браузера",
+  "Choose a PNG, JPEG, or WebP image.": "Выберите изображение PNG, JPEG или WebP.",
+  "Group avatar": "Аватар группы",
+  "PNG, JPEG, or WebP up to 5 MiB.": "PNG, JPEG или WebP до 5 МиБ.",
+  "Your avatar": "Ваш аватар"
 }

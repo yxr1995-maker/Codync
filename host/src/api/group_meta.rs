@@ -75,7 +75,12 @@ fn record(hub: &Hub, group_id: &str) -> Result<GroupMeta> {
 /// The group's routing for its room turns. A missing or unreadable record is the default (`auto`):
 /// a group turn must not fail because a preference row doesn't read.
 pub(crate) fn stored(hub: &Hub, group_id: &str) -> GroupMeta {
-    hub.store.kv_read(&key(group_id)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    hub.store
+        .kv_read(&key(group_id))
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn with_concurrency_hints(hub: &Hub, meta: &GroupMeta) -> Result<Value> {
@@ -130,7 +135,8 @@ pub fn call(hub: &Hub, method: &str, body: &Value) -> Result<Option<Value>> {
         "groupMetaGet" => {
             let group_id = validated_group_id(hub, body)?;
             let meta = record(hub, &group_id)?;
-            Ok(Some(json!({ "meta": with_concurrency_hints(hub, &meta)? })))
+            let avatar_image = crate::icons::get_data_url(&hub.store, &format!("bot:{group_id}"))?;
+            Ok(Some(json!({ "meta": with_concurrency_hints(hub, &meta)?, "avatarImage": avatar_image })))
         }
         "groupMetaSave" => {
             let group_id = validated_group_id(hub, body)?;
@@ -332,5 +338,23 @@ mod tests {
             );
         }
         assert_eq!(hub.store.kv_prefix(KEY_PREFIX), [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn group_meta_get_reports_custom_avatar_image_read_only() {
+        let hub = fixture();
+        assert!(get(&hub)["avatarImage"].is_null());
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgba8(4, 4).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+        crate::icons::apply_avatar_change(&hub, "bot:g1", crate::icons::AvatarChange::Set { png: png.into_inner() })
+            .await
+            .unwrap();
+
+        let meta = get(&hub);
+        assert!(meta["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        save(&hub, json!({"groupId": "g1", "replyPolicy": "mention", "adminId": ""}));
+        let persisted = hub.store.kv_read(&key("g1")).unwrap().unwrap();
+        assert!(!persisted.contains("avatarImage"));
     }
 }

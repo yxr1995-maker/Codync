@@ -384,9 +384,30 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             {
                 return Ok(ControlFlow::Break(res));
             }
+            let avatar_change = if b.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+                match crate::icons::parse_avatar_image(&b["avatarImage"], false).await? {
+                    Some(change @ crate::icons::AvatarChange::Set { .. }) => Some(change),
+                    Some(crate::icons::AvatarChange::Remove) | None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(obj) = b.as_object_mut() {
+                obj.remove("avatarImage");
+            }
             let cfg = crate::agent::new_bot::with_defaults(hub, b).await?;
-            let hub = hub.clone();
-            json!({"bot": tokio::task::spawn_blocking(move || hub.create_bot(cfg)).await??})
+            let hub_bg = hub.clone();
+            let bot = tokio::task::spawn_blocking(move || hub_bg.create_bot(cfg)).await??;
+            if let Some(change) = avatar_change
+                && let Some(id) = bot["id"].as_str()
+            {
+                crate::icons::apply_avatar_change(hub, &format!("bot:{id}"), change).await?;
+            }
+            let avatar_image = match bot["id"].as_str() {
+                Some(id) => crate::icons::get_data_url(&hub.store, &format!("bot:{id}"))?,
+                None => None,
+            };
+            json!({"bot": bot, "avatarImage": avatar_image})
         }
         // Bots from another app's export file on this computer (`import`).
         "previewImport" => crate::import::preview(&b).await?,
@@ -429,14 +450,33 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             {
                 return Ok(ControlFlow::Break(res));
             }
-            let hub = hub.clone();
+            let mut b = b;
+            let avatar_change = if b.as_object().is_some_and(|o| o.contains_key("avatarImage")) {
+                crate::icons::parse_avatar_image(&b["avatarImage"], true).await?
+            } else {
+                None
+            };
+            if let Some(obj) = b.as_object_mut() {
+                obj.remove("avatarImage");
+            }
+            let hub_bg = hub.clone();
             let updated = tokio::task::spawn_blocking(move || {
-                let bot = hub.save_bot_form(&b)?;
+                let bot = hub_bg.save_bot_form(&b)?;
                 // Its `maxThreads` may have made room.
-                work::dispatch(&hub, b["id"].as_str().unwrap_or_default());
+                work::dispatch(&hub_bg, b["id"].as_str().unwrap_or_default());
                 anyhow::Ok(bot)
             });
-            json!({"bot": updated.await??})
+            let bot = updated.await??;
+            if let Some(change) = avatar_change
+                && let Some(id) = bot["id"].as_str()
+            {
+                crate::icons::apply_avatar_change(hub, &format!("bot:{id}"), change).await?;
+            }
+            let avatar_image = match bot["id"].as_str() {
+                Some(id) => crate::icons::get_data_url(&hub.store, &format!("bot:{id}"))?,
+                None => None,
+            };
+            json!({"bot": bot, "avatarImage": avatar_image})
         }
         // The roster as the user dragged it, top first.
         "reorderBots" => {

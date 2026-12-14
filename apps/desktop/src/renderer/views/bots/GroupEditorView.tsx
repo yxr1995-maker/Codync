@@ -120,7 +120,7 @@ export function GroupEditorView({ group }: { group: Bot }) {
         <div className="group-form">
           <div className="group-identity">
             <BotOrGroupAvatar bot={shownGroup} members={picked} size={84} />
-            {store.hello?.icons ? <CustomIconEditor target={`bot:${group.id}`} /> : null}
+            {store.hello?.icons ? <CustomIconEditor target={`bot:${shownGroup.id}`} title="Group avatar" allowTint={false} showPreview={false} /> : null}
             <input className="group-name" value={name} placeholder={defaultName} aria-label={tr('Name')} onChange={(e) => setDraftField('name', e.target.value)} />
             <AutoTextArea className="group-about" value={about} placeholder="What this group works on" minRows={1} maxRows={4} onChange={(value) => setDraftField('description', value)} />
           </div>
