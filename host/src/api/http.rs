@@ -296,6 +296,9 @@ async fn oauth_callback(
     let result =
         market::oauth::finish(&hub.store, q.state.as_deref().unwrap_or_default(), q.code.as_deref(), error.as_deref())
             .await;
+    if let Ok(c) = &result {
+        super::marketplace::refresh_tools_for_bots_using(&hub, &c.id);
+    }
     let (title, detail) = match &result {
         Ok(c) => (format!("{} is connected", c.name), "You can close this tab and go back to Codync.".to_owned()),
         Err(e) => ("Sign-in didn't finish".to_owned(), format!("{e:#}")),

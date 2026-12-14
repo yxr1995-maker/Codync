@@ -631,6 +631,8 @@ export interface EntryData {
   modelFallback?: ModelFallback
   /** notice (error): the bot has no fallbacks and its agent ran out; offers to add one. */
   addFallback?: boolean
+  /** notice (error): a connector refused its saved credential in this chat; offers one-click Reconnect. */
+  connectorReconnect?: { connectorId: string; name: string; status?: number | null }
   /** notice: the user started a new session here (the bot's menu or `/new`); drawn as a divider, and nothing above it reaches the agent. */
   newSession?: boolean
   /** notice: a bot chain paused near its usage limit; Continue (`continueChain`) lets it go on, once. */

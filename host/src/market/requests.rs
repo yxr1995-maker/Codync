@@ -429,6 +429,9 @@ pub async fn finish(hub: &Arc<Hub>, args: &Value) -> Result<Value> {
             }
             Ok(())
         })?;
+        if kind == RequestKind::Secret {
+            super::health::clear(&hub.store, connector_id);
+        }
     }
     super::verify::verify(&hub.store, connector_id, hub.port).await?;
     enable_and_resume(hub, &e, id, connector_id, request["title"].as_str().unwrap_or("Connector"))

@@ -10,16 +10,17 @@ import { useScreenViewed } from '../../store/analytics'
 import type { ComputerChoice } from '../computer-choice'
 import { ComputerBadge } from '../ComputerBadge'
 import { AgentSheet } from './AgentSheet'
+import { ComposioConnectSheet } from './ComposioViews'
 import { CredentialsView } from './CredentialsView'
 import { CustomConnectorSheet, ImportSkillPackSheet, NewSkillSheet } from './ConnectorSheets'
 import { ConnectorDetailSheet } from './ConnectorDetail'
 import { InstallSheet } from './InstallSheet'
 import { InstalledConnectorSheet } from './InstalledConnectorSheet'
-import { hasConnectorPage, rowAction } from './installed-connector'
+import { composioAppOf, hasConnectorPage, rowAction } from './installed-connector'
 import { SkillSheet, type SkillRef } from './SkillSheet'
 import { useModel } from '../../lib/observable'
 import { ConnectorCatalog } from './connector-catalog'
-import { errorText, market, needsSignIn, type ExtensionFocus, type InstalledConnector, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
+import { errorText, market, needsSignIn, type ComposioApp, type ExtensionFocus, type InstalledConnector, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
 import { LoginProfilesPanel } from './LoginProfilesPanel'
 import { AgentsPanel, ConnectorsPanel, MarketPanel, SkillsPanel } from './MarketplacePanel'
 import { PluginsPanel } from './PluginsPanel'
@@ -277,6 +278,7 @@ function InstalledView({ back }: { back: () => void }) {
   const [viewingSkill, setViewingSkill] = useState<SkillRef | null>(null)
   // An installed connector's page; `reconnect`: opened from the row's Reconnect, which it starts at once.
   const [viewing, setViewing] = useState<{ connector: InstalledConnector; reconnect: boolean } | null>(null)
+  const [reconnectingComposio, setReconnectingComposio] = useState<ComposioApp | null>(null)
   // An older host has no page to open: its rows keep their buttons only.
   const opens = hasConnectorPage(store.hostVersion?.version)
   const empty = plugins.installedConnectors.length === 0 && plugins.installedSkills.length === 0
@@ -321,7 +323,15 @@ function InstalledView({ back }: { back: () => void }) {
                         // Its buttons' clicks stay here: the row's own open would replace the Reconnect page's start.
                         <HStack as="span" gap={14} onClick={(e) => e.stopPropagation()}>
                           {signingIn === c.id ? <Spinner /> : rowAction(c) === 'reconnect' ? (
-                            <Button onClick={() => setViewing({ connector: c, reconnect: true })}>Reconnect</Button>
+                            <Button
+                              onClick={() => {
+                                const composioApp = composioAppOf(c)
+                                if (composioApp) setReconnectingComposio(composioApp)
+                                else setViewing({ connector: c, reconnect: true })
+                              }}
+                            >
+                              Reconnect
+                            </Button>
                           ) : rowAction(c) === 'signIn' ? <Button onClick={() => void signIn(c.id)}>Sign in</Button> : null}
                           <RemoveButton title={c.name} onClick={() => setRemoving({ id: c.id, name: c.name, isSkill: false })} />
                         </HStack>
@@ -372,6 +382,11 @@ function InstalledView({ back }: { back: () => void }) {
       </FormSheet>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>
         {viewingSkill ? <SkillSheet key={viewingSkill.name} skill={viewingSkill} /> : null}
+      </FormSheet>
+      <FormSheet open={reconnectingComposio !== null} onClose={() => setReconnectingComposio(null)}>
+        {reconnectingComposio ? (
+          <ComposioConnectSheet app={reconnectingComposio} done={() => void plugins.refresh()} />
+        ) : null}
       </FormSheet>
     </SheetPage>
   )

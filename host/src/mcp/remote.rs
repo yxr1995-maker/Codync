@@ -12,9 +12,9 @@ use tokio::sync::mpsc;
 /// `codync-host mcp remote`: a stdio MCP server that forwards every message to a remote
 /// connector with the headers and fresh sign-in token the host gives it. Speaks streamable
 /// HTTP, and falls back to the older HTTP+SSE transport when the server doesn't.
-pub async fn serve_remote(connector: String, port: u16) -> Result<()> {
+pub async fn serve_remote(connector: String, bot: Option<String>, port: u16) -> Result<()> {
     let token = super::local_token();
-    let remote = Remote::new(port, token.trim().to_owned(), connector);
+    let remote = Remote::new(port, token.trim().to_owned(), connector).for_bot(bot);
     // Both transports answer through one writer: the SSE one answers from its own stream.
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -76,6 +76,7 @@ struct Remote {
     port: u16,
     token: String,
     connector: String,
+    bot: Option<String>,
     // Sessions and legacy posting endpoints belong to the first connection this proxy used: the one the agent
     // initialized against.
     endpoint: std::sync::Mutex<Option<Connection>>,
@@ -90,6 +91,8 @@ struct Heard {
     revision: String,
     /// How many times the host cleared this connector's outcome when the target was read.
     epoch: Option<u64>,
+    /// Whether this proxy has already notified the current chat for `State::Rejected` in this `(revision, epoch)`.
+    notified_rejected: bool,
 }
 
 /// What the server did with a message, in words the agent reads; `connectorHealth` reads only its kind and status.
@@ -219,27 +222,43 @@ impl Remote {
             port,
             token,
             connector,
+            bot: None,
             endpoint: std::sync::Mutex::new(None),
             heard: std::sync::Mutex::new(Heard::default()),
         }
     }
 
-    /// Tells the host how the server answered when that isn't what it has recorded (`connectorHealth`). Awaited
-    /// before the reply goes out, so a check that stops this proxy right after (`connectorVerify`) still records it;
-    /// only a change waits, which is rare.
+    fn for_bot(mut self, bot: Option<String>) -> Self {
+        self.bot = bot;
+        self
+    }
+
+    /// Tells the host how the server answered when that isn't what it has recorded (`connectorHealth`),
+    /// or once per chat session when `State::Rejected` should notify the bot's chat. Awaited
+    /// before the reply goes out, so a check that stops this proxy right after (`connectorVerify`) still records it.
     async fn report(&self, result: &Result<Vec<Value>>) {
         let Some((state, status)) = outcome(result) else { return };
         let (revision, epoch) = {
             let mut heard = self.heard.locked();
-            if heard.state.unwrap_or(State::Ok) == state {
+            let same_state = heard.state.unwrap_or(State::Ok) == state;
+            let notify_chat = state == State::Rejected && self.bot.is_some() && !heard.notified_rejected;
+            if same_state && !notify_chat {
                 return;
             }
             heard.state = Some(state);
+            if state == State::Rejected && self.bot.is_some() {
+                heard.notified_rejected = true;
+            } else if state == State::Ok {
+                heard.notified_rejected = false;
+            }
             (heard.revision.clone(), heard.epoch)
         };
-        let body =
+        let mut body =
             json!({"id": self.connector, "authRevision": revision, "epoch": epoch, "state": state, "status": status});
-        let sent = crate::http()
+        if let Some(bot) = &self.bot {
+            body["botId"] = json!(bot);
+        }
+        let sent = crate::local_http()
             .post(format!("http://127.0.0.1:{}/api/connectorHealth", self.port))
             .bearer_auth(&self.token)
             .json(&body)
@@ -253,10 +272,14 @@ impl Remote {
 
     /// The connector's URL and headers, with a fresh sign-in token (`stale` forces a refresh).
     async fn target(&self, stale: bool, edited: Edited) -> Result<Target> {
-        let res = crate::http()
+        let mut req_body = json!({"id": self.connector, "stale": stale});
+        if let Some(bot) = &self.bot {
+            req_body["botId"] = json!(bot);
+        }
+        let res = crate::local_http()
             .post(format!("http://127.0.0.1:{}/api/connectorTarget", self.port))
             .bearer_auth(&self.token)
-            .json(&json!({"id": self.connector, "stale": stale}))
+            .json(&req_body)
             .timeout(Duration::from_secs(30))
             .send()
             .await
@@ -286,11 +309,17 @@ impl Remote {
                 reqwest::header::HeaderValue::from_str(v.as_str().unwrap_or_default())?,
             );
         }
-        *self.heard.locked() = Heard {
-            state: serde_json::from_value(target["health"].clone()).ok(),
-            revision: target["authRevision"].as_str().unwrap_or_default().to_owned(),
-            epoch: target["healthEpoch"].as_u64(),
-        };
+        {
+            let mut heard = self.heard.locked();
+            let state = serde_json::from_value(target["health"].clone()).ok();
+            let revision = target["authRevision"].as_str().unwrap_or_default().to_owned();
+            let epoch = target["healthEpoch"].as_u64();
+            let keep_notified = heard.notified_rejected
+                && state == Some(State::Rejected)
+                && heard.revision == revision
+                && heard.epoch == epoch;
+            *heard = Heard { state, revision, epoch, notified_rejected: keep_notified };
+        }
         let base = target["base"].as_str().map(str::to_owned);
         let oauth = target["oauth"].as_bool() == Some(true);
         Ok(Target { url: target["url"].as_str().unwrap_or_default().to_owned(), headers, oauth, base, moved })

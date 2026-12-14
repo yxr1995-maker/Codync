@@ -85,7 +85,7 @@ async fn update_custom_connector(store: &crate::store::Store, id: &str, b: &Valu
     let check = if runs_the_same {
         None
     } else {
-        Some(verify::check_connector(store, &after, port).await.map_err(|e| EditFailure::WontStart.error(e))?)
+        Some(verify::check_connector(store, &after, port, false).await.map_err(|e| EditFailure::WontStart.error(e))?)
     };
     let connector = update_connectors(store, |all| {
         check_rename(&before, &after, all)?;
@@ -99,6 +99,9 @@ async fn update_custom_connector(store: &crate::store::Store, id: &str, b: &Valu
         *c = after;
         Ok(public)
     })?;
+    if !runs_the_same {
+        super::health::clear(store, id);
+    }
     Ok(json!({"connector": connector, "verify": check}))
 }
 
@@ -168,7 +171,7 @@ mod tests {
     use super::*;
     use crate::api::{devices::Caller, dispatch};
     use crate::hub::{BotStatus, Hub};
-    use crate::market::{requests, save_connectors};
+    use crate::market::{health, requests, save_connectors};
     use crate::store::{BotConfig, Store};
     use std::path::Path;
     use std::time::Duration;
@@ -416,6 +419,73 @@ mod tests {
         let bot: BotConfig = serde_json::from_value(bot).expect("bot");
         store.save_bot(&bot).expect("save");
         update_custom_connector(&store, "local", &edit, 0).await.expect("it starts in the bot's folder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_edit_probe_does_not_pollute_saved_connector_health() {
+        let dir = std::env::temp_dir().join(format!("codync-edit-health-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("auth_mcp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+if os.environ.get("API_KEY") != "good-key" and os.environ.get("FAIL_MODE") == "stderr":
+    sys.stderr.write("HTTP 401 Unauthorized\n")
+    sys.stderr.flush()
+    sys.exit(1)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if os.environ.get("API_KEY") != "good-key":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "HTTP 401 Unauthorized", "data": {"status": 401}}}), flush=True)
+        continue
+    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "auth", "version": "1"}} if msg.get("method") == "initialize" else {"tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#,
+        )
+        .expect("write script");
+
+        let python = if cfg!(windows) { "python" } else { "python3" }.to_owned();
+        let script_str = script.to_str().expect("utf-8 script path").to_owned();
+        let saved: Connector = serde_json::from_value(json!({
+            "id": "local", "name": "Local", "command": python, "args": [&script_str], "env": {"API_KEY": "good-key"},
+        }))
+        .expect("saved");
+        let saved_bad: Connector = serde_json::from_value(json!({
+            "id": "saved-bad", "name": "SavedBad", "command": python, "args": [&script_str], "env": {"API_KEY": "bad-key"},
+        }))
+        .expect("saved-bad");
+        let saved_no_env: Connector = serde_json::from_value(json!({
+            "id": "saved-no-env", "name": "SavedNoEnv", "command": python, "args": [&script_str], "env": {},
+        }))
+        .expect("saved-no-env");
+
+        let store = store_with(&[saved.clone(), saved_bad.clone(), saved_no_env.clone()]);
+        assert!(health::of(&store, &saved).is_none());
+
+        let err = update_custom_connector(&store, "local", &json!({"env": {"API_KEY": "bad-key"}}), 0)
+            .await
+            .expect_err("bad key fails edit probe");
+        assert_eq!(category(&err), "wont_start");
+        assert!(health::of(&store, &saved).is_none(), "RPC 401 in edit probe must not pollute saved health");
+
+        let err =
+            update_custom_connector(&store, "local", &json!({"env": {"API_KEY": "bad-key", "FAIL_MODE": "stderr"}}), 0)
+                .await
+                .expect_err("stderr 401 fails edit probe");
+        assert_eq!(category(&err), "wont_start");
+        assert!(health::of(&store, &saved).is_none(), "stderr 401 in edit probe must not pollute saved health");
+
+        verify::verify(&store, "saved-bad", 0).await.expect_err("saved bad connector fails verify");
+        let bad_health = health::of(&store, &saved_bad).expect("saved connector records Rejected");
+        assert_eq!(bad_health.state, health::State::Rejected);
+        assert_eq!(bad_health.status, Some(401));
+
+        verify::verify(&store, "saved-no-env", 0).await.expect_err("env-less connector fails verify");
+        assert!(health::of(&store, &saved_no_env).is_none(), "env-less connector must not record Rejected");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

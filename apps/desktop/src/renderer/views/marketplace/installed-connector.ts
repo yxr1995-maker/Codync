@@ -1,5 +1,5 @@
 import { isBelow } from '../../../shared/compat.ts'
-import { needsReconnect as listedNeedsReconnect, needsSignIn, type ConnectorDetails, type InstalledConnector } from './market-models.ts'
+import { needsReconnect as listedNeedsReconnect, needsSignIn, type ComposioApp, type ConnectorDetails, type InstalledConnector } from './market-models.ts'
 
 // What an installed connector's page and its library row say and what Reconnect does (kit
 // InstalledConnectorPage.swift, Android InstalledConnectorPageState.kt, TUI manage/market.rs): read from the
@@ -31,14 +31,46 @@ export function installedStatus(c: InstalledConnector, details: ConnectorDetails
   return { kind: 'connected' }
 }
 
-/** What Reconnect does: sign in again, replace a saved key, or only check again. */
-export type ReconnectAction = 'signIn' | 'replaceKey' | 'checkAgain'
+/** What Reconnect does: sign in again, replace a saved key, re-authorize Composio, or only check again. */
+export type ReconnectAction = 'signIn' | 'replaceKey' | 'composio' | 'checkAgain'
 
-/** From the page's `signIn` once loaded; a row goes by what the listing says (its keys, its auth). */
+/** Toolkit slug for a Composio connector (`composio-<toolkit>`), or null for non-Composio connectors. */
+export const composioToolkit = (c: Pick<InstalledConnector, 'id' | 'kind'>): string | null =>
+  c.kind === 'composio' && c.id.startsWith('composio-') ? c.id.slice('composio-'.length) || null : null
+
+/** Maps a Composio installed connector listing item to the `ComposioApp` prop expected by `ComposioConnectSheet`. */
+export function composioAppOf(c: Pick<InstalledConnector, 'id' | 'kind' | 'name' | 'description' | 'logo'>): ComposioApp | null {
+  const slug = composioToolkit(c)
+  if (!slug) return null
+  return { slug, name: c.name, description: c.description || null, logo: c.logo ?? null }
+}
+
+/** From the page's `signIn` once loaded; a row goes by what the listing says (its kind, keys, auth). */
 export function reconnectAction(c: InstalledConnector, details: ConnectorDetails | null): ReconnectAction {
+  if (c.kind === 'composio' || details?.source === 'composio') return 'composio'
   const signIn = details?.signIn ?? (c.auth && c.auth !== 'none' ? 'oauth' : c.keys.length > 0 ? 'key' : 'none')
   if (signIn === 'oauth') return 'signIn'
   return signIn === 'key' ? 'replaceKey' : 'checkAgain'
+}
+
+/** Display state of an inline chat reconnect error notice. */
+export type ChatReconnectState = 'actionable' | 'connected' | 'removed'
+
+/** Resolves whether an inline chat reconnect notice still shows Reconnect, flips to Connected, or hides if removed. */
+export function chatReconnectState({ connector, refreshedSinceMount, locallyReconnected }: {
+  connector: InstalledConnector | undefined
+  refreshedSinceMount: boolean
+  locallyReconnected: boolean
+}): ChatReconnectState {
+  if (refreshedSinceMount && !connector) return 'removed'
+  if (locallyReconnected) return 'connected'
+  if (!refreshedSinceMount || !connector) return 'actionable'
+  return listedNeedsReconnect(connector) ? 'actionable' : 'connected'
+}
+
+/** Whether a `checkAgain` verification actually cleared `needsReconnect` on the refreshed listing. */
+export function checkAgainResolved(status: string, refreshed: InstalledConnector | undefined): boolean {
+  return status === 'ready' && !!refreshed && !listedNeedsReconnect(refreshed)
 }
 
 /** The Setup card's "Installed from" phrase. */

@@ -69,15 +69,24 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // Registry-backed packages may advance between background checks;
             // refresh just before launch so the new version applies next run.
             market::refresh_connector(&hub.store, id).await;
+            let epoch = market::health::epoch(&hub.store, id);
             let c = market::connectors(&hub.store)?
                 .into_iter()
                 .find(|c| c.id == id)
                 .ok_or_else(|| anyhow!("Unknown connector"))?;
+            let health = market::health::of(&hub.store, &c).map_or(Value::Null, |h| json!(h.state));
             let mut env = serde_json::Map::new();
             for (k, v) in &c.env {
                 env.insert(k.clone(), market::passwords::resolve(&hub.store, v).await?.into());
             }
-            json!({"command":c.command,"args":c.args,"env":env})
+            json!({
+                "command": c.command,
+                "args": c.args,
+                "env": env,
+                "authRevision": c.auth_revision,
+                "healthEpoch": epoch,
+                "health": health,
+            })
         }
         // `codync-host mcp local` couldn't start a connector for a bot's chat, or it ended before it answered: the chat says so.
         "connectorFailed" => {
@@ -92,26 +101,28 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "connectorInfo" => market::connector_info(&hub.store, str_arg(&b, "registryName")?).await?,
         "connectorRequestFinish" => market::requests::finish(hub, &b).await?,
         "connectorDetails" => market::details::details(&hub.store, str_arg(&b, "id")?, hub.port).await?,
-        // `codync-host mcp remote` telling what the server answered, when that differs from what's recorded.
+        // `codync-host mcp remote` or `mcp local` telling what the server answered.
         "connectorHealth" => {
             let state = serde_json::from_value(b["state"].clone())
                 .map_err(|_| anyhow!("`state` is `ok`, `rejected` or `failed`"))?;
             let status = b["status"].as_u64().and_then(|s| u16::try_from(s).ok());
             let id = str_arg(&b, "id")?;
-            let change = market::health::record_in(
-                &hub.store,
-                id,
-                str_arg(&b, "authRevision")?,
-                b["epoch"].as_u64(),
-                state,
-                status,
-            )?;
+            let revision = str_arg(&b, "authRevision")?;
+            let epoch_then = b["epoch"].as_u64();
+            let change = market::health::record_in(&hub.store, id, revision, epoch_then, state, status)?;
+            let current = market::connectors(&hub.store)?.into_iter().find(|c| c.id == id);
+            if state == market::health::State::Rejected
+                && let Some(bot) = b["botId"].as_str().filter(|s| !s.is_empty())
+                && let Some(c) = current.as_ref().filter(|c| {
+                    c.auth_revision == revision
+                        && epoch_then.is_none_or(|then| then == market::health::epoch(&hub.store, id))
+                        && market::health::of(&hub.store, c).is_some_and(|h| h.state == market::health::State::Rejected)
+                })
+            {
+                market::health::notify_chat_rejected(hub, bot, c);
+            }
             // Analytics names a catalog connector, `custom` for one added by hand: never its URL.
-            let connector = market::connectors(&hub.store)?
-                .into_iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.registry_name)
-                .unwrap_or_else(|| "custom".into());
+            let connector = current.and_then(|c| c.registry_name).unwrap_or_else(|| "custom".into());
             json!({"changed": change.is_some(), "from": change.and_then(|c| c.from), "state": state, "status": status, "connector": connector})
         }
         "connectorVerify" => market::verify::verify(&hub.store, str_arg(&b, "id")?, hub.port).await?,
@@ -130,22 +141,30 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         }
         "composioConnect" => market::composio::connect(&hub.store, str_arg(&b, "toolkit")?).await?,
         "composioConnectFields" => {
+            let toolkit = str_arg(&b, "toolkit")?;
             let fields = b["fields"].as_object().ok_or_else(|| anyhow!("`fields` is required"))?;
             let before = connector_ids(&hub.store)?;
-            let r = market::composio::connect_with_fields(
-                &hub.store,
-                str_arg(&b, "toolkit")?,
-                str_arg(&b, "mode")?,
-                fields,
-            )
-            .await?;
+            let r = market::composio::connect_with_fields(&hub.store, toolkit, str_arg(&b, "mode")?, fields).await?;
             enable_new(hub, Installed::Connectors, &before)?;
+            if r["status"] == "active" {
+                let slug = r["toolkit"].as_str().unwrap_or(toolkit).to_ascii_lowercase();
+                let id = format!("{}{}", market::composio::PREFIX, slug);
+                market::health::clear_chat_cooldown(&id);
+                refresh_tools_for_bots_using(hub, &id);
+            }
             r
         }
         "composioConnection" => {
             let before = connector_ids(&hub.store)?;
             let r = market::composio::connection(&hub.store, str_arg(&b, "id")?).await?;
             enable_new(hub, Installed::Connectors, &before)?;
+            if r["status"] == "active"
+                && let Some(toolkit) = r["toolkit"].as_str().filter(|s| !s.is_empty())
+            {
+                let id = format!("{}{}", market::composio::PREFIX, toolkit.to_ascii_lowercase());
+                market::health::clear_chat_cooldown(&id);
+                refresh_tools_for_bots_using(hub, &id);
+            }
             r
         }
         "marketConnectors" => {
@@ -207,10 +226,25 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "connectorSignInFinish" => {
             let c = market::oauth::finish(&hub.store, str_arg(&b, "state")?, b["code"].as_str(), b["error"].as_str())
                 .await?;
+            refresh_tools_for_bots_using(hub, &c.id);
             json!({"connector": c.public()})
         }
         "connectorTarget" => {
-            market::oauth::target(&hub.store, str_arg(&b, "id")?, b["stale"].as_bool().unwrap_or(false)).await?
+            let id = str_arg(&b, "id")?;
+            match market::oauth::target(&hub.store, id, b["stale"].as_bool().unwrap_or(false)).await {
+                Ok(target) => target,
+                Err(error) => {
+                    if let Some(bot) = b["botId"].as_str().filter(|s| !s.is_empty())
+                        && let Some(c) = market::connectors(&hub.store)?.into_iter().find(|c| c.id == id)
+                        && (c.oauth.as_ref().is_some_and(|o| !o.signed_in())
+                            || market::health::of(&hub.store, &c)
+                                .is_some_and(|h| h.state == market::health::State::Rejected))
+                    {
+                        market::health::notify_chat_rejected(hub, bot, &c);
+                    }
+                    return Err(error);
+                }
+            }
         }
         "removeConnector" => {
             let id = str_arg(&b, "id")?;
@@ -284,7 +318,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
 /// again. An agent that can resume restarts whole before its next turn; one that can't starts again
 /// once its turn ends, in a new session told the conversation so far. No other bot is touched. The
 /// change is already saved, so a bot that can't hear of it is logged and doesn't stop the others.
-fn refresh_tools_for_bots_using(hub: &Hub, id: &str) {
+pub(crate) fn refresh_tools_for_bots_using(hub: &Hub, id: &str) {
     let bots = match market::bots_using(&hub.store, id) {
         Ok(bots) => bots,
         Err(error) => {

@@ -26,6 +26,8 @@ export class InstalledConnectorPage extends Observable {
   actionError: string | null = null
   /** Reconnect asks for new key values: the view shows the key editor. */
   replacingKey = false
+  /** Reconnect asks to re-authorize a Composio app: the view shows the Composio connect sheet. */
+  reconnectingComposio = false
   /** A Reconnect has started here, so one waiting on the first check must not run again. */
   reconnected = false
   #load = 0
@@ -86,14 +88,21 @@ export class InstalledConnectorPage extends Observable {
   async open(startReconnect: boolean) {
     if (startReconnect && this.action === 'signIn') void this.reconnect()
     await this.load()
-    if (startReconnect && this.action === 'replaceKey' && !this.reconnected) await this.reconnect()
+    if (startReconnect && (this.action === 'replaceKey' || this.action === 'composio') && !this.reconnected) {
+      await this.reconnect()
+    }
   }
 
-  /** Signs in again (and waits for that sign-in to clear the refusal), asks for new keys, or checks again. */
+  /** Signs in again (and waits for that sign-in to clear the refusal), asks for new keys, re-authorizes Composio, or checks again. */
   async reconnect() {
     this.reconnected = true
     if (this.action === 'replaceKey') {
       this.replacingKey = true
+      this.changed()
+      return
+    }
+    if (this.action === 'composio') {
+      this.reconnectingComposio = true
       this.changed()
       return
     }
@@ -118,8 +127,21 @@ export class InstalledConnectorPage extends Observable {
     this.changed()
   }
 
+  closeComposio() {
+    this.reconnectingComposio = false
+    this.changed()
+  }
+
   /** The key editor saved (the host checked the keys): the listing and the page follow. */
   async keySaved() {
+    await this.host.refresh()
+    await this.load()
+  }
+
+  /** Composio finished connecting: the listing and the page follow. */
+  async composioConnected() {
+    this.reconnectingComposio = false
+    this.changed()
     await this.host.refresh()
     await this.load()
   }

@@ -1,6 +1,6 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
-import { memo, useContext, useMemo, useRef, useState, type FocusEvent, type SyntheticEvent } from 'react'
+import { memo, useContext, useEffect, useMemo, useRef, useState, type FocusEvent, type SyntheticEvent } from 'react'
 import { groupBotReactions, isGroup, isReplyable, isSideAskQuote, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
 import {
   detectMcpAppsUiResource,
@@ -51,7 +51,13 @@ import { rewindable } from '@shared/rewind'
 import { REWIND_ACTION, rewindItem } from './rewind'
 import { answerLine, offerOf } from '../bots/project-settings'
 import { PermissionCard, ThreadLine } from './PermissionCard'
+import { ComposioConnectSheet } from '../marketplace/ComposioViews'
 import { ConnectionRequestCard } from '../marketplace/ConnectionRequestCard'
+import { ConnectorCredentialEditor } from '../marketplace/CredentialsView'
+import { chatReconnectState, checkAgainResolved, composioAppOf, reconnectAction } from '../marketplace/installed-connector'
+import { errorText, market, signInFinished, type ComposioApp, type InstalledConnector } from '../marketplace/market-models'
+import { FormSheet } from '../marketplace/pieces'
+import { usePlugins } from '../marketplace/plugins'
 import { AgentSwitchNotice, HandoffNotice, UserSwitchNotice } from './HandoffNotice'
 import { PluginChatHostContext } from '../plugin-chat-context'
 import { McpAppFrame } from './McpAppFrame'
@@ -655,6 +661,7 @@ export function NoticeRow({ entry, addFallback }: { entry: Entry; addFallback?: 
             <Text size="footnote" tone="text" className="selectable">{text}</Text>
             <ThreadLine entry={entry} />
             {addFallback ? <Button kind="secondary" onClick={addFallback}>{tr('Add a fallback')}</Button> : null}
+            {entry.data.connectorReconnect ? <ConnectorReconnectAction reconnect={entry.data.connectorReconnect} /> : null}
           </VStack>
         </HStack>
       )
@@ -664,6 +671,126 @@ export function NoticeRow({ entry, addFallback }: { entry: Entry; addFallback?: 
       if (entry.data.planThread) return <PlanThreadNotice entry={entry} text={text} />
       return <Text as="div" size="footnote" tone="secondary" className="chat-notice">{text}</Text>
   }
+}
+
+/** Inline one-click Reconnect action for a sanitized connector auth refusal notice inside a chat. */
+function ConnectorReconnectAction({ reconnect }: { reconnect: NonNullable<Entry['data']['connectorReconnect']> }) {
+  const tr = useTr()
+  const store = useLiveStore()
+  const plugins = usePlugins(store)
+  const mountedAtSeq = useRef(plugins.refreshSeq)
+  const inFlightRef = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [locallyReconnected, setLocallyReconnected] = useState(false)
+  const [replacingKey, setReplacingKey] = useState<InstalledConnector | null>(null)
+  const [composioApp, setComposioApp] = useState<ComposioApp | null>(null)
+
+  useEffect(() => {
+    if (store.client) void plugins.refreshPassive()
+  }, [plugins, store.client])
+
+  const liveConnector = plugins.installedConnectors.find((c) => c.id === reconnect.connectorId)
+  const state = chatReconnectState({
+    connector: liveConnector,
+    refreshedSinceMount: plugins.refreshSeq > mountedAtSeq.current,
+    locallyReconnected,
+  })
+
+  if (state === 'removed') return null
+  if (state === 'connected') {
+    return (
+      <HStack as="span" gap={6} className="request-card-status">
+        <Icon name="checkmark" size={11} weight="semibold" />
+        <Text size="footnote" tone="secondary">{tr('Connected')}</Text>
+      </HStack>
+    )
+  }
+
+  const handleReconnect = async () => {
+    const client = store.client
+    if (!client || inFlightRef.current || replacingKey || composioApp) return
+    inFlightRef.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const connector = (await market.connectors(client)).find((c) => c.id === reconnect.connectorId)
+      if (!connector) {
+        await plugins.refresh()
+        return
+      }
+      const action = reconnectAction(connector, null)
+      switch (action) {
+        case 'signIn': {
+          const ok = await plugins.signIn(connector.id)
+          if (ok) {
+            await plugins.refresh()
+            if (signInFinished(plugins.installedConnectors.find((c) => c.id === connector.id))) {
+              setLocallyReconnected(true)
+            }
+          }
+          break
+        }
+        case 'replaceKey':
+          setReplacingKey(connector)
+          break
+        case 'composio': {
+          const app = composioAppOf(connector)
+          if (app) setComposioApp(app)
+          break
+        }
+        case 'checkAgain': {
+          const verified = await market.verifyConnector(client, connector.id)
+          await plugins.refresh()
+          const refreshed = plugins.installedConnectors.find((c) => c.id === connector.id)
+          if (checkAgainResolved(verified.status, refreshed)) setLocallyReconnected(true)
+          break
+        }
+      }
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      inFlightRef.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <HStack gap={8}>
+        {busy ? <Spinner size={14} /> : null}
+        <Button kind="secondary" disabled={busy} onClick={() => void handleReconnect()}>
+          {tr('Reconnect')}
+        </Button>
+      </HStack>
+      {error ? <Text size="footnote" tone="danger">{error}</Text> : null}
+      <FormSheet open={replacingKey !== null} onClose={() => setReplacingKey(null)}>
+        {replacingKey ? (
+          <ConnectorCredentialEditor
+            key={replacingKey.id}
+            connector={replacingKey}
+            onSaved={() => {
+              setLocallyReconnected(true)
+              void plugins.refresh()
+            }}
+          />
+        ) : null}
+      </FormSheet>
+      <FormSheet open={composioApp !== null} onClose={() => setComposioApp(null)}>
+        {composioApp ? (
+          <ComposioConnectSheet
+            key={composioApp.slug}
+            app={composioApp}
+            done={() => {
+              setComposioApp(null)
+              setLocallyReconnected(true)
+              void plugins.refresh()
+            }}
+          />
+        ) : null}
+      </FormSheet>
+    </>
+  )
 }
 
 /** A chain paused near its usage limit, with Continue to let it go on. */

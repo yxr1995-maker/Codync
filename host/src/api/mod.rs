@@ -12,7 +12,7 @@ mod group_kanban;
 pub(crate) mod group_meta;
 mod host;
 mod http;
-mod marketplace;
+pub(crate) mod marketplace;
 mod mcp;
 pub(crate) mod mcp_ui;
 mod network;

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Backend, Entry } from '@shared/models'
 import { Button, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -8,12 +8,14 @@ import { useStore } from '../../store/context'
 import { AgentSheet, AgentTile } from './AgentSheet'
 import { ComposioConnectSheet } from './ComposioViews'
 import { ConnectorDetailSheet } from './ConnectorDetail'
+import { ConnectorCredentialEditor } from './CredentialsView'
+import { connectorCardAction, requestTargetConnectorId, shouldShowReconnect } from './connection-request'
 import {
-  errorText, market, needsSignIn,
-  type ComposioApp, type ConnectionRequest, type MarketConnector,
+  errorText, market,
+  type ComposioApp, type ConnectionRequest, type InstalledConnector, type MarketConnector,
 } from './market-models'
 import { AppLogo, Field, FormSheet, ServiceLogo } from './pieces'
-import { pluginsFor } from './plugins'
+import { pluginsFor, usePlugins } from './plugins'
 import { useTr } from '../../lib/use-language'
 import { ThreadLine } from '../chat/PermissionCard'
 
@@ -22,10 +24,12 @@ import { ThreadLine } from '../chat/PermissionCard'
 export function ConnectionRequestCard({ entry }: { entry: Entry }) {
   const tr = useTr()
   const store = useStore()
+  const plugins = usePlugins(store)
   const request = entry.data.connectionRequest as unknown as ConnectionRequest
   const [app, setApp] = useState<ComposioApp | null>(null)
   const [item, setItem] = useState<MarketConnector | null>(null)
   const [agent, setAgent] = useState<Backend | null>(null)
+  const [replacingKey, setReplacingKey] = useState<InstalledConnector | null>(null)
   const [value, setValue] = useState('')
   const [username, setUsername] = useState('')
   const [headers, setHeaders] = useState<Record<string, string>>({})
@@ -37,6 +41,31 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
   const custom = request.custom
   const customHeaders = custom?.auth === 'header' ? custom.headerNames ?? [] : []
   const missingHeader = customHeaders.some((name) => !headers[name]?.trim())
+  const targetConnectorId = requestTargetConnectorId(request)
+  const pending = request.status === 'pending'
+
+  useEffect(() => {
+    if (pending && targetConnectorId && store.client) {
+      void plugins.refreshPassive()
+    }
+  }, [plugins, pending, targetConnectorId, store.client])
+
+  const showReconnect = shouldShowReconnect(request, plugins.installedConnectors)
+
+  const completeAfterCredentialUpdate = async (id: string) => {
+    const client = store.client
+    if (!client) return
+    setBusy(true)
+    setError(null)
+    try {
+      await pluginsFor(store).refresh()
+      await market.finishConnectionRequest(client, entry.id, { connectorId: id })
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const connect = async () => {
     const client = store.client
@@ -62,9 +91,24 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
       } else if (request.connectorId) {
         const id = request.connectorId
         const connector = (await market.connectors(client)).find((c) => c.id === id)
-        // Cancelled: the card stays pending.
-        const signedIn = !(connector && needsSignIn(connector)) || (await pluginsFor(store).signIn(id))
-        if (signedIn) await market.finishConnectionRequest(client, entry.id, { connectorId: id })
+        const action = connectorCardAction(id, connector)
+        switch (action.kind) {
+          case 'signIn': {
+            // Cancelled: the card stays pending.
+            const signedIn = await pluginsFor(store).signIn(action.connectorId)
+            if (signedIn) await market.finishConnectionRequest(client, entry.id, { connectorId: id })
+            break
+          }
+          case 'replaceKey':
+            setReplacingKey(action.connector)
+            break
+          case 'composio':
+            setApp(action.app)
+            break
+          case 'finish':
+            await market.finishConnectionRequest(client, entry.id, { connectorId: id })
+            break
+        }
       } else if (request.registryName) {
         setItem(await market.connectorInfo(client, request.registryName))
       }
@@ -74,7 +118,6 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
     setBusy(false)
   }
 
-  const pending = request.status === 'pending'
   return (
     // A thread's sign-in card: the task's row on the bot's Details finds it by this.
     <VStack gap={12} className="request-card">
@@ -88,7 +131,7 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
           <HStack gap={6} className="request-card-trailing">
             {busy ? <Spinner /> : null}
             <Button disabled={busy || ((isSecret || isLogin) && !value) || (!!custom && missingHeader)} onClick={() => void connect()}>
-              {tr(isAgent ? 'Sign in' : isLogin ? 'Save' : 'Connect')}
+              {tr(isAgent ? 'Sign in' : isLogin ? 'Save' : showReconnect ? 'Reconnect' : 'Connect')}
             </Button>
           </HStack>
         ) : (
@@ -126,7 +169,10 @@ export function ConnectionRequestCard({ entry }: { entry: Entry }) {
         {item ? <ConnectorDetailSheet item={item} from="chat" requestId={entry.id} /> : null}
       </FormSheet>
       <FormSheet open={app !== null} onClose={() => setApp(null)}>
-        {app ? <ComposioConnectSheet app={app} requestId={entry.id} done={() => setApp(null)} /> : null}
+        {app ? <ComposioConnectSheet app={app} requestId={entry.id} done={() => { setApp(null); void pluginsFor(store).refresh() }} /> : null}
+      </FormSheet>
+      <FormSheet open={replacingKey !== null} onClose={() => setReplacingKey(null)}>
+        {replacingKey ? <ConnectorCredentialEditor key={replacingKey.id} connector={replacingKey} onSaved={() => void completeAfterCredentialUpdate(replacingKey.id)} /> : null}
       </FormSheet>
       <FormSheet open={agent !== null} onClose={() => setAgent(null)} width={560} height={560} fixed>
         {agent ? <AgentSheet key={agent.id} initial={agent} recheck={!request.loginProfile} signInProfile={request.loginProfile} /> : null}

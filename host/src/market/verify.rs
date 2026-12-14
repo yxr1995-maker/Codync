@@ -28,7 +28,7 @@ pub async fn verify(store: &Store, id: &str, port: u16) -> Result<Value> {
         bail!("Finish signing in before checking this connection.");
     }
     let c = super::connectors(store)?.into_iter().find(|c| c.id == id).ok_or_else(|| anyhow!("Unknown connector"))?;
-    check_connector(store, &c, port).await
+    check_connector(store, &c, port, true).await
 }
 
 /// Checks a remote server that authenticates with static headers before it is saved. The normal
@@ -105,13 +105,18 @@ async fn rpc(url: &str, headers: &reqwest::header::HeaderMap, body: &Value) -> R
 }
 
 /// The same check for a definition that doesn't have to be saved yet.
-pub(super) async fn check_connector(store: &Store, c: &super::Connector, port: u16) -> Result<Value> {
-    let tools = tools(store, c, port).await?;
+pub(super) async fn check_connector(
+    store: &Store,
+    c: &super::Connector,
+    port: u16,
+    record_health: bool,
+) -> Result<Value> {
+    let tools = tools(store, c, port, record_health).await?;
     Ok(json!({"status":"ready","toolCount":tools.len()}))
 }
 
 /// Starts `c` as a bot would and lists its tools (`tools/list`'s entries as the server sent them).
-pub(super) async fn tools(store: &Store, c: &super::Connector, port: u16) -> Result<Vec<Value>> {
+pub(super) async fn tools(store: &Store, c: &super::Connector, port: u16, record_health: bool) -> Result<Vec<Value>> {
     if c.oauth.as_ref().is_some_and(|o| !o.signed_in()) {
         bail!("Sign in before checking this connection.");
     }
@@ -133,13 +138,15 @@ pub(super) async fn tools(store: &Store, c: &super::Connector, port: u16) -> Res
         command.args(["mcp", "remote", "--connector", &c.id, "--port", &port.to_string()]);
         command
     };
+    let record_local_health = record_health && c.command.is_some() && !c.env.is_empty();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if record_local_health { Stdio::piped() } else { Stdio::null() })
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| anyhow!("Could not start the connector. Install its runtime on this computer and retry."))?;
+    let mut err = child.stderr.take().map(|stderr| tokio::spawn(crate::mcp::stderr::tail(stderr, false)));
     let mut input = child.stdin.take().ok_or_else(|| anyhow!("Connector input unavailable"))?;
     let output = child.stdout.take().ok_or_else(|| anyhow!("Connector output unavailable"))?;
     let mut lines = BufReader::new(output).lines();
@@ -156,7 +163,21 @@ pub(super) async fn tools(store: &Store, c: &super::Connector, port: u16) -> Res
             input.write_all(wire.as_bytes()).await?;
             input.flush().await?;
             loop {
-                let line = lines.next_line().await?.ok_or_else(|| anyhow!("Connector exited during setup"))?;
+                let Some(line) = lines.next_line().await? else {
+                    if record_local_health && let Some(err) = err.take() {
+                        let tail = crate::mcp::stderr::finish(err).await;
+                        if let Some(rejection) = super::health::classify_auth_rejection_text(&tail) {
+                            let _ = super::health::record(
+                                store,
+                                &c.id,
+                                &c.auth_revision,
+                                super::health::State::Rejected,
+                                rejection.status,
+                            );
+                        }
+                    }
+                    bail!("Connector exited during setup");
+                };
                 if line.len() > 4 * 1024 * 1024 {
                     bail!("Connector response too large");
                 }
@@ -167,6 +188,15 @@ pub(super) async fn tools(store: &Store, c: &super::Connector, port: u16) -> Res
                     continue;
                 }
                 if reply.get("error").is_some() {
+                    if record_local_health && let Some(rejection) = super::health::classify_rpc_auth_rejection(&reply) {
+                        let _ = super::health::record(
+                            store,
+                            &c.id,
+                            &c.auth_revision,
+                            super::health::State::Rejected,
+                            rejection.status,
+                        );
+                    }
                     bail!("Connector rejected setup. Check its credentials and try again.");
                 }
                 if id == 1 {

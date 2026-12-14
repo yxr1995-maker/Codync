@@ -180,7 +180,7 @@ impl Connector {
         if self.oauth.as_ref().is_some_and(|o| !o.signed_in()) {
             return None;
         }
-        Some(crate::mcp::acp_server(&self.id, exe, &["remote", "--connector", &self.id], port))
+        Some(crate::mcp::acp_server(&self.id, exe, &["remote", "--connector", &self.id, "--bot", bot], port))
     }
 
     /// What clients see: everything but the secret values. `needsReconnect` here is a sign-in that ended;
@@ -473,6 +473,7 @@ mod tests {
         c.url = Some("https://example.com/mcp".into());
         let remote = c.acp(exe, 1, "b").unwrap();
         assert_eq!(remote["args"][1], "remote", "remote servers go through the proxy");
+        assert_eq!(remote["args"][5], "b", "names the bot whose chat hears when credentials fail");
         assert_eq!(remote["env"], only_data_dir);
         assert_eq!(c.public()["canSignIn"], false, "only servers Codync has its own app for");
         c.oauth = Some(oauth::OAuth::default());

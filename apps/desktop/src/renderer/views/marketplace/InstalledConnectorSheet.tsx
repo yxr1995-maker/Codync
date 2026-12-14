@@ -7,8 +7,9 @@ import { useStore } from '../../store/context'
 import { useTr } from '../../lib/use-language'
 import { useModel } from '../../lib/observable'
 import { fill } from '@shared/fill'
+import { ComposioConnectSheet } from './ComposioViews'
 import { ConnectorCredentialEditor } from './CredentialsView'
-import { signInLabel, sourceLabel, type InstalledStatus } from './installed-connector'
+import { composioAppOf, signInLabel, sourceLabel, type InstalledStatus } from './installed-connector'
 import type { ConnectorDetails, InstalledConnector } from './market-models'
 import { AppLogo, ErrorText, FormSheet, ServiceLogo } from './pieces'
 import { usePlugins } from './plugins'
@@ -36,6 +37,7 @@ export function InstalledConnectorSheet({ connector, onRemove, startReconnect = 
   }, [])
 
   const { current, details, busy, status } = page
+  const composioApp = composioAppOf(current)
   const [head, detail] = statusLines(status, tr)
   const errorLine = page.lastError
   return (
@@ -77,6 +79,9 @@ export function InstalledConnectorSheet({ connector, onRemove, startReconnect = 
       />
       <FormSheet open={page.replacingKey} onClose={() => page.closeKeyEditor()}>
         {page.replacingKey ? <ConnectorCredentialEditor connector={current} onSaved={() => void page.keySaved()} /> : null}
+      </FormSheet>
+      <FormSheet open={page.reconnectingComposio} onClose={() => page.closeComposio()}>
+        {page.reconnectingComposio && composioApp ? <ComposioConnectSheet app={composioApp} done={() => void page.composioConnected()} /> : null}
       </FormSheet>
     </SheetPage>
   )

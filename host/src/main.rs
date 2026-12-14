@@ -369,6 +369,9 @@ enum McpServer {
     Remote {
         #[arg(long)]
         connector: String,
+        /// The bot whose chat hears when the connector refuses credentials.
+        #[arg(long)]
+        bot: Option<String>,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
     },
@@ -620,7 +623,9 @@ async fn host_main() -> Result<()> {
         }
         Sub::Mcp { server: McpServer::Network { port, token } } => mcp::serve_network(port, token).await,
         Sub::Mcp { server: McpServer::Local { connector, bot, port } } => mcp::serve_local(connector, bot, port).await,
-        Sub::Mcp { server: McpServer::Remote { connector, port } } => mcp::serve_remote(connector, port).await,
+        Sub::Mcp { server: McpServer::Remote { connector, bot, port } } => {
+            mcp::serve_remote(connector, bot, port).await
+        }
         Sub::Mcp { server: McpServer::Project { bot, name, port, dir, command } } => {
             agent::project_settings::run::serve(agent::project_settings::run::Args { bot, name, port, dir, command })
                 .await
