@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "無効な文字が含まれています。",
   "Maximum limit reached.": "上限に達しました。",
   "Selected bots": "選択したボット",
-  "Only sent to selected bots": "選択したボットのみに送信"
+  "Only sent to selected bots": "選択したボットのみに送信",
+  "Diff preview": "差分プレビュー",
+  "Current version": "現在のバージョン",
+  "Deleted version": "削除されたバージョン",
+  "Current → Selected version": "現在 → 選択したバージョン",
+  "Select a version to preview changes before restoring.": "復元する前に、変更内容をプレビューするバージョンを選択してください。",
+  "No previous versions yet.": "以前のバージョンはまだありません。",
+  "No differences from the current version.": "現在のバージョンとの違いはありません。",
+  "Only line endings differ from the current version.": "現在のバージョンとは改行コードのみが異なります。",
+  "This version deleted the note and cannot be restored.": "このバージョンはメモを削除したため復元できません。",
+  "1 unchanged line hidden": "変更なしの 1 行を非表示",
+  "{count} unchanged lines hidden": "変更なしの {count} 行を非表示",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "最初の {shown} 行の差分を表示しています（残り {omitted} 行は省略）。",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差分プレビューを利用できません：このメモは大きすぎるため行単位で比較できません（{current} 行 vs {target} 行）。",
+  "Couldn't load version history.": "バージョン履歴を読み込めませんでした。"
 }

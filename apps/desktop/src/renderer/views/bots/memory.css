@@ -29,3 +29,117 @@
 .switch.memory-harness-switch { flex: 1; justify-content: flex-end; }
 .memory-harness-shared { flex: 1; text-align: end; }
 .memory-import-row { text-align: start; }
+.memory-version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.memory-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  text-align: left;
+  transition: background-color var(--hover);
+}
+.memory-version-row:hover:not(:disabled) {
+  background: var(--group);
+}
+.memory-version-row.selected {
+  background: var(--roster-selected);
+}
+.memory-version-row:disabled {
+  opacity: 0.6;
+}
+.memory-version-tag {
+  flex: none;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  color: var(--secondary);
+}
+.memory-diff-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.memory-diff-box {
+  background: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  overflow: auto;
+  max-height: 320px;
+  font-family: var(--mono);
+  font-size: var(--text-callout);
+  line-height: 1.5;
+  user-select: text;
+}
+.memory-diff-lines {
+  min-width: 100%;
+  width: max-content;
+}
+.memory-diff-fold {
+  padding: 4px 12px;
+  background: var(--group);
+  color: var(--tertiary);
+  font-family: var(--font);
+  font-size: var(--text-caption);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.memory-diff-fold:first-child {
+  border-top: none;
+}
+.memory-diff-fold:last-child {
+  border-bottom: none;
+}
+.memory-diff-line {
+  display: flex;
+  align-items: flex-start;
+  min-height: 1.5em;
+  padding: 0 12px;
+}
+.memory-diff-line.add {
+  background: color-mix(in srgb, var(--added) 12%, transparent);
+}
+.memory-diff-line.remove {
+  background: color-mix(in srgb, var(--removed) 12%, transparent);
+}
+.memory-diff-num {
+  flex: none;
+  min-width: 36px;
+  padding-right: 8px;
+  color: var(--tertiary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.memory-diff-sign {
+  flex: none;
+  width: 16px;
+  font-weight: 600;
+  white-space: pre;
+  user-select: none;
+}
+.memory-diff-line.add .memory-diff-sign {
+  color: var(--added);
+}
+.memory-diff-line.remove .memory-diff-sign {
+  color: var(--removed);
+}
+.memory-diff-line.context .memory-diff-sign {
+  color: var(--tertiary);
+}
+.memory-diff-text {
+  white-space: pre;
+  color: var(--text);
+}
+.memory-diff-actions {
+  padding-top: 4px;
+}

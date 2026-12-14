@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "Contiene caratteri non validi.",
   "Maximum limit reached.": "Limite massimo raggiunto.",
   "Selected bots": "Bot selezionati",
-  "Only sent to selected bots": "Invia solo ai bot selezionati"
+  "Only sent to selected bots": "Invia solo ai bot selezionati",
+  "Diff preview": "Anteprima differenze",
+  "Current version": "Versione attuale",
+  "Deleted version": "Versione eliminata",
+  "Current → Selected version": "Attuale → Versione selezionata",
+  "Select a version to preview changes before restoring.": "Seleziona una versione per vedere le modifiche prima di ripristinare.",
+  "No previous versions yet.": "Nessuna versione precedente.",
+  "No differences from the current version.": "Nessuna differenza rispetto alla versione attuale.",
+  "Only line endings differ from the current version.": "Solo i caratteri di fine riga differiscono dalla versione attuale.",
+  "This version deleted the note and cannot be restored.": "Questa versione ha eliminato la nota e non può essere ripristinata.",
+  "1 unchanged line hidden": "1 riga invariata nascosta",
+  "{count} unchanged lines hidden": "{count} righe invariate nascoste",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "Visualizzazione delle prime {shown} righe di differenze ({omitted} altre omesse).",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "Anteprima differenze non disponibile: questa nota è troppo grande per il confronto riga per riga ({current} contro {target} righe).",
+  "Couldn't load version history.": "Impossibile caricare la cronologia delle versioni."
 }

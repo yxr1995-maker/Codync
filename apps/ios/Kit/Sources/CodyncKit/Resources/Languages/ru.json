@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "Содержит недопустимые символы.",
   "Maximum limit reached.": "Достигнут максимальный предел.",
   "Selected bots": "Выбранные боты",
-  "Only sent to selected bots": "Отправить только выбранным ботам"
+  "Only sent to selected bots": "Отправить только выбранным ботам",
+  "Diff preview": "Предпросмотр изменений",
+  "Current version": "Текущая версия",
+  "Deleted version": "Удалённая версия",
+  "Current → Selected version": "Текущая → Выбранная версия",
+  "Select a version to preview changes before restoring.": "Выберите версию, чтобы просмотреть изменения перед восстановлением.",
+  "No previous versions yet.": "Предыдущих версий пока нет.",
+  "No differences from the current version.": "Отличий от текущей версии нет.",
+  "Only line endings differ from the current version.": "От текущей версии отличаются только переводы строк.",
+  "This version deleted the note and cannot be restored.": "Эта версия удалила заметку и не может быть восстановлена.",
+  "1 unchanged line hidden": "Скрыта 1 неизменённая строка",
+  "{count} unchanged lines hidden": "Скрыто неизменённых строк: {count}",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "Показаны первые {shown} строк изменений (пропущено ещё {omitted}).",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "Предпросмотр изменений недоступен: заметка слишком велика для построчного сравнения ({current} против {target} строк).",
+  "Couldn't load version history.": "Не удалось загрузить историю версий."
 }

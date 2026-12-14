@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "Contém caracteres inválidos.",
   "Maximum limit reached.": "Limite máximo atingido.",
   "Selected bots": "Bots selecionados",
-  "Only sent to selected bots": "Enviar apenas aos bots selecionados"
+  "Only sent to selected bots": "Enviar apenas aos bots selecionados",
+  "Diff preview": "Pré-visualização de diferenças",
+  "Current version": "Versão atual",
+  "Deleted version": "Versão excluída",
+  "Current → Selected version": "Atual → Versão selecionada",
+  "Select a version to preview changes before restoring.": "Selecione uma versão para visualizar as alterações antes de restaurar.",
+  "No previous versions yet.": "Ainda não há versões anteriores.",
+  "No differences from the current version.": "Nenhuma diferença em relação à versão atual.",
+  "Only line endings differ from the current version.": "Apenas as quebras de linha diferem da versão atual.",
+  "This version deleted the note and cannot be restored.": "Esta versão excluiu a nota e não pode ser restaurada.",
+  "1 unchanged line hidden": "1 linha inalterada oculta",
+  "{count} unchanged lines hidden": "{count} linhas inalteradas ocultas",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "Exibindo as primeiras {shown} linhas de diferença ({omitted} mais omitidas).",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "Pré-visualização de diferenças indisponível: esta nota é grande demais para comparar linha por linha ({current} contra {target} linhas).",
+  "Couldn't load version history.": "Não foi possível carregar o histórico de versões."
 }

@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "包含不允许的特殊字符或控制字符。",
   "Maximum limit reached.": "已达到数量上限。",
   "Selected bots": "已选 Bot",
-  "Only sent to selected bots": "仅发送给选中的 Bot"
+  "Only sent to selected bots": "仅发送给选中的 Bot",
+  "Diff preview": "差异预览",
+  "Current version": "当前版本",
+  "Deleted version": "已删除版本",
+  "Current → Selected version": "当前版本 → 所选版本",
+  "Select a version to preview changes before restoring.": "选择一个版本，在还原前预览变更内容。",
+  "No previous versions yet.": "暂无历史版本。",
+  "No differences from the current version.": "与当前版本无差异。",
+  "Only line endings differ from the current version.": "与当前版本仅换行符不同。",
+  "This version deleted the note and cannot be restored.": "该版本已删除此笔记，无法还原。",
+  "1 unchanged line hidden": "已折叠 1 行未变更内容",
+  "{count} unchanged lines hidden": "已折叠 {count} 行未变更内容",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "仅显示前 {shown} 行差异（已省略其余 {omitted} 行）。",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差异预览不可用：该笔记过大，无法逐行对比（当前 {current} 行，目标 {target} 行）。",
+  "Couldn't load version history.": "无法加载版本历史。"
 }

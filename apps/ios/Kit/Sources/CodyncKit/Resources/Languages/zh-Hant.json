@@ -3483,5 +3483,19 @@
   "Value contains invalid characters.": "包含不允許的特殊字元或控制字元。",
   "Maximum limit reached.": "已達到數量上限。",
   "Selected bots": "已選 Bot",
-  "Only sent to selected bots": "僅傳送給選取的 Bot"
+  "Only sent to selected bots": "僅傳送給選取的 Bot",
+  "Diff preview": "差異預覽",
+  "Current version": "目前版本",
+  "Deleted version": "已刪除版本",
+  "Current → Selected version": "目前版本 → 所選版本",
+  "Select a version to preview changes before restoring.": "選擇一個版本，在還原前預覽變更內容。",
+  "No previous versions yet.": "尚無歷史版本。",
+  "No differences from the current version.": "與目前版本無差異。",
+  "Only line endings differ from the current version.": "與目前版本僅換行符號不同。",
+  "This version deleted the note and cannot be restored.": "此版本已刪除此筆記，無法還原。",
+  "1 unchanged line hidden": "已折疊 1 行未變更內容",
+  "{count} unchanged lines hidden": "已折疊 {count} 行未變更內容",
+  "Showing first {shown} diff lines ({omitted} more omitted).": "僅顯示前 {shown} 行差異（已省略其餘 {omitted} 行）。",
+  "Diff preview unavailable: this note is too large to compare line by line ({current} vs {target} lines).": "差異預覽無法使用：該筆記過大，無法逐行比對（目前 {current} 行，目標 {target} 行）。",
+  "Couldn't load version history.": "無法載入版本歷史。"
 }
