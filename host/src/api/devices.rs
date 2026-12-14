@@ -132,6 +132,16 @@ const LOCAL_ONLY: &[&str] = &[
 ];
 const SCREEN: &[&str] =
     &["screenPrepare", "screenOffer", "screenClose", "screenTakeover", "screenCandidate", "screenCandidates"];
+pub(crate) const BROWSER: &[&str] = &[
+    "browserStatus",
+    "browserOpen",
+    "browserNavigate",
+    "browserInput",
+    "browserResize",
+    "browserFrameAck",
+    "browserTakeover",
+    "browserClose",
+];
 
 /// A method the caller isn't allowed to call (403).
 #[derive(Debug)]
@@ -150,8 +160,12 @@ pub fn permit(caller: &Caller, method: &str) -> Result<(), Forbidden> {
         Caller::Local => method != "pair",
         Caller::Pairing { .. } => false,
         Caller::Device { scopes, .. } => {
-            let needs = if SCREEN.contains(&method) { Scope::Screen } else { Scope::Control };
-            !LOCAL_ONLY.contains(&method) && method != "pair" && scopes.contains(&needs)
+            if BROWSER.contains(&method) {
+                scopes.contains(&Scope::Control) && scopes.contains(&Scope::Screen)
+            } else {
+                let needs = if SCREEN.contains(&method) { Scope::Screen } else { Scope::Control };
+                !LOCAL_ONLY.contains(&method) && method != "pair" && scopes.contains(&needs)
+            }
         }
     };
     if ok { Ok(()) } else { Err(Forbidden) }
@@ -211,6 +225,13 @@ pub fn authorize(hub: &Hub, key: &str) -> Result<Device, RejectCode> {
 /// it is authorized and holds the screen scope.
 pub fn may_view_screen(hub: &Hub, key: &str) -> bool {
     key == "local" || authorize(hub, key).is_ok_and(|device| device.scopes.contains(&Scope::Screen))
+}
+
+/// Whether `key` may still view and operate an isolated remote browser stream: `local` always,
+/// or an authorized device holding both `Scope::Control` and `Scope::Screen`.
+pub fn may_use_browser(hub: &Hub, key: &str) -> bool {
+    may_view_screen(hub, key)
+        && (key == "local" || authorize(hub, key).is_ok_and(|device| device.scopes.contains(&Scope::Control)))
 }
 
 // MARK: pairing codes
@@ -430,6 +451,15 @@ mod tests {
         assert!(permit(&control, "screenCandidates").is_err());
         assert!(permit(&both, "screenCandidate").is_ok());
         assert!(permit(&both, "screenCandidates").is_ok());
+        let screen_only = Caller::Device { key: "k".into(), scopes: vec![Scope::Screen] };
+        for m in BROWSER {
+            assert!(permit(&Caller::Local, m).is_ok(), "{m} allowed locally");
+            assert!(permit(&both, m).is_ok(), "{m} allowed for Control+Screen");
+            assert!(permit(&control, m).is_err(), "{m} denied without Screen");
+            assert!(permit(&screen_only, m).is_err(), "{m} denied without Control");
+            assert!(permit(&Caller::Device { key: "k".into(), scopes: vec![] }, m).is_err(), "{m} denied");
+            assert!(permit(&Caller::Pairing { key: "k".into() }, m).is_err(), "{m} denied for Pairing");
+        }
         assert!(permit(&control, "screenOffer").is_err(), "screen needs the screen scope");
         assert!(permit(&control, "screenStatus").is_ok(), "status is control");
         assert!(permit(&control, "installHostUpdate").is_ok(), "a phone can update a computer that's behind");

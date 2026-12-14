@@ -367,6 +367,7 @@ impl Hub {
             self.emit_bot(&member);
         }
         self.dev_servers.forget_bot(&self.store, id);
+        self.browser.forget_bot(id);
         crate::chat::work::forget(self, id);
         if had_rows {
             crate::access::api::applied(self);
@@ -669,5 +670,73 @@ mod tests {
         assert!(hub.store.bots().unwrap().iter().all(|r| r.config.name != "Crew"), "nothing was saved");
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_bot_stops_its_browser_and_clears_lock_and_sessions() {
+        use crate::browser::BrowserError;
+        use crate::browser::cdp::mock_cdp::MockCdp;
+        use crate::browser::lock::BrowserLockState;
+        use crate::browser::manager::{BrowserLauncher, LaunchedBrowser};
+        use crate::browser::policy::DnsResolver;
+        use std::future::Future;
+        use std::net::IpAddr;
+        use std::path::Path;
+        use std::pin::Pin;
+
+        struct BotBrowserLauncher;
+        impl BrowserLauncher for BotBrowserLauncher {
+            fn available_binary(&self) -> Option<String> {
+                Some("/mock/chrome".to_owned())
+            }
+            fn launch<'a>(
+                &'a self,
+                _bot_id: &'a str,
+                _profile_dir: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<LaunchedBrowser, BrowserError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let mock = MockCdp::start().await;
+                    let (port, path) = (mock.port(), mock.ws_path().to_owned());
+                    std::mem::forget(mock);
+                    Ok(LaunchedBrowser { cdp_port: port, ws_path: path, child: None })
+                })
+            }
+        }
+        struct BotBrowserDns;
+        impl DnsResolver for BotBrowserDns {
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, BrowserError>> + Send + 'a>> {
+                Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+            }
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let (hub, dir) = started(&[&id]);
+        hub.browser.set_test_deps(Arc::new(BotBrowserLauncher), Arc::new(BotBrowserDns));
+
+        let opened = hub.browser.open_session(&id, "local", None, None, None).await.unwrap();
+        hub.browser.takeover(None, &id, &opened.session_id, "local", true, false).await.unwrap();
+        assert!(hub.browser.status(&id, "local").running);
+        assert_eq!(hub.browser.lock_state(&id).as_wire(), "humanTakeover");
+
+        // A failed delete keeps the bot's browser running.
+        refuse_deletes(&dir);
+        assert!(hub.delete_bot(&id).is_err());
+        assert!(hub.browser.status(&id, "local").running);
+
+        // Drop the trigger so delete_bot succeeds and tears down browser, session, and takeover lock.
+        rusqlite::Connection::open(dir.join("t.db"))
+            .expect("open")
+            .execute_batch("DROP TRIGGER refuse")
+            .expect("drop trigger");
+        hub.delete_bot(&id).expect("deleted");
+        assert!(!hub.browser.status(&id, "local").running);
+        assert_eq!(hub.browser.lock_state(&id), BrowserLockState::Idle);
+        assert!(matches!(hub.browser.close(&opened.session_id, "local", false).await, Err(BrowserError::NotFound(_))));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

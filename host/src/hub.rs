@@ -194,6 +194,8 @@ pub struct Hub {
     pub cloud_synced: AtomicBool,
     pub cloud: crate::remote::cloud::Cloud,
     pub screen: Arc<Screen>,
+    /// Isolated per-bot remote browser engine and CDP bridge.
+    pub browser: Arc<crate::browser::BrowserManager>,
     /// Setup terminals (installs, sign-ins).
     pub terms: Arc<crate::agent::term::Terms>,
     /// Model lists being fetched (`agentModels`).
@@ -297,57 +299,70 @@ impl Hub {
         let events_for_plugins = events.clone();
         let team = crate::chat::team::Requests::default();
         team.set_max_hops(crate::chat::team::hops::limit(&store));
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            project_settings: crate::agent::project_settings::Cache::default(),
-            mcp_ui: crate::api::mcp_ui::McpUiState::default(),
-            profile_sync: crate::agent::profile_sync::Coordinator::default(),
-            remote_share: crate::network::remote_share::State::default(),
-            analytics: crate::analytics::Analytics::load(&store),
-            routines: crate::routines::Routines::default(),
-            workflows: crate::workflows::Workflows::default(),
-            team,
-            ceilings: crate::chat::team::Ceilings::default(),
-            concurrency,
-            team_writes: crate::chat::manage::Writes::default(),
-            control: crate::chat::team::control::Control::default(),
-            work: crate::chat::work::Work::default(),
-            groups: crate::chat::group::Rooms::default(),
-            conversations: Mutex::new(()),
-            network: crate::network::Network::default(),
-            waiting: crate::chat::team::remote::Waiting::default(),
-            assistant: crate::chat::team::assistant::Replies::default(),
-            store,
-            host_id,
-            identity,
-            token,
-            port,
-            events,
-            emit_lock: Mutex::new(()),
-            actors: Mutex::new(()),
-            bots: Mutex::default(),
-            runtime: Mutex::default(),
-            outside: Mutex::default(),
-            phone_clients: AtomicUsize::new(0),
-            usage: Mutex::default(),
-            usage_wake: tokio::sync::Notify::new(),
-            keep_awake: Mutex::default(),
-            auth: watch::Sender::new(0),
-            pairing: Mutex::default(),
-            pairing_requests: crate::remote::pairing_requests::PairingRequests::default(),
-            connected: Mutex::default(),
-            cloud_synced: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-            adoptions: crate::agent::shim::Adoptions::default(),
-            cloud: crate::remote::cloud::Cloud::default(),
-            screen,
-            terms,
-            model_lists: crate::agent::auth::InFlight::default(),
-            mcp_views: crate::agent::auth::InFlight::default(),
-            dev_servers: crate::dev_servers::DevServers::default(),
-            plugins: crate::plugins::PluginManager::new(plugins_root, events_for_plugins),
-            workspace_audit: Mutex::default(),
-            remote_workspaces: Mutex::default(),
+        Arc::new_cyclic(|me: &std::sync::Weak<Self>| {
+            let hub_for_browser = me.clone();
+            let browser = crate::browser::BrowserManager::new(
+                port,
+                Arc::new(move |bot_id| {
+                    hub_for_browser
+                        .upgrade()
+                        .map(|h| h.dev_servers.active(bot_id).into_iter().flat_map(|(_, ports)| ports).collect())
+                        .unwrap_or_default()
+                }),
+            );
+            Self {
+                me: me.clone(),
+                project_settings: crate::agent::project_settings::Cache::default(),
+                mcp_ui: crate::api::mcp_ui::McpUiState::default(),
+                profile_sync: crate::agent::profile_sync::Coordinator::default(),
+                remote_share: crate::network::remote_share::State::default(),
+                analytics: crate::analytics::Analytics::load(&store),
+                routines: crate::routines::Routines::default(),
+                workflows: crate::workflows::Workflows::default(),
+                team,
+                ceilings: crate::chat::team::Ceilings::default(),
+                concurrency,
+                team_writes: crate::chat::manage::Writes::default(),
+                control: crate::chat::team::control::Control::default(),
+                work: crate::chat::work::Work::default(),
+                groups: crate::chat::group::Rooms::default(),
+                conversations: Mutex::new(()),
+                network: crate::network::Network::default(),
+                waiting: crate::chat::team::remote::Waiting::default(),
+                assistant: crate::chat::team::assistant::Replies::default(),
+                store,
+                host_id,
+                identity,
+                token,
+                port,
+                events,
+                emit_lock: Mutex::new(()),
+                actors: Mutex::new(()),
+                bots: Mutex::default(),
+                runtime: Mutex::default(),
+                outside: Mutex::default(),
+                phone_clients: AtomicUsize::new(0),
+                usage: Mutex::default(),
+                usage_wake: tokio::sync::Notify::new(),
+                keep_awake: Mutex::default(),
+                auth: watch::Sender::new(0),
+                pairing: Mutex::default(),
+                pairing_requests: crate::remote::pairing_requests::PairingRequests::default(),
+                connected: Mutex::default(),
+                cloud_synced: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+                adoptions: crate::agent::shim::Adoptions::default(),
+                cloud: crate::remote::cloud::Cloud::default(),
+                screen,
+                browser,
+                terms,
+                model_lists: crate::agent::auth::InFlight::default(),
+                mcp_views: crate::agent::auth::InFlight::default(),
+                dev_servers: crate::dev_servers::DevServers::default(),
+                plugins: crate::plugins::PluginManager::new(plugins_root, events_for_plugins),
+                workspace_audit: Mutex::default(),
+                remote_workspaces: Mutex::default(),
+            }
         })
     }
 
@@ -394,6 +409,7 @@ impl Hub {
         crate::workflows::start(self);
         crate::analytics::start(self);
         crate::agent::term::setups::start(self);
+        self.browser.start_reaper();
         Ok(())
     }
 
@@ -431,6 +447,7 @@ impl Hub {
             tracing::warn!("some bots didn't stop within 5 s");
         }
         self.plugins.shutdown_all().await;
+        self.browser.shutdown().await;
         self.dev_servers.shutdown().await;
         self.keep_awake.locked().set(false);
     }
@@ -444,6 +461,7 @@ impl Hub {
     pub fn end_turn(&self, bot_id: &str) {
         self.team.end_turn(bot_id);
         self.screen.release(bot_id);
+        self.browser.release_bot_turn(bot_id);
     }
 
     /// Whether `bot_id`'s actor runs.
@@ -596,6 +614,7 @@ impl Hub {
         // takes it again at its next computer call (`screen::lock`).
         if before.status != after.status && after.status == BotStatus::NeedsYou {
             self.screen.release(id);
+            self.browser.release_bot_turn(id);
         }
         if before.status != after.status && crate::store::is_group_chat_id(id) {
             // A group chat is its group's busy member: the group's Live Activity follows it.
@@ -852,9 +871,11 @@ impl Hub {
 
     // MARK: devices
 
-    /// Tells open channels (and the ACL publisher) that devices or pairing offers changed.
+    /// Tells open channels (and the ACL publisher) that devices or pairing offers changed,
+    /// and clears browser sessions/takeovers for devices that lost browser authorization.
     pub fn auth_changed(&self) {
         self.auth.send_modify(|g| *g += 1);
+        self.browser.revoke_unauthorized_devices(|key| crate::api::devices::may_use_browser(self, key));
     }
 
     /// Removes an authorized device: its tickets go with it and its open channels close.

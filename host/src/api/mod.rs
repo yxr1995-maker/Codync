@@ -3,6 +3,7 @@
 //! direct end-to-end encrypted channel phones use (see `channel`).
 
 mod bots;
+mod browser;
 pub mod devices;
 pub(crate) mod distill;
 mod events;
@@ -24,6 +25,7 @@ mod rotation;
 mod workflows;
 mod workspace;
 
+pub use browser::browser_stream;
 pub use events::{events_stream, term_events};
 pub use http::router;
 
@@ -64,6 +66,8 @@ pub fn error_status(e: &anyhow::Error) -> (StatusCode, String) {
         (status, sync_err.to_string())
     } else if let Some(share_err) = e.downcast_ref::<crate::network::remote_share::RemoteShareApiError>() {
         (share_err.status_code(), share_err.to_string())
+    } else if let Some(browser_err) = e.downcast_ref::<crate::browser::BrowserError>() {
+        (browser_err.status_code(), browser_err.to_string())
     } else if e.is::<Forbidden>() {
         (StatusCode::FORBIDDEN, e.to_string())
     } else if e.is::<crate::remote::cloud::Conflict>() {
@@ -90,6 +94,24 @@ pub(crate) fn validated_group_id(hub: &Hub, body: &Value) -> Result<String> {
     let row = hub.store.bot(id)?.ok_or_else(|| anyhow!("group not found"))?;
     if !row.config.is_group() || row.deleted {
         return Err(anyhow!("group not found"));
+    }
+    Ok(id.to_owned())
+}
+
+/// A bot id from a request, checked against the store: path-free, short and an existing live non-group bot.
+pub(crate) fn validated_bot_id(hub: &Hub, body: &Value) -> Result<String> {
+    let id = str_arg(body, "botId")?;
+    if id.is_empty()
+        || id.len() > MAX_GROUP_ID_CHARS
+        || id == "."
+        || id.contains(['/', '\\', '\0'])
+        || id.contains("..")
+    {
+        return Err(crate::browser::BrowserError::BadRequest("invalid `botId`".into()).into());
+    }
+    let row = hub.store.bot(id)?.ok_or_else(|| crate::browser::BrowserError::NotFound("bot not found".into()))?;
+    if row.config.is_group() || row.deleted {
+        return Err(crate::browser::BrowserError::NotFound("bot not found".into()).into());
     }
     Ok(id.to_owned())
 }
@@ -121,7 +143,11 @@ pub async fn dispatch(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -
     }
     // Observation gets a redacted copy: credentials in headers, env, values and tokens must
     // never reach analytics. `route` still receives the untouched request.
-    let observed = crate::analytics::observe_call(hub, caller, method, &crate::analytics::redact_request(&b));
+    let observed = if method == "browserInput" {
+        None
+    } else {
+        crate::analytics::observe_call(hub, caller, method, &crate::analytics::redact_request(&b))
+    };
     let result = route(hub, caller, method, b).await;
     let report = observed.and_then(|(event, properties)| match &result {
         Ok(answer) => crate::analytics::answered(event, properties, answer).map(|p| (event, p)),
@@ -188,6 +214,10 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
         ControlFlow::Continue(b) => b,
     };
     let b = match host::call(hub, caller, method, b).await? {
+        ControlFlow::Break(v) => return Ok(v),
+        ControlFlow::Continue(b) => b,
+    };
+    let b = match browser::call(hub, caller, method, b).await? {
         ControlFlow::Break(v) => return Ok(v),
         ControlFlow::Continue(b) => b,
     };

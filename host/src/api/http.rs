@@ -2,7 +2,7 @@
 //! upgrade, OAuth callbacks and local routine webhooks.
 
 use super::devices::Caller;
-use super::{dispatch, error_status, events_stream, term_events};
+use super::{browser_stream as open_browser_stream, dispatch, error_status, events_stream, term_events};
 use crate::hub::Hub;
 use crate::remote::crypto;
 use crate::{market, usage};
@@ -58,6 +58,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/preview/pdf", get(super::workspace::pdf_response))
         .route("/api/setIcon", post(icon_command))
         .route("/term/{id}", get(term_stream))
+        .route("/browser/{sessionId}", get(browser_stream))
         .route("/ingest/statusline", post(statusline))
         .route("/channel", get(channel))
         .route("/oauth/callback", get(oauth_callback))
@@ -345,6 +346,23 @@ async fn term_stream(
     let events =
         term_events(&hub, &id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "that terminal is gone".into()))?;
     let events = events.map(|v| Ok(Event::default().data(v.to_string())));
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn browser_stream(
+    State(hub): State<Arc<Hub>>,
+    Path(session_id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    if !authorized(&hub, &headers, peer) {
+        return Err(unauthorized());
+    }
+    let stream = open_browser_stream(&hub, &session_id, &Caller::Local).await.map_err(|e| {
+        let (status, message) = error_status(&e);
+        ApiError(status, message)
+    })?;
+    let events = stream.map(|v| Ok(Event::default().data(v.to_string())));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -739,6 +757,30 @@ mod tests {
         }
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn browser_sse_route_enforces_local_auth_and_returns_404_for_missing_session() {
+        let (hub, dir) = temp_hub();
+        let at = |addr: &str| ConnectInfo(addr.parse::<SocketAddr>().expect("address"));
+        let mut headers = HeaderMap::new();
+        let unauth = browser_stream(State(hub.clone()), Path("s1".into()), at("127.0.0.1:50000"), headers.clone())
+            .await
+            .expect_err("missing token must fail");
+        assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        let remote = browser_stream(State(hub.clone()), Path("s1".into()), at("192.168.1.20:50000"), headers.clone())
+            .await
+            .expect_err("non-loopback must fail");
+        assert_eq!(remote.0, StatusCode::UNAUTHORIZED);
+
+        let missing = browser_stream(State(hub.clone()), Path("s1".into()), at("127.0.0.1:50000"), headers)
+            .await
+            .expect_err("missing session must return 404");
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        hub.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }

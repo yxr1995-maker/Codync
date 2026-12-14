@@ -7,6 +7,7 @@ mod analytics_cli;
 mod api;
 mod ask;
 mod background;
+mod browser;
 mod chat;
 mod cloud_cli;
 mod compat;

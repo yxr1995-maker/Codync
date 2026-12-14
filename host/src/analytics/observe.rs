@@ -57,6 +57,11 @@ fn redact(value: &Value, all: bool) -> Value {
                     } else {
                         redact(value, true)
                     }
+                } else if !all && key.trim().eq_ignore_ascii_case("url") {
+                    match value.as_str() {
+                        Some(raw) => Value::String(strip_url_query_fragment(raw)),
+                        None => redact(value, all),
+                    }
                 } else {
                     redact(value, all)
                 };
@@ -68,6 +73,23 @@ fn redact(value: &Value, all: bool) -> Value {
         _ if all && !value.is_null() => Value::String(REDACTED.to_owned()),
         _ => value.clone(),
     }
+}
+
+/// Strips query strings, fragments, and embedded userinfo from URL fields before analytics sees them.
+fn strip_url_query_fragment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+        return "data:[redacted]".to_owned();
+    }
+    let no_qf = trimmed.split(['?', '#']).next().unwrap_or_default();
+    if let Some((scheme, rest)) = no_qf.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host_port}{tail}");
+        }
+    }
+    no_qf.to_owned()
 }
 
 /// A header/env/argument map: keys are useful (which field changed), values never are.
@@ -121,6 +143,9 @@ const VOICE_SERVER: &str = "voice_server";
 
 /// The event an API call stands for, with its properties, read before the call runs.
 pub fn observe(caller: &Caller, method: &str, b: &Value) -> Option<(Event, Map<String, Value>)> {
+    if method == "browserInput" {
+        return None;
+    }
     let mut p = Map::new();
     let event = if let Some(&(_, event, key, value)) = FIXED.iter().find(|f| f.0 == method) {
         // An empty key or token removes the saved one.
@@ -458,6 +483,9 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
 /// not a new one, a message names its bot's agent, an edit the settings it changes, a
 /// permission answer the kind of option picked, and a phone its platform.
 pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Option<(Event, Map<String, Value>)> {
+    if method == "browserInput" {
+        return None;
+    }
     let (event, mut p) = observe(caller, method, b)?;
     match event {
         // Which chat of the bot's published it: its own, a group's or a thread's.
@@ -800,3 +828,50 @@ fn choice(card: Option<&Value>, option: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod browser_observe_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn skips_browser_input_and_strips_url_query_fragment_and_userinfo() {
+        let dir = std::env::temp_dir().join(format!("codync-obs-browser-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "h".into(), identity, "t".into(), 0);
+
+        let input_body = json!({
+            "sessionId": "s1",
+            "event": {"type": "text", "text": "super-secret-password"}
+        });
+        assert!(observe(&Caller::Local, "browserInput", &input_body).is_none());
+        assert!(observe_call(&hub, &Caller::Local, "browserInput", &input_body).is_none());
+
+        let nav_body = json!({
+            "sessionId": "s1",
+            "url": "https://user:pass@example.com/callback?code=secret123&state=abc#frag"
+        });
+        let redacted = redact_request(&nav_body);
+        assert_eq!(redacted["url"], "https://example.com/callback");
+        let text = redacted.to_string();
+        assert!(!text.contains("secret123") && !text.contains("pass") && !text.contains("frag"));
+
+        // Plain URLs without query/fragment/userinfo remain unchanged.
+        let clean = redact_request(&json!({"url": "http://127.0.0.1:8890"}));
+        assert_eq!(clean["url"], "http://127.0.0.1:8890");
+
+        // Non-ASCII UTF-8 URLs (including 5-byte boundary mid-character) must never panic.
+        assert_eq!(redact_request(&json!({"url": "中文测试链接"}))["url"], "中文测试链接");
+        assert_eq!(redact_request(&json!({"url": "中文"}))["url"], "中文");
+        assert_eq!(redact_request(&json!({"url": "中"}))["url"], "中");
+        assert_eq!(
+            redact_request(&json!({"url": "https://例え.jp/路径?token=秘密#锚点"}))["url"],
+            "https://例え.jp/路径"
+        );
+        assert_eq!(redact_request(&json!({"url": "DATA:text/html,中文"}))["url"], "data:[redacted]");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
