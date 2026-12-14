@@ -119,8 +119,14 @@ async fn a_manager_creates_and_changes_bots_that_record_who_made_them() {
     assert_eq!(hub.store.bots().unwrap().len(), 3, "a refused change creates nothing");
     assert_eq!(hub.routines.list("dev")["routines"], json!([]));
     // A manager's bots stop at its createdBots limit, once the user turns that on (off by default).
+    // A group a manager created doesn't use up the budget: making bots, not rooms, is what multiplies.
+    let crew: BotConfig = serde_json::from_value(json!({
+        "id": "crew", "name": "Crew", "kind": "group", "members": ["lead"], "createdBy": "lead"
+    }))
+    .unwrap();
+    hub.store.save_bot(&crew).unwrap();
     hub.update_bot(&json!({"id": "lead", "limits": {"createdBots": {"on": true, "at": 20}}})).unwrap();
-    let made = |b: &crate::store::BotRow| b.config.created_by.as_deref() == Some("lead");
+    let made = |b: &crate::store::BotRow| !b.config.is_group() && b.config.created_by.as_deref() == Some("lead");
     let before = hub.store.bots().unwrap().iter().filter(|b| made(b)).count();
     for n in before..20 {
         let cfg: BotConfig =
@@ -141,6 +147,871 @@ async fn a_manager_creates_and_changes_bots_that_record_who_made_them() {
     let lead = hub.store.bot("lead").unwrap().unwrap().config;
     let capped = routines(&hub, "dev", &six, &lead).unwrap_err().to_string();
     assert!(capped.contains("at most 5 routines at once"), "{capped}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_manager_lists_creates_and_changes_local_groups() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-{}-groups", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let plain: BotConfig = serde_json::from_value(json!({"id": "plain", "name": "Plain", "plain": true,
+        "hidden": true, "backend": "custom", "command": "unused"}))
+    .unwrap();
+    let nested: BotConfig = serde_json::from_value(json!({"id": "nested", "name": "Nested", "kind": "group",
+        "members": ["dev"]}))
+    .unwrap();
+    let dm_conv: BotConfig = serde_json::from_value(json!({"id": "dm-conv", "name": "lead ↔ dev", "kind": "group",
+        "members": ["lead", "dev"], "conversation": {}}))
+    .unwrap();
+    let thread: BotConfig = serde_json::from_value(json!({"id": "thread-1", "name": "Thread", "backend": "claude",
+        "cwd": dir.to_string_lossy(), "threadOf": "dev"}))
+    .unwrap();
+    let old: BotConfig = serde_json::from_value(json!({"id": "old", "name": "Old", "backend": "claude",
+        "cwd": dir.to_string_lossy()}))
+    .unwrap();
+    let qa: BotConfig = serde_json::from_value(json!({"id": "qa", "name": "qa", "backend": "claude",
+        "cwd": dir.to_string_lossy()}))
+    .unwrap();
+    for cfg in [plain, nested, dm_conv, thread, old, qa] {
+        hub.store.save_bot(&cfg).unwrap();
+    }
+    hub.store.delete_bot("old").unwrap();
+
+    let groups = call(&hub, "lead", "list_groups", &json!({})).await.unwrap();
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 1, "two-bot conversation must be excluded");
+    assert_eq!(groups["groups"][0]["name"], "Nested");
+    assert_eq!(groups["groups"][0]["members"][0]["name"], "dev", "metadata only, never a chat");
+
+    let mut events = hub.events.subscribe();
+    let drain_bot_events = |rx: &mut tokio::sync::broadcast::Receiver<Value>| {
+        let mut out = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if evt["type"] == "bot" {
+                out.push(evt);
+            }
+        }
+        out
+    };
+    let refused = |bot: &'static str, name: &'static str, args: Value| {
+        let hub = hub.clone();
+        async move { call(&hub, bot, name, &args).await.unwrap_err().to_string() }
+    };
+    assert!(refused("dev", "list_groups", json!({})).await.contains("may not manage the team"));
+    assert!(refused("dev", "create_group", json!({"name": "G", "members": ["dev"]})).await.contains("may not manage"));
+    assert!(refused("dev", "update_group", json!({"groupId": "nested", "name": "X"})).await.contains("may not manage"));
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["nested"]}))
+            .await
+            .contains("group can't be a member")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["plain"]}))
+            .await
+            .contains("unknown or unavailable")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["thread-1"]})).await.contains("not a thread")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["remote@mac"]}))
+            .await
+            .contains("unknown or unavailable")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["old"]}))
+            .await
+            .contains("unknown or unavailable")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "members": ["dev", "dev"]}))
+            .await
+            .contains("same bot twice")
+    );
+    assert!(refused("lead", "create_group", json!({"name": "G", "members": []})).await.contains("at least one"));
+    assert!(refused("lead", "create_group", json!({"name": " ", "members": ["dev"]})).await.contains("nonempty"));
+    assert!(
+        refused("lead", "create_group", json!({"name": "a".repeat(MAX_NAME_CHARS + 1), "members": ["dev"]}))
+            .await
+            .contains("at most")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"name": "G", "topic": "A", "description": "B", "members": ["dev"]}))
+            .await
+            .contains("must agree")
+    );
+    assert!(
+        refused("lead", "list_groups", json!({"targetHost": "remote-mac"}))
+            .await
+            .contains("targetHost is not supported")
+    );
+    assert!(
+        refused("lead", "create_group", json!({"targetHost": "remote-mac", "name": "G", "members": ["dev"]}))
+            .await
+            .contains("targetHost is not supported")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"targetHost": "remote-mac", "groupId": "nested", "name": "X"}))
+            .await
+            .contains("targetHost is not supported")
+    );
+    for bad_host in [json!("   "), json!(123)] {
+        assert!(
+            refused("lead", "list_groups", json!({"targetHost": bad_host}))
+                .await
+                .contains("targetHost is not supported")
+        );
+        assert!(
+            refused("lead", "create_group", json!({"targetHost": bad_host, "name": "G", "members": ["dev"]}))
+                .await
+                .contains("targetHost is not supported")
+        );
+        assert!(
+            refused("lead", "update_group", json!({"targetHost": bad_host, "groupId": "nested", "name": "X"}))
+                .await
+                .contains("targetHost is not supported")
+        );
+    }
+    assert_eq!(
+        call(&hub, "lead", "list_groups", &json!({"targetHost": ""})).await.unwrap()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        call(&hub, "lead", "list_groups", &json!({"targetHost": null})).await.unwrap()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": "dm-conv", "name": "Renamed"}))
+            .await
+            .contains("unknown group")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": "dev", "name": "Renamed"})).await.contains("unknown group")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": "nested", "addMembers": ["dev", "dev"]}))
+            .await
+            .contains("twice")
+    );
+    assert!(
+        refused(
+            "lead",
+            "update_group",
+            json!({"groupId": "nested", "addMembers": ["lead"], "removeMembers": ["lead"]})
+        )
+        .await
+        .contains("both addMembers and removeMembers")
+    );
+    assert!(drain_bot_events(&mut events).is_empty(), "refused group calls must not broadcast bot events");
+
+    let made = call(
+        &hub,
+        "lead",
+        "create_group",
+        &json!({"name": "Crew", "topic": "Code reviews", "members": ["lead", "dev"]}),
+    )
+    .await
+    .unwrap();
+    let id = made["group"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(made["group"]["name"], "Crew");
+    assert_eq!(made["group"]["topic"], "Code reviews");
+    assert_eq!(made["group"]["createdBy"], "lead");
+    assert_eq!(made["group"]["members"].as_array().unwrap().len(), 2);
+    let created_evts = drain_bot_events(&mut events);
+    assert!(created_evts.iter().any(|e| e["bot"]["id"] == id), "create_group broadcasts a bot event: {created_evts:?}");
+
+    // With no topic the group still builds: `description` must be left out, not sent as null.
+    let plain = call(&hub, "lead", "create_group", &json!({"name": "Plain", "members": ["dev", "qa"]})).await.unwrap();
+    assert_eq!(plain["group"]["topic"], "");
+    let plain_evts = drain_bot_events(&mut events);
+    assert!(plain_evts.iter().any(|e| e["bot"]["id"] == plain["group"]["id"]), "{plain_evts:?}");
+    // Same members reopen the existing group and report its real name, not the requested one.
+    let reopened =
+        call(&hub, "lead", "create_group", &json!({"name": "Again", "members": ["qa", "dev"]})).await.unwrap();
+    assert_eq!(reopened["group"]["id"], plain["group"]["id"]);
+    assert_eq!(reopened["group"]["name"], "Plain", "the real group name is returned");
+    assert!(
+        drain_bot_events(&mut events).is_empty(),
+        "reopening an existing group must not emit a new bot creation event"
+    );
+
+    let changed =
+        call(&hub, "lead", "update_group", &json!({"groupId": id, "name": "Squad", "topic": ""})).await.unwrap();
+    assert_eq!(changed["group"]["name"], "Squad", "a name change lands");
+    assert_eq!(changed["group"]["topic"], "", "empty topic clears it");
+    let updated_evts = drain_bot_events(&mut events);
+    assert!(
+        updated_evts.iter().any(|e| e["bot"]["id"] == id && e["bot"]["name"] == "Squad"),
+        "update_group broadcasts a bot event: {updated_evts:?}"
+    );
+
+    let removed = call(&hub, "lead", "update_group", &json!({"groupId": id, "removeMembers": ["dev"]})).await.unwrap();
+    assert_eq!(removed["group"]["members"].as_array().unwrap().len(), 1, "removeMembers takes one out");
+    assert!(drain_bot_events(&mut events).iter().any(|e| e["bot"]["id"] == id));
+    let readded = call(&hub, "lead", "update_group", &json!({"groupId": id, "addMembers": ["dev"]})).await.unwrap();
+    assert_eq!(readded["group"]["members"].as_array().unwrap().len(), 2, "addMembers appends");
+    assert!(drain_bot_events(&mut events).iter().any(|e| e["bot"]["id"] == id));
+    assert!(
+        refused("lead", "update_group", json!({"groupId": id, "members": ["lead", "dev"]}))
+            .await
+            .contains("nothing to change")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": id, "removeMembers": ["lead", "dev"]}))
+            .await
+            .contains("at least one bot")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": id, "addMembers": ["lead"]}))
+            .await
+            .contains("already in the group")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": "nested", "removeMembers": ["lead"]}))
+            .await
+            .contains("isn't in the group")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": id, "members": ["dev"], "addMembers": ["lead"]}))
+            .await
+            .contains("not both")
+    );
+    assert!(
+        refused("lead", "update_group", json!({"groupId": "unknown", "name": "X"})).await.contains("unknown group")
+    );
+
+    let listed = call(&hub, "lead", "list_groups", &json!({})).await.unwrap();
+    assert_eq!(listed["groups"].as_array().unwrap().len(), 3);
+    assert!(listed["groups"].as_array().unwrap().iter().all(|g| g.get("messages").is_none()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Workspace binding on `create_group` / `update_group` validates folders before popping a card, keeps bound vs
+/// unbound groups separate during reopen dedupe, and preserves or clears bindings accurately.
+#[tokio::test]
+async fn a_manager_creates_and_updates_group_workspace() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-ws-{}", uuid::Uuid::new_v4()));
+    let ws1 = dir.join("ws1");
+    let ws2 = dir.join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+    let ws1_str = ws1.to_string_lossy().into_owned();
+    let ws2_str = ws2.to_string_lossy().into_owned();
+    let hub = hub(&dir);
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+
+    // Pre-card validation rejects dangerous, relative, missing, or conflicting workspace inputs without a card.
+    let dotdot_ws = ws1.join("..").join("ws1");
+    let mut bad_inputs = vec![
+        ("create_group", json!({"name": "G", "members": ["lead"], "workspace": "relative/ws"})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "workspace": dir.join("missing")})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "workspace": &ws1_str, "projects": [&ws1_str]})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "projects": [&ws1_str, &ws2_str]})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "projects": [""]})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "workspace": &dotdot_ws})),
+        ("create_group", json!({"name": "G", "members": ["lead"], "projects": [&dotdot_ws]})),
+    ];
+    if std::path::Path::new("/etc").is_dir() {
+        bad_inputs.push(("create_group", json!({"name": "G", "members": ["lead"], "workspace": "/etc"})));
+    }
+    if std::path::Path::new("/var/tmp").is_dir() {
+        bad_inputs.push(("create_group", json!({"name": "G", "members": ["lead"], "projects": ["/var/tmp"]})));
+    }
+    for (tool, args) in bad_inputs {
+        let err = call(&hub, "lead", tool, &args).await.unwrap_err().to_string();
+        if args["workspace"] == json!(&dotdot_ws) || args["projects"] == json!([&dotdot_ws]) {
+            assert!(err.contains("cannot contain '..'"), "{err}");
+        }
+        assert!(commands.try_recv().is_err(), "invalid workspace must not show an approval card: {args}");
+    }
+    drop(commands);
+
+    hub.ceilings.set("lead", codync_network::Access::Allow);
+    let unbound =
+        call(&hub, "lead", "create_group", &json!({"name": "Unbound", "members": ["lead", "dev"]})).await.unwrap();
+    assert_eq!(unbound["group"]["projects"], json!([]));
+    assert!(unbound["group"].get("workspace").is_none());
+
+    let bound = call(
+        &hub,
+        "lead",
+        "create_group",
+        &json!({"name": "Bound", "members": ["lead", "dev"], "workspace": &ws1_str}),
+    )
+    .await
+    .unwrap();
+    let bound_id = bound["group"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(bound_id, unbound["group"]["id"], "bound workspace is a distinct group");
+    assert_eq!(bound["group"]["workspace"], ws1_str);
+    assert_eq!(bound["group"]["projects"], json!([&ws1_str]));
+
+    for args in [
+        json!({"groupId": &bound_id, "workspace": &dotdot_ws}),
+        json!({"groupId": &bound_id, "projects": [&dotdot_ws]}),
+    ] {
+        let err = call(&hub, "lead", "update_group", &args).await.unwrap_err().to_string();
+        assert!(err.contains("cannot contain '..'"), "{err}");
+    }
+
+    // Reopen with same members + same workspace returns the bound group.
+    let reopened = call(
+        &hub,
+        "lead",
+        "create_group",
+        &json!({"name": "Other", "members": ["dev", "lead"], "projects": [&ws1_str]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened["group"]["id"], bound_id);
+
+    // Omitting workspace on rename preserves the bound workspace.
+    let renamed = call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "name": "Bound2"})).await.unwrap();
+    assert_eq!(renamed["group"]["workspace"], ws1_str);
+
+    // Passing the same workspace alone is a no-op.
+    let noop = call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "workspace": &ws1_str}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(noop.contains("nothing to change"), "{noop}");
+
+    // Update to ws2, clear via workspace: "", rebind via projects, clear via projects: [].
+    let moved =
+        call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "projects": [&ws2_str]})).await.unwrap();
+    assert_eq!(moved["group"]["workspace"], ws2_str);
+    assert_eq!(notices(&hub, "lead").last().unwrap(), &json!("Updated Bound2: workspace"));
+
+    let cleared = call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "workspace": ""})).await.unwrap();
+    assert_eq!(cleared["group"]["projects"], json!([]));
+    assert!(cleared["group"].get("workspace").is_none());
+
+    let rebound =
+        call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "projects": [&ws1_str]})).await.unwrap();
+    assert_eq!(rebound["group"]["workspace"], ws1_str);
+
+    let cleared_arr = call(&hub, "lead", "update_group", &json!({"groupId": &bound_id, "projects": []})).await.unwrap();
+    assert_eq!(cleared_arr["group"]["projects"], json!([]));
+
+    // Stale check when workspace changes while card waits.
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let call_gid = bound_id.clone();
+    let ws1_call = ws1_str.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "update_group", &json!({"groupId": call_gid, "workspace": ws1_call})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { detail, reply, .. } = cmd {
+            assert!(detail.contains(&format!("Workspace: {ws1_str}")), "{detail}");
+            break reply;
+        }
+    };
+    hub.update_bot(&json!({"id": &bound_id, "projects": [&ws2_str]})).unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert_eq!(hub.store.bot(&bound_id).unwrap().unwrap().config.projects, vec![ws2_str]);
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// If the group was edited in a client while an `update_group` card waited, Allow is refused rather
+/// than writing over the newer members.
+#[tokio::test]
+async fn a_group_update_whose_card_went_stale_is_refused_when_allowed() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-stale-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let call_gid = gid.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "update_group", &json!({"groupId": call_gid, "addMembers": ["lead"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert!(title.contains("Change group Crew"), "{title}");
+            break reply;
+        }
+    };
+    // While the card is up, the user edits the group: another bot joins it.
+    hub.update_bot(&json!({"id": gid, "members": ["dev", "lead"]})).unwrap();
+    reply.send(true).unwrap();
+
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("the group changed while your card was up"), "{err}");
+    let members = hub.store.bot(&gid).unwrap().unwrap().config.members;
+    assert_eq!(members, ["dev".to_owned(), "lead".to_owned()], "the user's edit survives");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In the group's own room the approval card marks the member `NeedsYou`, and that bumps the group's
+/// rev without changing its saved setup. Allow still applies; only a real change to the saved group refuses.
+#[tokio::test]
+async fn an_approval_in_the_groups_room_still_applies() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-room-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    // The manager's turn is in this group's room, so NeedsYou touches the group as well as the member.
+    hub.set_runtime("lead", |r| {
+        r.status = crate::hub::BotStatus::Working;
+        r.lane = Some(Lane::main(&gid));
+    });
+    let rev_before = hub.store.bot(&gid).unwrap().unwrap().rev;
+
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let call_gid = gid.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "update_group", &json!({"groupId": call_gid, "name": "Squad"})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert!(title.contains("Change group Crew"), "{title}");
+            break reply;
+        }
+    };
+    hub.set_runtime("lead", |r| r.status = crate::hub::BotStatus::NeedsYou);
+    let rev_after = hub.store.bot(&gid).unwrap().unwrap().rev;
+    assert!(rev_after > rev_before, "the room's card bumps the group's rev");
+    reply.send(true).unwrap();
+
+    let updated = task.await.unwrap().unwrap();
+    assert_eq!(updated["group"]["name"], "Squad", "Allow applies when only rev moved");
+    assert_eq!(hub.store.bot(&gid).unwrap().unwrap().config.members, ["dev".to_owned()]);
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Same members reopen the existing group. The card must describe that group, not the requested name and topic.
+#[tokio::test]
+async fn reopening_a_group_asks_about_the_group_that_will_be_returned() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-reopen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made =
+        call(&hub, "lead", "create_group", &json!({"name": "Plain", "topic": "Keep", "members": ["dev", "lead"]}))
+            .await
+            .unwrap();
+    let id = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let task = tokio::spawn(async move {
+        call(
+            &call_hub,
+            "lead",
+            "create_group",
+            &json!({"name": "Again", "topic": "Different", "members": ["lead", "dev"]}),
+        )
+        .await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, detail, reply, .. } = cmd {
+            assert_eq!(title, "Open group Plain", "{title}");
+            assert!(detail.contains("Name: Plain"), "{detail}");
+            assert!(detail.contains("Topic: Keep"), "{detail}");
+            assert!(!detail.contains("Again") && !detail.contains("Different"), "{detail}");
+            break reply;
+        }
+    };
+    reply.send(true).unwrap();
+    let got = task.await.unwrap().unwrap();
+    assert_eq!(got["group"]["id"], id);
+    assert_eq!(got["group"]["name"], "Plain");
+    assert_eq!(got["group"]["topic"], "Keep");
+    assert!(notices(&hub, "lead").ends_with(&[json!("Opened group Plain")]), "{:?}", notices(&hub, "lead"));
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Same member list with a name/topic change is a real change, not "nothing to change".
+#[tokio::test]
+async fn the_same_members_still_allow_a_name_or_topic_change() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-same-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "topic": "Old", "members": ["lead", "dev"]}))
+        .await
+        .unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    let changed = call(
+        &hub,
+        "lead",
+        "update_group",
+        &json!({"groupId": gid, "members": ["lead", "dev"], "name": "Squad", "topic": "New"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed["group"]["name"], "Squad");
+    assert_eq!(changed["group"]["topic"], "New");
+    assert_eq!(changed["group"]["members"].as_array().unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A member deleted while the create card waits must refuse the create, not silently make a short group.
+#[tokio::test]
+async fn a_member_deleted_before_create_allow_is_refused() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-create-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let create_hub = hub.clone();
+    let task = tokio::spawn(async move {
+        call(&create_hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { reply, .. } = cmd {
+            break reply;
+        }
+    };
+    hub.store.delete_bot("dev").unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("dev") && err.to_string().contains("no longer available"), "{err}");
+    assert!(group_list(&hub).unwrap().is_empty(), "no short group was created");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A member deleted while the update card waits must refuse the add, not silently drop that member.
+#[tokio::test]
+async fn a_member_deleted_before_update_allow_is_refused() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-update-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let update_hub = hub.clone();
+    let update_gid = gid.clone();
+    let task = tokio::spawn(async move {
+        call(&update_hub, "lead", "update_group", &json!({"groupId": update_gid, "addMembers": ["lead"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { reply, .. } = cmd {
+            break reply;
+        }
+    };
+    // `lead` is the caller and a member of no group here; delete it while the card waits.
+    hub.store.delete_bot("lead").unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("lead") && err.to_string().contains("no longer available"), "{err}");
+    let members = hub.store.bot(&gid).unwrap().unwrap().config.members;
+    assert_eq!(members, ["dev".to_owned()], "no member was silently dropped or added");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A member deleted while an `update_group` (`members` replacement) card waits must refuse, not drop it.
+#[tokio::test]
+async fn a_member_deleted_before_update_replace_allow_is_refused() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-replace-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let update_hub = hub.clone();
+    let update_gid = gid.clone();
+    let task = tokio::spawn(async move {
+        call(&update_hub, "lead", "update_group", &json!({"groupId": update_gid, "members": ["dev", "lead"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { reply, .. } = cmd {
+            break reply;
+        }
+    };
+    hub.store.delete_bot("lead").unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("lead") && err.to_string().contains("no longer available"), "{err}");
+    let members = hub.store.bot(&gid).unwrap().unwrap().config.members;
+    assert_eq!(members, ["dev".to_owned()], "no member was silently dropped");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Deleting the target group while an `update_group` card waits must refuse as `stale`.
+#[tokio::test]
+async fn updating_a_group_refuses_as_stale_if_target_was_deleted_while_card_waited() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-update-del-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let update_hub = hub.clone();
+    let update_gid = gid.clone();
+    let task = tokio::spawn(async move {
+        call(&update_hub, "lead", "update_group", &json!({"groupId": update_gid, "name": "Squad"})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert_eq!(title, "Change group Crew");
+            break reply;
+        }
+    };
+    hub.delete_bot(&gid).unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("removed while your card was up"), "{err}");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Reopening an existing group must refuse if that group was deleted while the card waited — never create a new one.
+#[tokio::test]
+async fn reopening_a_group_refuses_if_target_was_deleted_while_card_waited() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-reopen-del-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Plain", "members": ["dev", "lead"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "create_group", &json!({"name": "Again", "members": ["lead", "dev"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert_eq!(title, "Open group Plain");
+            break reply;
+        }
+    };
+    hub.delete_bot(&gid).unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("removed while your card was up"), "{err}");
+    assert!(group_list(&hub).unwrap().is_empty(), "must not fall back to creating a new group");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Reopening an existing group must refuse if the target group's setup or members changed while the card waited.
+#[tokio::test]
+async fn reopening_a_group_refuses_if_target_changed_while_card_waited() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-reopen-chg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made =
+        call(&hub, "lead", "create_group", &json!({"name": "Plain", "topic": "Keep", "members": ["dev", "lead"]}))
+            .await
+            .unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "create_group", &json!({"name": "Again", "members": ["lead", "dev"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert_eq!(title, "Open group Plain");
+            break reply;
+        }
+    };
+    hub.update_bot(&json!({"id": gid, "name": "Renamed"})).unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("group changed while your card was up"), "{err}");
+    assert_eq!(group_list(&hub).unwrap().len(), 1);
+    assert_eq!(group_list(&hub).unwrap()[0]["name"], "Renamed");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Creating a new group must refuse if a group with the same members appeared while the card waited.
+#[tokio::test]
+async fn creating_a_group_refuses_if_matching_group_appeared_while_card_waited() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-create-dup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let mut commands = hub.attach_bot_for_test("lead");
+    let call_hub = hub.clone();
+    let task = tokio::spawn(async move {
+        call(&call_hub, "lead", "create_group", &json!({"name": "Crew", "members": ["dev", "lead"]})).await
+    });
+    let reply = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap();
+        if let Cmd::Approve { title, reply, .. } = cmd {
+            assert_eq!(title, "Create group Crew");
+            break reply;
+        }
+    };
+    let existing: BotConfig = serde_json::from_value(json!({
+        "id": "", "name": "Existing", "kind": "group", "members": ["lead", "dev"]
+    }))
+    .unwrap();
+    hub.create_bot(existing).unwrap();
+    reply.send(true).unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.downcast_ref::<Refused>().map(|r| r.category), Some("stale"));
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(group_list(&hub).unwrap().len(), 1);
+    assert_eq!(group_list(&hub).unwrap()[0]["name"], "Existing");
+    assert!(notices(&hub, "lead").is_empty(), "must not emit a Created notice");
+    drop(commands);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Reordering members is a real change (the room asks members in list order), while identical order is a no-op.
+#[tokio::test]
+async fn updating_group_member_order_is_a_real_change() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-order-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let made = call(&hub, "lead", "create_group", &json!({"name": "Crew", "members": ["lead", "dev"]})).await.unwrap();
+    let gid = made["group"]["id"].as_str().unwrap().to_owned();
+
+    // Exact same order with no other fields has nothing to change.
+    let err = call(&hub, "lead", "update_group", &json!({"groupId": gid, "members": ["lead", "dev"]}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing to change"), "{err}");
+
+    // Same order with a rename skips `members` and updates only `name`.
+    let renamed =
+        call(&hub, "lead", "update_group", &json!({"groupId": gid, "members": ["lead", "dev"], "name": "Squad"}))
+            .await
+            .unwrap();
+    assert_eq!(renamed["group"]["name"], "Squad");
+    assert_eq!(
+        notices(&hub, "lead").last().unwrap(),
+        &json!("Updated Crew: name"),
+        "members was a no-op so only name appears"
+    );
+
+    // Reversed order is a real change even with no name/topic change.
+    let reordered =
+        call(&hub, "lead", "update_group", &json!({"groupId": gid, "members": ["dev", "lead"]})).await.unwrap();
+    let ids: Vec<&str> =
+        reordered["group"]["members"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["dev", "lead"]);
+    assert_eq!(notices(&hub, "lead").last().unwrap(), &json!("Updated Squad: members"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Storage lookup errors in `member_names` and `group_list` must propagate, not be swallowed as bare ids or `(unknown)`.
+#[test]
+fn group_helpers_propagate_store_lookup_errors() {
+    let dir = std::env::temp_dir().join(format!("codync-manage-group-err-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("t.db");
+    let store = Store::open(&db).unwrap();
+    for (id, manage) in [("lead", true), ("dev", false)] {
+        let cfg: BotConfig = serde_json::from_value(json!({"id": id, "name": id, "backend": "claude",
+            "cwd": dir.to_string_lossy(), "manageTeam": manage}))
+        .unwrap();
+        store.save_bot(&cfg).unwrap();
+    }
+    let crew: BotConfig = serde_json::from_value(json!({"id": "crew", "name": "Crew", "kind": "group",
+        "members": ["dev"]}))
+    .unwrap();
+    store.save_bot(&crew).unwrap();
+    let hub = Hub::new(store, "manage-err-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+
+    // A missing bot is not a storage error and falls back cleanly.
+    assert_eq!(groups::member_names(&hub, &["missing".to_owned()]).unwrap(), "missing");
+    assert_eq!(group_list(&hub).unwrap()[0]["members"][0]["name"], "dev");
+
+    // Put a non-integer `rev` on a bot row so `store.bot("dev")` fails with a SQLite column-type error.
+    rusqlite::Connection::open(&db).unwrap().execute("UPDATE bots SET rev = 'bad' WHERE id = 'dev'", []).unwrap();
+    assert!(groups::member_names(&hub, &["dev".to_owned()]).is_err(), "member_names must not swallow store errors");
+    assert!(group_list(&hub).is_err(), "group_list must not swallow store errors");
+    let store_err = groups::ensure_members_available(&hub, &["dev".to_owned()], "retry").unwrap_err();
+    assert!(store_err.downcast_ref::<Refused>().is_none(), "storage errors must not be mapped to stale: {store_err}");
+    drop(hub);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Group tool schemas declare array `items`, omit manual concurrency fields, and respect ceiling gates via `manageCall`.
+#[tokio::test]
+async fn manage_group_tools_schema_and_ceiling_boundaries() {
+    let mut normalized = tools();
+    crate::mcp::normalize_tool_schemas(&mut normalized);
+    assert_eq!(normalized, tools(), "manage tools must already satisfy schema normalization");
+    for tool in normalized.as_array().unwrap() {
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for forbidden in ["maxConcurrency", "concurrency", "maxThreads"] {
+            assert!(!props.contains_key(forbidden), "manual concurrency knob {forbidden} must not exist");
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("codync-manage-ceiling-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = hub(&dir);
+    let created =
+        call(&hub, "lead", "create_group", &json!({"name": "Room", "members": ["lead", "dev"]})).await.unwrap();
+    let gid = created["group"]["id"].as_str().unwrap().to_owned();
+
+    hub.ceilings.set("lead", codync_network::Access::Ask);
+    let listed = crate::api::dispatch(
+        &hub,
+        &crate::api::devices::Caller::Local,
+        "manageCall",
+        json!({"botId": "lead", "name": "list_groups", "arguments": {}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["groups"].as_array().unwrap().len(), 1);
+
+    for (tool, args) in [
+        ("create_group", json!({"name": "Blocked", "members": ["lead"]})),
+        ("update_group", json!({"groupId": &gid, "name": "Blocked"})),
+    ] {
+        let err = crate::api::dispatch(
+            &hub,
+            &crate::api::devices::Caller::Local,
+            "manageCall",
+            json!({"botId": "lead", "name": tool, "arguments": args}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("a computer the user trusts less"), "{tool}: {err}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

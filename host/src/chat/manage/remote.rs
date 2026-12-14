@@ -699,7 +699,7 @@ async fn handle_remote_create(hub: &Arc<Hub>, req: &ManageRequest) -> Result<Val
         let approver_check = approver.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut writing = hub.team_writes.lock();
-            let created = hub.create_bot_if(cfg, || {
+            let created = hub.create_bot_if(cfg, |_, _| {
                 writing.check_roster(&writes::roster(&hub.store)?, &seen, &actor)?;
                 check_created(&hub.store, &approver_check)
             })?;

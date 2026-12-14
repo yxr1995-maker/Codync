@@ -40,13 +40,19 @@ impl Hub {
     }
 
     pub fn create_bot(self: &Arc<Self>, cfg: BotConfig) -> Result<Value> {
-        self.create_bot_if(cfg, || Ok(()))
+        self.create_bot_if(cfg, |_, _| Ok(()))
     }
 
-    /// Creates `cfg` like [`Self::create_bot`], but runs `check` inside the same `emit_lock` as the save: a caller
-    /// that waited on an approval card can refuse what changed meanwhile without a read-then-write gap
-    /// (`chat::manage::writes`).
-    pub fn create_bot_if(self: &Arc<Self>, mut cfg: BotConfig, check: impl FnOnce() -> Result<()>) -> Result<Value> {
+    /// Creates `cfg` like [`Self::create_bot`], but runs `check` inside the same `emit_lock` as the save,
+    /// handing it the config and the **original** member list: a caller that waited on an approval card can
+    /// refuse a member deleted meanwhile without a read-then-write gap (`chat::manage::groups`). Group member
+    /// normalization and the "open the existing group" lookup happen after that check, under the same lock,
+    /// so neither can turn a vanished member into a shorter group.
+    pub fn create_bot_if(
+        self: &Arc<Self>,
+        mut cfg: BotConfig,
+        check: impl FnOnce(&BotConfig, &[String]) -> Result<()>,
+    ) -> Result<Value> {
         cfg.id = uuid::Uuid::new_v4().to_string();
         cfg.created_at = crate::store::now_ms();
         cfg.position = self.new_bot_position()?;
@@ -57,22 +63,23 @@ impl Hub {
         if cfg.auto_name {
             crate::chat::naming::PLACEHOLDER.clone_into(&mut cfg.name);
         }
-        if cfg.is_group() {
-            cfg.members = crate::chat::group::valid_members(&self.store, &cfg.id, &cfg.members)?;
-        }
-        let closed = !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread();
+        let closed = !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread() && !cfg.is_group();
+        let requested_members = cfg.members.clone();
         let existing = {
             let _g = self.emit_lock.locked();
             self.settle_config(&mut cfg, None)?;
+            // Codync's memory goes off only beside the harness's own, as an edit settles it (`own_memory::settle`).
+            cfg.codync_memory |= !crate::agent::own_memory::kept(&cfg);
+            check(&cfg, &requested_members)?;
+            if cfg.is_group() {
+                cfg.members = crate::chat::group::valid_members(&self.store, &cfg.id, &cfg.members)?;
+            }
             // The same bots and project workspace again: open the group they already share (Grok Bot's rule).
             if cfg.is_group()
                 && let Some(existing) = crate::chat::group::with_members(&self.store, &cfg.members, &cfg.projects)?
             {
                 Some(existing)
             } else {
-                // Codync's memory goes off only beside the harness's own, as an edit settles it (`own_memory::settle`).
-                cfg.codync_memory |= !crate::agent::own_memory::kept(&cfg);
-                check()?;
                 // Closed to cloud assistants right before its row is saved: a refused rule (a full table) refuses the
                 // bot, instead of leaving it saved live without its actor (#715).
                 if closed {
@@ -120,11 +127,28 @@ impl Hub {
 
     /// Applies `patch` like [`Self::update_bot`], but runs `check` on the live row inside the same `emit_lock` as
     /// the write: a caller that waited on an approval card can refuse a stale edit without another read-then-write
-    /// window.
+    /// window, whether it changes a bot or a group.
     pub fn update_bot_if(
         self: &Arc<Self>,
         patch: &Value,
         check: impl FnOnce(&crate::store::BotRow) -> Result<()>,
+    ) -> Result<Value> {
+        self.apply_bot_patch(
+            patch,
+            |row| match row {
+                Some(row) => check(row),
+                None => Err(anyhow!("unknown bot")),
+            },
+            Source::Host,
+        )
+    }
+
+    /// Like [`Self::update_bot_if`], but passes `None` to `check` if the target row is missing or deleted so callers
+    /// can surface a domain-specific refusal (such as `Refused("stale")`).
+    pub fn update_bot_or_missing_if(
+        self: &Arc<Self>,
+        patch: &Value,
+        check: impl FnOnce(Option<&crate::store::BotRow>) -> Result<()>,
     ) -> Result<Value> {
         self.apply_bot_patch(patch, check, Source::Host)
     }
@@ -132,15 +156,16 @@ impl Hub {
     fn apply_bot_patch(
         self: &Arc<Self>,
         patch: &Value,
-        check: impl FnOnce(&crate::store::BotRow) -> Result<()>,
+        check: impl FnOnce(Option<&crate::store::BotRow>) -> Result<()>,
         source: Source,
     ) -> Result<Value> {
         let id = patch["id"].as_str().ok_or_else(|| anyhow!("id required"))?.to_owned();
         // Read, check, merge and save under one lock: a section rename in between would otherwise be written back.
         let (before, cfg, reverted) = {
             let _g = self.emit_lock.locked();
-            let row = self.store.bot(&id)?.filter(|b| !b.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
-            check(&row)?;
+            let row = self.store.bot(&id)?.filter(|b| !b.deleted);
+            check(row.as_ref())?;
+            let row = row.ok_or_else(|| anyhow!("unknown bot"))?;
             let mut cfg = patch::patched(&row.config, patch)?;
             // A conversation is its two sides: they and its name aren't the user's to change.
             cfg.conversation.clone_from(&row.config.conversation);
@@ -531,7 +556,7 @@ mod tests {
         use crate::access::{Level, Row, load};
         let (hub, dir) = started(&[]);
 
-        assert!(hub.create_bot_if(closed_bot(&dir), || Err(anyhow!("refused"))).is_err());
+        assert!(hub.create_bot_if(closed_bot(&dir), |_, _| Err(anyhow!("refused"))).is_err());
         assert_eq!(live_bots(&hub), Vec::<String>::new());
         assert_eq!(load(&hub.store), vec![]);
 
@@ -573,5 +598,76 @@ mod tests {
         assert_eq!(routines(&hub, &id), vec![]);
         assert_eq!(steps_of(&dir, &id), 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A check that refuses under the save lock leaves no bot behind: the caller saw a card, not a half create.
+    #[test]
+    fn a_create_whose_check_refuses_saves_nothing() {
+        use crate::remote::identity::Identity;
+        use crate::store::Store;
+        let dir = std::env::temp_dir().join(format!("codync-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "create-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        let member: BotConfig = serde_json::from_value(json!({
+            "id": "a", "name": "Alice", "backend": "claude", "cwd": "/tmp",
+        }))
+        .unwrap();
+        hub.store.save_bot(&member).unwrap();
+        let crew: BotConfig = serde_json::from_value(json!({
+            "id": "", "name": "Crew", "kind": "group", "members": ["a"],
+        }))
+        .unwrap();
+
+        let error = hub
+            .create_bot_if(crew.clone(), |_, _| {
+                Err(anyhow!("a member of the group was removed while your card was up"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("was removed"), "{error}");
+        assert!(hub.store.bots().unwrap().iter().all(|r| r.config.name != "Crew"), "nothing was saved");
+        assert!(hub.create_bot(crew).is_ok(), "and the same create without that check still works");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delete landing in the lock window is visible against the original roster, not the normalized
+    /// one `valid_members` would have already shortened before the check ran.
+    #[test]
+    fn a_member_deleted_in_the_create_lock_is_seen_in_the_original_roster() {
+        use crate::remote::identity::Identity;
+        use crate::store::Store;
+        use anyhow::bail;
+        let dir = std::env::temp_dir().join(format!("codync-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "create-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        for id in ["a", "b"] {
+            let member: BotConfig = serde_json::from_value(json!({
+                "id": id, "name": id, "backend": "claude", "cwd": "/tmp",
+            }))
+            .unwrap();
+            hub.store.save_bot(&member).unwrap();
+        }
+        let crew: BotConfig = serde_json::from_value(json!({
+            "id": "", "name": "Crew", "kind": "group", "members": ["a", "b"],
+        }))
+        .unwrap();
+        let checking = hub.clone();
+        let error = hub
+            .create_bot_if(crew.clone(), move |_, requested| {
+                assert_eq!(requested, &["a".to_owned(), "b".to_owned()], "the check gets the original roster");
+                checking.store.delete_bot("b")?;
+                let kept = crate::chat::group::valid_members(&checking.store, "", requested)?;
+                if kept.len() != requested.len() {
+                    bail!("a member of the group was removed while your card was up");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("was removed"), "{error}");
+        assert!(hub.store.bots().unwrap().iter().all(|r| r.config.name != "Crew"), "nothing was saved");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
