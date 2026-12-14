@@ -363,6 +363,7 @@ pub async fn remove(hub: &Hub, id: &str) -> Result<()> {
         Kind::ApiKey => keys::forget(&hub.store, id)?,
     }
     crate::agent::auth::forget_model_list(&hub.store, &profile.account.agent, id);
+    crate::agent::mcp_status::forget(&hub.store, &profile.account.agent, id);
     change(&hub.store, |profiles| {
         profiles.retain(|p| p.account.id != id);
         Ok(())
@@ -385,6 +386,16 @@ fn users(store: &Store, id: &str) -> Result<Vec<String>> {
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+/// Variables pointing an account login profile at its folder, without touching the vault or spawning anything.
+/// Empty for the default login (`None`) or an API key profile; errors if a named profile was removed.
+pub fn account_env(store: &Store, backend: &str, profile: Option<&str>) -> Result<Vec<(String, String)>> {
+    let Some(profile) = resolve(store, backend, profile)? else { return Ok(Vec::new()) };
+    match profile.kind {
+        Kind::Account => account::env(&profile.account),
+        Kind::ApiKey => Ok(Vec::new()),
+    }
 }
 
 /// What `backend`'s process needs to run on `profile`: an account's folder, or an API key profile's variables (with

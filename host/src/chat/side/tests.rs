@@ -168,9 +168,11 @@ async fn an_empty_chat_asks_from_an_empty_snapshot() {
     assert_eq!(snapshot_of(&hub.store, "a", 24).unwrap(), "");
     let p = prompt("", "what's done?", None);
     assert!(p.contains("No messages yet."));
-    assert!(p.ends_with("Question: what's done?"));
+    let question = |words: &str| Element::new(Tag::UserMessage).ours("Question:").data(words).to_string();
+    assert!(p.ends_with(&question("what's done?")), "{p}");
     let p = prompt("", "why this one?", Some("we picked sqlite"));
-    assert!(p.ends_with("The question replies to this message:\nwe picked sqlite\n\nQuestion: why this one?"));
+    let quote = Element::new(Tag::ReplyingTo).ours("The question replies to this message:").data("we picked sqlite");
+    assert!(p.ends_with(&format!("{quote}\n\n{}", question("why this one?"))), "{p}");
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -252,25 +254,49 @@ async fn a_side_question_offers_its_agent_no_tool() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A harness whose sessions can't be opened without tools never runs one for `/side`: the bot says why.
-#[tokio::test]
-async fn a_bot_that_cannot_run_without_tools_is_told_so() {
+/// The side notice a bot on the fixture agent started with `args` gets for a question that tries a tool,
+/// checking that the bot's own folder and actor stay untouched.
+async fn side_answer_on(args: &str) -> String {
     let dir = temp();
     let cwd = dir.join("a");
     std::fs::create_dir_all(&cwd).unwrap();
-    let cfg = bot_with(&cwd, "a", "--no-claude");
+    let cfg = bot_with(&cwd, "a", args);
     let hub = hub(&dir, &cfg);
-    crate::api::dispatch(&hub, &Caller::Local, "send", json!({"botId": "a", "text": "/side what's done?"}))
+    crate::api::dispatch(&hub, &Caller::Local, "send", json!({"botId": "a", "text": "/side TRY_TOOL what's done?"}))
         .await
         .unwrap();
-
     let answer = side_notice(&hub, "a").await.data["text"].as_str().unwrap().to_owned();
-    assert!(answer.contains("fixture"), "expected backend name in notice: {answer}");
-    assert!(answer.contains(fallback::ENV_URL), "expected fallback hint: {answer}");
-    assert!(answer.contains(fallback::MAGPIE_ENDPOINT), "expected Magpie hint: {answer}");
-    assert!(!cwd.join("prompts.jsonl").exists(), "no session ran, so there was no tool to use");
+    assert!(!cwd.join("prompts.jsonl").exists(), "the bot's own folder and session saw nothing");
+    assert_eq!(hub.runtime("a").status, BotStatus::Idle);
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
+    answer
+}
+
+/// An agent that keeps its own tools answers too: held in its read-only mode, every request it sends refused, never
+/// in the bot's own session.
+#[tokio::test]
+async fn a_bot_on_another_agent_answers_held_read_only() {
+    let answer = side_answer_on("--no-claude --modes").await;
+    assert!(answer.contains("servers: 0"), "no MCP server was offered: {answer}");
+    assert!(answer.contains("attempted: refused"), "Codync's tools got nowhere: {answer}");
+    assert!(answer.contains("asked: refused"), "its own tool's request was refused: {answer}");
+    assert!(answer.contains("mode: plan switches: 1"), "it ran in its read-only mode: {answer}");
+    let answer = side_answer_on("--no-claude --modes=config").await;
+    assert!(answer.contains("mode: plan switches: 1"), "switched through its mode config option: {answer}");
+    let answer = side_answer_on("--no-claude --modes=plan").await;
+    assert!(answer.contains("mode: plan switches: 0"), "already read only, left as it was: {answer}");
+}
+
+/// An agent with no mode that holds it read only, and none known to ask before every change, never gets the
+/// question: its own tools might change something.
+#[tokio::test]
+async fn a_bot_on_an_agent_nothing_holds_is_told_so() {
+    for args in ["--no-claude", "--no-claude --modes=auto"] {
+        let answer = side_answer_on(args).await;
+        assert!(answer.contains("can't answer side questions"), "{args}: {answer}");
+        assert!(!answer.contains("reply") && !answer.contains("tools:"), "{args}: the agent got no prompt: {answer}");
+    }
 }
 
 #[tokio::test]
@@ -398,7 +424,11 @@ async fn a_side_question_with_selected_part_quotes_only_that_part() {
     assert_eq!(sent["entry"]["data"]["replyTo"]["part"], true);
 
     let answer = side_notice(&hub, "a").await.data["text"].as_str().unwrap().to_owned();
-    assert!(answer.contains("The question replies to this message:\nbeta\n\nQuestion: TRY_ECHO why?"), "{answer}");
+    assert!(
+        answer.contains("The question replies to this message:\nbeta")
+            && (answer.contains("Question: TRY_ECHO why?") || answer.contains("Question:\nTRY_ECHO why?")),
+        "{answer}"
+    );
     hub.shutdown().await;
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -406,21 +436,21 @@ async fn a_side_question_with_selected_part_quotes_only_that_part() {
 #[tokio::test]
 async fn non_claude_without_custom_command_refuses_before_spawning_acp() {
     let dir = temp();
-    let cwd = dir.join("codex");
+    let cwd = dir.join("cursor");
     std::fs::create_dir_all(&cwd).unwrap();
     let cfg: BotConfig = serde_json::from_value(json!({
-        "id": "codex-bot", "name": "Codex", "backend": "codex", "cwd": &cwd, "notify": false,
+        "id": "cursor-bot", "name": "Cursor", "backend": "cursor", "cwd": &cwd, "notify": false,
     }))
     .unwrap();
     let hub = hub(&dir, &cfg);
 
     start_with_fallback(&hub, &cfg, "what changed?", None, Some(Ok(None)));
-    let notice_entry = side_notice(&hub, "codex-bot").await;
+    let notice_entry = side_notice(&hub, "cursor-bot").await;
     let text = notice_entry.data["text"].as_str().unwrap();
-    assert!(text.contains("Codex"), "expected backend name in notice: {text}");
+    assert!(text.contains("Cursor"), "expected backend name in notice: {text}");
     assert!(text.contains(fallback::ENV_URL), "expected fallback env hint: {text}");
     assert_eq!(notice_entry.data["side"], true);
-    assert_eq!(hub.runtime("codex-bot").status, BotStatus::Idle);
+    assert_eq!(hub.runtime("cursor-bot").status, BotStatus::Idle);
     assert!(!cwd.join("prompts.jsonl").exists());
 
     hub.shutdown().await;
@@ -475,14 +505,14 @@ async fn non_claude_side_uses_openai_compatible_fallback_without_tools() {
     });
 
     let dir = temp();
-    let cwd = dir.join("codex");
+    let cwd = dir.join("cursor");
     std::fs::create_dir_all(&cwd).unwrap();
     let cfg: BotConfig = serde_json::from_value(json!({
-        "id": "codex-bot", "name": "Codex", "backend": "codex", "cwd": &cwd, "notify": false,
+        "id": "cursor-bot", "name": "Cursor", "backend": "cursor", "cwd": &cwd, "notify": false,
     }))
     .unwrap();
     let hub = hub(&dir, &cfg);
-    let main = Lane::main("codex-bot");
+    let main = Lane::main("cursor-bot");
     hub.add_entry(&main, EntryKind::User, 3, &json!({"text": "run cargo test", "status": "sent"})).unwrap();
     hub.add_entry(&main, EntryKind::Agent, 3, &json!({"text": "all 42 tests passed", "final": true})).unwrap();
 
@@ -495,15 +525,15 @@ async fn non_claude_side_uses_openai_compatible_fallback_without_tools() {
     .unwrap();
 
     start_with_fallback(&hub, &cfg, "did tests pass?", None, Some(Ok(Some(fb.clone()))));
-    let answer = side_notice(&hub, "codex-bot").await;
+    let answer = side_notice(&hub, "cursor-bot").await;
     assert_eq!(answer.turn, 3);
     assert_eq!(answer.data["side"], true);
     let text = answer.data["text"].as_str().unwrap();
     assert!(text.contains("Build passed on the last commit."), "{text}");
     assert!(text.contains("local-side"), "{text}");
-    assert_eq!(hub.runtime("codex-bot").status, BotStatus::Idle);
+    assert_eq!(hub.runtime("cursor-bot").status, BotStatus::Idle);
     assert_eq!(
-        hub.store.history("codex-bot", i64::MAX, 100).unwrap().iter().filter(|e| e.kind == "agent").count(),
+        hub.store.history("cursor-bot", i64::MAX, 100).unwrap().iter().filter(|e| e.kind == "agent").count(),
         1,
         "no new agent entry added to transcript"
     );
@@ -519,7 +549,10 @@ async fn non_claude_side_uses_openai_compatible_fallback_without_tools() {
         assert_eq!(body["model"], json!("local-side"));
         let user_msg = body["messages"][1]["content"].as_str().unwrap();
         assert!(user_msg.contains("all 42 tests passed"), "{user_msg}");
-        assert!(user_msg.contains("Question: did tests pass?"), "{user_msg}");
+        assert!(
+            user_msg.contains("Question: did tests pass?") || user_msg.contains("Question:\ndid tests pass?"),
+            "{user_msg}"
+        );
     }
 
     // Error path: returns error notice and redacts API key.
@@ -528,7 +561,7 @@ async fn non_claude_side_uses_openai_compatible_fallback_without_tools() {
     start_with_fallback(&hub, &cfg, "and now?", None, Some(Ok(Some(fb))));
     let err_notice = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let entries = hub.store.history("codex-bot", i64::MAX, 100).unwrap();
+            let entries = hub.store.history("cursor-bot", i64::MAX, 100).unwrap();
             if let Some(e) =
                 entries.into_iter().find(|e| e.kind == "notice" && e.data["side"] == true && e.id != prev_id)
             {
@@ -565,7 +598,10 @@ async fn rapid_side_questions_cancel_previous_inflight_and_clean_temp_cwd() {
 
     let first_notice = side_notice(&hub, "a").await;
     let first_text = first_notice.data["text"].as_str().unwrap();
-    assert!(first_text.contains("Question: second"), "expected only second answer: {first_text}");
+    assert!(
+        first_text.contains("Question: second") || first_text.contains("Question:\nsecond"),
+        "expected only second answer: {first_text}"
+    );
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     let notices: Vec<Entry> = hub

@@ -30,13 +30,11 @@ pub enum Stage {
 /// Agents being read: a second reading meanwhile doesn't start a second copy.
 static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-#[cfg(test)]
-pub(crate) struct Reading(String);
-#[cfg(not(test))]
-struct Reading(String);
+/// Holds `agent`'s key while it is read.
+pub(super) struct Reading(String);
 
 impl Reading {
-    fn start(agent: &str) -> Option<Self> {
+    pub(super) fn start(agent: &str) -> Option<Self> {
         READING.locked().insert(agent.to_owned()).then(|| Self(agent.to_owned()))
     }
 }
@@ -47,15 +45,15 @@ impl Drop for Reading {
     }
 }
 
+/// The key one login profile of `agent` is read, guarded and reported under: profiles read apart from the default
+/// login and from each other.
+pub fn profile_key(agent: &str, profile: &str) -> String {
+    format!("{agent}:{profile}")
+}
+
 /// Whether `agent` is being read now, by a reader that starts it: a failure meanwhile is that reading's to tell.
 pub fn busy(agent: &str) -> bool {
     READING.locked().contains(agent)
-}
-
-/// Test-only guard probe: holds a key the same way an in-flight reading does.
-#[cfg(test)]
-pub(crate) fn test_guard(agent: &str) -> Option<Reading> {
-    Reading::start(agent)
 }
 
 /// What a reader brings back.

@@ -153,3 +153,22 @@ fn snapshots_stamp_video_in_chat_only_for_small_videos() {
         serde_json::from_value(serde_json::json!({"id": "f", "name": "clip.mp4", "size": 1, "sha256": ""})).unwrap();
     assert!(!old.video_in_chat, "a file from an older host stays a plain card");
 }
+
+#[test]
+fn previews_cover_small_pdfs_and_text_and_reach_files_shared_before() {
+    for (name, size, preview) in [
+        ("作業 李博凱.PDF", PREVIEW_PDF_BYTES, Some(Preview::Pdf)),
+        ("big.pdf", PREVIEW_PDF_BYTES + 1, None),
+        ("notes.md", PREVIEW_TEXT_BYTES, Some(Preview::Text)),
+        ("page.html", 9, Some(Preview::Text)),
+        ("long.log", PREVIEW_TEXT_BYTES + 1, None),
+        ("deck.pptx", 9, None),
+        ("pdf", 9, None),
+    ] {
+        assert_eq!(preview_of(name, size), preview, "{name}");
+    }
+    let mut data = serde_json::json!({"files": [{"name": "a.pdf", "size": 1}, {"name": "a.zip", "size": 1}]});
+    stamp_previews(&mut data);
+    assert_eq!(data["files"][0]["preview"], "pdf");
+    assert!(data["files"][1].get("preview").is_none());
+}

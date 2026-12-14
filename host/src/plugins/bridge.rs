@@ -1833,6 +1833,7 @@ fn read_attachment_chunk_with_roots(
                 sha256: String::new(),
                 plays_in_chat: false,
                 video_in_chat: false,
+                preview: None,
             };
             if meta.size > MAX_ATTACHMENT_BYTES {
                 return Err(BridgeError::PayloadTooLarge(format!(

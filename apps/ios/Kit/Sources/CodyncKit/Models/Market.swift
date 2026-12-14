@@ -20,6 +20,10 @@ public struct InstalledConnector: Codable, Hashable, Sendable, Identifiable {
     public var auth: String?
     /// Set up with a token that a sign-in can replace (GitHub); absent from older hosts.
     public var canSignIn: Bool?
+    /// The sign-in ended or the server refused the saved key; absent from older hosts.
+    public var needsReconnect: Bool?
+    /// How its last connection went; nil when nothing is recorded or the host is older.
+    public var health: ConnectorHealth?
 
     public var needsSignIn: Bool { auth == "signedOut" }
 }
@@ -226,6 +230,11 @@ public extension HostClient {
         return res.connector
     }
 
+    /// An installed connector's page. Starts the connector to list its tools, so it can take a minute and more.
+    func connectorDetails(_ id: String) async throws -> ConnectorDetails {
+        try await call("connectorDetails", ["id": id], timeout: 120)
+    }
+
     func removeConnector(_ id: String) async throws {
         let _: Empty = try await call("removeConnector", ["id": id])
     }
@@ -258,6 +267,13 @@ public extension HostClient {
     /// What `backend` already has in the user's home: skills, connectors, rules and plugins, not Codync's.
     func agentGear(backend: String) async throws -> AgentGear {
         try await call("agentGear", ["backend": backend])
+    }
+
+    /// The MCP servers `backend` reaches under `loginProfile` (nil: the default login). The host reads them from the
+    /// agent (seconds the first time), then answers from its cache; `refresh` waits for a fresh read.
+    func agentMcp(backend: String, loginProfile: String?, refresh: Bool) async throws -> AgentMcp {
+        struct Body: Encodable { var backend: String; var loginProfile: String?; var refresh: Bool }
+        return try await call("agentMcp", Body(backend: backend, loginProfile: loginProfile, refresh: refresh), timeout: 150)
     }
 
     func skills() async throws -> [InstalledSkill] {

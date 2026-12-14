@@ -31,12 +31,9 @@ test('a slash later in the text offers only the skills', () => {
   const all = slashCommands(bot, '', installed)
   assert.deepEqual(offeredAt(all, 'wholeDraft').map((c) => c.name), ['side', 'new', 'pdf', 'review'])
   assert.deepEqual(offeredAt(all, 'midText').map((c) => c.name), ['pdf'])
-  assert.deepEqual(offeredAt(all, 'midText', '2.57.1').map((c) => c.name), ['pdf'])
-  assert.deepEqual(offeredAt(all, 'midText', '2.56.2'), [], 'an older host reads a skill only at the start')
-  assert.equal(offeredAt(all, 'wholeDraft', '2.56.2').length, 4)
 })
 
-test('every command is a capsule with its source\'s symbol; a skill reaches past the start on a host that reads it there', () => {
+test('every command is a capsule with its source\'s symbol; a skill reaches past the start', () => {
   const agentCommands = [
     { name: 'review', description: '' },
     { name: 'gstack', description: '', skill: true, source: 'skill' as const },
@@ -47,7 +44,7 @@ test('every command is a capsule with its source\'s symbol; a skill reaches past
     { name: 'later', description: '', source: 'hook' as never },
   ]
   const bot = normalizeBot({ id: 'b', backend: 'claude', skills: ['pdf'], agentCommands })
-  const all = slashCommands(bot, '', installed, [], undefined, true)
+  const all = slashCommands(bot, '', installed, [], true)
   const shown = (map: ReturnType<typeof capsules>) => [...map].map(([name, c]) => [name, c.icon, c.reach])
   assert.deepEqual(shown(capsules(all)), [
     ['side', 'questionmark.circle', 'start'],
@@ -66,7 +63,6 @@ test('every command is a capsule with its source\'s symbol; a skill reaches past
   assert.equal(capsules(all).get('plan')?.title, 'Plan')
   assert.equal(markedAgent(agentMark('claude')), 'claude')
   assert.equal(markedAgent('terminal'), null)
-  assert.ok([...capsules(all, '2.56.2').values()].every((c) => c.reach === 'start'), 'an older host reads a skill only at the start')
 })
 
 test('the agent\'s own skills the host hands over by file are offered later in the text and drawn as chips', () => {
@@ -75,7 +71,6 @@ test('the agent\'s own skills the host hands over by file are offered later in t
   const all = slashCommands(bot, '', installed)
   assert.deepEqual(offeredAt(all, 'midText').map((c) => c.name), ['pdf', 'eli5'], 'not the agent\'s other commands')
   assert.deepEqual([...capsules(all)].filter(([, c]) => c.reach !== 'start').map(([id, c]) => [id, c.reach]), [['pdf', 'codync'], ['eli5', 'agentSkill']])
-  assert.deepEqual(offeredAt(all, 'midText', '2.56.2'), [])
 })
 
 test('built-in commands come first, then only the bot\'s own skills, by name or title', () => {
@@ -140,8 +135,6 @@ test('side question is offered in every chat the app opens, old hosts included',
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
   assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side')?.action.kind, 'side')
   assert.equal(builtInCommand(bot, '/side')?.action.kind, 'side')
-  // The question leaves the app for the floating window, so an older host never turns it into a chat turn.
-  assert.equal(builtInCommand(bot, '/side', '2.54.0')?.action.kind, 'side')
 })
 
 test('a typed /side command carries its question, and nothing else counts as one', () => {
@@ -163,7 +156,7 @@ test('plugin slash commands inject after built-ins and never collide with reserv
     pluginWithCommand('side', { id: 'collide.side', name: 'Collide' }),
     pluginWithCommand('pdf', { id: 'collide.pdf', name: 'Collide PDF' }),
   ]
-  const listed = slashCommands(bot, '', installed, [], undefined, false, plugins)
+  const listed = slashCommands(bot, '', installed, [], false, plugins)
   assert.ok(listed.some((command) => command.name === 'sheet' && command.action.kind === 'plugin'))
   assert.equal(listed.filter((command) => command.name === 'side').length, 1)
   assert.equal(listed.filter((command) => command.name === 'pdf').length, 1)
@@ -221,7 +214,7 @@ test('v2 plugin commands support name/description/panel/when aliases, plugin sou
     },
   ]
 
-  const singleListed = slashCommands(bot, '', installed, [], undefined, false, plugins)
+  const singleListed = slashCommands(bot, '', installed, [], false, plugins)
   assert.equal(singleListed.some((c) => c.name === 'legacy'), false)
   const chartsCmd = singleListed.find((c) => c.name === 'charts')
   assert.equal(chartsCmd?.title, '/charts')
@@ -234,33 +227,26 @@ test('v2 plugin commands support name/description/panel/when aliases, plugin sou
     slotTarget: 'chat-right-panel',
   })
 
-  const groupListed = slashCommands(group, '', installed, [bot], undefined, false, plugins)
+  const groupListed = slashCommands(group, '', installed, [bot], false, plugins)
   assert.equal(groupListed.some((c) => c.name === 'charts'), false)
   assert.equal(groupListed.some((c) => c.name === 'draftnote'), true)
 
-  const matched = pluginSlashCommandMatch(bot, '/charts Q4 revenue', installed, [], undefined, false, plugins)
+  const matched = pluginSlashCommandMatch(bot, '/charts Q4 revenue', installed, [], false, plugins)
   assert.equal(matched?.command.name, 'charts')
   assert.equal(matched?.args, 'Q4 revenue')
-  assert.equal(pluginSlashCommandMatch(bot, '/side why', installed, [], undefined, false, plugins), null)
-})
-
-test('/new is listed only on a host that draws its divider', () => {
-  const bot = normalizeBot({ id: 'b' })
-  assert.equal(builtInCommand(bot, '/new', '2.57.3')?.action.kind, 'new')
-  assert.equal(builtInCommand(bot, '/new', '2.57.2'), null, 'an older host shows nothing for it: the menu, with its confirm')
-  assert.equal(slashCommands(bot, 'new', installed, [], '2.57.2').find((c) => c.name === 'new'), undefined)
+  assert.equal(pluginSlashCommandMatch(bot, '/side why', installed, [], false, plugins), null)
 })
 
 test('plan is listed beside side only on a host with plan threads, in a bot chat, and fills the draft', () => {
   const bot = normalizeBot({ id: 'b', fastModeSupport: 'unsupported' })
-  assert.deepEqual(slashCommands(bot, '', [], [], undefined, true).map((c) => c.name), ['side', 'new', 'plan'])
+  assert.deepEqual(slashCommands(bot, '', [], [], true).map((c) => c.name), ['side', 'new', 'plan'])
   assert.equal(slashCommands(bot, 'plan', [], []).length, 0, 'an older host has no plan threads')
-  const plan = slashCommands(bot, 'plan', [], [], undefined, true)[0]!
+  const plan = slashCommands(bot, 'plan', [], [], true)[0]!
   assert.equal(plan.action.kind, 'plan')
   assert.equal(isChatCommand(plan), true, 'kept out of a thread')
   assert.equal(returnRuns(plan, 'plan'), true, 'a bare /plan fills in the topic')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
-  assert.equal(slashCommands(group, 'plan', [], [], undefined, true).length, 0)
-  assert.equal(builtInCommand(bot, '/plan', undefined, true)?.action.kind, 'plan')
+  assert.equal(slashCommands(group, 'plan', [], [], true).length, 0)
+  assert.equal(builtInCommand(bot, '/plan', true)?.action.kind, 'plan')
   assert.equal(builtInCommand(bot, '/plan'), null)
 })

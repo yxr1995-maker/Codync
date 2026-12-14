@@ -9,6 +9,7 @@ import { IconButtonBase } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { AttachmentImage, AttachmentViewer, attachmentSymbol, type ImageSource } from './Attachments'
+import { FilePreview } from './FilePreview'
 import { byteCount, cardActions, cardDetail, cardKeyAction, clickRunsFirstAction, downloadAction, downloadDetail } from './file-card'
 import { FilePreviewCardSurface, useFilePreviewSnippet } from './FilePreviewCard'
 import { prepareAndStartFileDrag, prepareSharedDragSource } from './drag-out.ts'
@@ -187,9 +188,14 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
   const menu = useContextMenu()
   const image: ImageSource = { file, entryId: entry.id }
   const view = () => setViewing(true)
+  const [previewing, setPreviewing] = useState(false)
   const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
-  // A document opens the preview only when this computer can show it (natively, or through a plugin that claims it).
-  const preview = onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? () => onPreview(file) : undefined
+  // A document opens the preview only when this computer can show it (natively, or through a plugin that claims it),
+  // falling back to the built-in FilePreview sheet when preview metadata is stamped.
+  const workbenchPreview = onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })
+    ? () => onPreview(file)
+    : undefined
+  const preview = workbenchPreview ?? (file.preview ? () => setPreviewing(true) : undefined)
   const actions = () => cardActions({ state, audio, toggle, view: showsAsImage(file) ? view : undefined, preview, download })
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return
@@ -229,6 +235,7 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
     overlays: <>
       <AnchoredMenu open={menu.open} onClose={menu.close} point={menu.point} reactions={message.reactions}
         items={() => [...actions(), ...withDivider([...(showsAsImage(file) ? imageCopyItems(store, image) : []), ...message.items()])]} />
+      {file.preview ? <FilePreview entryId={entry.id} file={file} open={previewing} close={() => setPreviewing(false)} /> : null}
       <AttachmentViewer
         source={viewing ? image : null}
         close={() => setViewing(false)}

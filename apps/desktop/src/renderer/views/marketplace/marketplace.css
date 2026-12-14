@@ -634,11 +634,42 @@ textarea.market-field {
 .connector-action {
   padding: 12px 20px 20px;
 }
+/* An installed connector's last error (InstalledConnectorSheet.tsx): kept as the host wrote it. */
+.connector-error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .connector-action .styled-button {
   min-width: 160px;
   min-height: calc(40px * var(--scale));
 }
-
+/* The MCP card: rows of text, no dots or fills. */
+.mcp-group {
+  padding-block: 2px;
+}
+.mcp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mcp-row-button,
+.mcp-more,
+.mcp-refresh {
+  text-align: start;
+  cursor: pointer;
+}
+.mcp-row-button {
+  width: 100%;
+}
+.mcp-reason {
+  white-space: pre-wrap;
+}
+.mcp-skeleton .skeleton-title {
+  display: block;
+}
+.mcp-footer.loading {
+  opacity: 0.6;
+}
 /* Import skill pack: neutral result rows, 4px spacing only, fill and text with no outline around a fill. */
 .import-skills-summary {
   display: flex;

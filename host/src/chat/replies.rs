@@ -4,6 +4,7 @@
 //! A reply can answer one part of the message, the text the user selected in it: the quote is then that part.
 
 use crate::hub::Hub;
+use crate::prompt::{Element, Tag};
 use crate::store::{EntryKind, Store, message_text};
 use anyhow::{Result, anyhow, ensure};
 use codync_agent::acp;
@@ -74,14 +75,14 @@ pub fn with_quote(mut data: Value, quote: Option<Value>) -> Value {
     data
 }
 
-/// The note `me` reads before a reply's text: `[Codync: this replies to your message: "…"]` (`… to this part of your
-/// message: "…"]` when the user selected a part), or for its own artifact's
-/// card, where that artifact is (`artifacts::note`). Coming from Codync, it stands even when the quoted message is no longer
-/// in the agent's session.
-pub fn note(hub: &Hub, me: &str, reply: &Value) -> Option<String> {
+/// The note `me` reads before a reply's text: a `<replying_to>` saying whose message it quotes ("This replies to your
+/// message:", "… to this part of your message:" when the user selected a part) and the quote, or for its own
+/// artifact's card, where that artifact is (`artifacts::note`). Coming from Codync, it stands even when the quoted
+/// message is no longer in the agent's session.
+pub fn note(hub: &Hub, me: &str, reply: &Value) -> Option<Element> {
     if reply["sideAsk"] == true || reply["author"] == "side-ask" {
         let text = reply["text"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
-        return Some(format!("[Codync: brought back from a side question: \"{text}\"]"));
+        return Some(Element::new(Tag::ReplyingTo).ours("Brought back from a side question:").data(&text));
     }
     if reply["author"] == me
         && let Some(note) =
@@ -96,7 +97,8 @@ pub fn note(hub: &Hub, me: &str, reply: &Value) -> Option<String> {
         author => format!("{}'s message", hub.bot_name(author)),
     };
     let part = if reply["part"] == true { "this part of " } else { "" };
-    Some(format!("[Codync: this replies to {part}{whose}: \"{text}\"]"))
+    // A bot's name is the user's to choose: the sentence goes in as outside words.
+    Some(Element::new(Tag::ReplyingTo).data(&format!("This replies to {part}{whose}:")).data(&text))
 }
 
 #[cfg(test)]
@@ -132,7 +134,15 @@ mod tests {
         );
         assert!(side_ask_quote("side-ask:empty", "  ").is_err(), "empty conclusions are refused");
         let hub = hub();
-        assert_eq!(note(&hub, "b", &quote), Some("[Codync: brought back from a side question: \"Use plan B\"]".into()));
+        assert_eq!(
+            note(&hub, "b", &quote).map(|e| e.to_string()),
+            Some(
+                Element::new(Tag::ReplyingTo)
+                    .ours("Brought back from a side question:")
+                    .data("Use plan B")
+                    .to_string()
+            )
+        );
     }
 
     #[test]

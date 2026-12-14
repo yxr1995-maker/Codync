@@ -6,7 +6,7 @@
 use crate::agent::bot::Cmd;
 use crate::analytics;
 use crate::hub::{BotStatus, Hub};
-use crate::remote::push::{self, AlertKind};
+use crate::remote::push::{self, AlertKind, AlertSource};
 use crate::store::{Entry, Store};
 use anyhow::{Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -371,12 +371,12 @@ pub enum Via {
 }
 
 impl Via {
-    /// Records the answer, content-free.
-    pub fn capture(self, hub: &Hub) {
+    /// Records the answer, content-free; `chat`: where it was given (`BotConfig::chat_kind`: `chat` or `thread`).
+    pub fn capture(self, hub: &Hub, chat: &str) {
         analytics::capture(
             hub,
             analytics::Event::DecisionAnswered,
-            serde_json::Map::from_iter([("via".into(), json!(self))]),
+            serde_json::Map::from_iter([("via".into(), json!(self)), ("chat".into(), chat.into())]),
         );
     }
 }
@@ -441,7 +441,16 @@ fn ask_group(hub: &Arc<Hub>, cfg: &crate::store::BotConfig, author: &str, mut da
         r.activity = format!("Asks: {question}");
     });
     let ai = data["approval"]["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(question);
-    push::notify(hub, cfg, None, &cfg.name, &codync_agent::acp::truncate(ai, 120), AlertKind::NeedsInput, None);
+    push::notify(
+        hub,
+        cfg,
+        None,
+        &cfg.name,
+        &codync_agent::acp::truncate(ai, 120),
+        AlertKind::NeedsInput,
+        AlertSource::Card,
+        None,
+    );
     analytics::capture(
         hub,
         analytics::Event::DecisionAsked,
@@ -521,8 +530,8 @@ pub(crate) fn respond_durable(
             .is_some(),
         "the approval was saved but its message could not be added"
     );
-    via.capture(hub);
     let cfg = hub.store.bot(&card.bot_id)?.filter(|r| !r.deleted).map(|r| r.config);
+    via.capture(hub, cfg.as_ref().map_or("chat", crate::store::BotConfig::chat_kind));
     let resumed = cfg.as_ref().is_some_and(crate::store::BotConfig::is_group);
     if let Some(cfg) = cfg.filter(crate::store::BotConfig::is_group) {
         hub.set_runtime(&cfg.id, |r| {

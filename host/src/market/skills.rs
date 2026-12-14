@@ -851,7 +851,7 @@ fn install_prepared_batch(
 /// (`plugin:<id>`); nothing is enabled on any bot.
 pub(crate) fn import_plugin_skills_from_dir(
     store: &crate::store::Store,
-    dir: &std::path::Path,
+    dir: &Path,
     source: &str,
 ) -> Result<ImportSkillsResult> {
     let canonical = std::fs::canonicalize(dir).context("bundled skill directory does not exist")?;
@@ -870,7 +870,7 @@ fn install_prepared_batch_with<W>(
     mut write_files: W,
 ) -> Result<ImportSkillsResult>
 where
-    W: FnMut(&std::path::Path, &PreparedSkill) -> Result<()>,
+    W: FnMut(&Path, &PreparedSkill) -> Result<()>,
 {
     let mut added = Vec::new();
     let mut skipped = Vec::new();
@@ -896,7 +896,7 @@ where
     Ok(ImportSkillsResult { added, skipped, errors })
 }
 
-fn write_prepared_skill_files(dest: &std::path::Path, item: &PreparedSkill) -> Result<()> {
+fn write_prepared_skill_files(dest: &Path, item: &PreparedSkill) -> Result<()> {
     std::fs::write(dest.join("SKILL.md"), &item.md_bytes)?;
     for (rel, data) in &item.companions {
         let target = dest.join(rel);
@@ -989,7 +989,7 @@ fn parse_import_source(source: &str, subpath: Option<&str>) -> Result<ImportSour
         });
     }
 
-    let raw_path = std::path::Path::new(source);
+    let raw_path = Path::new(source);
     let canonical_root = std::fs::canonicalize(raw_path).context("source directory does not exist")?;
     if !canonical_root.is_dir() {
         bail!("source path is not a directory");
@@ -1145,7 +1145,7 @@ fn register_imported_skill(
     })
 }
 
-fn rel_display(path: &std::path::Path, root: &std::path::Path) -> String {
+fn rel_display(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .ok()
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
@@ -1154,8 +1154,8 @@ fn rel_display(path: &std::path::Path, root: &std::path::Path) -> String {
 }
 
 fn discover_local_skills(
-    dir: &std::path::Path,
-    scan_root: &std::path::Path,
+    dir: &Path,
+    scan_root: &Path,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     found: &mut Vec<PathBuf>,
@@ -1250,9 +1250,9 @@ struct CopyBudget {
 }
 
 fn collect_local_tree(
-    src_dir: &std::path::Path,
-    canonical_skill_root: &std::path::Path,
-    rel_prefix: &std::path::Path,
+    src_dir: &Path,
+    canonical_skill_root: &Path,
+    rel_prefix: &Path,
     depth: usize,
     budget: &mut CopyBudget,
     out: &mut Vec<(PathBuf, Vec<u8>)>,
@@ -1310,7 +1310,7 @@ fn collect_local_tree(
     Ok(())
 }
 
-fn read_local_skill_md(skill_dir: &std::path::Path, canonical_skill_root: &std::path::Path) -> Result<Vec<u8>> {
+fn read_local_skill_md(skill_dir: &Path, canonical_skill_root: &Path) -> Result<Vec<u8>> {
     let md_path = skill_dir.join("SKILL.md");
     let meta = std::fs::symlink_metadata(&md_path)?;
     let resolved = if meta.file_type().is_symlink() {
@@ -1332,7 +1332,7 @@ fn read_local_skill_md(skill_dir: &std::path::Path, canonical_skill_root: &std::
     Ok(std::fs::read(&resolved)?)
 }
 
-fn prepare_from_local_dir(canonical_root: &std::path::Path, scan_root: &std::path::Path) -> PreparedBatch {
+fn prepare_from_local_dir(canonical_root: &Path, scan_root: &Path) -> PreparedBatch {
     let mut found = Vec::new();
     let mut errors = Vec::new();
     let mut visited = HashSet::new();
@@ -1367,7 +1367,7 @@ fn prepare_from_local_dir(canonical_root: &std::path::Path, scan_root: &std::pat
         if let Err(e) = collect_local_tree(
             &skill_dir,
             &canonical_skill_root,
-            std::path::Path::new(""),
+            Path::new(""),
             0,
             &mut budget,
             &mut companions,
@@ -1764,7 +1764,7 @@ mod tests {
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let name = format!("rollback-{tag}");
         let expected_id = slug(&name);
-        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store");
+        let store = crate::store::Store::open(Path::new(":memory:")).expect("memory store");
         let _cleanup = SkillsCleanup(vec![expected_id.clone()]);
 
         let batch = PreparedBatch {
@@ -1858,7 +1858,7 @@ mod tests {
         std::fs::create_dir_all(pack.join(".git/hooks")).expect("mkdir .git");
         std::fs::write(pack.join(".git/hooks/SKILL.md"), b"---\nname: git-ignored\n---\n").expect("write .git");
 
-        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store");
+        let store = crate::store::Store::open(Path::new(":memory:")).expect("memory store");
         let bot: crate::store::BotConfig = serde_json::from_value(
             json!({"id": "existing-bot", "name": "existing", "backend": "fixture", "command": "true", "cwd": tmp.0, "notify": false}),
         )
@@ -1956,7 +1956,7 @@ mod tests {
             std::os::unix::fs::symlink(tmp.0.as_path(), top_escape_dir.join("escape-dir")).expect("top symlink");
         }
 
-        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store");
+        let store = crate::store::Store::open(Path::new(":memory:")).expect("memory store");
         let mut cleanup = SkillsCleanup(Vec::new());
         let res = import_skills(&store, &pack.to_string_lossy(), None).await.expect("run import");
         for item in &res.added {
@@ -2001,7 +2001,7 @@ mod tests {
             ("pack-main/../../etc/passwd", b"evil", false),
         ]);
 
-        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store");
+        let store = crate::store::Store::open(Path::new(":memory:")).expect("memory store");
         let mut cleanup = SkillsCleanup(Vec::new());
 
         let res = import_skills_with(

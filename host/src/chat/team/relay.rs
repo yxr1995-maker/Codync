@@ -379,6 +379,7 @@ impl RelayTracker {
                 inner.children_by_parent.remove(&parent_id);
             }
         }
+        inner.ended.retain(|entry| entry.request_id != request_id);
     }
 
     pub(crate) fn mark_ended(&self, request_id: &str, status: RequestStatus) {
@@ -459,13 +460,18 @@ pub(crate) fn cascade_cancel_children_via_hub(hub: &Hub, child_relay_ids: &[Stri
         let extracted = crate::chat::work::request_wait::extract_for_cancel(hub, &child_id);
         stack.extend(extracted.child_relays);
         stack.extend(hub.team.relay_tracker().take_children(&child_id));
-        if let Some(TrackedTarget::Local { bot_id }) = target
+        if let Some(req) = hub.team.take(&child_id) {
+            let chat = req.conversation().to_owned();
+            let actor = crate::chat::group::chats::id(&chat, req.member());
+            let _ = hub.send_cmd(&actor, Cmd::CancelGroup { chat });
+            req.complete_outcome(Err(super::no_reply::stopped()), true);
+        } else if let Some(TrackedTarget::Local { bot_id }) = target
             && extracted.parked_request.is_none()
         {
             let _ = hub.send_cmd(&bot_id, Cmd::CancelRequest { request_id: child_id.clone() });
         }
         if let Some(req) = extracted.parked_request {
-            req.complete(Err(super::no_reply::stopped()), true);
+            req.complete_outcome(Err(super::no_reply::stopped()), true);
         }
     }
 }
@@ -491,7 +497,7 @@ fn cascade_cancel_inner(hub: &Arc<Hub>, request_id: &str, visited: &mut HashSet<
     }
 
     if let Some(req) = extracted.parked_request {
-        req.complete(Err(super::no_reply::stopped()), true);
+        req.complete_outcome(Err(super::no_reply::stopped()), true);
         return true;
     }
     false
@@ -527,10 +533,17 @@ fn cancel_child_relay_ids(hub: &Arc<Hub>, child_relay_ids: &[String], visited: &
             Some(TrackedTarget::Local { bot_id }) => {
                 let settled_parked = cascade_cancel_inner(hub, child_id, visited);
                 if !settled_parked {
-                    let stopped_boxed =
-                        crate::chat::work::stop_boxed_request_only(hub, &bot_id, child_id).unwrap_or(false);
-                    if !stopped_boxed && hub.team.relay_tracker().ended_status(child_id).is_none() {
-                        let _ = hub.send_cmd(&bot_id, Cmd::CancelRequest { request_id: child_id.clone() });
+                    if let Some(req) = hub.team.take(child_id) {
+                        let chat = req.conversation().to_owned();
+                        let actor = crate::chat::group::chats::id(&chat, req.member());
+                        let _ = hub.send_cmd(&actor, Cmd::CancelGroup { chat });
+                        req.complete_outcome(Err(super::no_reply::stopped()), true);
+                    } else {
+                        let stopped_boxed =
+                            crate::chat::work::stop_boxed_request_only(hub, &bot_id, child_id).unwrap_or(false);
+                        if !stopped_boxed && hub.team.relay_tracker().ended_status(child_id).is_none() {
+                            let _ = hub.send_cmd(&bot_id, Cmd::CancelRequest { request_id: child_id.clone() });
+                        }
                     }
                 }
             }
@@ -569,9 +582,16 @@ pub(crate) fn cancel_local_request(
             remote::authorize_cancel(actor, expected_bot, Some(sender_bot_id.as_str()), false, request_id)?;
             let settled_parked = cascade_cancel_request(hub, request_id);
             if !settled_parked {
-                let stopped_boxed = crate::chat::work::stop_boxed_request_only(hub, &bot_id, request_id)?;
-                if !stopped_boxed && hub.team.relay_tracker().ended_status(request_id).is_none() {
-                    let _ = hub.send_cmd(&bot_id, Cmd::CancelRequest { request_id: request_id.to_owned() });
+                if let Some(req) = hub.team.take(request_id) {
+                    let chat = req.conversation().to_owned();
+                    let actor = crate::chat::group::chats::id(&chat, req.member());
+                    let _ = hub.send_cmd(&actor, Cmd::CancelGroup { chat });
+                    req.complete_outcome(Err(super::no_reply::stopped()), true);
+                } else {
+                    let stopped_boxed = crate::chat::work::stop_boxed_request_only(hub, &bot_id, request_id)?;
+                    if !stopped_boxed && hub.team.relay_tracker().ended_status(request_id).is_none() {
+                        let _ = hub.send_cmd(&bot_id, Cmd::CancelRequest { request_id: request_id.to_owned() });
+                    }
                 }
             }
             Ok(Some(json!({

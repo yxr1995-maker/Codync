@@ -922,7 +922,8 @@ impl PluginManager {
         let (group_id, is_group, raw_workspace) = if row.config.is_group_chat() {
             let group = crate::chat::group::chats::owner_group(&hub.store, &row.config);
             let gid = group.as_ref().map(|g| g.id.clone()).or_else(|| {
-                crate::chat::group::chats::group_id(&row.config.id, row.config.thread_of.as_deref()).map(str::to_owned)
+                crate::chat::group::chats::group_id_for(&row.config.id, row.config.thread_of.as_deref())
+                    .map(str::to_owned)
             });
             let ws = group.and_then(|g| g.projects.into_iter().next()).filter(|s| !s.trim().is_empty());
             (gid, true, ws)

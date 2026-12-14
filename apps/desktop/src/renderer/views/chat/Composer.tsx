@@ -248,11 +248,10 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
   )
 
   const trigger = caret && caret.start !== caret.end ? null : slashTrigger(draft, caret?.end ?? draft.length)
-  const hostVersion = store.hostVersion?.version
-  const allCommands = slashCommands(bot, '', plugins.installedSkills, members, hostVersion, store.hasPlanThreads, store.plugins)
+  const allCommands = slashCommands(bot, '', plugins.installedSkills, members, store.hasPlanThreads, store.plugins)
   const offered = chatCommands(allCommands, !!thread)
-  const capsules = capsulesOf(offered, hostVersion)
-  const commands = trigger === null ? [] : offeredAt(matching(offered, trigger.query), trigger.place, hostVersion)
+  const capsules = capsulesOf(offered)
+  const commands = trigger === null ? [] : offeredAt(matching(offered, trigger.query), trigger.place)
 
   const run = (command: SlashCommand) => {
     if (!bot) return
@@ -306,8 +305,8 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, recallL
     const side = thread ? null : sideCommandQuestion(draft)
     const pluginMatch = side || files.length || thread
       ? null
-      : pluginSlashCommandMatch(bot, draft, plugins.installedSkills, members, hostVersion, store.hasPlanThreads, store.plugins)
-    const command = side || pluginMatch ? null : (files.length || thread ? null : builtInCommand(bot, draft, hostVersion, store.hasPlanThreads))
+      : pluginSlashCommandMatch(bot, draft, plugins.installedSkills, members, store.hasPlanThreads, store.plugins)
+    const command = side || pluginMatch ? null : (files.length || thread ? null : builtInCommand(bot, draft, store.hasPlanThreads))
     if (!side && !pluginMatch && !command && !canSend) return
     // Sent once the words still on their way are in the box, with what was typed.
     if (dictation.busy) return dictation.finish(submitLater)

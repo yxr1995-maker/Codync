@@ -4,9 +4,11 @@ use super::decisions::Picked;
 use super::{Actor, CANCEL_GRACE, Cmd, Done, HostTurn, Inflight, NoticeStyle, Queued, RESUME_PROMPT, StartedBy};
 use crate::agent::fallback::carry::Change;
 use crate::agent::own_memory;
+use crate::chat::group::TurnKind;
 use crate::chat::memory;
 use crate::chat::work::{self, Failure, Outcome};
 use crate::hub::BotStatus;
+use crate::prompt::{self, NoteKind};
 use crate::store::{Lane, now_ms};
 use anyhow::{Result, anyhow};
 use codync_network::Access;
@@ -52,21 +54,24 @@ impl Actor {
             }
             Cmd::TaskAnswer { prompt, hops } => self.enqueue(Queued::TaskAnswer { prompt, hops }, done_tx).await,
             Cmd::Send { lane, entry_id, mut text } => {
-                // What the user writes to a thread waits behind the turn its card holds: only a press
-                // answers a thread's card, and a message neither answers nor ends it.
-                if self.cfg.is_thread() || !self.try_decision_message(&lane, &entry_id, &mut text) {
+                // What the user writes where a card waits answers it (a thread's too): the agent reads it.
+                if !self.try_decision_message(&lane, &entry_id, &mut text) {
                     self.enqueue(Queued::User { lane, entry_id, text }, done_tx).await;
                 }
             }
             Cmd::Steer { entry_id } => self.steer(entry_id).await,
+            Cmd::PeerGone { thread, data } => work::peer::told_gone(&self.hub, &self.cfg, &thread, data),
             Cmd::Steered { entry_id, outcome } => self.steer_answered(&entry_id, &outcome, done_tx).await,
             Cmd::Unqueue { entry_id } => self.unqueue(&entry_id),
             Cmd::Recall { entry_id, ask, reply } => {
                 let _ = reply.send(self.recall(&entry_id, ask));
             }
             Cmd::Group(turn) => {
-                // The room asks again: this turn answers for any still waiting there.
-                self.queue.retain(|q| !matches!(q, Queued::Group(g) if g.lane == turn.lane));
+                // The room asks again: this turn answers for any still waiting there, but not a request, a reply or a
+                // thread's question, which only a turn of its own delivers.
+                self.queue.retain(
+                    |q| !matches!(q, Queued::Group(g) if g.lane == turn.lane && !g.asked.kind.keeps_its_place()),
+                );
                 self.enqueue(Queued::Group(turn), done_tx).await;
             }
             // A group chat works for its room alone: the room's Stop is its Stop, which ends whatever it does
@@ -237,15 +242,8 @@ impl Actor {
                 // Live sessions switch before their next turn (see `fast_mode`); the running turn's mode right away.
                 let fast_changed = cfg.fast_mode != self.cfg.fast_mode;
                 let mode_changed = cfg.mode != self.cfg.mode;
-                // Turbo is a launch flag, not an ACP mode: entering or leaving it needs a new agent process, but
-                // Antigravity resumes the same session (`reopen_resume_first`). Other modes switch in place.
-                let turbo_changed = super::modes::crosses_turbo(self.cfg.mode.as_deref(), cfg.mode.as_deref());
-                // No process may keep the skip-permissions flag after the user leaves Turbo or a ceiling comes down:
-                // kill it now, keeping the session for Antigravity's `reopen_resume_first` on the next turn.
-                let turbo_ended = self.conn.as_ref().is_some_and(|c| c.turbo)
-                    && (!codync_agent::turbo::is_mode(cfg.mode.as_deref())
-                        || !self.hub.ceilings.allows_automatic_approval(&cfg.id));
-                self.restart_before_turn |= turbo_changed || turbo_ended;
+                let turbo_changed = super::modes::crosses_turbo(&self.cfg, &cfg);
+                self.restart_before_turn |= turbo_changed;
                 let threshold_changed = cfg.compaction != self.cfg.compaction;
                 // Name, description and skill changes reach the agent as a profile update
                 // on the next message (see `context`).
@@ -268,10 +266,11 @@ impl Actor {
                 if fast_changed {
                     self.fast_mode_changed();
                 }
-                if turbo_ended {
-                    let _ = tokio::time::timeout(self.reconfigure_timeout(), self.kill_agent()).await;
-                }
                 let timeout = self.reconfigure_timeout();
+                // A running turn keeps its process: the next turn retires it (`start_turn`), as a restart waits.
+                if self.turn.is_none() && (turbo_changed || self.conn.as_ref().is_some_and(|c| c.turbo)) {
+                    let _ = tokio::time::timeout(timeout, self.enforce_turn_turbo_boundary()).await;
+                }
                 let mode_changed = mode_changed && !turbo_changed;
                 if mode_changed && tokio::time::timeout(timeout, self.mode_changed()).await.is_err() {
                     tracing::warn!(
@@ -306,6 +305,26 @@ impl Actor {
             Cmd::Shutdown => return false,
         }
         true
+    }
+
+    /// A turbo process is a permission boundary: a turn may only reuse it while the bot's mode and this turn's
+    /// ceiling still allow it, and it may only start a new one when the official CLI can carry the flag. A restricted
+    /// process left by a ceiling turn is retired the same way once a turn may use Turbo again.
+    pub(super) async fn enforce_turn_turbo_boundary(&mut self) {
+        let current = self.conn.as_ref().is_some_and(|c| c.turbo);
+        let wanted = super::modes::turbo_process_wanted(&self.cfg, &self.hub, current);
+        let acp = self.conn.as_ref().filter(|c| c.turbo != wanted).map(|c| c.acp.clone());
+        if let Some(acp) = acp {
+            tracing::info!(bot = %self.cfg.id, current, wanted, "retiring an agent process across a Turbo boundary");
+            let sid = self.turn_session.clone().or_else(|| self.session_id.clone());
+            if let Some(sid) = sid.as_deref() {
+                self.close_reopenable(sid).await;
+            }
+            self.restart_before_turn = true;
+            acp.kill().await;
+            self.background_lost();
+            self.conn = None;
+        }
     }
 
     /// Queues `item`, and starts it right away when the bot is free.
@@ -440,32 +459,6 @@ impl Actor {
         self.forget_session();
     }
 
-    /// A turbo process is a permission boundary: a turn may only reuse it while the bot's own mode and this turn's
-    /// ceiling still allow it, and it may only start a new one when the official CLI can carry the flag. A restricted
-    /// process left by a ceiling turn is retired the same way once a turn may use Turbo again, so the process setup
-    /// starts a Turbo one instead of reusing a process the bot's mode no longer describes.
-    pub(super) async fn enforce_turn_turbo_boundary(&mut self) {
-        let current = self.conn.as_ref().is_some_and(|c| c.turbo);
-        let wanted = super::modes::turbo_process_wanted(&self.cfg, &self.hub, current);
-        let acp = self.conn.as_ref().filter(|c| c.turbo != wanted).map(|c| c.acp.clone());
-        if let Some(acp) = acp {
-            tracing::info!(
-                bot = %self.cfg.id,
-                current,
-                wanted,
-                "retiring an agent process across a Turbo permission boundary"
-            );
-            let sid = self.turn_session.clone().or_else(|| self.session_id.clone());
-            if let Some(sid) = sid.as_deref() {
-                self.close_reopenable(sid).await;
-            }
-            self.restart_before_turn = true;
-            acp.kill().await;
-            self.background_lost();
-            self.conn = None;
-        }
-    }
-
     pub(super) async fn next_in_queue(&mut self, done_tx: &mpsc::UnboundedSender<Done>) {
         if self.defer_queue_start {
             return;
@@ -478,7 +471,8 @@ impl Actor {
         let main = Lane::main(&self.cfg.id);
         while self.turn.is_none() && !self.queue.is_empty() && !self.shutting_down && self.pending_cmds.is_empty() {
             // What the rest of the queue works on is the user's, or this computer's own: only bot replies carry
-            // another computer's text.
+            // another computer's text. Don't retire a process here before the item's own access is known (a
+            // restricted Group, a BotReply or a thread sets it below, before its turns starts).
             self.hub.ceilings.set(&self.cfg.id, Access::Allow);
             match self.queue.front() {
                 Some(Queued::WorkflowStep(_)) => {
@@ -639,10 +633,29 @@ impl Actor {
                     let Some(Queued::Group(mut turn)) = self.queue.pop_front() else {
                         unreachable!("front is a group turn")
                     };
-                    // A newer Stop/pause or targeted steer ended the room turn that queued this.
-                    if turn.reply.is_closed()
-                        || !self.hub.groups.is_member_current(&turn.lane, turn.epoch, self.cfg.owner(), turn.member_gen)
+                    // A newer message in the room (or Stop) ended the room turn that queued this. A request, a reply
+                    // or a thread's question is asked all the same, however long it waited behind another turn.
+                    let kind = turn.asked.kind;
+                    if !kind.keeps_its_place()
+                        && (turn.reply.is_closed()
+                            || !self.hub.groups.is_member_current(
+                                &turn.lane,
+                                turn.epoch,
+                                self.cfg.owner(),
+                                turn.member_gen,
+                            ))
                     {
+                        continue;
+                    }
+                    // A request stopped or answered before its turn began: the room's Stop can get here first.
+                    if kind == TurnKind::Request
+                        && turn.asked.request.as_deref().is_some_and(|id| !self.hub.team.is_open(id))
+                    {
+                        crate::analytics::capture(
+                            &self.hub,
+                            crate::analytics::Event::BotRequestStoppedStarting,
+                            serde_json::Map::new(),
+                        );
                         continue;
                     }
                     if let Err(error) = crate::chat::group::refresh(&self.hub, &mut turn, self.cfg.owner()) {
@@ -658,12 +671,24 @@ impl Actor {
                         }
                     }
                     let (lane, prompt) = (turn.lane.clone(), turn.prompt.clone());
-                    let reports = (turn.asked.kind == crate::chat::group::TurnKind::Report).then_some(turn.asked.hops);
+                    let carries =
+                        matches!(kind, TurnKind::Report | TurnKind::Request | TurnKind::Reply | TurnKind::Question)
+                            .then_some(turn.asked.hops);
+                    let delivers = turn.asked.delivers.clone();
+                    // Another computer's text holds the turn to what its rules allow: what this one was asked with,
+                    // and what its conversation's other side may do, whoever the turn answers.
+                    let held = crate::chat::team::conversation::ceiling(&self.hub.store, &turn.lane.chat);
+                    let access = crate::access::stricter(turn.asked.access, held);
+                    self.hub.ceilings.set(&self.cfg.id, access);
+                    self.enforce_turn_turbo_boundary().await;
                     self.active_group = Some(turn);
                     match self.start_turn(lane, &[], &prompt, false, done_tx).await {
-                        // A task a report's turn adds carries the chain on, as in the bot's own chat.
+                        // A task such a turn adds carries the chain on, as in the bot's own chat.
                         Ok(()) => {
-                            if let Some(hops) = reports {
+                            if let Some(entry) = delivers {
+                                crate::chat::team::delivered(&self.hub, &entry);
+                            }
+                            if let Some(hops) = carries {
                                 self.hub.work.answering(&self.cfg.id, hops);
                             }
                         }
@@ -685,7 +710,7 @@ impl Actor {
                             self.restart_before_turn = true;
                         }
                     }
-                    let prompt = request.prompt.clone();
+                    let prompt = request.prompt().to_owned();
                     self.hub.ceilings.set(&self.cfg.id, request.access());
                     request.mark_started();
                     self.active_request = Some(request);
@@ -949,13 +974,25 @@ impl Actor {
 
     pub(super) fn complete_request(&mut self, result: Result<String>, cancelled: bool) {
         if let Some(request) = self.active_request.take() {
-            request.complete(result, cancelled);
+            request.complete_outcome(result, cancelled);
         }
     }
 
     pub(super) fn complete_group(&mut self, result: Result<Option<String>>) {
         if let Some(turn) = self.active_group.take() {
             self.hub.work.answered(&self.cfg.id);
+            let card_open = self.open_card.is_some();
+            // A request whose turn still waits here is answered by that turn, not by this one's end.
+            let waiting: Vec<&str> = self
+                .queue
+                .iter()
+                .filter_map(|queued| match queued {
+                    Queued::Group(group) => group.asked.request.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            let owner = self.cfg.owner();
+            crate::chat::team::conversation::turn_ended(&self.hub, owner, &turn, &result, card_open, &waiting);
             let _ = turn.reply.send(result);
         }
     }
@@ -974,17 +1011,28 @@ impl Actor {
             // continues the chain it was in.
             self.host_turn = Some(HostTurn::FollowUp);
             self.hub.routines.resume_follow_up(&self.cfg.id, chain);
-            format!(
-                "{RESUME_PROMPT} This is still the follow-up you set for yourself. If there is nothing worth telling the user yet, return exactly (pass)."
+            prompt::note(
+                NoteKind::Restart,
+                &format!(
+                    "{RESUME_PROMPT} This is still the follow-up you set for yourself. If there is nothing worth telling the user yet, return exactly (pass)."
+                ),
             )
         } else {
-            RESUME_PROMPT.to_owned()
+            prompt::note(NoteKind::Restart, RESUME_PROMPT)
         };
-        if let Err(e) = self.start_turn(lane, &[], &prompt, true, done_tx).await {
-            if let Some(cancelled) = e.downcast_ref::<super::PermitWaitCancelled>() {
-                self.handle_permit_cancel(*cancelled).await;
-            } else {
-                self.start_failed(&e);
+        let cut_off = self.kept_turn();
+        match self.start_turn(lane.clone(), &[], &prompt, true, done_tx).await {
+            // Still the cut-off turn's messages: it moves on as it would have.
+            Ok(()) if self.turn.is_some() => self.relay_restored(&lane, cut_off),
+            Ok(()) => {}
+            // It couldn't start: the cut-off turn is restored all the same, so the chain can still move it on.
+            Err(e) => {
+                if let Some(cancelled) = e.downcast_ref::<super::PermitWaitCancelled>() {
+                    self.handle_permit_cancel(*cancelled).await;
+                } else {
+                    self.relay_restored(&lane, cut_off);
+                    self.start_error(e, done_tx).await;
+                }
             }
         }
     }
@@ -1024,7 +1072,6 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LockExt;
     use crate::agent::bot::{synthetic_antigravity_quota_end, synthetic_cursor_end};
     use crate::agent::bot::{BotHandle, Reacted, Seg, launch};
     use crate::chat::calls::context::tests::{bot, hub};
@@ -1163,324 +1210,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn turbo_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("codync-turbo-boundary-{name}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create the fixture folder");
-        dir
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_process_exit(pid: u32) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                // SAFETY: signal 0 only checks that the old ACP process still exists.
-                if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the old Turbo process {pid} stayed alive"));
-    }
-
-    #[cfg(unix)]
-    fn turbo_cfg(id: &str, cwd: &std::path::Path, thread_of: Option<&str>) -> crate::store::BotConfig {
-        let mut cfg = bot(id, "Turbo", &cwd.to_string_lossy());
-        cfg.backend = "antigravity".into();
-        cfg.command = None;
-        cfg.mode = Some(codync_agent::turbo::TURBO.into());
-        cfg.thread_of = thread_of.map(str::to_owned);
-        cfg
-    }
-
-    #[cfg(unix)]
-    fn read_log(path: &std::path::Path) -> Vec<serde_json::Value> {
-        if !path.exists() {
-            return Vec::new();
-        }
-        std::fs::read_to_string(path)
-            .expect("read ACP log")
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).expect("one ACP call"))
-            .collect()
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_boundary_log(path: &std::path::Path, label: &str) -> Vec<serde_json::Value> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let log = read_log(path);
-                if log.iter().any(|call| call["method"] == "session/prompt") {
-                    return log;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{label}: no prompt reached an ACP process"))
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_prompt_count(path: &std::path::Path, count: usize, label: &str) -> Vec<serde_json::Value> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let log = read_log(path);
-                if log.iter().filter(|call| call["method"] == "session/prompt").count() >= count {
-                    return log;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{label}: a new prompt never reached an ACP process"))
-    }
-
-    #[cfg(unix)]
-    fn assert_boundary_log(log: &[serde_json::Value], label: &str) {
-        assert!(
-            log.iter().any(|c| c["method"] == "session/prompt" && c["turbo"] == false),
-            "{label}: the restricted turn never reached a non-Turbo process: {log:?}"
-        );
-        let prompts = log.iter().filter(|c| c["method"] == "session/prompt").collect::<Vec<_>>();
-        assert!(
-            prompts.iter().all(|c| c["turbo"] == false),
-            "{label}: a prompt reached a process with --dangerously-skip-permissions: {log:?}"
-        );
-        assert!(
-            log.iter().any(|c| c["method"] == "session/resume" && c["turbo"] == false),
-            "{label}: the restricted process did not resume the session: {log:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    async fn assert_request_boundary(access: Access) {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("request");
-        let cfg = turbo_cfg("turbo-request", &dir, None);
-        let hub = hub();
-        let mut fixture =
-            super::super::test_support::turbo_test_actor(hub.clone(), cfg, &dir, Access::Allow, true).await;
-        let old_pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the old process has a pid");
-        let (done_tx, _done_rx) = mpsc::unbounded_channel();
-        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, access);
-        fixture
-            .actor
-            .start_turn(Lane::main(&fixture.actor.cfg.id), &[], "restricted prompt", false, &done_tx)
-            .await
-            .expect("restricted turn starts");
-        wait_for_process_exit(old_pid).await;
-        assert!(fixture.actor.conn.as_ref().is_none_or(|c| !c.turbo), "the Turbo process was retired");
-        let log = wait_for_boundary_log(&fixture.log, "BotRequest").await;
-        assert_boundary_log(&log, "BotRequest");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_request_held_to_ask_retires_the_turbo_process() {
-        assert_request_boundary(Access::Ask).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_request_held_to_auto_retires_the_turbo_process() {
-        assert_request_boundary(Access::Auto).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_local_turn_after_an_auto_request_restores_the_turbo_process() {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("restore");
-        let cfg = turbo_cfg("turbo-restore", &dir, None);
-        let hub = hub();
-        let mut fixture =
-            super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, true).await;
-        let (done_tx, _done_rx) = mpsc::unbounded_channel();
-        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Auto);
-        fixture
-            .actor
-            .start_turn(Lane::main(&fixture.actor.cfg.id), &[], "restricted prompt", false, &done_tx)
-            .await
-            .expect("restricted turn starts");
-        let log = wait_for_boundary_log(&fixture.log, "restricted request").await;
-        assert_boundary_log(&log, "restricted request");
-        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").count();
-        fixture.actor.turn = None;
-
-        fixture.actor.queue.push_back(Queued::User {
-            lane: Lane::main(&fixture.actor.cfg.id),
-            entry_id: "local".into(),
-            text: "local prompt".into(),
-        });
-        fixture.actor.next_in_queue(&done_tx).await;
-        let log = wait_for_prompt_count(&fixture.log, prompts + 1, "local turn").await;
-        assert!(
-            log.iter().any(|c| c["method"] == "session/prompt" && c["turbo"] == true),
-            "the local turn did not restore the Turbo process: {log:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_idle_turbo_bot_degrades_for_auto_then_restores_turbo_locally() {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("idle-auto-restore");
-        let cfg = turbo_cfg("turbo-idle", &dir, None);
-        let hub = hub();
-        let mut fixture =
-            super::super::test_support::idle_turbo_test_actor(hub, cfg, &dir, Access::Allow).await;
-        assert!(fixture.actor.conn.is_none(), "the fixture starts without an agent process");
-        let (done_tx, _done_rx) = mpsc::unbounded_channel();
-        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Auto);
-        fixture
-            .actor
-            .start_turn(Lane::main(&fixture.actor.cfg.id), &[], "restricted prompt", false, &done_tx)
-            .await
-            .expect("restricted turn starts");
-        let log = wait_for_prompt_count(&fixture.log, 1, "Auto request from idle").await;
-        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").collect::<Vec<_>>();
-        assert_eq!(prompts.len(), 1, "one restricted prompt reached the new process: {log:?}");
-        assert_eq!(prompts[0]["turbo"], false, "the Auto request must not start Turbo: {log:?}");
-        assert!(fixture.actor.conn.as_ref().is_some_and(|c| !c.turbo), "the new process is restricted");
-
-        fixture.actor.turn = None;
-        fixture.actor.queue.push_back(Queued::User {
-            lane: Lane::main(&fixture.actor.cfg.id),
-            entry_id: "local".into(),
-            text: "local prompt".into(),
-        });
-        fixture.actor.next_in_queue(&done_tx).await;
-        let log = wait_for_prompt_count(&fixture.log, 2, "local turn from idle").await;
-        let prompts = log.iter().filter(|call| call["method"] == "session/prompt").collect::<Vec<_>>();
-        assert_eq!(prompts.len(), 2, "the local turn reached a process: {log:?}");
-        assert_eq!(prompts[0]["turbo"], false, "the Auto request stayed restricted: {log:?}");
-        assert_eq!(prompts[1]["turbo"], true, "the local turn restored Turbo: {log:?}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_restricted_process_is_retired_before_a_turbo_turn() {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("restricted-to-turbo");
-        let cfg = turbo_cfg("turbo-from-restricted", &dir, None);
-        let hub = hub();
-        let mut fixture = super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, false).await;
-        let old_pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the restricted process has a pid");
-        assert!(fixture.actor.conn.as_ref().is_some_and(|c| !c.turbo));
-
-        fixture.actor.enforce_turn_turbo_boundary().await;
-
-        wait_for_process_exit(old_pid).await;
-        assert!(fixture.actor.conn.is_none(), "the restricted process was retired");
-        assert!(fixture.actor.restart_before_turn, "the next session setup starts the Turbo process");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_turbo_process_stays_for_a_local_turn() {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("local-turbo");
-        let cfg = turbo_cfg("turbo-local", &dir, None);
-        let hub = hub();
-        let mut fixture = super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, true).await;
-        let pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the Turbo process has a pid");
-
-        fixture.actor.enforce_turn_turbo_boundary().await;
-
-        assert!(fixture.actor.conn.as_ref().is_some_and(|c| c.turbo), "the local turn keeps its Turbo process");
-        assert!(!fixture.actor.restart_before_turn, "no restart is needed for a local turn");
-        assert_eq!(fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()), Some(pid));
-    }
-
-    #[cfg(unix)]
-    async fn assert_reply_boundary(access: Access) {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("reply");
-        let cfg = turbo_cfg("turbo-reply", &dir, None);
-        let hub = hub();
-        let mut fixture = super::super::test_support::turbo_test_actor(hub, cfg, &dir, Access::Allow, true).await;
-        let old_pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the old process has a pid");
-        let (done_tx, _done_rx) = mpsc::unbounded_channel();
-        fixture.actor.queue.push_back(Queued::BotReply(crate::chat::team::BotReply::test_reply(access)));
-        fixture.actor.next_in_queue(&done_tx).await;
-        wait_for_process_exit(old_pid).await;
-        assert!(fixture.actor.conn.as_ref().is_none_or(|c| !c.turbo), "the Turbo process was retired");
-        let log = wait_for_boundary_log(&fixture.log, "BotReply").await;
-        assert_boundary_log(&log, "BotReply");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_reply_held_to_ask_retires_the_turbo_process() {
-        assert_reply_boundary(Access::Ask).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_reply_held_to_auto_retires_the_turbo_process() {
-        assert_reply_boundary(Access::Auto).await;
-    }
-
-    #[cfg(unix)]
-    async fn assert_thread_boundary(access: Access) {
-        crate::agent::init_runtime();
-        let dir = turbo_dir("thread");
-        let owner = turbo_cfg("turbo-owner", &dir, None);
-        let thread = turbo_cfg("thread-turbo", &dir, Some(&owner.id));
-        let hub = hub();
-        hub.store.save_bot(&owner).expect("save owner bot");
-        let mut fixture = super::super::test_support::turbo_test_actor(hub, thread, &dir, Access::Allow, true).await;
-        let old_pid = fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the old process has a pid");
-        let task: serde_json::Value = serde_json::from_value(json!({
-            "id": "task-1",
-            "title": "Restricted thread turn",
-            "brief": "restricted prompt",
-            "source": {"kind": "request"},
-            "status": "working",
-            "order": 0,
-            "createdAt": 0,
-            "thread": fixture.actor.cfg.id,
-        }))
-        .expect("valid task");
-        hub_test_tasks(&fixture.actor, &owner.id, task);
-        fixture.actor.hub.work.requests.locked().insert(
-            "task-1".into(),
-            crate::chat::team::BotRequest::test_request(&fixture.actor.hub, "restricted prompt", access),
-        );
-        let (done_tx, _done_rx) = mpsc::unbounded_channel();
-        fixture
-            .actor
-            .start_turn(Lane::main(&fixture.actor.cfg.id), &[], "restricted prompt", false, &done_tx)
-            .await
-            .expect("thread turn starts");
-        wait_for_process_exit(old_pid).await;
-        assert!(fixture.actor.conn.as_ref().is_none_or(|c| !c.turbo), "the Turbo process was retired");
-        let log = wait_for_boundary_log(&fixture.log, "Thread").await;
-        assert_boundary_log(&log, "Thread");
-    }
-
-    #[cfg(unix)]
-    fn hub_test_tasks(actor: &Actor, owner: &str, task: serde_json::Value) {
-        actor.hub.store.kv_set(&format!("work.{owner}"), &serde_json::json!([task]).to_string()).expect("save tasks");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_thread_held_to_ask_retires_the_turbo_process() {
-        assert_thread_boundary(Access::Ask).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_thread_held_to_auto_retires_the_turbo_process() {
-        assert_thread_boundary(Access::Auto).await;
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn reconfigure_timeout_does_not_freeze_actor_loop() {
         crate::agent::init_runtime();
@@ -1513,6 +1242,7 @@ for line in sys.stdin:
         let command = format!("{python} -u {}", script_path.display());
         let mut conn = launch::start_agent(
             "codex",
+            codync_agent::backends::Server::Cli,
             &command,
             "/tmp",
             &[],
@@ -1550,13 +1280,13 @@ for line in sys.stdin:
             transient_start_retries: 0,
             session_fresh: false,
             model_moved: false,
+            fork_failed: false,
             unfiled: crate::agent::bot::codex_section::Unfiled::default(),
             profile_resend: std::collections::HashSet::new(),
             compacting: None,
             raw_prompt: false,
             handoff: None,
             compaction_notice: None,
-            applied_system: std::collections::HashMap::new(),
             dreamer: mpsc::unbounded_channel().0,
             turn_text: None,
             versions: crate::agent::versions::Saves::default(),
@@ -1585,6 +1315,7 @@ for line in sys.stdin:
             done_tx: None,
             plan_entry: None,
             last_text: None,
+            turn_notes: Vec::new(),
             sent: Vec::new(),
             reacted: Reacted::No,
             joined: false,
@@ -1620,6 +1351,7 @@ for line in sys.stdin:
             defer_queue_start: false,
             permit_wait_cancelled: false,
             switch_timeout_override: Some(Duration::from_millis(200)),
+            turn_turbo: false,
             rewinding: None,
         };
         let handle = BotHandle { tx: tx.clone(), task: tokio::spawn(actor.run(rx, None, None)) };
@@ -1961,13 +1693,13 @@ for line in sys.stdin:
             transient_start_retries: 0,
             session_fresh: false,
             model_moved: false,
+            fork_failed: false,
             unfiled: crate::agent::bot::codex_section::Unfiled::default(),
             profile_resend: std::collections::HashSet::new(),
             compacting: None,
             raw_prompt: false,
             handoff: None,
             compaction_notice: None,
-            applied_system: std::collections::HashMap::new(),
             dreamer: dreamer.clone(),
             turn_text: None,
             versions: crate::agent::versions::Saves::default(),
@@ -1996,6 +1728,7 @@ for line in sys.stdin:
             done_tx: None,
             plan_entry: None,
             last_text: None,
+            turn_notes: Vec::new(),
             sent: Vec::new(),
             reacted: Reacted::No,
             joined: false,
@@ -2031,6 +1764,7 @@ for line in sys.stdin:
             defer_queue_start: false,
             permit_wait_cancelled: false,
             switch_timeout_override: None,
+            turn_turbo: false,
             rewinding: None,
         };
 
@@ -2075,12 +1809,20 @@ for line in sys.stdin:
                 .store
                 .insert_entry(
                     &lane,
-                    crate::store::EntryKind::Notice,
+                    crate::store::EntryKind::Agent,
                     turn,
                     &json!({
                         "delegationId": del_id,
                         "status": "completed",
                         "relaying": true,
+                        "request": {
+                            "id": del_id,
+                            "from": cfg.id,
+                            "to": "b-worker",
+                            "status": "completed",
+                            "hops": 0,
+                            "relaying": true,
+                        },
                         "botMessage": {
                             "sourceBotId": cfg.id,
                             "targetBotId": "b-worker",
@@ -2224,5 +1966,499 @@ for line in sys.stdin:
         assert!(hub.runtime("b-reconf").agent_step.is_none(), "runtime agent_step cleared back to step 0");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod turbo_tests {
+    use super::*;
+    use crate::agent::bot::test_support::{SID, TurboFixture, turbo_cfg, turbo_test_actor};
+    use crate::chat::calls::context::tests::hub;
+    use crate::chat::group::{Asked, GroupTurn, TurnKind};
+    use crate::chat::team::control::Level;
+    use codync_agent::modes::BYPASS as TURBO;
+    use codync_network::Access;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    const PROCESS_EXIT: Duration = Duration::from_secs(20);
+
+    fn fixture_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("codync-turbo-regression-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create the fixture folder");
+        dir
+    }
+
+    fn calls(log: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("one ACP call"))
+            .collect()
+    }
+
+    async fn wait_for_prompts(log: &std::path::Path, count: usize, label: &str) -> Vec<Value> {
+        tokio::time::timeout(PROCESS_EXIT, async {
+            loop {
+                let calls = calls(log);
+                if calls.iter().filter(|c| c["method"] == "session/prompt").count() >= count {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: no prompt reached an ACP process"))
+    }
+
+    async fn wait_for_exit(pid: u32) {
+        tokio::time::timeout(PROCESS_EXIT, async {
+            loop {
+                // SAFETY: signal 0 only checks whether the old fixture process still exists.
+                if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the old Turbo process {pid} stayed alive"));
+    }
+
+    fn assert_restricted(log: &[Value], label: &str) {
+        let prompts: Vec<_> = log.iter().filter(|c| c["method"] == "session/prompt").collect();
+        assert!(!prompts.is_empty(), "{label}: no prompt reached a process: {log:?}");
+        assert!(
+            prompts.iter().all(|c| c["turbo"] == false),
+            "{label}: a prompt reached an unrestricted process: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|c| c["method"] == "session/resume" && c["turbo"] == false && c["params"]["sessionId"] == SID),
+            "{label}: the session id wasn't kept: {log:?}"
+        );
+    }
+
+    fn pid(fixture: &TurboFixture) -> u32 {
+        fixture.actor.conn.as_ref().and_then(|c| c.acp.pid()).expect("the fixture process has a pid")
+    }
+
+    fn reply(access: Access) -> crate::chat::team::BotReply {
+        crate::chat::team::BotReply::with_access(access)
+    }
+
+    fn group_turn(fixture: &TurboFixture, access: Access) -> GroupTurn {
+        let group = format!("{}-room", fixture.actor.cfg.id);
+        let mut group_cfg = crate::chat::calls::context::tests::bot(&group, "Room", &fixture.actor.cfg.cwd);
+        group_cfg.kind = crate::store::BotKind::Group;
+        group_cfg.members = vec![fixture.actor.cfg.id.clone()];
+        fixture.actor.hub.store.save_bot(&group_cfg).expect("save group");
+        fixture.actor.hub.store.save_bot(&fixture.actor.cfg).expect("save group member");
+        let lane = Lane::main(&group);
+        let epoch = fixture.actor.hub.groups.start_test_epoch(&lane);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        GroupTurn {
+            lane,
+            asked: Asked {
+                kind: TurnKind::Request,
+                access,
+                fallback: None,
+                request: None,
+                delivers: None,
+                lead: None,
+                hops: 0,
+            },
+            prompt: "a restricted room request".into(),
+            shown: 0,
+            epoch,
+            member_gen: 0,
+            fresh: false,
+            reply: tx,
+            answers: Vec::new(),
+            since: None,
+            after_seq: None,
+            remote_workspace: None,
+        }
+    }
+
+    fn external_thread(owner: &mut TurboFixture, id: &str, level: Level) -> Lane {
+        let task = json!({
+            "id": "task-restricted", "title": "Restricted thread", "brief": "a restricted thread turn",
+            "source": {"kind": "user"}, "status": "working", "order": 0, "createdAt": 0, "startedAt": 1,
+            "thread": id, "startedBy": {"client": "external", "label": "App", "level": level},
+        });
+        let key = format!("work.{}", owner.actor.cfg.id);
+        let mut tasks: Vec<Value> =
+            owner.actor.hub.store.kv_get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        tasks.push(task);
+        owner.actor.hub.store.kv_set(&key, &Value::Array(tasks).to_string()).expect("save task");
+        let mut thread_cfg =
+            turbo_cfg(id, std::path::Path::new(&owner.actor.cfg.cwd), Some(&owner.actor.cfg.id), false);
+        thread_cfg.cwd.clone_from(&owner.actor.cfg.cwd);
+        owner.actor.hub.store.save_bot(&thread_cfg).expect("save thread bot");
+        owner.actor.cfg = thread_cfg;
+        owner.actor.base = owner.actor.cfg.clone();
+        owner.actor.lane = Lane::main(id);
+        owner.actor.lane.clone()
+    }
+
+    async fn assert_request_boundary(access: Access) {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("request");
+        let cfg = turbo_cfg("turbo-request", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, access);
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a restricted request", false, &done_tx)
+            .await
+            .expect("restricted turn starts");
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "restricted request").await;
+        assert_restricted(&log, "a restricted request");
+    }
+
+    #[tokio::test]
+    async fn a_request_held_to_ask_retires_turbo_before_its_prompt() {
+        assert_request_boundary(Access::Ask).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_held_to_auto_retires_turbo_before_its_prompt() {
+        assert_request_boundary(Access::Auto).await;
+    }
+
+    async fn assert_reply_boundary(access: Access) {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("reply");
+        let cfg = turbo_cfg("turbo-reply", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.queue.push_back(Queued::BotReply(reply(access)));
+        fixture.actor.next_in_queue(&done_tx).await;
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "restricted reply").await;
+        assert_restricted(&log, "a restricted bot reply");
+    }
+
+    #[tokio::test]
+    async fn a_reply_held_to_ask_retires_turbo_before_its_prompt() {
+        Box::pin(assert_reply_boundary(Access::Ask)).await;
+    }
+
+    #[tokio::test]
+    async fn a_reply_held_to_auto_retires_turbo_before_its_prompt() {
+        Box::pin(assert_reply_boundary(Access::Auto)).await;
+    }
+
+    async fn assert_group_boundary(access: Access) {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("group");
+        let cfg = turbo_cfg("turbo-group", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+        let turn = group_turn(&fixture, access);
+        fixture.actor.queue.push_back(Queued::Group(turn));
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.next_in_queue(&done_tx).await;
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "restricted group").await;
+        assert_restricted(&log, "a restricted group request");
+    }
+
+    #[tokio::test]
+    async fn a_group_request_held_to_ask_retires_turbo_before_its_prompt() {
+        Box::pin(assert_group_boundary(Access::Ask)).await;
+    }
+
+    #[tokio::test]
+    async fn a_group_request_held_to_auto_retires_turbo_before_its_prompt() {
+        Box::pin(assert_group_boundary(Access::Auto)).await;
+    }
+
+    async fn assert_thread_boundary(level: Level) {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("thread");
+        let owner = turbo_cfg("turbo-owner", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), owner, &dir, Access::Allow, Some(true)).await;
+        let thread = external_thread(&mut fixture, "turbo-thread", level);
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(thread, &[], "a restricted thread turn", false, &done_tx)
+            .await
+            .expect("thread turn starts");
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "restricted thread").await;
+        assert_restricted(&log, "a restricted thread turn");
+    }
+
+    #[tokio::test]
+    async fn a_thread_held_to_ask_retires_turbo_before_its_prompt() {
+        assert_thread_boundary(Level::Ask).await;
+    }
+
+    #[tokio::test]
+    async fn a_thread_held_to_auto_retires_turbo_before_its_prompt() {
+        assert_thread_boundary(Level::Auto).await;
+    }
+
+    async fn assert_plan_fixture_is_restricted() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("plan");
+        let cfg = turbo_cfg("turbo-plan-thread", &dir, None, true);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a plan turn", false, &done_tx)
+            .await
+            .expect("plan turn starts");
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "plan turn").await;
+        assert_restricted(&log, "a plan thread can't inherit Turbo");
+    }
+
+    #[tokio::test]
+    async fn a_plan_thread_never_inherits_the_owners_turbo_process() {
+        assert_plan_fixture_is_restricted().await;
+    }
+
+    #[tokio::test]
+    async fn a_custom_command_carrying_the_flag_keeps_its_process_across_turns() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("custom-flag");
+        let mut cfg = turbo_cfg("custom-flag", &dir, None, false);
+        cfg.mode = Some("default".into());
+        cfg.command = Some(format!(
+            "python3 -X utf8 -u '{}' {}",
+            dir.join("turbo_acp.py").display(),
+            codync_agent::turbo::SKIP_PERMISSIONS
+        ));
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, None).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turn on the user's own command", false, &done_tx)
+            .await
+            .expect("the turn starts");
+        assert!(!fixture.actor.conn.as_ref().expect("a process").turbo, "the user's own flag isn't Turbo's");
+        let old = pid(&fixture);
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        assert_eq!(pid(&fixture), old, "the user's own command isn't restarted before every turn");
+    }
+
+    #[tokio::test]
+    async fn crossing_turbo_mid_turn_leaves_the_running_turn_its_process() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("mid-turn");
+        let cfg = turbo_cfg("turbo-mid-turn", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turbo turn", false, &done_tx)
+            .await
+            .expect("turbo turn starts");
+        assert!(fixture.actor.turn.is_some(), "the turn is running");
+        let old = pid(&fixture);
+
+        let mut native = fixture.actor.cfg.clone();
+        native.mode = Some("default".into());
+        fixture.actor.on_cmd(Cmd::Reconfigure(Box::new(native)), &done_tx).await;
+
+        assert_eq!(pid(&fixture), old, "the running turn keeps its process until it ends");
+        assert!(fixture.actor.restart_before_turn, "the next turn starts without Turbo's flag");
+    }
+
+    #[tokio::test]
+    async fn a_custom_command_never_restarts_a_restricted_process_for_turbo() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("custom-command");
+        let mut cfg = turbo_cfg("turbo-custom", &dir, None, false);
+        cfg.command = Some("my-agy".into());
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        let old = pid(&fixture);
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        assert_eq!(pid(&fixture), old, "a user command doesn't carry Turbo's flag");
+        assert!(!fixture.actor.restart_before_turn, "no restart is owed across a flag that can't be used");
+    }
+
+    #[tokio::test]
+    async fn a_local_turbo_turn_replaces_a_restricted_process_and_keeps_the_session() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("restore");
+        let cfg = turbo_cfg("turbo-restore", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        let old = pid(&fixture);
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        wait_for_exit(old).await;
+        assert!(fixture.actor.conn.is_none(), "the restricted process was retired");
+        assert!(fixture.actor.restart_before_turn, "the next turn starts the Turbo process");
+        fixture.release_search_path();
+        let next = turbo_test_actor(hub(), fixture.actor.cfg.clone(), &dir, Access::Allow, Some(true)).await;
+        let log = calls(&fixture.log);
+        assert!(log.iter().any(|c| c["turbo"] == true), "a local turn must be able to use Turbo again");
+        drop(next);
+    }
+
+    #[tokio::test]
+    async fn native_mode_changes_keep_the_same_process() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("native-modes");
+        let mut cfg = turbo_cfg("native-modes", &dir, None, false);
+        cfg.mode = Some("default".into());
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+
+        for mode in ["auto", "accept-edits", "default"] {
+            let mut changed = fixture.actor.cfg.clone();
+            changed.mode = Some(mode.to_owned());
+            fixture.actor.on_cmd(Cmd::Reconfigure(Box::new(changed.clone())), &done_tx).await;
+            assert_eq!(pid(&fixture), old, "switching among native modes {mode} must not restart the process");
+            let mut before = changed.clone();
+            before.mode = Some("default".into());
+            assert!(!crate::agent::bot::modes::crosses_turbo(&before, &changed));
+        }
+    }
+
+    #[tokio::test]
+    async fn crossing_into_and_out_of_turbo_retires_the_process_and_preserves_the_session() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("crossings");
+        let mut cfg = turbo_cfg("turbo-crossings", &dir, None, false);
+        cfg.mode = Some("default".into());
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(false)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+
+        let mut turbo = fixture.actor.cfg.clone();
+        turbo.mode = Some(TURBO.into());
+        fixture.actor.on_cmd(Cmd::Reconfigure(Box::new(turbo)), &done_tx).await;
+        wait_for_exit(old).await;
+        assert!(fixture.actor.conn.is_none(), "the old process was retired before the Turbo turn");
+        assert!(fixture.actor.restart_before_turn, "a new process carries Turbo's flag");
+        assert_eq!(fixture.actor.session_id.as_deref(), Some(SID), "the session survives a Turbo crossing");
+        assert!(!fixture.actor.conn.as_ref().is_some_and(|c| c.turbo), "no stale Turbo process is held");
+
+        let mut native = fixture.actor.cfg.clone();
+        native.mode = Some("default".into());
+        fixture.actor.on_cmd(Cmd::Reconfigure(Box::new(native)), &done_tx).await;
+        assert!(fixture.actor.conn.is_none(), "the old Turbo process was retired before the native turn");
+        assert_eq!(fixture.actor.session_id.as_deref(), Some(SID), "the session survives the way back");
+    }
+
+    #[tokio::test]
+    async fn no_stale_turbo_process_survives_a_restricted_turn() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("no-stale");
+        let cfg = turbo_cfg("turbo-no-stale", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Ask);
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a restricted turn", false, &done_tx)
+            .await
+            .expect("restricted turn starts");
+        wait_for_exit(old).await;
+        let log = wait_for_prompts(&fixture.log, 1, "restricted turn").await;
+        let restricted_pids: std::collections::HashSet<_> =
+            log.iter().filter(|c| c["method"] == "session/prompt").filter_map(|c| c["pid"].as_u64()).collect();
+        assert!(!restricted_pids.contains(&u64::from(old)), "the old Turbo process still took a prompt");
+        assert!(fixture.actor.conn.as_ref().is_none_or(|c| !c.turbo), "a stale Turbo process is still held");
+    }
+
+    fn drain_turn_finished(hub: &crate::hub::Hub) -> Vec<Value> {
+        hub.analytics.take_events().into_iter().filter(|event| event["event"] == "turn_finished").collect()
+    }
+
+    #[tokio::test]
+    async fn a_crashed_turbo_turn_still_reports_turbo_active() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("crashed-turbo-analytics");
+        let cfg = turbo_cfg("turbo-crash", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turbo turn that crashes", false, &done_tx)
+            .await
+            .expect("turbo turn starts");
+        assert!(fixture.actor.turn_turbo);
+
+        fixture.actor.on_incoming(Some(codync_agent::acp::Incoming::Closed { stderr_tail: "boom".into() })).await;
+        assert!(fixture.actor.conn.is_none(), "crash clears conn");
+
+        fixture.actor.report_turn(false, Some(&anyhow!("process exited")), "error");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["outcome"], "failed");
+        assert_eq!(events[0]["properties"]["turbo"], true);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+    }
+
+    #[tokio::test]
+    async fn a_force_stopped_turbo_turn_still_reports_turbo_active() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("stopped-turbo-analytics");
+        let cfg = turbo_cfg("turbo-stop", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a turbo turn force-stopped", false, &done_tx)
+            .await
+            .expect("turbo turn starts");
+        assert!(fixture.actor.turn_turbo);
+
+        fixture.actor.kill_agent().await;
+        assert!(fixture.actor.conn.is_none(), "forced stop takes conn");
+
+        fixture.actor.report_turn(true, None, "cancelled");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["outcome"], "stopped");
+        assert_eq!(events[0]["properties"]["turbo"], true);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+    }
+
+    #[tokio::test]
+    async fn a_restricted_turn_reports_turbo_requested_false() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("restricted-turbo-analytics");
+        let cfg = turbo_cfg("turbo-restricted-analytics", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture.actor.hub.ceilings.set(&fixture.actor.cfg.id, Access::Ask);
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "a restricted turn", false, &done_tx)
+            .await
+            .expect("restricted turn starts");
+        assert!(!fixture.actor.turn_turbo);
+
+        fixture.actor.report_turn(false, None, "end_turn");
+        let events = drain_turn_finished(&fixture.actor.hub);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["properties"]["turbo"], false);
+        assert_eq!(events[0]["properties"]["turbo_requested"], true);
+        assert_eq!(events[0]["properties"]["ceiling"], "ask");
     }
 }

@@ -28,6 +28,16 @@ impl App {
                         m.error = None;
                     }
                 }
+                self.fetch_main_memory(&bot);
+            }
+            Reply::MemoryMain(bot) => {
+                for o in &mut self.overlays {
+                    if let Overlay::Memory(m) = o
+                        && m.bot == bot
+                    {
+                        m.main[usize::from(v["shared"] == true)] = Some(v.clone());
+                    }
+                }
             }
             Reply::MemorySaved(bot) => {
                 for o in &mut self.overlays {
@@ -63,6 +73,11 @@ impl App {
                     }
                 }
             }
+            Reply::ConnectorDetails(id, check) => self.connector_loaded(&id, check, Ok(&v)),
+            Reply::ConnectorKeysSaved(id) => {
+                self.fields_saved(v, "Saved");
+                self.connector_keys_saved(&id);
+            }
             Reply::CallEntries(call) => {
                 self.call_entries.insert(call, entries_of(&v));
             }
@@ -72,17 +87,6 @@ impl App {
             Reply::DevServerLogs(id) => {
                 let text = v["text"].as_str().unwrap_or_default().to_owned();
                 self.dev_server_logs(&id, Ok(text));
-            }
-            Reply::BotChat { bot, peer } => {
-                let entries = entries_of(&v);
-                for o in &mut self.overlays {
-                    if let Overlay::BotChat(c) = o
-                        && c.bot == bot
-                        && c.peer == peer
-                    {
-                        c.fetched = Some(entries.clone());
-                    }
-                }
             }
             Reply::Workflow(reply) => self.workflow_reply(reply, &v),
             Reply::Routines(bot) => {
@@ -120,6 +124,17 @@ impl App {
                     {
                         gear.lists = Some(lists.clone());
                         gear.failed = false;
+                    }
+                }
+            }
+            Reply::Mcp(backend, login, ask_id) => {
+                for overlay in &mut self.overlays {
+                    if let Overlay::Gear(gear) = overlay
+                        && gear.backend == backend
+                        && gear.login() == login.as_deref()
+                        && gear.ask_id == ask_id
+                    {
+                        gear.mcp = super::Mcp::parse(&v);
                     }
                 }
             }
@@ -241,6 +256,9 @@ impl App {
                 }
             }
             Reply::Models(key) => self.keep_models(key, &v),
+            Reply::ScopedModes(key) => {
+                self.scoped_modes.insert(key, Some(crate::tui::app::parse_modes(&v)));
+            }
             Reply::Downloaded => {
                 let paths: Vec<String> =
                     v["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect();
@@ -316,6 +334,9 @@ impl App {
             Reply::Models(key) => {
                 self.models.insert(key.clone(), Some(vec![]));
             }
+            Reply::ScopedModes(key) => {
+                self.scoped_modes.remove(key);
+            }
             Reply::RoutineSaved => {
                 if let Some(Overlay::Routine(f)) = self.overlays.last_mut() {
                     f.saving = false;
@@ -324,6 +345,12 @@ impl App {
             }
             Reply::ConnectorInstalled => {
                 self.connect_finished(ConnectOutcome::Failed, Some(ConnectFailure::Install));
+                self.sheet_error(&Reply::FieldsSaved, e);
+            }
+            Reply::ConnectorDetails(id, check) => self.connector_loaded(id, *check, Err(&e)),
+            // The keys are saved even when the check after them fails: the form says why, the page checks again.
+            Reply::ConnectorKeysSaved(id) => {
+                self.connector_keys_saved(id);
                 self.sheet_error(&Reply::FieldsSaved, e);
             }
             Reply::FieldsSaved | Reply::SectionRenamed { .. } | Reply::ThreadRenamed { .. } => {
@@ -374,17 +401,6 @@ impl App {
             Reply::Plan(task) => self.plan_read(task, Err(&e)),
             Reply::ThreadSent(task) => self.thread_sent(task, Err(e)),
             Reply::DevServerLogs(id) => self.dev_server_logs(id, Err(e)),
-            Reply::BotChat { bot, peer } => {
-                for o in &mut self.overlays {
-                    if let Overlay::BotChat(c) = o
-                        && c.bot == *bot
-                        && c.peer == *peer
-                    {
-                        c.fetched.get_or_insert_with(Vec::new);
-                    }
-                }
-                self.flash(&e);
-            }
             Reply::SkillDetails(id) => {
                 for o in &mut self.overlays {
                     if let Overlay::Skill(s) = o
@@ -420,6 +436,17 @@ impl App {
                 }
                 self.flash(&e);
             }
+            Reply::Mcp(backend, login, ask_id) => {
+                for o in &mut self.overlays {
+                    if let Overlay::Gear(gear) = o
+                        && gear.backend == *backend
+                        && gear.login() == login.as_deref()
+                        && gear.ask_id == *ask_id
+                    {
+                        gear.mcp = super::Mcp::Failed;
+                    }
+                }
+            }
             Reply::Workflow(reply) => self.workflow_failed(reply, &e),
             Reply::MemoryEdited(_)
             | Reply::MemoryNote(_)
@@ -427,7 +454,11 @@ impl App {
             | Reply::MemoryImported(_) => {
                 self.memory_edit_failed(e);
             }
-            Reply::Memory(_) | Reply::MemorySaved(_) | Reply::MemoryFile(_) | Reply::Routines(_) => {
+            Reply::Memory(_)
+            | Reply::MemoryMain(_)
+            | Reply::MemorySaved(_)
+            | Reply::MemoryFile(_)
+            | Reply::Routines(_) => {
                 for o in &mut self.overlays {
                     match o {
                         Overlay::Memory(m) => {
@@ -513,7 +544,6 @@ impl App {
     }
 }
 
-/// The entries in a host reply (`callEntries`, `botConversation`).
 /// What copying a routine's curl command says about where it works.
 fn webhook_copied(v: &Value) -> &'static str {
     if v["url"].is_string() {
@@ -525,6 +555,7 @@ fn webhook_copied(v: &Value) -> &'static str {
     }
 }
 
+/// The entries in a host reply (`callEntries`).
 fn entries_of(v: &Value) -> Vec<Entry> {
     v["entries"].as_array().into_iter().flatten().filter_map(Entry::parse).map(|(_, e)| e).collect()
 }

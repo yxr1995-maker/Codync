@@ -46,7 +46,9 @@ pub(super) fn chat(buf: &mut Buffer, r: Rect, app: &mut App, narrow: bool) {
     let mut sx = rput(buf, r.right() - 1, r.y, &status, ss.add_modifier(Modifier::BOLD));
     sx = super::dev_servers::in_header(buf, r, sx, app, &b);
     let room = sx.saturating_sub(x + 2);
-    if b.group {
+    // A conversation is named by its two sides already.
+    if b.conversation {
+    } else if b.group {
         let names: Vec<String> = b.members.iter().map(|m| app.author_name(Some(m))).collect();
         let meta = match b.projects.first() {
             Some(ws) => format!("group · {} · {}", tilde(ws, &app.home), names.join(", ")),

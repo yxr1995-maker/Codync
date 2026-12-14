@@ -189,7 +189,11 @@ async fn cross_machine_group_routes_mentions_and_round_two_handoffs() {
         loop {
             let log =
                 std::fs::read_to_string(common::folder(&desk.home, "B").join("prompts.jsonl")).unwrap_or_default();
-            if log.contains("Lead: @b over to you") {
+            if log
+                .lines()
+                .filter_map(|line| serde_json::from_str::<String>(line).ok())
+                .any(|prompt| prompt.contains("from=\"Lead\">\n@b over to you\n</room_message>"))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -544,9 +548,9 @@ async fn cross_machine_letter_body_contains_only_group_snapshot_and_no_credentia
     for expected in [
         "You are Reviewer on desk, one participant in a group chat (\"Payload Room\" — Verify wire payload hygiene)",
         "Other participants in the room:",
-        "[Group chat: \"Payload Room\" - with Lead]",
+        "<group_chat name=\"Payload Room\" with=\"Lead\">",
         "New messages in the room (oldest first):",
-        "User: @reviewer@desk inspect payload",
+        "from=\"user\">\n@reviewer@desk inspect payload\n</room_message>",
         "It's your turn, Reviewer on desk.",
     ] {
         assert!(letter_body.contains(expected), "missing {expected:?} in Letter::body: {letter_body}");
@@ -777,12 +781,20 @@ async fn bot_posts_to_cross_machine_group_via_message_group_and_wakes_remote_mem
         "missing Lead's persisted group entry: {entries:?}"
     );
 
-    // Reviewer saw `Lead: TRIGGER_REPLY check PR #656` (never `User:` and never Lead's 1-on-1 secret); B stayed idle.
+    // Reviewer saw `from="Lead">\nTRIGGER_REPLY check PR #656\n</room_message>` (never `from="user"` and never Lead's 1-on-1 secret); B stayed idle.
     let reviewer_prompts =
         std::fs::read_to_string(common::folder(&desk.home, "Reviewer").join("prompts.jsonl")).unwrap();
-    assert!(reviewer_prompts.contains("Lead: TRIGGER_REPLY check PR #656"), "{reviewer_prompts}");
-    assert!(!reviewer_prompts.contains("User: TRIGGER_REPLY"), "{reviewer_prompts}");
-    assert!(!reviewer_prompts.contains("PRIVATE_1ON1_SECRET_PAYLOAD"), "{reviewer_prompts}");
+    let decoded_prompts = reviewer_prompts
+        .lines()
+        .filter_map(|line| serde_json::from_str::<String>(line).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        decoded_prompts.contains("from=\"Lead\">\nTRIGGER_REPLY check PR #656\n</room_message>"),
+        "{reviewer_prompts}"
+    );
+    assert!(!decoded_prompts.contains("from=\"user\">\nTRIGGER_REPLY"), "{reviewer_prompts}");
+    assert!(!decoded_prompts.contains("PRIVATE_1ON1_SECRET_PAYLOAD"), "{reviewer_prompts}");
     assert!(!common::folder(&desk.home, "B").join("prompts.jsonl").exists(), "unmentioned b@desk should stay idle");
 
     // Inline `@b@desk` in `message` body without `mentions` array also wakes `b@desk`.

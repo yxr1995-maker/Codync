@@ -97,6 +97,7 @@ pub fn hydrate_path() -> LoginPath {
         unsafe { std::env::set_var("PATH", joined) };
     }
     *SEARCH_PATH.locked() = path;
+    super::antigravity::clear_cache();
     state
 }
 
@@ -201,6 +202,7 @@ pub struct TestSearchPath {
 impl TestSearchPath {
     pub fn set(dir: PathBuf) -> Self {
         let lock = TEST_LOCK.locked();
+        super::antigravity::clear_observed_servers();
         TEST_OVERRIDE.store(true, std::sync::atomic::Ordering::Release);
         *SEARCH_PATH.locked() = vec![dir];
         Self { _lock: lock }
@@ -212,6 +214,7 @@ impl Drop for TestSearchPath {
     fn drop(&mut self) {
         SEARCH_PATH.locked().clear();
         TEST_OVERRIDE.store(false, std::sync::atomic::Ordering::Release);
+        super::antigravity::clear_observed_servers();
     }
 }
 
@@ -223,10 +226,11 @@ mod tests {
     #[test]
     fn detects_executables_on_search_path() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = crate::TempDir::new("codync-bin");
+        let dir = std::env::temp_dir().join(format!("codync-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("fake-harness");
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        let _path = TestSearchPath::set(dir.to_path_buf());
+        let _path = TestSearchPath::set(dir.clone());
         assert!(which("fake-harness").is_none(), "not executable yet");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(which("fake-harness"), Some(bin));
@@ -234,7 +238,7 @@ mod tests {
 
     #[test]
     fn the_login_shells_folders_come_before_the_hosts_own() {
-        let root = crate::TempDir::new("codync-order");
+        let root = std::env::temp_dir().join(format!("codync-order-{}", uuid::Uuid::new_v4()));
         let [system, jdk, brew, extra, stand_ins] =
             ["system", "jdk", "brew", "extra", "stand-ins"].map(|d| root.join(d));
         for dir in [&system, &jdk, &brew, &extra, &stand_ins] {
@@ -255,11 +259,12 @@ mod tests {
         );
         // Codync's Node comes last, listed before it exists.
         assert_eq!(path, [stand_ins, jdk, brew, system, extra, node]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn hermes_install_dirs_are_searched() {
-        let root = crate::TempDir::new("codync-paths");
+        let root = std::env::temp_dir().join(format!("codync-paths-{}", uuid::Uuid::new_v4()));
         let home = root.join("home");
         let data_local = root.join("local");
         let dirs = well_known_dirs_for(&home, Some(&data_local));

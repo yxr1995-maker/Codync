@@ -143,6 +143,11 @@ pub(crate) fn begin_turn(hub: &Hub, actor_id: &str, owner_bot: &str, request_id:
     );
 }
 
+/// Removes an active `BotRequest` turn entry for `actor_id` when no derived children were added.
+pub(crate) fn clear_actor(hub: &Hub, actor_id: &str) {
+    hub.work.request_wait.inner.locked().active.remove(actor_id);
+}
+
 /// Returns `(request_id, owner_bot, access)` if `actor_id` is currently running a non-cancelled `BotRequest` turn.
 pub(crate) fn active_for_actor(hub: &Hub, actor_id: &str) -> Option<(String, String, Access)> {
     let inner = hub.work.request_wait.inner.locked();
@@ -331,7 +336,7 @@ pub(crate) fn finish_or_park(
             if let Some((owner_bot, child_ids)) = done.child_ids_to_stop {
                 stop_children(hub, &owner_bot, &child_ids);
             }
-            done.request.complete(done.main_reply, done.cancelled);
+            done.request.complete_outcome(done.main_reply, done.cancelled);
         }
         Step::CheckBox { request_id, owner_bot, has_subtasks } => {
             settle_or_arm_parked(hub, &request_id, &owner_bot, has_subtasks);
@@ -429,7 +434,7 @@ fn settle_or_arm_parked(hub: &Arc<Hub>, request_id: &str, owner_bot: &str, has_s
 
     if let Some((mut done, text)) = completed {
         if let Some(req) = done.request.take() {
-            req.complete(Ok(text), false);
+            req.complete_outcome(Ok(text), false);
         }
         return;
     }
@@ -524,7 +529,7 @@ pub(crate) fn on_child_relay_terminal(
     if let Some((mut done, text)) = completed
         && let Some(req) = done.request.take()
     {
-        req.complete(Ok(text), false);
+        req.complete_outcome(Ok(text), false);
     }
 }
 
@@ -575,7 +580,7 @@ fn record_child_outcome(hub: &Hub, request_id: &str, task_id: &str, outcome: Chi
     if let Some((mut done, text)) = completed
         && let Some(req) = done.request.take()
     {
-        req.complete(Ok(text), false);
+        req.complete_outcome(Ok(text), false);
     }
 }
 
@@ -660,7 +665,7 @@ pub(crate) fn cancel_for_owner(hub: &Arc<Hub>, owner_bot: &str) {
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
-            req.complete(Err(no_reply::stopped()), true);
+            req.complete_outcome(Err(no_reply::stopped()), true);
         }
     }
 }
@@ -697,7 +702,7 @@ pub(crate) fn forget_owner(hub: &Hub, owner_bot: &str) {
             relay::cascade_cancel_children_via_hub(hub, &relay_ids);
         }
         if let Some(req) = done.request.take() {
-            req.complete(Err(no_reply::stopped()), true);
+            req.complete_outcome(Err(no_reply::stopped()), true);
         }
     }
 }
@@ -783,7 +788,7 @@ pub(crate) fn on_actor_shutdown(hub: &Arc<Hub>, cfg: &BotConfig) {
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
-            req.complete(Err(anyhow::anyhow!("recipient shut down")), true);
+            req.complete_outcome(Err(anyhow::anyhow!("recipient shut down")), true);
         }
     }
 }
@@ -833,7 +838,7 @@ pub(crate) fn cancel_direct_actor(hub: &Arc<Hub>, direct_actor_id: &str) {
         let child_ids: Vec<String> = done.children.iter().map(|c| c.task_id.clone()).collect();
         stop_children(hub, &done.owner_bot, &child_ids);
         if let Some(req) = done.request.take() {
-            req.complete(Err(no_reply::stopped()), true);
+            req.complete_outcome(Err(no_reply::stopped()), true);
         }
     }
 }

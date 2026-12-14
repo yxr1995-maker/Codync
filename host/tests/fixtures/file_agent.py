@@ -2,12 +2,13 @@
 `share-video` copies the repository's real MP4 into the bot's folder so a client can actually decode it."""
 import json
 import os
-import re
 import subprocess
 import struct
 import sys
 import zlib
 from pathlib import Path
+
+from prompt_tags import check, first
 
 sessions = {}
 
@@ -38,9 +39,9 @@ def prompt(message):
         assert any(tool['name'] == 'send_file' for tool in tools)
         text = params['prompt'][0]['text']
         # Quotes the message it answers, by the id that leads it in the bot's own chat, or its room line (`reply_to`).
-        asked = re.search(r'^\[Codync: message ([^\]]+)\]$', text, re.M) or re.search(r'^\[([0-9a-f-]{36})\] User: ', text, re.M)
-        quote = {'reply_to': asked.group(1)} if asked else {}
-        message = text.strip().splitlines()[-1].strip()
+        asked = first(check(text), 'user_message') or first(text, 'room_message', **{'from': 'user'})
+        quote = {'reply_to': asked.get('id')} if asked else {}
+        message = asked.body.strip() if asked else text.strip().splitlines()[-1].strip()
         results = []
         if message == 'share-video':
             source = Path(__file__).resolve().parents[3] / 'apps/ios/Kit/Sources/CodyncUI/Resources/Announcements/cloud.mp4'

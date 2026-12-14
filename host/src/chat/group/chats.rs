@@ -1,5 +1,5 @@
 //! A member's chat in a group: another chat of the bot's, with the tools, rules and instructions of its own chat
-//! (`message_bot` aside: the room talks by @-mention), so the room never waits on the bot's own chat and the chat
+//! (`message_bot` aside, outside two bots' conversation: the room talks by @-mention), so the room never waits on the bot's own chat and the chat
 //! never waits on the room. One per (member, group), with its own actor, agent process and session, kept across room
 //! turns so it remembers the room, and started over after [`MAX_TURNS`] of them. It is a side row of the bot's
 //! (`BotConfig::is_group_chat`) outside its box: no task, no seat under `maxThreads`. The work it starts is the bot's
@@ -24,6 +24,11 @@ const SNAPSHOT_CHARS: usize = 300;
 /// The group chat's id for `member` in `group`: known without a lookup, so one per pair.
 pub fn id(group: &str, member: &str) -> String {
     format!("{GROUP_CHAT_PREFIX}{group}.{member}")
+}
+
+/// The group a group chat's id names.
+pub fn group_id(chat: &str) -> Option<&str> {
+    chat.strip_prefix(GROUP_CHAT_PREFIX)?.split_once('.').map(|(group, _)| group)
 }
 
 /// The group `chat` (a member's group chat, `cfg`) answers in `lane`, the lane of its running room turn: its own
@@ -61,7 +66,7 @@ pub fn member_of(hub: &Hub, group: &str, bot: &str) -> bool {
 }
 
 /// The group id for a group chat id (`thread-groupchat-<group>.<member>`), if valid.
-pub fn group_id<'a>(chat_id: &'a str, member_id: Option<&str>) -> Option<&'a str> {
+pub fn group_id_for<'a>(chat_id: &'a str, member_id: Option<&str>) -> Option<&'a str> {
     let rest = chat_id.strip_prefix(GROUP_CHAT_PREFIX)?;
     member_id
         .and_then(|m| rest.strip_suffix(&format!(".{m}")))
@@ -71,8 +76,8 @@ pub fn group_id<'a>(chat_id: &'a str, member_id: Option<&str>) -> Option<&'a str
 
 /// The live group config that owns `chat`, if `chat` is a group chat whose group still exists.
 pub fn owner_group(store: &Store, chat: &BotConfig) -> Option<BotConfig> {
-    let gid = group_id(&chat.id, chat.thread_of.as_deref())?;
-    self::group(store, gid)
+    let gid = group_id_for(&chat.id, chat.thread_of.as_deref())?;
+    group(store, gid)
 }
 
 fn workspace_of(group: Option<&BotConfig>) -> Option<&str> {

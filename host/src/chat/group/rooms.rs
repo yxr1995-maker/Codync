@@ -7,7 +7,8 @@
 //!
 //! A member speaks up by itself when a report of its task or a follow-up it set comes back to the group
 //! ([`super::speak`]): its turn starts the same way, right away or after the running one. The user's next message or
-//! Stop drops one that hasn't started, handed back for its caller to place elsewhere.
+//! Stop drops one that hasn't started, handed back for its caller to place elsewhere. In two bots' conversation the
+//! user's message drops nothing: a member speaking up finishes, the user's room turn goes next, then what waited.
 
 use super::MEMBER_TIMEOUT;
 use super::speak::Speak;
@@ -230,6 +231,13 @@ impl Rooms {
         (room.begin(None, None), dropped)
     }
 
+    /// Whether reports of `member`'s tasks wait for their turn in `group`.
+    pub fn reports_waiting(&self, group: &str, member: &str) -> bool {
+        self.rooms.locked().get(group).is_some_and(|room| {
+            room.speaking.iter().any(|s| s.member == member && matches!(s.why, super::speak::Why::Reports(_)))
+        })
+    }
+
     pub(super) fn room_wake(&self, group_id: &str) -> Arc<Notify> {
         let mut rooms = self.rooms.locked();
         Arc::clone(&rooms.entry(group_id.to_owned()).or_default().wake)
@@ -259,6 +267,7 @@ impl Rooms {
 
     /// Dispatches a `sent` user message into the room's slot pool without cancelling currently running peers.
     /// Returns `(Some(epoch_to_spawn), dropped_speaks, budget_id)`.
+    #[expect(clippy::too_many_arguments, reason = "keep_speaks controls conversation room visibility")]
     pub(super) fn dispatch_asks(
         &self,
         lane: &Lane,
@@ -267,6 +276,7 @@ impl Rooms {
         since: Option<i64>,
         trigger_seq: i64,
         is_user_trigger: bool,
+        keep_speaks: bool,
     ) -> (Option<u64>, Vec<Speak>, u64) {
         let mut rooms = self.rooms.locked();
         let room = rooms.entry(lane.chat.clone()).or_default();
@@ -277,7 +287,8 @@ impl Rooms {
             let next_user = *room.user_epoch_tx.borrow() + 1;
             let _ = room.user_epoch_tx.send(next_user);
         }
-        let dropped = if is_user_trigger { room.speaking.drain(..).collect() } else { Vec::new() };
+        let dropped =
+            if is_user_trigger && !keep_speaks { room.speaking.drain(..).collect() } else { Vec::new() };
         let budget_id = room.alloc_budget();
         for target in targets {
             room.push_ask(PendingAsk {
@@ -346,15 +357,15 @@ impl Rooms {
     }
 
     /// Queues `entry_id` on `lane` if a room coordinator is currently running, dropping any unstarted member
-    /// speaks/follow-ups; returns `None` if the room is idle.
-    pub(super) fn enqueue_if_running(&self, lane: &Lane, entry_id: &str) -> Option<Vec<Speak>> {
+    /// speaks/follow-ups unless `keep_speaks` (two-bot conversation); returns `None` if the room is idle.
+    pub(super) fn enqueue_if_running(&self, lane: &Lane, entry_id: &str, keep_speaks: bool) -> Option<Vec<Speak>> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
         room.running?;
         if !room.queued.iter().any(|q| q.entry_id == entry_id) {
             room.queued.push_back(QueuedEntry { entry_id: entry_id.to_owned(), lane: lane.clone() });
         }
-        let dropped = room.speaking.drain(..).collect();
+        let dropped = if keep_speaks { Vec::new() } else { room.speaking.drain(..).collect() };
         room.wake.notify_one();
         Some(dropped)
     }
@@ -368,6 +379,7 @@ impl Rooms {
         targets: &[String],
         after_seq: Option<i64>,
         trigger_seq: i64,
+        keep_speaks: bool,
     ) -> Option<(Option<u64>, Vec<Speak>, u64)> {
         let mut rooms = self.rooms.locked();
         let room = rooms.get_mut(&lane.chat)?;
@@ -378,7 +390,7 @@ impl Rooms {
         room.tripped = false;
         let next_user = *room.user_epoch_tx.borrow() + 1;
         let _ = room.user_epoch_tx.send(next_user);
-        let dropped = room.speaking.drain(..).collect();
+        let dropped = if keep_speaks { Vec::new() } else { room.speaking.drain(..).collect() };
         let budget_id = room.alloc_budget();
         for target in targets.iter().rev() {
             let generation = room.member_gen.entry(target.clone()).or_insert(0);
@@ -586,6 +598,11 @@ impl Rooms {
         true
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_test_epoch(&self, lane: &Lane) -> u64 {
+        self.start(lane).0.epoch
+    }
+
     pub fn current(&self, lane: &Lane, epoch: u64) -> bool {
         self.rooms.locked().get(&lane.chat).is_some_and(|room| room.epoch == epoch)
     }
@@ -745,7 +762,7 @@ impl Rooms {
     }
 
     #[cfg(test)]
-    pub(super) fn set_member_timeout(&self, timeout: Duration) {
+    pub(in crate::chat) fn set_member_timeout(&self, timeout: Duration) {
         *self.member_timeout.locked() = timeout;
     }
 }
@@ -796,8 +813,28 @@ mod tests {
     fn tasks(speak: &Speak) -> Vec<String> {
         match &speak.why {
             super::super::speak::Why::Reports(reports) => reports.iter().map(|r| r.task.clone()).collect(),
-            super::super::speak::Why::FollowUp(id) => vec![id.clone()],
+            super::super::speak::Why::FollowUp(id) | super::super::speak::Why::Request(id) => vec![id.clone()],
+            super::super::speak::Why::Reply(_) | super::super::speak::Why::Question { .. } => vec![],
         }
+    }
+
+    /// In a conversation the user's message waits for the member that speaks, goes before what waits, and drops
+    /// nothing.
+    #[test]
+    fn a_conversation_puts_the_user_before_what_waits_and_drops_nothing() {
+        let rooms = Rooms::default();
+        let main = Lane::main("c");
+        let request = |id: &str| Speak { member: "b".into(), why: super::super::speak::Why::Request(id.into()) };
+        let epoch = rooms.speak(&main, request("r1")).expect("begins");
+        assert!(rooms.speak(&main, request("r2")).is_none());
+        assert_eq!(tasks(&rooms.take_speak_for_coordinator("c", epoch).expect("r1")), ["r1".to_owned()]);
+        let (spawned, dropped, _) = rooms.dispatch_asks(&main, &["b".into()], Some("u1"), None, 1, true, true);
+        assert!(spawned.is_none() && dropped.is_empty(), "it waits for the one speaking without dropping speaks");
+        assert!(rooms.current(&main, epoch), "and doesn't end it");
+        let users = rooms.pop_ready_ask("c", epoch, &HashSet::new(), true).expect("the user's turn");
+        assert_eq!(users.entry_id.as_deref(), Some("u1"));
+        let next = rooms.take_speak_for_coordinator("c", epoch).expect("then the request that waited");
+        assert_eq!(tasks(&next), ["r2".to_owned()]);
     }
 
     /// A member speaking up waits for the running room turn; its reports that wait join one turn; the user's next
@@ -814,7 +851,7 @@ mod tests {
         assert!(rooms.speak(&main, report("b", "t4")).is_none());
         let next = rooms.take_speak_for_coordinator("g", epoch).expect("its end starts the next");
         assert_eq!(tasks(&next), ["t2".to_owned(), "t3".to_owned()], "a's join");
-        let (spawned, dropped, _) = rooms.dispatch_asks(&main, &["a".into()], Some("u1"), None, 1, true);
+        let (spawned, dropped, _) = rooms.dispatch_asks(&main, &["a".into()], Some("u1"), None, 1, true, false);
         assert!(spawned.is_none(), "existing coordinator stays running without bumping epoch");
         assert_eq!(dropped.iter().map(tasks).collect::<Vec<_>>(), [["t4".to_owned()]], "the user's message drops b's");
         assert!(rooms.current(&main, epoch), "room epoch stays intact for concurrent dispatch");
@@ -861,14 +898,14 @@ mod tests {
     fn targeted_steer_only_bumps_target_member_gen_and_leaves_peers_current() {
         let rooms = Rooms::default();
         let main = Lane::main("g");
-        let (epoch, _, _) = rooms.dispatch_asks(&main, &["a".into(), "b".into()], Some("u1"), None, 1, true);
+        let (epoch, _, _) = rooms.dispatch_asks(&main, &["a".into(), "b".into()], Some("u1"), None, 1, true, false);
         let epoch = epoch.unwrap();
         assert!(rooms.begin_member_gen("g", epoch, "a", 0));
         assert!(rooms.begin_member_gen("g", epoch, "b", 0));
-        assert!(rooms.enqueue_if_running(&main, "u2").is_some());
+        assert!(rooms.enqueue_if_running(&main, "u2", false).is_some());
 
         let (spawned, _, _) = rooms
-            .steer_entry_targeted(&main, "u2", &["b".into()], Some(1), 2)
+            .steer_entry_targeted(&main, "u2", &["b".into()], Some(1), 2, false)
             .expect("queued entry steered");
         assert!(spawned.is_none(), "existing coordinator wakes without epoch bump");
         assert!(rooms.is_member_current(&main, epoch, "a", 0), "non-admin peer stays current");

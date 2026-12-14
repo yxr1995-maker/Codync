@@ -45,11 +45,12 @@ public struct WhereLine: Equatable, Sendable {
 }
 
 public extension WorkTask {
-    /// Why its thread is only read (a phrase to look up): a routine's run and another bot's request have an owner
-    /// for their result already. Nil for the bot's own task.
-    var readOnlyLine: String? {
+    /// Why its thread is only read (a phrase to look up): another bot's request has an owner for its result already,
+    /// and so does a routine's run on an older host (`routineRunsTalk` false; on a current one a run that takes no
+    /// message has no thread yet). Nil for the bot's own task.
+    func readOnlyLine(routineRunsTalk: Bool) -> String? {
         switch source?.kind {
-        case .routine: "Read only: a routine's run"
+        case .routine: routineRunsTalk ? nil : "Read only: a routine's run"
         case .request: "Read only: another bot's request"
         case nil: nil
         }
@@ -117,12 +118,32 @@ public struct ThreadTranscript: Equatable, Sendable {
     }
 }
 
+private extension Entry {
+    var isPendingChoice: Bool { kind == "notice" && data.decision == true && data.status == "pending" }
+}
+
 public extension Array where Element == Entry {
     /// A message the user took back is in neither part.
     var threadTranscript: ThreadTranscript {
         let shown = filter { $0.data.removed != true }
-        let told = shown.first(where: \.isToldToThread)
-        return ThreadTranscript(told: told, rest: shown.filter { $0.id != told?.id })
+        // Another thread's message is never what it was told first, even where the transcript starts with one.
+        let told = shown.first { $0.isToldToThread && $0.data.fromThread == nil }
+        return ThreadTranscript(told: told, rest: shown.filter { $0.id != told?.id }.cardsLast)
+    }
+
+    /// A plan thread's own choice cards still waiting for the user go after the other entries of the turn that posted them: the agent may go on
+    /// after `request_decision`, and the card the user answers belongs at the bottom; an answered card stays before what
+    /// its answer made. Entries keep their order otherwise (the desktop's `cardsLast`, Android `cardsLast`).
+    var cardsLast: [Entry] {
+        var out: [Entry] = []
+        var start = startIndex
+        while start < endIndex {
+            let end = self[start...].firstIndex { $0.turn != self[start].turn } ?? endIndex
+            let turn = self[start..<end]
+            out += turn.filter { !$0.isPendingChoice } + turn.filter(\.isPendingChoice)
+            start = end
+        }
+        return out
     }
 
     /// A thread's entries with what the thread `thread` put in the bot's `chat` (a file, a voice note, an artifact, a

@@ -3,10 +3,12 @@
 
 pub mod auth;
 pub mod bot;
+pub mod bypass_to_turbo;
 pub mod elicitation;
 pub mod fallback;
 pub mod gear;
 pub mod login_profiles;
+pub mod mcp_status;
 pub mod new_bot;
 pub mod own_memory;
 pub mod profile_sync;

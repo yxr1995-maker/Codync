@@ -130,6 +130,11 @@ pub fn needs_node(agent: &Value) -> bool {
     d["npx"].is_object() && binary(d).is_none()
 }
 
+/// The arguments this machine's downloadable build of `agent` starts with, when it has one.
+pub fn binary_args(agent: &Value) -> Option<String> {
+    binary(&agent["distribution"]).map(args_of)
+}
+
 fn args_of(v: &Value) -> String {
     v["args"]
         .as_array()
@@ -159,6 +164,7 @@ fn contained(rel: &str) -> Option<&Path> {
 
 /// How to run a registry agent: `program` alone (what ACP `terminal` sign-in
 /// methods add their own args to) and `args` for its ACP mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cmd {
     pub program: String,
     pub args: String,

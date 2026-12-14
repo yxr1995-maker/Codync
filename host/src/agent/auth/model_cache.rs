@@ -34,7 +34,7 @@ fn read_agent(
     backend: String,
     login_profile: Option<String>,
 ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> {
-    Box::pin(async move { models(&hub.store, &backend, login_profile.as_deref()).await })
+    Box::pin(async move { models(&hub, &backend, login_profile.as_deref()).await })
 }
 
 /// [`models`] for `backend` on `login_profile` as `wanted` takes it. No kept list waits for a read; a failed read
@@ -136,6 +136,9 @@ pub async fn warm(hub: Arc<Hub>) {
 
 /// A login was just signed in (maybe to another account or plan): its kept list answers once more and is read again.
 pub fn signed_in(store: &Store, backend: &str, login_profile: Option<&str>) {
+    if backend == "antigravity" {
+        codync_agent::backends::antigravity::forget_server(login_profile);
+    }
     if let Some(kept) = Kept::read(store, backend, login_profile) {
         Kept { at: 0, ..kept }.save(store, backend, login_profile);
     }
@@ -143,6 +146,9 @@ pub fn signed_in(store: &Store, backend: &str, login_profile: Option<&str>) {
 
 /// A login profile was removed: its list goes with it.
 pub fn forget(store: &Store, backend: &str, login_profile: &str) {
+    if backend == "antigravity" {
+        codync_agent::backends::antigravity::forget_server(Some(login_profile));
+    }
     if let Err(e) = store.kv_delete(&key(backend, Some(login_profile))) {
         tracing::warn!(backend, error = format!("{e:#}"), "couldn't forget the model list");
     }

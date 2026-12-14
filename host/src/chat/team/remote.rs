@@ -5,8 +5,8 @@
 //! this computer waits here too, for that session's answer.
 
 use super::{
-    Back, BotReply, Exchange, MAX_MESSAGE_BYTES, MessageLifetime, NOTICE_REPLY_BYTES, REQUEST_QUOTE_BYTES,
-    RequestStatus, STOPPED, check_request, finish_entry, request_prompt_with_relay, visible_bot,
+    Back, BotReply, End, Exchange, MAX_MESSAGE_BYTES, MessageLifetime, REQUEST_QUOTE_BYTES, RequestStatus, STOPPED,
+    Side, check_request, finish_entry, request_prompt_with_relay, visible_bot,
 };
 use crate::LockExt;
 use crate::agent::bot::{Cmd, NoticeStyle};
@@ -43,7 +43,7 @@ pub(super) enum HeartbeatStage {
 }
 
 impl HeartbeatStage {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Received => "received",
             Self::Queued => "queued",
@@ -53,11 +53,11 @@ impl HeartbeatStage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct StageHeartbeat {
-    stage: Option<HeartbeatStage>,
-    raw_stage: String,
-    seq: u64,
-    at_ms: Option<i64>,
+pub(super) struct StageHeartbeat {
+    pub(super) stage: Option<HeartbeatStage>,
+    pub(super) raw_stage: String,
+    pub(super) seq: u64,
+    pub(super) at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,17 +215,22 @@ pub(super) fn restore_remote_waiters(hub: &Arc<Hub>) {
         if is_child_relay {
             let _ = hub.store.kv_delete(&key);
             update_request(&hub.store, id, RequestStatus::Failed, OutboxStatus::Dead);
-            finish_entry(hub, &saved.entry_id, RequestStatus::Failed, crate::store::INTERRUPTED, None, None);
+            if super::conversation::record(hub, &saved.entry_id).is_some() {
+                super::conversation::finish(hub, &saved.entry_id, &End::Failed(crate::store::INTERRUPTED), false);
+            } else {
+                finish_entry(hub, &saved.entry_id, RequestStatus::Failed, crate::store::INTERRUPTED, None, None);
+            }
             continue;
         }
         if saved.until.is_some_and(|until| until <= now) || now - saved.created_at > SESSION_WAIT_MS {
             let _ = hub.store.kv_delete(&key);
             continue;
         }
+        let origin = super::conversation::record(hub, &saved.entry_id).and_then(|r| r.origin);
         hub.waiting.insert(
             id.to_owned(),
             Waiter {
-                to: ReplyTo::Bot { id: saved.sender_bot_id.clone(), entry: saved.entry_id.clone() },
+                to: ReplyTo::Bot { id: saved.sender_bot_id.clone(), entry: saved.entry_id.clone(), origin },
                 quote: saved.quote,
                 peer: saved.peer,
                 session: None,
@@ -482,13 +487,13 @@ pub(super) async fn pump(hub: &Arc<Hub>) {
             continue;
         };
         let letter = request_letter_for(&row);
-        let computer = letter.to.computer.clone();
         match slot.node.send(letter).await {
             Ok(Sent::Delivered) => {
                 update_request(&hub.store, id, RequestStatus::Sent, OutboxStatus::Sent);
-                if let Some(saved) = load_remote_waiter(&hub.store, id) {
-                    let heading = format!("Messaged {}: {}", saved.peer, row.body);
-                    waiting(hub, &saved.entry_id, &format!("{heading}\nRunning on {computer}…"), RequestStatus::Sent);
+                if let Some(saved) = load_remote_waiter(&hub.store, id)
+                    && super::conversation::record(hub, &saved.entry_id).is_some()
+                {
+                    super::conversation::started(hub, &saved.entry_id);
                 }
             }
             Ok(Sent::Queued) => request_send_failed(&hub.store, id),
@@ -610,8 +615,9 @@ pub(crate) const SESSION_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Where an answer goes.
 enum ReplyTo {
-    /// One of this computer's bots, with its exchange notice.
-    Bot { id: String, entry: String },
+    /// One of this computer's bots, with the request's message in the conversation, and the conversation it asked
+    /// from (none: its own chat).
+    Bot { id: String, entry: String, origin: Option<String> },
     /// A child relay spawned from an active `BotRequest` turn on this computer.
     Relay { sender: String, entry: String, parent_request_id: String },
     /// A remote member's turn in a group chat on this computer.
@@ -1001,7 +1007,11 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
                         hub.assistant.started(reply_to);
                     }
                     if let Some(entry_id) = entry {
-                        apply_heartbeat_entry(hub, &entry_id, &peer, &hb);
+                        if super::conversation::record(hub, &entry_id).is_some() {
+                            super::conversation::apply_heartbeat(hub, &entry_id, &peer, &hb);
+                        } else {
+                            apply_heartbeat_entry(hub, &entry_id, &peer, &hb);
+                        }
                     }
                     let next_outcome = match hb.stage {
                         Some(HeartbeatStage::Received | HeartbeatStage::Queued) => RequestStatus::Queued,
@@ -1014,6 +1024,8 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
             }
             CodyncMeta::Terminal(status) => match hub.waiting.take_remote_terminal(reply_to, status) {
                 TerminalTake::Taken(waiter) => {
+                    let from = hub.network.address_text(&Target { network: network.to_owned(), address: m.from.clone() });
+                    hold_answer(hub, &waiter, &from, m.access)?;
                     replied(hub, reply_to, *waiter, &m.body, Some(status), m.hops, m.access);
                     mark_seen(&hub.store, &m.id);
                     return Ok(());
@@ -1037,6 +1049,8 @@ fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
             },
             CodyncMeta::LegacyReply => match hub.waiting.take_remote_terminal(reply_to, RequestStatus::Completed) {
                 TerminalTake::Taken(waiter) => {
+                    let from = hub.network.address_text(&Target { network: network.to_owned(), address: m.from.clone() });
+                    hold_answer(hub, &waiter, &from, m.access)?;
                     replied(hub, reply_to, *waiter, &m.body, None, m.hops, m.access);
                     mark_seen(&hub.store, &m.id);
                     return Ok(());
@@ -1226,7 +1240,7 @@ fn cancel_unsent_request(hub: &Hub, id: &str, entry: &str) {
         hub.waiting.take(id);
     }
     let _ = hub.store.kv_delete(&waiting_remote_key(id));
-    finish_entry(hub, entry, RequestStatus::Cancelled, "Cancelled before execution.", None, None);
+    super::conversation::finish(hub, entry, &End::Cancelled("Cancelled before execution."), false);
 }
 
 pub(super) async fn message_with_relay(
@@ -1276,7 +1290,8 @@ pub(super) async fn message_with_relay(
         let letter = Letter::new(from, to.address.clone(), message)
             .hops(hops)
             .meta(json!({"codync": {"ack": 1, "relay": &next_relay}}));
-        let result = send_with_relay(hub, &node, source, to, letter, Some(&next_relay), Some((turn, &parent_id))).await;
+        let result =
+            send_with_relay(hub, &node, source, to, letter, Some(&next_relay), Some((turn, &parent_id)), None).await;
         hub.team.release_message(&source.id);
         return result;
     }
@@ -1286,6 +1301,7 @@ pub(super) async fn message_with_relay(
             "this chain already had {max_hops} handoffs, the most one can have between computers: tell your user where things stand and end your turn"
         );
     }
+    let origin = super::conversation::at(hub, turn).map(|c| c.id);
     let requested_depth = max_relay_depth.unwrap_or(0);
     if requested_depth > super::relay::MAX_RELAY_DEPTH {
         bail!("maxRelayDepth {requested_depth} exceeds hard limit {}", super::relay::MAX_RELAY_DEPTH);
@@ -1310,7 +1326,7 @@ pub(super) async fn message_with_relay(
     // ponytail: the slot covers sending only; the other computer bounds the work it takes on.
     let hops = super::reserve(hub, source, turn, None)?;
     letter = letter.hops(hops);
-    let result = send_with_relay(hub, &node, source, to, letter, root_relay.as_ref(), None).await;
+    let result = send_with_relay(hub, &node, source, to, letter, root_relay.as_ref(), None, origin).await;
     hub.team.release_message(&source.id);
     result
 }
@@ -1354,6 +1370,7 @@ fn track_outbound_relay(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "relay routing, parent turn and origin travel with outbound send")]
 async fn send_with_relay(
     hub: &Arc<Hub>,
     node: &Node,
@@ -1362,6 +1379,7 @@ async fn send_with_relay(
     letter: Letter,
     relay: Option<&super::relay::RelayContext>,
     relay_turn: Option<(&str, &str)>,
+    origin: Option<String>,
 ) -> Result<Value> {
     let (id, address, computer) = (letter.id.clone(), hub.network.address_text(to), letter.to.computer.clone());
     let peer = peer_name(hub, &to.network, &letter.to);
@@ -1369,14 +1387,14 @@ async fn send_with_relay(
     expire(hub);
     record_request_for(&hub.store, &to.network, &letter, Some(&source.id), relay)?;
     let route = Some((to.network.clone(), letter.from.clone(), letter.to.clone()));
-    let (entry, heading) =
-        match open_request(hub, source, &id, &address, &peer, &letter.body, None, route, relay, relay_parent) {
-            Ok(opened) => opened,
-            Err(error) => {
-                update_request(&hub.store, &id, RequestStatus::Failed, OutboxStatus::Dead);
-                return Err(error);
-            }
-        };
+    let asked = Asked { source, id: &id, address: &address, peer: &peer, body: &letter.body, origin };
+    let entry = match open_request_in_conversation(hub, asked, None, route, relay, relay_parent, letter.hops) {
+        Ok(opened) => opened,
+        Err(error) => {
+            update_request(&hub.store, &id, RequestStatus::Failed, OutboxStatus::Dead);
+            return Err(error);
+        }
+    };
     hub.waiting.wait_until(&id, wait_until(hub, to));
     if relay_parent.is_none() && hub.store.kv_get("outbox.disabled").as_deref() != Some("1") {
         let saved = RemoteWaiter {
@@ -1396,14 +1414,12 @@ async fn send_with_relay(
     let said = match node.send(letter).await {
         Ok(Sent::Delivered) => {
             update_request(&hub.store, &id, RequestStatus::Sent, OutboxStatus::Sent);
-            waiting(hub, &entry, &format!("{heading}\nRunning on {computer}…"), RequestStatus::Sent);
+            super::conversation::started(hub, &entry);
             format!("Queued on {computer}.")
         }
         Ok(Sent::Queued) => {
             update_request(&hub.store, &id, RequestStatus::Queued, OutboxStatus::Pending);
-            let away = format!("{computer} is away; it gets this when it's back (within a day).");
-            waiting(hub, &entry, &format!("{heading}\n{away}"), RequestStatus::Queued);
-            away
+            format!("{computer} is away; it gets this when it's back (within a day).")
         }
         Err(error) => {
             if let Some((turn, parent_id)) = relay_turn {
@@ -1428,7 +1444,7 @@ async fn send_with_relay(
             "{said} Relayed. The reply will be awaited and aggregated automatically before your request reply returns."
         )
     } else {
-        format!("{said} The reply comes back to you as a new turn in your chat: don't wait or poll for it.")
+        format!("{said} The reply comes back to you as a new turn where you asked: don't wait or poll for it.")
     };
     Ok(json!({
         "requestId": id, "botId": address, "name": peer, "status": RequestStatus::Queued,
@@ -1436,41 +1452,63 @@ async fn send_with_relay(
     }))
 }
 
-/// Opens `source`'s request `id` to `peer` (at `address`): its exchange notice, and the waiter its
-/// answer ends. Returns the notice and its heading.
-#[expect(clippy::too_many_arguments, reason = "distinct request identity, route, relay, and target session fields")]
-fn open_request(
+/// A request one of this computer's bots sends to an agent that isn't one of them.
+struct Asked<'a> {
+    source: &'a BotConfig,
+    id: &'a str,
+    address: &'a str,
+    /// How the recipient is shown.
+    peer: &'a str,
+    body: &'a str,
+    /// The conversation it asked from.
+    origin: Option<String>,
+}
+
+/// Opens `asked`: its message in the bot's conversation with that agent, and the waiter its answer ends.
+#[cfg_attr(not(test), expect(dead_code, reason = "test helper wrapping open_request_in_conversation"))]
+fn open_request(hub: &Hub, asked: Asked<'_>, session: Option<(&Session, String)>, hops: u8) -> Result<String> {
+    open_request_in_conversation(hub, asked, session.map(|(s, signed)| (s, hops, signed)), None, None, None, hops)
+}
+
+fn open_request_in_conversation(
     hub: &Hub,
-    source: &BotConfig,
-    id: &str,
-    address: &str,
-    peer: &str,
-    body: &str,
+    asked: Asked<'_>,
     session: Option<(&Session, u8, String)>,
     remote_route: Option<(String, String, Address)>,
     relay: Option<&super::relay::RelayContext>,
     relay_parent: Option<&str>,
-) -> Result<(String, String)> {
-    let heading = format!("Messaged {peer}: {body}");
-    let exchange =
-        Exchange { request: id, source: &source.id, target: address, text: body, peer_name: Some(peer), hops: None };
-    let entry = exchange.notice_with_relay(hub, &source.id, &heading, false, relay)?;
+    hops: u8,
+) -> Result<String> {
+    let Asked { source, id, address, peer, body, origin } = asked;
+    let other = Side::Peer { id: address, name: peer };
+    let conversation = super::conversation::between(hub, source, other)?;
+    let new = super::conversation::New {
+        id,
+        from: Side::Bot(source),
+        to: other,
+        text: body,
+        hops,
+        origin: origin.as_deref(),
+        relay,
+        relay_parent,
+    };
+    let entry = super::conversation::open(hub, &conversation.id, &new)?;
     let to = match relay_parent {
         Some(parent_id) => {
             ReplyTo::Relay { sender: source.id.clone(), entry: entry.clone(), parent_request_id: parent_id.to_owned() }
         }
-        None => ReplyTo::Bot { id: source.id.clone(), entry: entry.clone() },
+        None => ReplyTo::Bot { id: source.id.clone(), entry: entry.clone(), origin },
     };
-    let (session, hops) =
-        session.map_or((None, 0), |(to, hops, signed)| (Some((to.key.clone(), signed, to.kind)), hops));
+    let (session_field, session_hops) =
+        session.map_or((None, 0), |(to, s_hops, signed)| (Some((to.key.clone(), signed, to.kind)), s_hops));
     // A session may never answer: its request stops waiting after a while.
-    let until = session.is_some().then(|| now_ms() + SESSION_WAIT_MS);
+    let until = session_field.is_some().then(|| now_ms() + SESSION_WAIT_MS);
     let waiter = Waiter {
         to,
         quote: truncate(body, REQUEST_QUOTE_BYTES),
         peer: peer.to_owned(),
-        session,
-        hops,
+        session: session_field,
+        hops: session_hops,
         until,
         stage: None,
         stage_seq: 0,
@@ -1480,17 +1518,48 @@ fn open_request(
         cancel_requested: false,
     };
     hub.waiting.insert(id.to_owned(), waiter);
-    Ok((entry, heading))
+    Ok(entry)
 }
 
-/// Request `id` couldn't go: it waits no more and its notice ends failed.
+/// Request `id` couldn't go: it waits no more and ends failed.
 fn fail_request(hub: &Hub, id: &str, entry: &str, error: anyhow::Error) -> anyhow::Error {
     if matches!(hub.waiting.take_remote_terminal(id, RequestStatus::Failed), TerminalTake::NotFound) {
         hub.waiting.take(id);
     }
     let _ = hub.store.kv_delete(&waiting_remote_key(id));
-    finish_entry(hub, entry, RequestStatus::Failed, &format!("{error:#}"), None, None);
+    super::conversation::finish(hub, entry, &End::Failed(&format!("{error:#}")), false);
     error
+}
+
+/// Cancels the requests in `conversation` that wait on another computer or a session here: their askers hear so,
+/// and an answer that comes later finds nothing to end.
+pub(super) fn cancel_in(hub: &Hub, conversation: &str) {
+    let gone: Vec<(String, Waiter)> = {
+        let mut all = hub.waiting.all.locked();
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|(_, w)| {
+                matches!(&w.to, ReplyTo::Bot { entry, .. }
+                    if hub.store.entry(entry).is_some_and(|e| e.bot_id == conversation))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter().filter_map(|id| all.remove(&id).map(|w| (id, w))).collect()
+    };
+    for (id, waiter) in gone {
+        if let Some((key, ..)) = &waiter.session {
+            hub.waiting.mark_ended(key, &id, None);
+        }
+        let hops = waiter.hops;
+        replied(hub, &id, waiter, "", Some(RequestStatus::Cancelled), hops, codync_network::Access::Allow);
+    }
+}
+
+/// Whether a request `bot` sent from `conversation` to an agent that isn't a bot here is still waiting.
+pub(super) fn sent_from(hub: &Hub, bot: &str, conversation: &str) -> bool {
+    hub.waiting.all.locked().values().any(
+        |w| matches!(&w.to, ReplyTo::Bot { id, origin, .. } if id == bot && origin.as_deref() == Some(conversation)),
+    )
 }
 
 /// One of this computer's bots asks a coding agent's session here: the letter waits in its mailbox,
@@ -1502,7 +1571,8 @@ pub(super) fn to_local_session(
     to: &Session,
     message: &str,
 ) -> Result<Value> {
-    check_request(hub, turn, message)?;
+    super::check_message(message)?;
+    let origin = super::conversation::at(hub, turn).map(|c| c.id);
     // Checked like any request (turn, usage brake); the slot goes back at once, since a session may never answer.
     let hops = super::reserve(hub, source, turn, None)?;
     hub.team.release_message(&source.id);
@@ -1511,20 +1581,20 @@ pub(super) fn to_local_session(
     // the session's answer then reaches the bot as a new request.
     // Signed with the bot's id, which no rename or restart changes, so an answer always finds it.
     let from = source.id.clone();
-    let session = Some((to, hops, from.clone()));
+    let session = Some((to, hops, from));
     // Either failure is the store refusing a write: one category, `ask_failed`.
     let failed = || crate::analytics::network_session(hub, crate::analytics::SessionAction::AskFailed, to.kind);
-    let (entry, heading) = open_request(hub, source, &id, &to.address, &to.address, message, session, None, None, None)
-        .inspect_err(|_| failed())?;
-    if let Err(error) = super::mailbox::post(hub, to, Mail::new(Some(&id), &from, message, None)) {
+    let asked = Asked { source, id: &id, address: &to.address, peer: &to.address, body: message, origin };
+    let entry = open_request_in_conversation(hub, asked, session, None, None, None, hops).inspect_err(|_| failed())?;
+    if let Err(error) = super::mailbox::post(hub, to, Mail::new(Some(&id), &source.id, message, None)) {
         failed();
         return Err(fail_request(hub, &id, &entry, error));
     }
     crate::analytics::network_session(hub, crate::analytics::SessionAction::Asked, to.kind);
-    waiting(hub, &entry, &format!("{heading}\nIn its inbox: it reads its mail itself."), RequestStatus::Sent);
+    super::conversation::started(hub, &entry);
     Ok(json!({
         "requestId": id, "botId": to.address, "status": RequestStatus::Queued,
-        "note": "Left in that coding agent's inbox: it reads its mail itself, so an answer may take a while or not come. If it answers, the reply comes back to you as a new turn in your chat: don't wait or poll for it.",
+        "note": "Left in that coding agent's inbox: it reads its mail itself, so an answer may take a while or not come. If it answers, the reply comes back to you as a new turn where you asked: don't wait or poll for it.",
     }))
 }
 
@@ -1692,19 +1762,6 @@ fn awaits_in_replies_with_route(
             cancel_requested: false,
         },
     );
-}
-
-/// Says where a request waits, unless a remote heartbeat or reply already arrived.
-fn waiting(hub: &Hub, id: &str, text: &str, status: RequestStatus) {
-    // Checked and changed together: a reply or stage heartbeat as quick as this must not be overwritten.
-    let _ = hub.edit_entry(id, |e| {
-        if e.data["status"] != json!(RequestStatus::Queued) || e.data["botMessage"]["stage"].is_string() {
-            return Ok(false);
-        }
-        e.data["text"] = text.into();
-        e.data["status"] = json!(status);
-        Ok(true)
-    });
 }
 
 fn apply_heartbeat_entry(hub: &Hub, entry_id: &str, peer: &str, hb: &StageHeartbeat) {
@@ -2019,7 +2076,7 @@ fn requested_group(
         hops: None,
     };
     let heading = format!("Group turn in {group_name}");
-    lifetime.entries.push(exchange.notice(hub, thread_id, &heading, true)?);
+    lifetime.direct_entries.push(exchange.notice(hub, thread_id, &heading, true)?);
     let caution = super::caution(access);
     let prompt = if caution.is_empty() {
         m.body.clone()
@@ -2032,9 +2089,21 @@ fn requested_group(
         )
     };
     hub.waiting.register_inbound(&m.id, &network, &m.from, &target.id, thread_id);
-    if let Err(error) = lifetime.deliver(thread_id, access, prompt) {
+    if let Err(error) = lifetime.deliver_direct(thread_id, access, prompt) {
         hub.waiting.remove_inbound(&m.id);
         return Err(error);
+    }
+    Ok(())
+}
+
+/// `from`'s answer goes into the conversation the request is in, and its reply turn into the one the bot asked from
+/// (another, when it asked a third bot from there): turns in both are held as it came in.
+fn hold_answer(hub: &Hub, waiter: &Waiter, from: &str, access: codync_network::Access) -> Result<()> {
+    let ReplyTo::Bot { entry, origin, .. } = &waiter.to else { return Ok(()) };
+    let asked_in = hub.store.entry(entry).map(|e| e.bot_id);
+    let origin = origin.clone().filter(|id| super::conversation::get(&hub.store, id).is_some());
+    for conversation in asked_in.into_iter().chain(origin) {
+        super::conversation::hold(&hub.store, &conversation, from, access)?;
     }
     Ok(())
 }
@@ -2049,7 +2118,7 @@ fn requested(
     back: Return,
 ) -> Result<()> {
     let peer = peer_name(hub, network, &m.from);
-    let from = m.from.to_string();
+    let remote_sender = m.from.to_string();
     let max_hops = hub.team.max_hops();
     let relay_result = (|| -> Result<(codync_network::Access, Option<super::relay::RelayContext>)> {
         let raw_relay = m
@@ -2065,8 +2134,14 @@ fn requested(
         match raw_relay {
             Some(ctx) => {
                 let local_aliases = super::local_bot_aliases(hub, &target.id);
-                let validated =
-                    super::relay::validate_inbound_remote(ctx, &from, &target.id, &local_aliases, access, max_hops)?;
+                let validated = super::relay::validate_inbound_remote(
+                    ctx,
+                    &remote_sender,
+                    &target.id,
+                    &local_aliases,
+                    access,
+                    max_hops,
+                )?;
                 Ok((validated.access, Some(validated)))
             }
             None => Ok((access, None)),
@@ -2081,26 +2156,29 @@ fn requested(
         }
     };
     let ack = back.ack.then(|| (back.clone(), m.hops, target.name.clone()));
+    let from = hub.network.address_text(&Target { network: network.to_owned(), address: m.from.clone() });
     let mut lifetime = MessageLifetime::new(hub, &m.id, &m.body, Back::Remote(back), &target.name, m.hops);
-    let exchange = Exchange {
-        request: &m.id,
-        source: &from,
-        target: &target.id,
+    let other = Side::Peer { id: &from, name: &peer };
+    let conversation = super::conversation::between(hub, target, other)?;
+    super::conversation::hold(&hub.store, &conversation.id, &from, effective_access)?;
+    let new = super::conversation::New {
+        id: &m.id,
+        from: other,
+        to: Side::Bot(target),
         text: &m.body,
-        peer_name: Some(&peer),
-        hops: None,
+        hops: m.hops,
+        origin: None,
+        relay: relay_ctx.as_ref(),
+        relay_parent: None,
     };
-    lifetime.entries.push(exchange.notice_with_relay(
-        hub,
-        &target.id,
-        &format!("Message from {peer}: {}", m.body),
-        true,
-        relay_ctx.as_ref(),
-    )?);
+    lifetime.entry = Some(super::conversation::open(hub, &conversation.id, &new)?);
     let who = format!("{peer}, an agent on another of the user's computers,");
     hub.waiting.register_inbound(&m.id, network, &m.from, &target.id, &target.id);
-    let prompt = request_prompt_with_relay(&who, &peer, effective_access, &m.body, relay_ctx.as_ref(), max_hops);
-    if let Err(error) = lifetime.deliver_with_relay(&target.id, effective_access, prompt, relay_ctx) {
+    let prompt =
+        request_prompt_with_relay(&who, &peer, &from, &m.id, effective_access, &m.body, relay_ctx.as_ref(), max_hops);
+    if let Err(error) =
+        lifetime.deliver_with_relay(&target.id, &conversation.id, effective_access, prompt, relay_ctx)
+    {
         hub.waiting.remove_inbound(&m.id);
         return Err(error);
     }
@@ -2333,6 +2411,17 @@ fn take_cancel(hub: &Arc<Hub>, network: &str, m: &Message, request_id: &str) -> 
 }
 
 fn stop_local_request(hub: &Arc<Hub>, actor_bot: &str, request_id: &str) {
+    let parked_settled = super::relay::cascade_cancel_request(hub, request_id);
+    if let Some(req) = hub.team.take(request_id) {
+        let chat = req.conversation().to_owned();
+        let actor = crate::chat::group::chats::id(&chat, req.member());
+        let _ = hub.send_cmd(&actor, Cmd::CancelGroup { chat });
+        req.cancel();
+        return;
+    }
+    if parked_settled {
+        return;
+    }
     match crate::chat::work::stop_request(hub, actor_bot, request_id) {
         Ok(true) => return,
         Ok(false) => {}
@@ -2466,8 +2555,8 @@ fn send_back(hub: &Arc<Hub>, to: &Return, mut body: String, status: RequestStatu
     });
 }
 
-/// The outcome of a request this computer's bot sent: its notice ends and the sender gets a reply turn, also when
-/// the other side's user stopped the work.
+/// The outcome of a request this computer's bot sent: it ends and the sender gets a reply turn where it asked, also
+/// when the other side's user stopped the work.
 fn replied(
     hub: &Hub,
     id: &str,
@@ -2475,15 +2564,15 @@ fn replied(
     body: &str,
     status: Option<RequestStatus>,
     hops: u8,
-    access: codync_network::Access,
+    _access: codync_network::Access,
 ) {
     let peer = &waiter.peer;
     let _ = hub.store.kv_delete(&waiting_remote_key(id));
     let final_status = status.unwrap_or(RequestStatus::Completed);
     update_request(&hub.store, id, final_status, OutboxStatus::Sent);
-    let (sender, entry, relay_parent) = match waiter.to {
-        ReplyTo::Bot { id: sender, entry } => (sender, entry, None),
-        ReplyTo::Relay { sender, entry, parent_request_id } => (sender, entry, Some(parent_request_id)),
+    let (sender, entry, relay_parent, origin) = match waiter.to {
+        ReplyTo::Bot { id: sender, entry, origin } => (sender, entry, None, origin),
+        ReplyTo::Relay { sender, entry, parent_request_id } => (sender, entry, Some(parent_request_id), None),
         ReplyTo::Replies => {
             match status {
                 Some(RequestStatus::Cancelled) => super::assistant::cancelled(hub, id),
@@ -2530,22 +2619,35 @@ fn replied(
             return;
         }
     };
+    let origin = origin.filter(|id| super::conversation::get(&hub.store, id).is_some());
+    let has_conversation = super::conversation::record(hub, &entry).is_some();
     let outcome = match status {
         Some(RequestStatus::Cancelled) => {
             let detail = format!("{peer} was stopped before finishing. Partial work may have happened.");
-            finish_entry(hub, &entry, RequestStatus::Cancelled, &detail, None, None);
+            if has_conversation {
+                super::conversation::finish(hub, &entry, &End::Cancelled(&detail), false);
+            } else {
+                finish_entry(hub, &entry, RequestStatus::Cancelled, &detail, None, None);
+            }
             Err(detail)
         }
         Some(RequestStatus::Failed) => {
-            finish_entry(hub, &entry, RequestStatus::Failed, body, None, None);
+            if has_conversation {
+                super::conversation::finish(hub, &entry, &End::Failed(body), false);
+            } else {
+                finish_entry(hub, &entry, RequestStatus::Failed, body, None, None);
+            }
             Err(body.to_owned())
         }
         // A reply, also from an agent that isn't a Codync bot (it sends no `meta`).
         _ => {
-            let reply = truncate(body, NOTICE_REPLY_BYTES);
-            let detail = format!("Reply from {peer}:\n{reply}");
-            finish_entry(hub, &entry, RequestStatus::Completed, &detail, Some(&reply), None);
-            Ok(truncate(body, MAX_MESSAGE_BYTES))
+            let text = truncate(body, MAX_MESSAGE_BYTES);
+            if has_conversation {
+                super::conversation::finish(hub, &entry, &End::Replied { text: &text, shown: false }, false);
+            } else {
+                finish_entry(hub, &entry, RequestStatus::Completed, "Completed.", Some(&text), None);
+            }
+            Ok(text)
         }
     };
     if let Some(parent_request_id) = relay_parent {
@@ -2567,15 +2669,51 @@ fn replied(
         from_name: peer.clone(),
         outcome,
         hops,
-        access,
+        access: super::conversation::carry(hub, &entry, origin.as_deref()),
         entry: None,
     };
-    let _ = hub.send_cmd(&sender, Cmd::BotReply(reply));
+    super::send_reply(hub, &sender, origin.as_deref(), reply);
 }
 
 #[cfg(test)]
 mod waiting_tests {
     use super::*;
+    use crate::chat::calls::context::tests::{bot, hub};
+
+    #[tokio::test]
+    async fn an_answer_holds_the_conversation_it_goes_back_to_as_well() {
+        let hub = hub();
+        let (a, b) = (bot("a", "Ada", "/tmp"), bot("b", "Bo", "/tmp"));
+        for cfg in [&a, &b] {
+            hub.store.save_bot(cfg).expect("saved");
+        }
+        let side = Side::Bot(&b);
+        let from_here = super::super::conversation::between(&hub, &a, side).expect("made").id;
+        let origin = Some(from_here.clone());
+        let asked = Asked { source: &a, id: "r1", address: "rev@laptop", peer: "Rev", body: "look", origin };
+        let entry = open_request(&hub, asked, None, 0).expect("asked");
+        let waiter = hub.waiting.take("r1").expect("waiting");
+        hold_answer(&hub, &waiter, "rev@laptop", codync_network::Access::Ask).expect("held");
+        let asked_in = hub.store.entry(&entry).expect("there").bot_id;
+        for conversation in [asked_in, from_here] {
+            let held = super::super::conversation::ceiling(&hub.store, &conversation);
+            assert_eq!(held, codync_network::Access::Ask);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_in_a_conversation_ends_the_request_that_left_this_computer() {
+        let hub = hub();
+        let source = bot("a", "Ada", "/tmp");
+        hub.store.save_bot(&source).expect("saved");
+        let asked = Asked { source: &source, id: "r1", address: "rev@laptop", peer: "Rev", body: "look", origin: None };
+        let entry = open_request(&hub, asked, None, 0).expect("asked");
+        let conversation = hub.store.entry(&entry).expect("there").bot_id;
+        super::super::conversation::cancel(&hub, &conversation);
+        assert!(hub.waiting.take("r1").is_none(), "a late answer finds nothing to end");
+        let request = hub.store.entry(&entry).expect("there").data;
+        assert_eq!(request["request"]["status"], "cancelled");
+    }
 
     fn ledger_store() -> Store {
         Store::open(std::path::Path::new(":memory:")).expect("a store")
@@ -2739,7 +2877,7 @@ mod waiting_tests {
         assert_eq!(ended("codex:u", "done"), None);
         // The bot that asked is gone: the answer isn't taken as delivered, now or on a retry.
         let to_bot = Waiter {
-            to: ReplyTo::Bot { id: "b".into(), entry: "e".into() },
+            to: ReplyTo::Bot { id: "b".into(), entry: "e".into(), origin: None },
             quote: String::new(),
             peer: "x".into(),
             session: Some(("codex:t".into(), "b".into(), AgentKind::Codex)),
@@ -2819,7 +2957,7 @@ mod waiting_tests {
         let dir = std::env::temp_dir().join(format!("codync-w6-2a-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("codync.db")).unwrap();
-        let bot = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        let bot = bot("mika", "Mika", "/tmp");
         store.save_bot(&bot).unwrap();
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
         let hub = Hub::new(store, "test".into(), identity, "token".into(), 0);
@@ -2833,20 +2971,15 @@ mod waiting_tests {
         letter.id = id.to_owned();
         record_request_for(&hub.store, "home", &letter, Some(&source.id), None).unwrap();
         let route = Some(("home".to_owned(), "mika".to_owned(), "reviewer@desk".parse().unwrap()));
-        let (entry, _) = open_request(
-            hub,
+        let asked = Asked {
             source,
             id,
-            "reviewer@desk",
-            "Reviewer on desk",
-            "please review",
-            None,
-            route,
-            None,
-            None,
-        )
-        .unwrap();
-        entry
+            address: "reviewer@desk",
+            peer: "Reviewer on desk",
+            body: "please review",
+            origin: None,
+        };
+        open_request_in_conversation(hub, asked, None, route, None, None, 1).unwrap()
     }
 
     #[test]
@@ -2854,6 +2987,7 @@ mod waiting_tests {
         let (hub, dir, bot) = test_hub_with_bot();
         let id = "req-hb-compat";
         let entry = seed_remote_request(&hub, &bot, id);
+        let link = super::super::conversation::record(&hub, &entry).unwrap().links[0].clone();
 
         // Unknown fields & future stages inside meta.codync are gracefully ignored without popping waiter.
         assert!(!supports_ack(None));
@@ -2878,7 +3012,7 @@ mod waiting_tests {
         take(&hub, "home", &hb_queued).unwrap();
         let e1 = hub.store.entry(&entry).unwrap();
         assert_eq!(e1.data["status"], "queued");
-        assert_eq!(e1.data["botMessage"]["stage"], "queued");
+        assert_eq!(hub.store.entry(&link).unwrap().data["botMessage"]["stage"], "queued");
 
         let hb_running = Message {
             id: "hb-2".into(),
@@ -2894,7 +3028,7 @@ mod waiting_tests {
         take(&hub, "home", &hb_running).unwrap();
         let e2 = hub.store.entry(&entry).unwrap();
         assert_eq!(e2.data["status"], "sent");
-        assert_eq!(e2.data["botMessage"]["stage"], "running");
+        assert_eq!(hub.store.entry(&link).unwrap().data["botMessage"]["stage"], "running");
         assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Sent);
 
         // Out-of-order delayed `queued` heartbeat does not regress `running`.
@@ -2904,7 +3038,7 @@ mod waiting_tests {
             ..hb_queued
         };
         take(&hub, "home", &hb_stale).unwrap();
-        assert_eq!(hub.store.entry(&entry).unwrap().data["botMessage"]["stage"], "running");
+        assert_eq!(hub.store.entry(&link).unwrap().data["botMessage"]["stage"], "running");
 
         // Old-node terminal receipt (string `meta.codync` + unknown extra top-level meta) still completes it.
         let reply = Message {
@@ -2921,7 +3055,7 @@ mod waiting_tests {
         take(&hub, "home", &reply).unwrap();
         let done = hub.store.entry(&entry).unwrap();
         assert_eq!(done.data["status"], "completed");
-        assert_eq!(done.data["botMessage"]["reply"], "LGTM");
+        assert_eq!(hub.store.entry(&link).unwrap().data["botMessage"]["reply"], "LGTM");
         assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
 
         let _ = std::fs::remove_dir_all(dir);
@@ -2932,6 +3066,7 @@ mod waiting_tests {
         let (hub, dir, bot) = test_hub_with_bot();
         let id = "req-idempotent";
         let entry = seed_remote_request(&hub, &bot, id);
+        let link = super::super::conversation::record(&hub, &entry).unwrap().links[0].clone();
         let notices_before = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
 
         let completed = Message {
@@ -2966,7 +3101,7 @@ mod waiting_tests {
         }
         let final_entry = hub.store.entry(&entry).unwrap();
         assert_eq!(final_entry.data["status"], "completed");
-        assert_eq!(final_entry.data["botMessage"]["reply"], "Committed work");
+        assert_eq!(hub.store.entry(&link).unwrap().data["botMessage"]["reply"], "Committed work");
         assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
         let notices_after = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
         assert_eq!(notices_after, notices_before, "duplicate terminal receipts must not append chat notes");
@@ -2998,6 +3133,7 @@ mod waiting_tests {
         let (hub, dir, bot) = test_hub_with_bot();
         let id = "req-late-hb";
         let entry = seed_remote_request(&hub, &bot, id);
+        let link = super::super::conversation::record(&hub, &entry).unwrap().links[0].clone();
         let notices_before = hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len();
 
         let terminal = Message {
@@ -3030,17 +3166,18 @@ mod waiting_tests {
             take(&hub, "home", &late_hb).unwrap();
         }
         let after = hub.store.entry(&entry).unwrap();
+        let after_link = hub.store.entry(&link).unwrap();
         assert_eq!(after.data["status"], "completed");
-        assert_eq!(after.data["botMessage"]["reply"], "Finished");
-        assert!(after.data["botMessage"].get("stage").is_none());
+        assert_eq!(after_link.data["botMessage"]["reply"], "Finished");
+        assert!(after_link.data["botMessage"].get("stage").is_none());
         assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
         assert_eq!(hub.store.messages_after(&Lane::main(&bot.id), 0, 50).unwrap().len(), notices_before);
 
         // Direct update_request & finish_entry guards also reject late regression.
         update_request(&hub.store, id, RequestStatus::Sent, OutboxStatus::Pending);
         assert_eq!(load_request(&hub.store, id).unwrap().outcome, RequestStatus::Completed);
-        finish_entry(&hub, &entry, RequestStatus::Cancelled, "late stop", None, None);
-        assert_eq!(hub.store.entry(&entry).unwrap().data["status"], "completed");
+        finish_entry(&hub, &link, RequestStatus::Cancelled, "late stop", None, None);
+        assert_eq!(hub.store.entry(&link).unwrap().data["status"], "completed");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3067,17 +3204,11 @@ mod waiting_tests {
         }
         .notice(&hub, &bot.id, "Message from Asker on laptop: do work", true)
         .unwrap();
-        lifetime.entries.push(notice.clone());
+        lifetime.direct_entries.push(notice.clone());
         lifetime.start();
-        lifetime.end(
-            RequestStatus::Completed,
-            "Reply:
-all done",
-            Some("all done"),
-            Ok("all done".into()),
-        );
+        lifetime.end(&End::Replied { text: "all done", shown: false }, "reply");
         // A second end() or Drop (simulating idle stop after completion) must not overwrite Completed or record Cancelled.
-        lifetime.end(RequestStatus::Cancelled, STOPPED, None, Err(STOPPED.into()));
+        lifetime.end(&End::Cancelled(STOPPED), "cancelled");
         drop(lifetime);
 
         assert_eq!(hub.store.entry(&notice).unwrap().data["status"], "completed");
@@ -3103,15 +3234,15 @@ all done",
         std::fs::create_dir_all(root.join("laptop")).unwrap();
 
         let desk_store = Store::open(&root.join("desk/codync.db")).unwrap();
-        let mut reviewer = crate::chat::calls::context::tests::bot("reviewer", "Reviewer", "/tmp");
+        let mut reviewer = bot("reviewer", "Reviewer", "/tmp");
         reviewer.max_threads = Some(1);
         desk_store.save_bot(&reviewer).unwrap();
         let desk_id = crate::remote::identity::Identity::load_or_create(&root.join("desk")).unwrap();
         let desk_hub = Hub::new(desk_store, "desk-host".into(), desk_id, "tok-d".into(), 0);
 
         let laptop_store = Store::open(&root.join("laptop/codync.db")).unwrap();
-        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
-        let other = crate::chat::calls::context::tests::bot("other", "Other", "/tmp");
+        let mika = bot("mika", "Mika", "/tmp");
+        let other = bot("other", "Other", "/tmp");
         laptop_store.save_bot(&mika).unwrap();
         laptop_store.save_bot(&other).unwrap();
         let laptop_id = crate::remote::identity::Identity::load_or_create(&root.join("laptop")).unwrap();
@@ -3151,10 +3282,31 @@ all done",
         (root, laptop_hub, desk_hub, mika_rx, reviewer_rx, laptop_slot, desk_slot)
     }
 
+    async fn take_team_request(
+        hub: &Hub,
+        id: &str,
+        bot_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ) -> crate::chat::team::BotRequest {
+        let req = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(r) = hub.team.take(id) {
+                    return r;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reviewer receives BotRequest");
+        while let Ok(cmd) = bot_rx.try_recv() {
+            assert!(matches!(cmd, Cmd::DreamRecount), "expected only Cmd::DreamRecount");
+        }
+        req
+    }
+
     #[tokio::test]
     async fn cancel_after_completed_is_ignored_and_terminal_state_wins() {
         let (root, laptop_hub, desk_hub, mut mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
-            paired_remote_hosts().await;
+            Box::pin(paired_remote_hosts()).await;
         let mika = laptop_hub.store.bot("mika").unwrap().unwrap().config;
         let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {
             crate::network::Recipient::There(t) => t,
@@ -3165,16 +3317,8 @@ all done",
         let req_id = sent["requestId"].as_str().unwrap().to_owned();
 
         // Recipient receives the request and completes it normally.
-        let req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives BotRequest");
-        req.complete(Ok("LGTM".into()), false);
+        let req = take_team_request(&desk_hub, &req_id, &mut reviewer_rx).await;
+        req.complete("LGTM", false);
 
         // Sender settles to Completed.
         let reply = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3223,7 +3367,7 @@ all done",
     #[tokio::test]
     async fn cancel_while_sent_triggers_local_stop_once_and_returns_single_cancelled_receipt() {
         let (root, laptop_hub, desk_hub, mut mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
-            paired_remote_hosts().await;
+            Box::pin(paired_remote_hosts()).await;
         let mika = laptop_hub.store.bot("mika").unwrap().unwrap().config;
         let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {
             crate::network::Recipient::There(t) => t,
@@ -3239,15 +3383,7 @@ all done",
         let req_id = sent["requestId"].as_str().unwrap().to_owned();
         assert_eq!(load_request(&laptop_hub.store, &req_id).unwrap().outcome, RequestStatus::Sent);
 
-        let req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives BotRequest");
+        let req = take_team_request(&desk_hub, &req_id, &mut reviewer_rx).await;
         crate::chat::work::add_request(&desk_hub, "reviewer", req);
 
         // Transition the boxed request task into Working on a mock thread actor so we can observe
@@ -3311,7 +3447,7 @@ all done",
     #[tokio::test]
     async fn unauthorized_cancel_is_rejected_before_any_outbound_letter() {
         let (root, laptop_hub, desk_hub, _mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
-            paired_remote_hosts().await;
+            Box::pin(paired_remote_hosts()).await;
         let mika = laptop_hub.store.bot("mika").unwrap().unwrap().config;
         let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {
             crate::network::Recipient::There(t) => t,
@@ -3321,16 +3457,8 @@ all done",
         let sent = message(&laptop_hub, &mika, "mika", &to, "owned by mika").await.unwrap();
         let req_id = sent["requestId"].as_str().unwrap().to_owned();
 
-        // Drain the initial BotRequest on desk so we can prove 0 further letters reach desk.
-        let _req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives initial BotRequest");
+        // Take and hold the initial BotRequest on desk so we can prove 0 further commands reach desk.
+        let _req = take_team_request(&desk_hub, &req_id, &mut reviewer_rx).await;
 
         // All unauthorized callers on sender host must fail BEFORE sending any outbound letter.
         assert!(cancel_request(&laptop_hub, CancelCaller::Bot("other"), Some("other"), &req_id).await.is_err());
@@ -3376,13 +3504,13 @@ all done",
         std::fs::create_dir_all(root.join("laptop")).unwrap();
 
         let desk_store = Store::open(&root.join("desk/codync.db")).unwrap();
-        let reviewer = crate::chat::calls::context::tests::bot("reviewer", "Reviewer", "/tmp");
+        let reviewer = bot("reviewer", "Reviewer", "/tmp");
         desk_store.save_bot(&reviewer).unwrap();
         let desk_id = crate::remote::identity::Identity::load_or_create(&root.join("desk")).unwrap();
         let desk_hub = Hub::new(desk_store, "desk-host".into(), desk_id, "tok-d".into(), 0);
 
         let laptop_store = Store::open(&root.join("laptop/codync.db")).unwrap();
-        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        let mika = bot("mika", "Mika", "/tmp");
         laptop_store.save_bot(&mika).unwrap();
         let laptop_id = crate::remote::identity::Identity::load_or_create(&root.join("laptop")).unwrap();
         let laptop_hub = Hub::new(laptop_store, "laptop-host".into(), laptop_id, "tok-l".into(), 0);
@@ -3429,15 +3557,7 @@ all done",
             .expect("desk receives initial request")
             .expect("inbox open");
         take(&desk_hub, "home", &req_msg).unwrap();
-        let req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives BotRequest");
+        let req = take_team_request(&desk_hub, &req_id, &mut reviewer_rx).await;
 
         // 2. First cancel_request while in-flight emits exactly 1 outbound cancel letter.
         let c1 = cancel_request(&laptop_hub, CancelCaller::Bot("mika"), Some("mika"), &req_id).await.unwrap();
@@ -3498,11 +3618,10 @@ all done",
     #[tokio::test]
     async fn recipient_duplicate_cancel_while_inbound_hits_duplicate_and_stops_once() {
         let (root, laptop_hub, desk_hub, mut mika_rx, mut reviewer_rx, laptop_slot, desk_slot) =
-            paired_remote_hosts().await;
+            Box::pin(paired_remote_hosts()).await;
         let req_id = "req-inbound-dup";
 
-        // Deliver the initial remote request directly via take() so it sits in `hub.waiting.inbound`
-        // and `reviewer_rx` holds `Cmd::BotRequest` (simulating queued/unboxed request before end).
+        // Deliver the initial remote request directly via take() so it sits in `hub.waiting.inbound`.
         let initial_msg = Message {
             id: req_id.into(),
             from: "mika@laptop".parse().unwrap(),
@@ -3517,15 +3636,7 @@ all done",
         take(&desk_hub, "home", &initial_msg).unwrap();
         assert!(desk_hub.waiting.inbound.locked().contains_key(req_id));
 
-        let req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives BotRequest");
+        let req = take_team_request(&desk_hub, req_id, &mut reviewer_rx).await;
 
         // First valid cancel letter (m.id = "cancel-1") hits InboundCancel::Stop and queues 1 Cmd::CancelRequest.
         let cancel_1 = Message {
@@ -3652,19 +3763,15 @@ all done",
         replay_letter.id = replay_id.into();
         record_request_for(&hub2.store, "home", &replay_letter, Some(&bot2.id), None).unwrap();
         let route = Some(("home".into(), "mika".into(), "reviewer@laptop".parse().unwrap()));
-        let (entry_id, _) = open_request(
-            &hub2,
-            &bot2,
-            replay_id,
-            "reviewer@laptop",
-            "Reviewer on laptop",
-            "please review",
-            None,
-            route,
-            None,
-            None,
-        )
-        .unwrap();
+        let asked = Asked {
+            source: &bot2,
+            id: replay_id,
+            address: "reviewer@laptop",
+            peer: "Reviewer on laptop",
+            body: "please review",
+            origin: None,
+        };
+        let entry_id = open_request_in_conversation(&hub2, asked, None, route, None, None, 2).unwrap();
         save_remote_waiter(
             &hub2.store,
             replay_id,
@@ -3718,15 +3825,7 @@ all done",
         let sent = message(&laptop_hub, &mika, "mika", &to, "derive subtasks").await.unwrap();
         let req_id = sent["requestId"].as_str().unwrap().to_owned();
 
-        let mut req = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Cmd::BotRequest(r) = reviewer_rx.recv().await.expect("reviewer cmd") {
-                    return r;
-                }
-            }
-        })
-        .await
-        .expect("reviewer receives BotRequest");
+        let mut req = take_team_request(&desk_hub, &req_id, &mut reviewer_rx).await;
         req.mark_started();
 
         // Register derived child task in desk_hub and park the remote request.
@@ -3812,8 +3911,8 @@ all done",
         let dir = std::env::temp_dir().join(format!("codync-h2-multi-net-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("codync.db")).unwrap();
-        let alpha = crate::chat::calls::context::tests::bot("alpha", "alpha", "/tmp");
-        let bot_b = crate::chat::calls::context::tests::bot("bot-b", "b", "/tmp");
+        let alpha = bot("alpha", "alpha", "/tmp");
+        let bot_b = bot("bot-b", "b", "/tmp");
         store.save_bot(&alpha).unwrap();
         store.save_bot(&bot_b).unwrap();
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
@@ -3887,7 +3986,7 @@ all done",
         let dir = std::env::temp_dir().join(format!("codync-h3-remote-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("laptop.db")).unwrap();
-        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        let mika = bot("mika", "Mika", "/tmp");
         store.save_bot(&mika).unwrap();
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
         let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);
@@ -3939,7 +4038,7 @@ all done",
             .meta(json!({"codync": {"ack": 1, "relay": &child_relay}}));
         let letter_id = letter.id.clone();
         let err =
-            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "req-parent-h3")))
+            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "req-parent-h3")), None)
                 .await
                 .expect_err("cancelled parent must abort send_with_relay before sending letter");
         assert!(err.to_string().contains("already ended or was cancelled"), "{err}");
@@ -3977,7 +4076,7 @@ all done",
         let dir = std::env::temp_dir().join(format!("codync-m1-remote-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("codync.db")).unwrap();
-        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        let mika = bot("mika", "Mika", "/tmp");
         store.save_bot(&mika).unwrap();
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
         let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);
@@ -4091,7 +4190,7 @@ all done",
             .hops(2)
             .meta(json!({"codync": {"ack": 1, "relay": &child_relay}}));
         let sent =
-            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "parent-m1-new")))
+            send_with_relay(&hub, &slot.node, &mika, &to, letter, Some(&child_relay), Some(("mika", "parent-m1-new")), None)
                 .await
                 .unwrap();
         let new_id = sent["requestId"].as_str().unwrap();
@@ -4117,7 +4216,7 @@ all done",
         let dir = std::env::temp_dir().join(format!("codync-m2-remote-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("codync.db")).unwrap();
-        let mika = crate::chat::calls::context::tests::bot("mika", "Mika", "/tmp");
+        let mika = bot("mika", "Mika", "/tmp");
         store.save_bot(&mika).unwrap();
         let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
         let hub = Hub::new(store, "laptop".into(), identity, "tok".into(), 0);

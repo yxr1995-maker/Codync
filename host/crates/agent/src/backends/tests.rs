@@ -1,7 +1,24 @@
 use super::search_path::TestSearchPath;
 use super::*;
-use crate::TempDir;
 use std::collections::HashSet;
+use std::path::PathBuf;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("codync-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create the fixture directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Cleanup must not hide the test result when the directory is already gone.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// An executable `name` the lookup can find. Windows only tries `.exe`, `.cmd`, and `.bat`.
 fn write_cli(dir: &Path, name: &str) {
@@ -16,11 +33,11 @@ fn write_cli(dir: &Path, name: &str) {
 
 #[test]
 fn an_installed_cli_comes_before_the_registry_build() {
-    let dir = TempDir::new("codync-bin");
+    let dir = TempDir::new();
     for name in ["codebuddy", "mcode", "cursor-agent"] {
-        write_cli(&dir, name);
+        write_cli(&dir.0, name);
     }
-    let _path = TestSearchPath::set(dir.to_path_buf());
+    let _path = TestSearchPath::set(dir.0.clone());
     let builds = ["codebuddy-code", "minimax-code", "cursor"].map(|id| json!({"id": id}));
     registry::set_cache(Some(json!({"agents": builds})));
     let found = [("codebuddy", "codebuddy"), ("minimax", "mcode"), ("cursor", "cursor-agent")]
@@ -37,8 +54,8 @@ fn an_installed_cli_comes_before_the_registry_build() {
 
 #[test]
 fn a_harness_the_registry_also_lists_shows_once() {
-    let dir = TempDir::new("codync-bin");
-    let _path = TestSearchPath::set(dir.to_path_buf());
+    let dir = TempDir::new();
+    let _path = TestSearchPath::set(dir.0.clone());
     let agents: Vec<_> =
         HARNESSES.iter().map(|h| h.id).chain(["unknown-agent"]).map(|id| json!({"id": id, "name": id})).collect();
     registry::set_cache(Some(json!({"agents": agents})));
@@ -88,10 +105,10 @@ fn workbuddy_cli_is_not_codebuddy_code() {
 
 #[test]
 fn a_codebuddy_on_path_is_not_workbuddy() {
-    let dir = TempDir::new("codync-bin");
-    write_cli(&dir, "codebuddy");
-    let _path = TestSearchPath::set(dir.to_path_buf());
-    let on_path = dir.to_string_lossy().into_owned();
+    let dir = TempDir::new();
+    write_cli(&dir.0, "codebuddy");
+    let _path = TestSearchPath::set(dir.0.clone());
+    let on_path = dir.0.to_string_lossy().into_owned();
     let from_path =
         |c: &registry::Candidate| matches!(c, registry::Candidate::Ready(cmd) if cmd.program.contains(&on_path));
     assert!(launch_candidates("codebuddy").unwrap().iter().any(from_path), "CodeBuddy Code's own CLI");
@@ -117,88 +134,13 @@ fn an_outdated_cli_is_told_to_update() {
     assert_eq!(exit_reason("dsh", "Error: no API key").as_deref(), Some("Error: no API key"));
 }
 
-#[cfg(unix)]
-fn write_versioned_cli(dir: &Path, name: &str, version: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{version}\"; fi\n"))
-        .expect("write mock cli");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
-#[cfg(unix)]
-#[test]
-fn antigravity_listing_and_candidates_agree_on_minimum_cli_version() {
-    let dir = TempDir::new("codync-agy-ver");
-    let agy = write_versioned_cli(&dir, "agy", "1.4.9");
-    let _path = TestSearchPath::set(dir.to_path_buf());
-    registry::set_cache(Some(json!({"agents": [{"id": "antigravity-acp"}]})));
-
-    let old_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
-    assert_eq!(old_entry["installed"], false, "agy < 1.5.5 must not count as installed");
-    assert_eq!(old_entry["available"], false);
-    assert_eq!(old_entry["path"], Value::Null);
-    assert!(!installed("antigravity"));
-    assert!(
-        launch_candidates("antigravity")
-            .unwrap_or_default()
-            .into_iter()
-            .all(|candidate| !matches!(candidate, registry::Candidate::Ready(_))),
-        "agy < 1.5.5 must not become a Ready candidate"
-    );
-
-    let _ = write_versioned_cli(&dir, "agy", "1.5.25");
-    let new_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
-    assert_eq!(new_entry["installed"], true);
-    assert_eq!(new_entry["available"], true);
-    assert_eq!(new_entry["path"], agy.to_string_lossy().as_ref());
-    assert!(installed("antigravity"));
-    let candidates = launch_candidates("antigravity").unwrap();
-    assert!(matches!(
-        &candidates.first(),
-        Some(registry::Candidate::Ready(cmd)) if cmd.args == "acp --app-data-dir antigravity-acp"
-    ));
-
-    registry::set_cache(None);
-}
-
-#[test]
-fn antigravity_process_env_sets_update_disable_and_windows_file_storage() {
-    let mut env = Vec::new();
-    apply_process_env("antigravity", &mut env);
-    assert!(env.contains(&("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into())));
-    if cfg!(windows) {
-        assert!(env.contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())));
-    } else {
-        assert!(!env.iter().any(|(name, _)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
-    }
-
-    let mut explicit = vec![
-        ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
-        ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
-    ];
-    apply_process_env("antigravity", &mut explicit);
-    assert_eq!(
-        explicit,
-        vec![
-            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "false".into()),
-            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "0".into()),
-        ]
-    );
-
-    let mut other = Vec::new();
-    apply_process_env("claude", &mut other);
-    assert!(other.is_empty());
-}
-
 #[test]
 fn claude_code_and_codex_start_only_through_codyncs_own_adapter() {
-    let dir = TempDir::new("codync-claude-codex");
+    let dir = TempDir::new();
     for name in ["claude", "codex"] {
-        write_cli(&dir, name);
+        write_cli(&dir.0, name);
     }
-    let _path = TestSearchPath::set(dir.to_path_buf());
+    let _path = TestSearchPath::set(dir.0.clone());
     registry::set_cache(Some(json!({"agents": [{"id": "claude-acp"}, {"id": "codex-acp"}]})));
     let found = ["claude", "codex"].map(|id| (id, launch_candidates(id)));
     registry::set_cache(None);
@@ -236,4 +178,86 @@ fn an_outdated_doubao_is_told_to_update() {
     assert!(why.starts_with("The Doubao on this computer is too old to run in Codync."));
     assert!(why.contains("@bytedance/doubao-cli@latest"), "{why}");
     assert_eq!(exit_reason("kilo", "未知命令或选项").as_deref(), Some("未知命令或选项"));
+}
+
+#[cfg(unix)]
+fn write_versioned_cli(dir: &Path, name: &str, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{version}\"; fi\n"))
+        .expect("write mock cli");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_listing_and_candidates_agree_on_minimum_cli_version() {
+    let dir = TempDir::new();
+    let agy = write_versioned_cli(&dir.0, "agy", "1.4.9");
+    let _path = TestSearchPath::set(dir.0.clone());
+    registry::set_cache(Some(json!({"agents": [{"id": "antigravity-acp"}]})));
+
+    // An older agy still means Antigravity is set up, as before `agy acp`: it runs on the registry build.
+    let old_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
+    assert_eq!(old_entry["installed"], true);
+    assert_eq!(old_entry["available"], true);
+    assert_eq!(old_entry["path"], agy.to_string_lossy().as_ref());
+    assert!(installed("antigravity"));
+    assert_eq!(antigravity::cli().err(), Some(antigravity::Fallback::TooOld));
+    assert!(
+        launch_candidates("antigravity")
+            .unwrap_or_default()
+            .into_iter()
+            .all(|candidate| !matches!(candidate, registry::Candidate::Ready(_))),
+        "agy < 1.5.5 must not become a Ready candidate"
+    );
+    let trail = LaunchTrail::new("antigravity", antigravity::cli().err());
+    assert_eq!(
+        trail.started(Server::Registry),
+        Some(LaunchReport { server: Some(Server::Registry), fallback: Some(antigravity::Fallback::TooOld) })
+    );
+    assert_eq!(trail.started(Server::Custom), None, "the bot's own command isn't reported");
+    assert_eq!(LaunchTrail::new("codex", None).gave_up(), None, "one server, nothing to report");
+
+    let _ = write_versioned_cli(&dir.0, "agy", "1.5.25");
+    let new_entry = list().into_iter().find(|item| item["id"] == "antigravity").unwrap();
+    assert_eq!(new_entry["installed"], true);
+    assert_eq!(new_entry["available"], true);
+    assert_eq!(new_entry["path"], agy.to_string_lossy().as_ref());
+    assert!(installed("antigravity"));
+    let candidates = launch_candidates("antigravity").unwrap();
+    assert!(matches!(
+        &candidates.first(),
+        Some(registry::Candidate::Ready(cmd)) if cmd.program == agy.to_string_lossy() && cmd.args.is_empty()
+    ));
+
+    registry::set_cache(None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_launch_candidates_plus_command_for_env_has_no_duplicate_acp_args() {
+    let dir = TempDir::new();
+    let agy = write_versioned_cli(&dir.0, "agy", "1.5.25");
+    let candidates = {
+        let _path = TestSearchPath::set(dir.0.clone());
+        launch_candidates("antigravity").expect("candidates")
+    };
+    let candidate = candidates.into_iter().next().expect("local agy Ready candidate");
+    assert!(matches!(&candidate, registry::Candidate::Ready(_)), "expected Candidate::Ready for installed agy 1.5.25");
+    let resolved = candidate.resolve(|_| {}).await.expect("resolve Ready candidate");
+
+    let agy_str = agy.to_string_lossy();
+    let without_slot = prepare_launch("antigravity", Server::Cli, resolved.clone(), &[]).await.expect("agy");
+    assert_eq!(without_slot.acp(), format!("{agy_str} acp --app-data-dir antigravity-acp"));
+    assert_eq!(without_slot.program.matches(" acp").count(), 1);
+    assert_eq!(without_slot.program.matches("--app-data-dir antigravity-acp").count(), 1);
+
+    let with_slot = prepare_launch("antigravity", Server::Cli, resolved, &[("GEMINI_HOME".into(), "/tmp/slot".into())])
+        .await
+        .expect("agy");
+    assert_eq!(with_slot.acp(), format!("{agy_str} acp --gemini-dir /tmp/slot --app-data-dir antigravity-acp"));
+    assert_eq!(with_slot.program.matches(" acp").count(), 1);
+    assert_eq!(with_slot.program.matches("--app-data-dir antigravity-acp").count(), 1);
 }

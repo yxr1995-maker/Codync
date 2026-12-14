@@ -4,8 +4,8 @@
 // "ok" to anything without one (titles, summaries).
 
 // The shell tool's name in each agent's tool list (Claude Code's Bash, Codex's exec_command, Hermes's terminal,
-// Grok's run_terminal_command, Antigravity's run_command, ...).
-const SHELL = /^(bash|shell|shell_command|exec_command|run_shell_command|run_terminal_cmd|run_terminal_command|terminal|execute|exec|run_command)$/i;
+// Grok's run_terminal_command, Antigravity's run_command, Cline's run_commands, ...).
+const SHELL = /^(bash|shell|shell_command|exec_command|run_shell_command|run_terminal_cmd|run_terminal_command|terminal|execute|exec|run_command|run_commands)$/i;
 
 /** The mark of the scenario `name`, which its messages start with. */
 export const markOf = (name) => `CODYNC-${name.toUpperCase()}`;
@@ -33,29 +33,40 @@ export function toolResult(after) {
 export function shellCall(request, command, extra = {}) {
   const tool = (request.tools ?? []).find((t) => SHELL.test(t.function.name));
   if (!tool) return { content: `no shell tool among ${(request.tools ?? []).map((t) => t.function.name).join(", ")}` };
-  return call(tool, { ...shellArguments(tool.function.parameters, request, command), ...extra });
+  return call(tool, { ...shellArguments(tool.function, request, command), ...extra });
 }
 
 /** A call of the first offered tool whose name matches `name`, with `args`, or a reply saying there is none. */
 export function toolCall(request, name, args) {
   const tool = (request.tools ?? []).find((t) => name.test(t.function.name));
   if (!tool) return { content: `no ${name} tool among ${(request.tools ?? []).map((t) => t.function.name).join(", ")}` };
-  return call(tool, args);
+  return call(tool, { ...ownFields(tool.function.parameters), ...args });
+}
+
+/** The fields an agent adds to every tool for itself, filled where its schema has them (`agy acp` requires
+ * `toolSummary` on MCP tools too). */
+function ownFields(schema) {
+  const props = schema?.properties ?? {};
+  return Object.fromEntries([["toolSummary", "Scenario call"], ["toolAction", "Running the scenario"]].filter(([key]) => key in props));
 }
 
 /** A call of MCP server `server`'s tool `tool` with `args`: by its own name where the agent lists it, else through the
- * agent's way to its MCP tools (OpenCode's Code Mode `execute`, Hermes's `tool_call`, oh-my-pi's `xd://` devices or `eval` session tools).
- * Grok's `use_tool` and Antigravity's `call_mcp_tool` aren't followed yet. */
+ * agent's way to its MCP tools (Antigravity's `call_mcp_tool`, OpenCode's Code Mode `execute`, Hermes's `tool_call`, oh-my-pi's
+ * `xd://` devices or `eval` session tools). Grok's `use_tool` isn't followed yet. */
 export function mcpCall(request, server, tool, args) {
   const direct = toolCall(request, new RegExp(`${tool}$`, "u"), args);
   if (direct.toolCalls) return direct;
   const tools = (request.tools ?? []).map((t) => t.function);
+  // Antigravity lists them behind its own `call_mcp_tool`.
+  if (tools.some((t) => t.name === "call_mcp_tool")) return toolCall(request, /^call_mcp_tool$/u, { ServerName: server, ToolName: tool, Arguments: args });
   const system = systemText(request);
   if (tools.some((t) => t.name === "execute") && system.includes("# Code Mode") && system.includes(`- ${server} (`)) {
     return toolCall(request, /^execute$/u, { code: `return await tools.${server}.${tool}(${JSON.stringify(args)});` });
   }
   const hermes = tools.find((t) => t.name === "tool_search")?.description?.match(new RegExp(`mcp__\\w+?__${tool}`, "u"))?.[0];
   if (hermes && tools.some((t) => t.name === "tool_call")) return toolCall(request, /^tool_call$/u, { calls: [{ name: hermes, arguments: args }] });
+  // Qwen Code's deferred tools: `tool_call` with one tool's name and arguments, once `tool_search` showed its schema.
+  if (namedBridge(request)) return toolCall(request, /^tool_call$/u, { name: `mcp__${server}__${tool}`, arguments: args });
   const device = system.match(new RegExp(`xd://(mcp__\\w*${tool})`, "u"))?.[1];
   if (device && tools.some((t) => t.name === "write")) {
     return toolCall(request, /^write$/u, { i: `Calling ${tool}`, path: `xd://${device}`, content: JSON.stringify(args) });
@@ -68,15 +79,25 @@ export function mcpCall(request, server, tool, args) {
   return direct;
 }
 
+/** Whether `request` offers Qwen Code's bridge to deferred tools: `tool_search`, then `tool_call` by name (Hermes's
+ * takes a list of `calls` instead). */
+export function namedBridge(request) {
+  const tools = (request.tools ?? []).map((t) => t.function);
+  const bridge = tools.find((t) => t.name === "tool_call")?.parameters?.properties ?? {};
+  return tools.some((t) => t.name === "tool_search") && "name" in bridge && "arguments" in bridge;
+}
+
 const systemText = (request) => request.messages.filter((m) => m.role === "system").map((m) => textOf(m.content)).join("\n");
 
 const call = (tool, args) => ({ toolCalls: [{ name: tool.function.name, arguments: JSON.stringify(args), ...(tool.namespace ? { namespace: tool.namespace } : {}) }] });
 
 /** The command in whatever argument the tool's schema names, asking to leave the sandbox where the tool can. */
-function shellArguments(schema, request, command) {
+function shellArguments({ name, parameters: schema }, request, command) {
   const props = schema?.properties ?? {};
   const key = ["command", "cmd", "commands", "CommandLine"].find((k) => k in props) ?? Object.keys(props)[0];
-  const args = { [key]: props[key]?.type === "array" ? ["bash", "-lc", command] : command };
+  // An array is one command line (Codex), except a list of commands (Cline's run_commands).
+  const array = name === "run_commands" ? [command] : ["bash", "-lc", command];
+  const args = { ...ownFields(schema), [key]: props[key]?.type === "array" ? array : command };
   if ("description" in props) args.description = "Run the scenario's command";
   // Codex and DeepSeek Harness run commands in a sandbox where writing asks nothing: leaving it (Codex's
   // require_escalated, DeepSeek Harness's widest sandbox, its enum's last value) is what asks the user.
@@ -84,11 +105,12 @@ function shellArguments(schema, request, command) {
     const levels = props.sandbox_permissions.enum ?? ["require_escalated"];
     Object.assign(args, { sandbox_permissions: levels.includes("require_escalated") ? "require_escalated" : levels.at(-1), justification: "Run the scenario's command" });
   }
-  // Antigravity's run_command needs its working directory: the workspace its system prompt lists that isn't the bot's memory.
+  // Antigravity's run_command also wants its working folder (newer agy sets additionalProperties: false).
   if ("Cwd" in props) {
     const listed = systemText(request).match(/Active Workspaces:\n((?:- .*\n)+)/u)?.[1] ?? "";
     const cwd = listed.split("\n").map((line) => line.slice(2)).find((dir) => dir && !dir.endsWith("/bot-memory"));
-    Object.assign(args, { Cwd: cwd, WaitMsBeforeAsync: 10000, toolSummary: "Scenario command", toolAction: "Running the scenario" });
+    args.Cwd = cwd;
   }
+  if ("WaitMsBeforeAsync" in props) args.WaitMsBeforeAsync = 10000;
   return args;
 }

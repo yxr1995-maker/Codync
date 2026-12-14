@@ -6,7 +6,7 @@ use super::{Actor, Adapter, Reacted, Seg, SegKind};
 use crate::agent::elicitation::Declined;
 use crate::chat::work::plan::gate;
 use crate::hub::BotStatus;
-use crate::remote::push::{self, AlertKind};
+use crate::remote::push::{self, AlertKind, AlertSource};
 use crate::store::{BotConfig, Entry, EntryKind, Lane};
 use codync_agent::acp::{ELICITATION, Incoming, Permission, Request};
 use codync_agent::events::{Event, Update};
@@ -194,8 +194,9 @@ impl Actor {
     }
 
     pub(super) async fn on_permission(&mut self, request: Request, permission: Permission) {
-        // A plan thread's requests are the host's to answer, never a card (`chat::work::plan::gate`).
-        if self.cfg.plan {
+        // A plan thread's requests are the host's to answer, never a card (`chat::work::plan::gate`), where no OS
+        // sandbox holds it; one the sandbox holds asks the user as any thread does.
+        if self.cfg.plan && !self.plan_sandboxed() {
             self.hold_plan_mode().await;
             let verdict = gate::judge(&permission);
             self.answer_plan_request(request, &permission, verdict).await;
@@ -249,7 +250,7 @@ impl Actor {
         let browser = permission.command.as_deref().is_some_and(gate::is_browser);
         let properties = json!({
             "kind": permission.tool.kind.as_deref().unwrap_or("other"), "verdict": verdict_name, "reason": reason,
-            "browser": browser,
+            "browser": browser, "agent": codync_agent::backends::agent_id(&self.cfg.backend),
         });
         crate::analytics::capture(
             &self.hub,
@@ -260,8 +261,8 @@ impl Actor {
     }
 
     /// A permission request from work the agent goes on with after its turn ended (a background subagent): no turn
-    /// shows a card for it, so it is approved where the bot's mode asks nothing (`Ceilings::approves_by_itself`), for
-    /// one of this bot's own sessions, unless the user stopped its last turn.
+    /// shows a card for it, so it is approved where the bot's mode asks nothing (`Ceilings::approves_in_background`),
+    /// for one of this bot's own sessions, unless the user stopped its last turn.
     /// Anything else is declined; a plan thread's is always declined.
     pub(super) async fn answer_background(&self, request: Request, permission: &Permission) {
         // A plan thread's work outside a turn is never let through.
@@ -272,7 +273,7 @@ impl Actor {
         }
         let Some(conn) = &self.conn else { return };
         let own = permission.session.as_deref().is_some_and(|sid| conn.loaded.contains_key(sid));
-        let pick = (self.hub.ceilings.approves_by_itself(&self.cfg) && own && !self.stop_requested)
+        let pick = (self.hub.ceilings.approves_in_background(&self.cfg) && own && !self.stop_requested)
             .then(|| permission.allow())
             .flatten();
         tracing::info!(bot = %self.id(), approved = pick.is_some(), title = permission.tool.title.as_deref(), "permission asked outside a turn");
@@ -346,6 +347,7 @@ impl Actor {
             &format!("{} needs you", self.cfg.name),
             title,
             AlertKind::NeedsInput,
+            AlertSource::Card,
             None,
         );
     }
@@ -400,7 +402,7 @@ impl Actor {
     }
 
     /// A `send_message`: the user's next bubble, in the turn's lane, right away. In a chat of the bot's, its own or a
-    /// group's (where the room reads it as the bot's message); a bot request or a routine reads the turn's reply.
+    /// group's (where the room reads it as the bot's message); a routine reads the turn's reply.
     /// `quote`: the message it answers.
     pub(super) fn send_to_user(&mut self, text: String, quote: Option<Value>) -> anyhow::Result<()> {
         let mut data = crate::chat::replies::with_quote(json!({"text": text, "final": true}), quote);
@@ -409,11 +411,6 @@ impl Actor {
         let text = data["text"].as_str().unwrap_or(&text).to_owned();
         let Some(turn) = self.turn else { return self.send_between_turns(&text, data) };
         // A background result can't be told from this turn's own send (no session in the call): it may try again later.
-        if self.in_request() {
-            anyhow::bail!(
-                "send_message isn't available in a bot request: your final reply goes to the requesting bot, so put your answer there {LATER}"
-            );
-        }
         if self.in_routine() || self.active_workflow.is_some() {
             anyhow::bail!("send_message isn't available in this turn: write your answer as your reply {LATER}");
         }
@@ -440,7 +437,7 @@ impl Actor {
         anyhow::ensure!(!self.stop_requested, "the user stopped you: send nothing until they write again");
         data["author"] = self.cfg.id.as_str().into();
         self.add_between_turns(EntryKind::Agent, &data).ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
-        push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done, None);
+        push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done, AlertSource::Reply, None);
         Ok(())
     }
 
@@ -489,6 +486,7 @@ impl Actor {
             if let Some(e) = self.add(k, self.turn.unwrap_or(0), data) {
                 if kind == SegKind::Text {
                     self.last_text = Some(e.id.clone());
+                    self.turn_notes.push(e.id.clone());
                 }
                 self.seg =
                     Seg::Open { kind, entry_id: e.id, buf: text.to_owned(), flushed: Instant::now(), dirty: false };

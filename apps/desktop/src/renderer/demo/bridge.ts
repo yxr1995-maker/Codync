@@ -121,8 +121,8 @@ const bridge: CodyncBridge = {
   },
   notifications: {
     supported: false,
-    enabled: async () => false,
-    setEnabled: async () => false,
+    level: async () => 'off',
+    setLevel: async () => 'off',
     show() {},
   },
   island: {
@@ -168,6 +168,7 @@ const bridge: CodyncBridge = {
     exportAttachmentFile: unavailable,
     openExternal() {},
   },
+  previews: { show: () => notice(''), hide: async () => {} },
   files: { begin: () => notice(null), write: async () => {}, finish: async () => {}, cancel: async () => {}, prepareTempForDrag: unavailable, startDrag: async () => false },
   app: {
     attended: async () => true,

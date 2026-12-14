@@ -10,14 +10,23 @@ public struct SharedFile: Codable, Hashable, Sendable, Identifiable {
     public let playsInChat: Bool
     /// A small video the chat plays in place, as the computer stamps it; larger videos stay download cards.
     public let videoInChat: Bool
+    /// How the app shows the file in place, as the computer stamps it; missing means it is only downloaded.
+    public let preview: Preview?
 
-    public init(id: String, name: String, size: Int64, sha256: String, playsInChat: Bool = false, videoInChat: Bool = false) {
+    public enum Preview: String, Codable, Sendable {
+        case pdf
+        /// Shown as its source, never run.
+        case text
+    }
+
+    public init(id: String, name: String, size: Int64, sha256: String, playsInChat: Bool = false, videoInChat: Bool = false, preview: Preview? = nil) {
         self.id = id
         self.name = name
         self.size = size
         self.sha256 = sha256
         self.playsInChat = playsInChat
         self.videoInChat = videoInChat
+        self.preview = preview
     }
 
     public init(from decoder: any Decoder) throws {
@@ -25,7 +34,9 @@ public struct SharedFile: Codable, Hashable, Sendable, Identifiable {
         self.init(id: try c.decode(String.self, forKey: .id), name: try c.decode(String.self, forKey: .name),
                   size: try c.decode(Int64.self, forKey: .size), sha256: try c.decode(String.self, forKey: .sha256),
                   playsInChat: try c.decodeIfPresent(Bool.self, forKey: .playsInChat) ?? false,
-                  videoInChat: try c.decodeIfPresent(Bool.self, forKey: .videoInChat) ?? false)
+                  videoInChat: try c.decodeIfPresent(Bool.self, forKey: .videoInChat) ?? false,
+                  // A kind this app doesn't know stays download only.
+                  preview: try c.decodeIfPresent(String.self, forKey: .preview).flatMap(Preview.init))
     }
 
     /// The largest shared image the phone fetches whole to show.

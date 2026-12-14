@@ -20,7 +20,7 @@ import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-
 import { normalizePullRequest, type PullRequest } from '@shared/pull-request'
 import type { CallLine } from '@shared/calls'
 import { localEntryId } from '@shared/threads'
-import { pendingCards, type ThreadModel, type ThreadSetup } from '@shared/work'
+import { OLD_MAX_THREADS, type ThreadModel, type ThreadOptions, type ThreadSetup } from '@shared/work'
 import { normalizePlanText, type PlanText } from '@shared/plans'
 import type { Login } from '@shared/fallbacks'
 import { isUnknownMethodError, type HostClient } from '../client/host-client'
@@ -399,9 +399,19 @@ export class BotStore extends BotSync {
     return this.hello?.planThreads === true
   }
 
+  /** The host filters notifications by level, and a bot can set its own. */
+  get notificationLevels() {
+    return this.hello?.notificationLevels === true
+  }
+
   /** A bot's threads at once may be Unlimited here (`maxThreads` null). */
   get unlimitedThreads() {
     return this.hello?.unlimitedThreads === true
+  }
+
+  /** The most a bot's threads at once may be set to here. */
+  get maxThreadsLimit() {
+    return this.hello?.maxThreadsLimit ?? OLD_MAX_THREADS
   }
 
   /** Bots have shared folders here, linked into each new worktree of a project. */
@@ -434,9 +444,20 @@ export class BotStore extends BotSync {
     return this.hello?.threadFollow === true
   }
 
+  /** A thread's permissions, Fast mode and compaction change in its model panel here (`setThreadOptions`), and Thread
+   *  settings have their own. */
+  get changesThreadOptions() {
+    return this.hello?.threadOptions === true
+  }
+
   /** A thread can be renamed here (`renameWork`). */
   get renamesThreads() {
     return this.hello?.renameThreads === true
+  }
+
+  /** A routine's run takes messages here like any thread (`hello.routineRunsTalk`). */
+  get routineRunsTalk() {
+    return this.hello?.routineRunsTalk === true
   }
 
   /** A routine can name the folder its runs work in here (`saveRoutine` with `folder`). */
@@ -944,6 +965,12 @@ export class BotStore extends BotSync {
     return this.queueThreadSave(botId, taskId, (c) => c.call('setThreadModel', { botId, taskId, follow: true }))
   }
 
+  /** Changes one thread's permissions (`mode`), Fast mode or compaction, only the one named: the thread's own, or with
+   *  Thread settings on the bot's threads' (the chat stays); `follow` drops what the thread keeps of its own. */
+  setThreadOptions(botId: string, taskId: string, options: ThreadOptions): Promise<boolean> {
+    return this.queueThreadSave(botId, taskId, (c) => c.call('setThreadOptions', { botId, taskId, ...options }))
+  }
+
   /** The save of each thread's model sent last (`botId/taskId`), which the next one waits for. */
   private threadSaves = new Map<string, Promise<boolean>>()
 
@@ -982,17 +1009,28 @@ export class BotStore extends BotSync {
     this.perform((c) => c.call('retryWork', { botId, taskId }))
   }
 
-  /** The history between a bot and one peer. Never upserted: old notices would break `loadOlder`'s paging. */
-  async botConversation(botId: string, peerId: string): Promise<Entry[]> {
-    return (await this.ready()).botConversation(botId, peerId)
-  }
-
   /** What `backend` already has in the user's home, not the Codync skills and connectors a bot passes on. */
   async agentGear(backend: string): Promise<{ skills: AgentGearItem[]; connectors: AgentGearItem[]; rules: AgentGearItem[]; plugins: AgentGearItem[] }> {
     const client = this.client
     if (!client) throw new Error("Couldn't load what this agent brings.")
     const value = await client.call<{ skills?: AgentGearItem[]; connectors?: AgentGearItem[]; rules?: AgentGearItem[]; plugins?: AgentGearItem[] }>('agentGear', { backend })
     return { skills: value.skills ?? [], connectors: value.connectors ?? [], rules: value.rules ?? [], plugins: value.plugins ?? [] }
+  }
+
+  private mcpCache = new Map<string, AgentMcp>()
+
+  /** The last `agentMcp` answer for a login ('' = the default one), so reopening the card shows it at once. */
+  cachedMcp(backend: string, loginProfile: string): AgentMcp | undefined {
+    return this.mcpCache.get(`${backend}\n${loginProfile}`)
+  }
+
+  /** The MCP servers `backend` has on one login (the host reads them with the agent itself: slow the first time, then cached there). */
+  async agentMcp(backend: string, loginProfile: string, refresh = false): Promise<AgentMcp> {
+    const client = this.client
+    if (!client) throw new Error("Couldn't load this login's connectors.")
+    const value = await client.call<AgentMcp>('agentMcp', { backend, loginProfile: loginProfile || null, refresh }, 150_000)
+    this.mcpCache.set(`${backend}\n${loginProfile}`, value)
+    return value
   }
 
   async save(draft: BotDraft) {
@@ -1210,17 +1248,21 @@ export class BotStore extends BotSync {
     }
   }
 
-  async loadOlder(botId: string) {
+  /** The page of entries before the loaded ones; whether it brought any (false when there was none to ask for or it
+   * failed). */
+  async loadOlder(botId: string): Promise<boolean> {
     // Held while everything is fetched again, like `canLoadOlder`.
-    if (!this.client || this.refetched || this.historyComplete.has(botId)) return
+    if (!this.client || this.refetched || this.historyComplete.has(botId)) return false
     const first = this.allEntries(botId).find((e) => e.seq > 0 && e.seq !== Number.MAX_SAFE_INTEGER)?.seq ?? Number.MAX_SAFE_INTEGER
     try {
       const older = await this.client.history(botId, first, 100)
       if (older.length < 100) this.historyComplete.add(botId)
       for (const e of older) this.upsert(e)
       this.changed()
+      return older.length > 0
     } catch (error) {
       console.warn('history failed', error)
+      return false
     }
   }
 
@@ -1233,13 +1275,16 @@ export class BotStore extends BotSync {
     return answer && normalizePullRequest(answer.pr)
   }
 
-  /** The card waiting in the bot's chat for task `taskId` (`pendingCards`: the one its row reads), older pages loaded
+  /** The card waiting in the bot's chat for task `taskId` (the one its host names, `work[].card`), older pages loaded
    * until it is there (`CARD_PAGES` at most). */
   async cardOf(botId: string, taskId: string): Promise<Entry | undefined> {
-    let found = pendingCards(this.allEntries(botId)).get(taskId)
+    const id = this.bots.get(botId)?.work.find((t) => t.id === taskId)?.card?.id
+    if (!id) return undefined
+    const find = () => this.allEntries(botId).find((e) => e.id === id)
+    let found = find()
     for (let page = 0; !found && page < CARD_PAGES && this.canLoadOlder(botId); page++) {
       await this.loadOlder(botId)
-      found = pendingCards(this.allEntries(botId)).get(taskId)
+      found = find()
     }
     return found
   }
@@ -1631,4 +1676,20 @@ function removeNetworkAgent(network: NetworkView, targetHost: string, botId: str
     return { ...net, computers }
   })
   return changed ? { ...network, networks } : network
+}
+
+/** One MCP server an agent has on a login (`agentMcp`): `account` ones come with the login, `shared` ones from the computer's setup. */
+export interface AgentMcpServer {
+  name: string
+  group: 'account' | 'shared'
+  state: 'connected' | 'needsAuth' | 'failed' | 'unchecked' | 'disabled'
+  detail: string
+  reason?: string
+}
+
+export interface AgentMcp {
+  supported: boolean
+  /** Epoch milliseconds. */
+  checkedAt: number
+  servers: AgentMcpServer[]
 }

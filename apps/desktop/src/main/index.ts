@@ -11,6 +11,7 @@ import { registerFileSaves } from './file-saves'
 import { PRIVILEGED_SCHEMES } from '../shared/privileged-schemes'
 import { keepArtifactsInFrame, registerArtifacts } from './artifacts'
 import { keepPluginsInFrame, registerPlugins } from './plugins'
+import { registerPreviews } from './previews'
 import { registerRemoteKeyboard } from './remote-keyboard'
 import { registerHostProxy } from './host-proxy'
 import { readClipboardFiles, readFiles, registerDragFiles } from './files'
@@ -162,6 +163,7 @@ function registerIPC(tray: Tray) {
   registerFileSaves()
   registerDragFiles()
   registerArtifacts()
+  registerPreviews()
   registerRemoteKeyboard()
   ipcMain.on('app:version', (e) => (e.returnValue = app.getVersion()))
   ipcMain.on('app:computerName', (e) => (e.returnValue = computerName()))

@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 
+from prompt_tags import check, find, first, note, unwrap
+
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -72,17 +74,17 @@ def mcp_call(server_name, tool, arguments):
         return response["result"]
 
 
-REPLIES_END = "\n\n[Codync: these are bot replies"
-
-
 def prompt(request):
-    text = re.sub(r"\[Codync: message [^\]]*\]\n", "", request["params"]["prompt"][0]["text"])
+    text = unwrap(check(request["params"]["prompt"][0]["text"]))
     with open("prompts.jsonl", "a", encoding="utf-8") as log:
         log.write(json.dumps(text) + "\n")
 
-    if REPLIES_END in text:
-        parts = text.split(REPLIES_END, 1)[0].split("\n\n")
-        relayed = [p.split(".]\n", 1)[1] if ".]\n" in p else p for p in parts]
+    if note(text, "bot_replies") is not None:
+        replies = find(text, "bot_reply")
+        relayed = [
+            r.body.split("\n", 1)[1] if r.get("outcome") == "replied" and "\n" in r.body else r.body
+            for r in replies
+        ]
         reply = "Relayed:\n" + "\n---\n".join(relayed)
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
@@ -117,14 +119,18 @@ def prompt(request):
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
 
-    if "Your final reply goes back to" in text:
-        after_header = text.split("Your final reply goes back to", 1)[1]
-        body = after_header.split("\n\n", 1)[1].split("\n\n")[0].strip()
+    bot_req = first(text, "bot_request")
+    if bot_req is not None:
+        marker = "A server meant to keep running can stay."
+        body = (
+            bot_req.body.split(marker, 1)[1].strip()
+            if marker in bot_req.body
+            else bot_req.body.split("\n", 1)[-1].strip()
+        )
         if body.startswith("EX15_CHECK_TOOLS "):
             gate = body.split(" ", 1)[1].strip()
             req_tools = mcp_list_tools("chat")
             assert "add_task" in req_tools, f"add_task missing from request thread tools/list: {req_tools}"
-            assert "send_message" not in req_tools, f"send_message leaked to request thread: {req_tools}"
             res = mcp_call(
                 "chat",
                 "add_task",

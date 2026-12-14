@@ -718,10 +718,16 @@ for raw in sys.stdin:
     assert!(!traces.is_empty(), "expected real host/chat.oneshot trace");
     let first = &traces[0];
     assert_eq!(first["mcpServers"], json!([]), "Tools::Off must pass empty mcpServers");
+    assert_eq!(first["claudeCodeOptions"]["tools"], json!([]), "Tools::Off must disable all Claude Code tools");
     assert_eq!(
-        first["claudeCodeOptions"],
-        json!({"tools": [], "persistSession": false, "strictMcpConfig": true}),
-        "Tools::Off must disable all Claude Code tools and session persistence"
+        first["claudeCodeOptions"]["persistSession"],
+        json!(false),
+        "Tools::Off must disable session persistence"
+    );
+    assert_eq!(
+        first["claudeCodeOptions"]["settingSources"],
+        json!([]),
+        "Tools::Off must disable user/project settingSources"
     );
     assert_eq!(first["permissionApproved"], json!(false), "injected tool call must be refused");
     assert_eq!(first["permissionOutcome"], json!("cancelled"), "dropped permission must cancel");

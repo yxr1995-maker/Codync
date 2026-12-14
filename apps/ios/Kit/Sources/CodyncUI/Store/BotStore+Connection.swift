@@ -21,6 +21,7 @@ extension BotStore {
         onSent = nil
         onRosterChanged = nil
         onPluginsChanged = nil
+        onBotDeleted = nil
         onComputerChanged = nil
         invalidatePluginToken(nil)
         client = nil

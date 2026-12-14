@@ -43,7 +43,7 @@ import {
 import { MarkdownText } from './Markdown'
 import { VisualCard } from './VisualCard'
 import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard, type PickSendFn } from './visual-cards'
-import { canReplyToPart, useSelectedPart, useSelectionAtMenu } from './selected-part'
+import { useSelectedPart, useSelectionAtMenu } from './selected-part'
 import { DecisionCard } from './DecisionCard'
 import { SentText } from './CommandText'
 import { rewindable } from '@shared/rewind'
@@ -94,7 +94,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   const store = useStore()
   const hostActions = useContext(PluginChatHostContext)
   const selected = useSelectedPart()
-  const quote = () => quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')
+  const quote = () => quoteOf(entry, store.hostSupported ? selected.part() : '')
   const reply = onReply && isReplyable(entry) ? () => onReply(quote()) : undefined
   const sideQuestion = onSideQuestion && isReplyable(entry) ? () => onSideQuestion(quote()) : undefined
   // Only a link a bot wrote on purpose opens the workspace preview: a file name in the message text is just text.
