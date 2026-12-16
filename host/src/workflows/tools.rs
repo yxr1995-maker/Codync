@@ -18,7 +18,7 @@ pub fn tools() -> Value {
     json!([
         {"name":"list_workflows","description":"List this bot's workflows.","inputSchema":{"type":"object","properties":{}}},
         {"name":"read_workflow","description":"Read one of this bot's workflows, including its script and revision.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
-        {"name":"save_workflow","description":"Replace one of this bot's scripts, after the user allows it. Send baseRevision from read_workflow. Omit id to create one.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"baseRevision":{"type":"integer"},"script":{"type":"string"},"title":{"type":"string"},"triggers":{"type":"array","items":{"type":"object"},"description":"The workflow's triggers, each {\"id\":\"t1\",\"kind\":\"trigger\",\"at\":{\"x\":80,\"y\":80},\"fields\":{\"trigger\":\"manual\"}} (\"schedule\" or \"webhook\" in the place of \"manual\"); left out, they stay as they are"}},"required":["script"]}},
+        {"name":"save_workflow","description":"Replace one of this bot's scripts, after the user allows it. Send baseRevision from read_workflow. Omit id to create one.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"baseRevision":{"type":"integer"},"script":{"type":"string"},"title":{"type":"string"},"draft":{"type":"boolean","description":"Save as a disabled draft workflow (enabled=false). Drafts may reference other valid bots on this computer and remain disabled until explicitly enabled."},"triggers":{"type":"array","items":{"type":"object"},"description":"The workflow's triggers, each {\"id\":\"t1\",\"kind\":\"trigger\",\"at\":{\"x\":80,\"y\":80},\"fields\":{\"trigger\":\"manual\"}} (\"schedule\" or \"webhook\" in the place of \"manual\"); left out, they stay as they are"}},"required":["script"]}},
         {"name":"run_workflow","description":"Start one of this bot's workflows, after the user allows it. Fails when one run is already open.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"input":{"type":"string"}},"required":["id"]}}
     ])
 }
@@ -109,7 +109,9 @@ fn step_bots(hub: &Hub) -> Result<Vec<Value>> {
         .store
         .bots()?
         .into_iter()
-        .filter(|row| !row.deleted && !row.config.plain && !row.config.is_group())
+        .filter(|row| {
+            !row.deleted && !row.config.plain && !row.config.plan && !row.config.is_group() && !row.config.is_thread()
+        })
         .map(|row| json!({"id": row.config.id, "name": row.config.name}))
         .collect())
 }
@@ -144,36 +146,75 @@ async fn owned(workflows: &Workflows, hub: &Arc<Hub>, bot: &str, name: &str, arg
         }
         "save_workflow" => {
             let script = args["script"].as_str().context("`script` is required")?;
-            own_agents(script, bot)?;
+            let draft = args["draft"].as_bool().unwrap_or(false);
             let title = args["title"].as_str().unwrap_or("Workflow");
-            if let Some(id) = args["id"].as_str() {
-                require_owner(hub, bot, id)?;
-                let base = args["baseRevision"].as_i64().context("`baseRevision` is required")?;
-                confirm(
-                    hub,
-                    bot,
-                    format!("Save workflow {title}"),
-                    format!(
-                        "Replace this workflow's script ({len} characters). It stays available to you.\n\n{script}",
-                        len = script.chars().count(),
-                        script = clip(script)
-                    ),
-                )
-                .await?;
-                workflows.save_script(hub, id, base, Some(script), triggers_of(args)?.as_ref())
+            if draft {
+                let names = named_bots(hub, script)?;
+                let bots_summary = if names.is_empty() { "no bot".to_owned() } else { names.join(", ") };
+                if let Some(id) = args["id"].as_str() {
+                    require_owner(hub, bot, id)?;
+                    let (summary, _) = store::load(&hub.store, id)?.context("workflow not found")?;
+                    if summary["enabled"].as_bool().unwrap_or(false) {
+                        bail!("only disabled draft workflows may reference other bots");
+                    }
+                    let base = args["baseRevision"].as_i64().context("`baseRevision` is required")?;
+                    confirm(
+                        hub,
+                        bot,
+                        format!("Save draft workflow {title}"),
+                        format!(
+                            "Replace this disabled draft workflow's script ({len} characters). Its steps message {bots_summary}.\n\n{script}",
+                            len = script.chars().count(),
+                            script = clip(script)
+                        ),
+                    )
+                    .await?;
+                    workflows.save_script(hub, id, base, Some(script), triggers_of(args)?.as_ref())
+                } else {
+                    confirm(
+                        hub,
+                        bot,
+                        format!("Save draft workflow {title}"),
+                        format!(
+                            "Create this workflow as a disabled draft ({len} characters). Its steps message {bots_summary}. It stays disabled until explicitly enabled.\n\n{script}",
+                            len = script.chars().count(),
+                            script = clip(script)
+                        ),
+                    )
+                    .await?;
+                    workflows.create_draft(hub, title, None, Some(script), triggers_of(args)?, Some(bot))
+                }
             } else {
-                confirm(
-                    hub,
-                    bot,
-                    format!("Save workflow {title}"),
-                    format!(
-                        "Create this workflow ({len} characters). It starts enabled.\n\n{script}",
-                        len = script.chars().count(),
-                        script = clip(script)
-                    ),
-                )
-                .await?;
-                workflows.create(hub, title, None, Some(script), triggers_of(args)?, Some(bot))
+                own_agents(script, bot)?;
+                if let Some(id) = args["id"].as_str() {
+                    require_owner(hub, bot, id)?;
+                    let base = args["baseRevision"].as_i64().context("`baseRevision` is required")?;
+                    confirm(
+                        hub,
+                        bot,
+                        format!("Save workflow {title}"),
+                        format!(
+                            "Replace this workflow's script ({len} characters). It stays available to you.\n\n{script}",
+                            len = script.chars().count(),
+                            script = clip(script)
+                        ),
+                    )
+                    .await?;
+                    workflows.save_script(hub, id, base, Some(script), triggers_of(args)?.as_ref())
+                } else {
+                    confirm(
+                        hub,
+                        bot,
+                        format!("Save workflow {title}"),
+                        format!(
+                            "Create this workflow ({len} characters). It starts enabled.\n\n{script}",
+                            len = script.chars().count(),
+                            script = clip(script)
+                        ),
+                    )
+                    .await?;
+                    workflows.create(hub, title, None, Some(script), triggers_of(args)?, Some(bot))
+                }
             }
         }
         "run_workflow" => {
@@ -215,7 +256,7 @@ fn own_agents(script: &str, bot: &str) -> Result<()> {
 
 async fn confirm(hub: &Hub, bot: &str, title: String, detail: String) -> Result<()> {
     let (reply, answer) = oneshot::channel();
-    hub.send_cmd(bot, Cmd::Approve { title, detail: clip(&detail), reply })?;
+    hub.send_cmd(bot, Cmd::Approve { title, detail: clip(&detail), reply, allow_idle: false })?;
     match tokio::time::timeout(APPROVAL_TIMEOUT, answer).await {
         Ok(Ok(true)) => Ok(()),
         Ok(_) => bail!("the user didn't allow this change; nothing changed"),
@@ -254,6 +295,41 @@ mod tests {
     use super::*;
     use crate::remote::identity::Identity;
     use crate::store::{BotConfig, Store};
+
+    fn arrays_have_items(value: &Value, path: &str) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("array") {
+                    assert!(
+                        map.get("items").is_some_and(|items| items.is_object()),
+                        "{path} is an array without a schema in `items`: {value}"
+                    );
+                }
+                for (key, child) in map {
+                    arrays_have_items(child, &format!("{path}.{key}"));
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    arrays_have_items(item, &format!("{path}[{index}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_workflow_tool_array_declares_item_schema() {
+        let listed = tools();
+        arrays_have_items(&listed, "tools");
+        let save_workflow = listed
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == "save_workflow")
+            .expect("save_workflow");
+        assert_eq!(save_workflow["inputSchema"]["properties"]["triggers"]["items"], json!({"type": "object"}));
+    }
 
     fn hub() -> Arc<Hub> {
         let dir = std::env::temp_dir().join(format!("codync-wf-tools-{}", Uuid::new_v4()));
@@ -312,5 +388,64 @@ mod tests {
         // A task in the options instead of the text leaves the canvas nothing to draw.
         let decided = "export const meta = {\n  name: \"T\",\n  description: \"\"\n}\n\nexport default async function ({ agent, args }) {\n  // @node a1\n  const step1 = await agent(\"dev\", args.input, { label: \"Agent\", task: \"Hi\" })\n  return step1\n}\n";
         assert!(!super::super::script::draws(decided).expect("read"));
+    }
+
+    #[test]
+    fn save_workflow_schema_declares_draft_boolean_and_named_bots_rejects_invalid() {
+        let listed = tools();
+        let save_workflow = listed
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == "save_workflow")
+            .expect("save_workflow");
+        assert_eq!(save_workflow["inputSchema"]["properties"]["draft"]["type"], json!("boolean"));
+
+        let hub = hub();
+        bot(&hub, json!({"id": "dev", "name": "Dev", "backend": "claude", "cwd": "/tmp"}));
+        bot(&hub, json!({"id": "qa", "name": "QA", "backend": "claude", "cwd": "/tmp"}));
+        bot(&hub, json!({"id": "deleted-bot", "name": "Old", "backend": "claude", "cwd": "/tmp"}));
+        hub.store.delete_bot("deleted-bot").expect("delete");
+        bot(&hub, json!({"id": "grp", "name": "Team", "kind": "group", "members": ["dev"], "backend": "claude"}));
+        bot(&hub, json!({"id": "plain-box", "name": "Plain", "backend": "claude", "cwd": "/tmp", "plain": true}));
+        bot(&hub, json!({"id": "thread-1", "name": "Th", "backend": "claude", "cwd": "/tmp", "threadOf": "dev"}));
+        bot(&hub, json!({"id": "plan-solo", "name": "Plan", "backend": "claude", "cwd": "/tmp", "plan": true}));
+        bot(
+            &hub,
+            json!({"id": "thread-plan", "name": "PlanTh", "backend": "claude", "cwd": "/tmp", "threadOf": "dev", "plan": true}),
+        );
+
+        let script = "export const meta = {\n  name: \"Cross\",\n  description: \"\"\n}\n\nexport default async function ({ agent }) {\n  const s1 = await agent(\"dev\", \"Step 1\", { label: \"Step 1\" })\n  const s2 = await agent(\"qa\", s1, { label: \"Step 2\" })\n  return s2\n}\n";
+        assert_eq!(named_bots(&hub, script).expect("valid cross-bot"), vec!["Dev".to_owned(), "QA".to_owned()]);
+        let allowed_ids: Vec<String> = step_bots(&hub)
+            .expect("step_bots")
+            .into_iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(allowed_ids, vec!["dev".to_owned(), "qa".to_owned()]);
+
+        for bad in ["missing-bot", "deleted-bot", "grp", "plain-box", "thread-1", "plan-solo", "thread-plan"] {
+            let bad_script = format!(
+                "export const meta = {{\n  name: \"Bad\",\n  description: \"\"\n}}\n\nexport default async function ({{ agent }}) {{\n  return await agent(\"{bad}\", \"Hi\", {{ label: \"Hi\" }})\n}}\n"
+            );
+            assert!(named_bots(&hub, &bad_script).is_err(), "expected {bad} to be rejected");
+        }
+    }
+
+    #[test]
+    fn create_draft_saves_cross_bot_workflow_disabled() {
+        let hub = hub();
+        bot(&hub, json!({"id": "dev", "name": "Dev", "backend": "claude", "cwd": "/tmp"}));
+        bot(&hub, json!({"id": "qa", "name": "QA", "backend": "claude", "cwd": "/tmp"}));
+        let script = "export const meta = {\n  name: \"Cross Draft\",\n  description: \"\"\n}\n\nexport default async function ({ agent }) {\n  const s1 = await agent(\"dev\", \"Build\", { label: \"Build\" })\n  const s2 = await agent(\"qa\", s1, { label: \"Verify\" })\n  return s2\n}\n";
+        let created = hub
+            .workflows
+            .create_draft(&hub, "Cross Draft", None, Some(script), None, Some("dev"))
+            .expect("draft created");
+        assert_eq!(created["workflow"]["enabled"], json!(false));
+        let id = created["workflow"]["id"].as_str().expect("id");
+        let (summary, graph) = store::load(&hub.store, id).expect("load").expect("row");
+        assert_eq!(summary["enabled"], json!(false));
+        assert!(graph.nodes.iter().any(|n| super::super::model::field_str(&n.fields, "botId") == Some("qa")));
     }
 }

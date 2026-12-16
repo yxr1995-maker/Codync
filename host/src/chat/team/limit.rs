@@ -114,3 +114,14 @@ pub fn continue_chain(hub: &Arc<Hub>, entry_id: &str) -> Result<Value> {
     messages::hand_on(hub, &row.config, &entry)?;
     Ok(json!({"entry": entry}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_notice_states_the_usage_pause() {
+        assert_eq!(NOTICE, "This work paused because its agent is near its usage limit. Continue to let it go on.");
+        assert!(!NOTICE.contains(" 8 "), "the old hardcoded step count is gone");
+    }
+}

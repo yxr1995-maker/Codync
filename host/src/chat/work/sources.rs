@@ -4,9 +4,11 @@
 
 use super::tasks::{self, FolderKind, Setup, Source, Status, Task};
 use super::{Failure, MAX_BRIEF, MAX_TITLE, NOT_STARTED, dispatch, end, ended, prompts};
+use crate::LockExt;
 use crate::agent::bot::Cmd;
 use crate::analytics::errors::host_error;
 use crate::analytics::{self, Event};
+use crate::chat::team::{BotRequest, no_reply};
 use crate::hub::Hub;
 use crate::routines;
 use crate::store::{BotConfig, EntryKind, Lane, Store};
@@ -23,15 +25,30 @@ pub fn source_of(store: &Store, cfg: &BotConfig) -> Source {
     super::task_of(store, cfg).map(|task| task.source).unwrap_or_default()
 }
 
-/// The ceiling thread `cfg`'s turns are held to: an outside app's works at the level it was given, kept on its task
-/// across restarts (`Allow` for anything else). Auto only where the OS sandbox holds its agent
-/// (`sandbox::Profile::AppThread`): elsewhere its turns run at Ask, where the user approves each of its requests.
+/// The ceiling a network rule holds thread `cfg`'s turns to: its request's (or its parent request's when spawned
+/// via `add_task`), on another computer's request (`Allow` for anything else). Missing request fails closed to `Ask`.
+/// An outside app's works at the level it was given, kept on its task across restarts. Auto only where the OS sandbox
+/// holds its agent (`sandbox::Profile::AppThread`): elsewhere its turns run at Ask, where the user approves each of its requests.
 pub fn access_of(hub: &Hub, cfg: &BotConfig) -> Access {
     ceiling_of(hub, cfg).0
 }
 
 /// [`access_of`], and whether it was held to Ask for want of the sandbox.
 pub fn ceiling_of(hub: &Hub, cfg: &BotConfig) -> (Access, bool) {
+    match super::task_of(&hub.store, cfg) {
+        Some(task) if matches!(task.source, Source::Request { .. }) => {
+            return (hub.work.requests.locked().get(&task.id).map_or(Access::Ask, BotRequest::access), false);
+        }
+        Some(task) if task.parent_request_id.is_some() => {
+            let access = task
+                .parent_request_id
+                .as_deref()
+                .and_then(|req_id| super::request_wait::access_for_request(hub, req_id))
+                .unwrap_or(Access::Ask);
+            return (access, false);
+        }
+        _ => {}
+    }
     let Some(by) = super::external::of_thread(&hub.store, cfg) else { return (Access::Allow, false) };
     let given = by.level.ceiling();
     if given != Access::Auto {
@@ -46,6 +63,22 @@ pub fn ceiling_of(hub: &Hub, cfg: &BotConfig) -> (Access, bool) {
 /// `ceiling`, held to Ask when the thread's agent runs outside the OS sandbox (`profile` Off).
 fn unsandboxed(ceiling: Access, profile: crate::sandbox::Profile) -> Access {
     if ceiling == Access::Auto && profile == crate::sandbox::Profile::Off { Access::Ask } else { ceiling }
+}
+
+/// Returns `(request_id, task_id, access, hops, relay)` if `cfg` is a request thread whose boxed `BotRequest` is still live.
+pub(crate) fn request_for_thread(
+    hub: &Hub,
+    cfg: &BotConfig,
+) -> Option<(String, String, Access, u8, Option<crate::chat::team::relay::RelayContext>)> {
+    let task = super::task_of(&hub.store, cfg)?;
+    if !matches!(task.source, Source::Request { .. }) {
+        return None;
+    }
+    hub.work
+        .requests
+        .locked()
+        .get(&task.id)
+        .map(|req| (req.request_id().to_owned(), task.id.clone(), req.access(), req.hops(), req.relay().cloned()))
 }
 
 /// `work_added` for a task that came from `source`.
@@ -186,6 +219,45 @@ pub(super) fn add_thread_by(
     Ok(id)
 }
 
+/// Another bot's request waits in `bot`'s box. One that can't be saved is dropped, which tells the asking bot it
+/// was cancelled.
+pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
+    let source = Source::Request { id: request.sender().map(str::to_owned) };
+    let task = Task { source, ..Task::waiting(&title(request.quote()), request.prompt(), None, None, 0) };
+    let (id, source) = (task.id.clone(), task.source.clone());
+    hub.work.requests.locked().insert(id.clone(), request);
+    if let Err(error) = put(hub, bot, task) {
+        host_error!(hub, "couldn't put a bot's request in the box", bot, error = format!("{error:#}"));
+        hub.work.requests.locked().remove(&id);
+        return;
+    }
+    added(hub, &source);
+    dispatch(hub, bot);
+}
+
+/// Stops only the boxed `BotRequest` `request_id` in `bot`'s box (without re-entering `request_wait::cancel_request`).
+pub(crate) fn stop_boxed_request_only(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
+    let task_id = {
+        let requests = hub.work.requests.locked();
+        requests.iter().find(|(_, req)| req.request_id() == request_id).map(|(task_id, _)| task_id.clone())
+    };
+    let Some(task_id) = task_id else {
+        return Ok(false);
+    };
+    match super::steer::stop(hub, bot, Some(&task_id)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.to_string().contains("already ended") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Finds the live request `request_id` (parked on derived subtasks/relays or still in `bot`'s box) and stops it.
+pub fn stop_request(hub: &Arc<Hub>, bot: &str, request_id: &str) -> Result<bool> {
+    if super::request_wait::cancel_request(hub, request_id) {
+        return Ok(true);
+    }
+    stop_boxed_request_only(hub, bot, request_id)
+}
 /// A row's title from `text`: its first line, as long as a title may be.
 fn title(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Request");
@@ -198,11 +270,12 @@ pub fn routines_changed(hub: &Arc<Hub>, bot: &str) {
 }
 
 /// Whether what a waiting `task` came from no longer wants it: its run was cancelled (the routine paused or
-/// deleted).
+/// deleted), or its request went with the last host process.
 pub(super) fn withdrawn(hub: &Hub, task: &Task) -> bool {
     match &task.source {
         Source::Bot | Source::User => false,
         Source::Routine { run, .. } => !hub.routines.waits(run),
+        Source::Request { .. } => !hub.work.requests.locked().contains_key(&task.id),
     }
 }
 
@@ -224,7 +297,7 @@ pub(super) fn held(hub: &Hub, task: &Task) -> bool {
 /// A thread is about to take `task`: its source is told, and a routine run gets its prompt and its line in the chat.
 pub(super) fn begin(hub: &Hub, bot: &str, task: &mut Task) -> Result<Begin> {
     match &task.source {
-        Source::Bot | Source::User => {}
+        Source::Bot | Source::User | Source::Request { .. } => {}
         // The host is stopping: the run stays queued for the next start. Or a run of its routine has started.
         Source::Routine { .. } if held(hub, task) => {
             return Ok(Begin::Later);
@@ -297,6 +370,12 @@ pub(super) fn run_over(task: &Task) -> bool {
 pub(super) fn deliver(hub: &Hub, bot: &str, task: &Task) -> bool {
     match &task.source {
         Source::Bot | Source::User => true,
+        Source::Request { .. } => {
+            if let Some(request) = hub.work.requests.locked().remove(&task.id) {
+                answer(request, task);
+            }
+            true
+        }
         Source::Routine { run, .. } => routine_result(hub, bot, task, run)
             .inspect_err(|error| host_error!(hub, "couldn't save a run's result", run, error = format!("{error:#}")))
             .is_ok(),
@@ -328,7 +407,9 @@ fn routine_result(hub: &Hub, bot: &str, task: &Task, run: &str) -> Result<()> {
     if let Some(text) = &text {
         let line = hub.store.entry(&routines::notice_id(run));
         let turn = line.map_or_else(|| hub.store.max_turn(bot), |line| line.turn);
-        let data = json!({"text": text, "final": true, "author": bot});
+        let mut data = json!({"text": text, "final": true, "author": bot});
+        crate::chat::visuals::apply_to_entry_data(&mut data);
+        crate::chat::file_refs::apply_for_bot(hub, bot, &mut data);
         // Once: a host restart between this and the run's saved outcome sends the result again.
         hub.add_entry_once(&routines::reply_id(run), &Lane::main(bot), EntryKind::Agent, turn, &data)?;
     }
@@ -336,10 +417,51 @@ fn routine_result(hub: &Hub, bot: &str, task: &Task, run: &str) -> Result<()> {
     hub.routines.complete(hub, run, status, detail, text, &ran)
 }
 
-/// Try again on an ended `task` that isn't the bot's own: a routine runs again, as a new run and a new task.
+/// Gives the asking bot its reply (or parks when waiting on derived `add_task` subtasks).
+fn answer(request: BotRequest, task: &Task) {
+    let hub = request.hub().clone();
+    let outcome = task.report.as_ref().map(|report| &report.outcome);
+    if task.thread.is_none() && (task.status == Status::Stopped || outcome.is_none()) {
+        // Never started: dropping it says it was cancelled before it ran.
+        drop(request);
+        return;
+    }
+    let thread = task.thread.as_deref();
+    let (reply, cancelled) = match (task.status, outcome) {
+        (Status::Stopped, _) | (_, None) => (Err(no_reply::stopped()), true),
+        (_, Some(Ok(text))) => (Ok(text.clone()), false),
+        (_, Some(Err(_))) if task.failure == Some(Failure::NoReport) => {
+            if thread.is_some_and(|actor| super::request_wait::has_children_for_actor(&hub, actor)) {
+                (Ok(String::new()), false)
+            } else {
+                (Err(no_reply::no_text()), false)
+            }
+        }
+        (_, Some(Err(why))) if task.failure == Some(Failure::Start) => {
+            (Err(no_reply::not_started(why.strip_prefix(NOT_STARTED).unwrap_or(why))), false)
+        }
+        (_, Some(Err(why))) => (Err(no_reply::did_not_finish(why)), false),
+    };
+    if let Some(actor) = thread {
+        super::request_wait::finish_or_park(&hub, actor, None, request, reply, cancelled);
+    } else {
+        request.complete_outcome(reply, cancelled);
+    }
+}
+
+/// `tasks` leave their box unanswered (their bot was deleted): the bots that asked hear it was cancelled.
+pub(super) fn forget_requests(hub: &Hub, tasks: &[Task]) {
+    let mut requests = hub.work.requests.locked();
+    let dropped: Vec<BotRequest> = tasks.iter().filter_map(|task| requests.remove(&task.id)).collect();
+    drop(requests);
+    drop(dropped);
+}
+
+/// Try again on an ended `task` that isn't the bot's own: a routine runs again, as a new run and a new task; a
+/// request can't, since the bot that asked already has its answer.
 pub(super) fn run_again(hub: &Arc<Hub>, bot: &str, task: &Task) -> Result<()> {
     match &task.source {
-        Source::Bot | Source::User => Ok(()),
+        Source::Bot | Source::User | Source::Request { .. } => Ok(()),
         Source::Routine { id, run } => {
             let again = hub.routines.run_again(hub, bot, id, run)?;
             tasks::change(hub, bot, |tasks| {

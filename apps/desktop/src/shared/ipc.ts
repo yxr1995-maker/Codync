@@ -1,5 +1,5 @@
 import type { AnalyticsEvent, SignInFailure, SignInProvider } from './analytics'
-import type { SharedFile } from './models'
+import type { SharedFile, PluginSummary, PluginsSnapshot } from './models'
 import type { SSHBridge } from './ssh'
 import type { ScreenAgentState } from './computer-access'
 import type { AlertKind, DesktopAlert, DeviceLevel } from './alerts'
@@ -7,6 +7,10 @@ import type { IslandRect, IslandScreen, IslandSummary } from './island'
 import type { VoiceKey, VoiceShortcut } from './voice-shortcut'
 import type { ErrorReport } from './error-report'
 import type { Appearance } from './appearance'
+
+export type PluginHostTarget =
+  | { kind: 'loopback'; baseURL: string; token: string }
+  | { kind: 'channel'; computerId: string; signKey: string }
 
 // The bridge between the main process (host lifecycle, loopback HTTP, tray, windows)
 // and the renderer (stores and UI). Exposed as `window.codync` by the preload script.
@@ -160,6 +164,8 @@ export type WindowCommand =
   | { kind: 'findStep'; forward: boolean }
   | { kind: 'toggleSidebar' }
   | { kind: 'toggleDetails' }
+  /** Opens or closes the right workbench's side question. */
+  | { kind: 'toggleSideAsk' }
   | { kind: 'refresh' }
   | { kind: 'respondPermission'; ref: string; entryId: string; optionId: string }
   | { kind: 'sendMessage'; ref: string; text: string }
@@ -209,6 +215,28 @@ export type PickedFile = { name: string; data: Uint8Array }
 
 /** One event's JSON from a stream, and when the main process passed it on (its clock, ms). */
 export type StreamData = (line: string, sentAt?: number) => void
+
+/** Verified source allowed to stage a temporary file for native OS drag-out. */
+export type DragFileSource =
+  | {
+      kind: 'workspace'
+      relativePath: string
+      filename?: string
+      sha256: string
+      bytes: Uint8Array
+    }
+  | {
+      kind: 'shared'
+      file: SharedFile
+      bytes: Uint8Array
+    }
+
+export interface PreparedDragFile {
+  dragId: string
+  filename: string
+  size: number
+  sha256: string
+}
 
 export interface CodyncBridge {
   platform: 'darwin' | 'linux' | 'win32'
@@ -325,6 +353,34 @@ export interface CodyncBridge {
     show(id: string, html: Uint8Array): Promise<void>
     openInBrowser(id: string, html: Uint8Array): Promise<void>
   }
+  /** Host-managed plugins (`main/plugins.ts`): tokens remain strictly in main process. */
+  plugins: {
+    registerTarget(computerId: string, target: PluginHostTarget): void
+    unregisterTarget(computerId: string): void
+    noteSnapshot(computerId: string, plugins: PluginSummary[]): void
+    activateFrame(computerId: string, pluginId: string, bundleHash: string): void
+    invalidateSession(computerId: string, pluginId?: string, botId?: string): void
+    list(computerId: string, sinceRev?: number): Promise<PluginsSnapshot | { unchanged: true }>
+    action(computerId: string, pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall'): Promise<unknown>
+    bridgeCall(computerId: string, pluginId: string, uiHash: string, method: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<unknown>
+    issueAttachmentHandle(computerId: string, pluginId: string, uiHash: string, params: Record<string, unknown>, boundBotId?: string | null): Promise<import('./models').AttachmentHandle>
+    showContextMenu(params: {
+      items: unknown
+      point?: unknown
+      frameBounds?: { left: number; top: number; width?: number; height?: number }
+      gesture?: unknown
+    }): Promise<{ clicked: boolean; itemId?: string; cancelled?: boolean }>
+    clipboardWriteText(params: { text: unknown; gesture?: unknown }): Promise<{ ok: boolean }>
+    clipboardWriteImage(params: { pngBase64: unknown; gesture?: unknown }): Promise<{ ok: boolean }>
+    exportAttachmentFile(
+      computerId: string,
+      pluginId: string,
+      uiHash: string,
+      params: { filename?: unknown; handleUrl?: unknown; bytesBase64?: unknown },
+      boundBotId?: string | null,
+    ): Promise<{ saved: boolean; cancelled?: boolean; filename?: string; bytes?: number }>
+    openExternal(url: string): void
+  }
   previews: {
     /** Serves these PDF bytes from an origin of its own until `hide`; the address to frame. */
     show(id: string, pdf: Uint8Array): Promise<string>
@@ -335,6 +391,8 @@ export interface CodyncBridge {
     write(id: string, offset: number, data: Uint8Array): Promise<void>
     finish(id: string): Promise<void>
     cancel(id: string): Promise<void>
+    prepareTempForDrag(source: DragFileSource): Promise<PreparedDragFile>
+    startDrag(dragId: string): Promise<boolean>
   }
   app: {
     /** Whether someone is looking at this window (shown, and the computer in use), then each change. */

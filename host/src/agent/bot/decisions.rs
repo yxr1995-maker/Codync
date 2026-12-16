@@ -222,6 +222,9 @@ impl Actor {
     ) -> Result<Value> {
         self.expire_abandoned_decisions();
         let mut card = decision::pending_card(&self.hub.store, id)?;
+        if !self.asked.contains_key(id) && decision::is_durable(&card) {
+            return decision::respond_durable(&self.hub, &card, wanted, by.cloned());
+        }
         // A thread's card is in its bot's chat, numbered with that chat's turns.
         let this_turn = self.cfg.cards_in_chat() || self.turn == Some(card.turn);
         if !self.asked.contains_key(id) || self.stop_requested || !this_turn {
@@ -273,6 +276,9 @@ impl Actor {
         self.record_joined_input(&user.id, &input);
         decision::mark_answered(&mut card.data, &choice, None);
         let saved = self.hub.set_entry(id, &card.data);
+        if self.asked.is_empty() && self.perms.is_empty() {
+            self.touch_progress();
+        }
         self.continue_after_decision();
         ensure!(saved.is_some(), "the choice was delivered but the card could not be saved; do not repeat the action");
         via.capture(&self.hub, self.cfg.chat_kind());

@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import type { Bot } from '@shared/models'
 import { BotAvatar } from '../../components/Avatar'
+import { Icon } from '../../components/Icon'
 import { CommandIcon } from './CommandIcon'
 import { usePresence } from '../../components/Overlay'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import type { Caret } from './command-capsules'
+import { workspaceFileDir, workspaceFileIcon, type AtSuggestion } from './mentions'
 import type { SlashCommand } from './slash-commands'
 
 interface ComposerMenuState<T> {
@@ -111,23 +112,53 @@ function ComposerMenu<T>({ menu, label, row, section, ownSection = '' }: {
  */
 export function CommandMenu({ menu, agentName }: { menu: ComposerMenuState<SlashCommand>; agentName: (id: string) => string }) {
   const tr = useTr()
-  const section = (c: SlashCommand) => c.action.kind === 'agent' ? agentName(c.action.agent) : null
-  return <ComposerMenu menu={menu} label={tr('Commands')} section={section} ownSection="Codync" row={(c) => ({
+  const section = (c: SlashCommand) =>
+    c.action.kind === 'agent' ? agentName(c.action.agent) : c.action.kind === 'plugin' ? c.action.pluginName : null
+  return <ComposerMenu menu={menu} label={tr('Commands')} section={section} ownSection="Codync" row={(c) => c.action.kind === 'plugin' ? {
+    key: `plugin:${c.action.pluginId}:${c.name}`,
+    icon: <CommandIcon icon={c.icon} size={12} color="var(--secondary)" />,
+    title: c.title,
+    detail: c.detail,
+  } : {
     key: `${c.action.kind}:${c.name}`,
     icon: <CommandIcon icon={c.icon} size={12} color="var(--secondary)" />,
     title: c.action.kind === 'agent' ? c.title : tr(c.title),
     detail: c.action.kind === 'agent' ? c.detail : tr(c.detail),
     unavailable: !!c.unavailable,
-  })} />
+  }} />
 }
 
-/** The `@` list in a group: each member's face, name and description. */
-export function MentionMenu({ menu }: { menu: ComposerMenuState<Bot> }) {
+/**
+ * The `@` list: in a group with a bound workspace, members sit above workspace files under `Members` / `Files`
+ * headings; in a single chat (or when only files match), only files are shown.
+ */
+export function MentionMenu({ menu }: { menu: ComposerMenuState<AtSuggestion> }) {
   const tr = useTr()
-  return <ComposerMenu menu={menu} label={tr('Members')} row={(m) => ({
-    key: m.id,
-    icon: <BotAvatar bot={m} size={18} animated={false} />,
-    title: m.name,
-    detail: m.description,
-  })} />
+  const hasMembers = menu.shown.some((item) => item.kind === 'member')
+  const section = (item: AtSuggestion) => (item.kind === 'file' ? tr('Files') : null)
+  return (
+    <ComposerMenu
+      menu={menu}
+      label={hasMembers ? tr('Members') : tr('Files')}
+      section={hasMembers ? section : undefined}
+      ownSection={hasMembers ? tr('Members') : ''}
+      row={(item) =>
+        item.kind === 'member'
+          ? {
+              key: `member:${item.member.id}`,
+              icon: <BotAvatar bot={item.member} size={18} animated={false} />,
+              title: item.member.name,
+              detail: item.member.cwd && item.member.id.includes('@')
+                ? (item.member.description ? `@${item.member.id} · ${item.member.description}` : `@${item.member.id}`)
+                : item.member.description,
+            }
+          : {
+              key: `file:${item.file.relativePath}`,
+              icon: <Icon name={workspaceFileIcon(item.file.kind)} size={12} color="var(--secondary)" />,
+              title: item.file.name,
+              detail: workspaceFileDir(item.file.relativePath),
+            }
+      }
+    />
+  )
 }

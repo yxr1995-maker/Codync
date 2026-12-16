@@ -1,6 +1,6 @@
 import { Observable, useModel } from '../../lib/observable'
 import type { BotStore } from '../../store/bot-store'
-import { installedSkillId, market, signInFinished, sleep, type InstalledConnector, type InstalledSkill, type MarketConnector, type MarketSkill } from './market-models'
+import { installedSkillId, market, signInFinished, sleep, type ImportSkillsResponse, type InstalledConnector, type InstalledSkill, type MarketConnector, type MarketSkill } from './market-models'
 import { signInCode } from './sign-in-code'
 import { InstalledConnectorPage } from './installed-connector-page'
 
@@ -8,12 +8,16 @@ import { InstalledConnectorPage } from './installed-connector-page'
 export class Plugins extends Observable {
   installedConnectors: InstalledConnector[] = []
   installedSkills: InstalledSkill[] = []
+  /** Incremented each time `installedConnectors` fulfills from a host refresh. */
+  refreshSeq = 0
 
   constructor(readonly store: BotStore) {
     super()
   }
 
   private loaded: Promise<void> | null = null
+  private passiveRefresh: Promise<boolean> | null = null
+  private refreshId = 0
 
   /** Reads what's installed once, for a view that only shows it (a `/` command's chip); tried again after a failed read. */
   load() {
@@ -21,14 +25,27 @@ export class Plugins extends Observable {
     return (this.loaded ??= this.refresh().then((read) => { if (!read) this.loaded = null }))
   }
 
+  /** Coalesces passive mount refreshes (e.g. inline chat notices) while preserving freshness ordering with explicit `refresh()`. */
+  refreshPassive() {
+    return (this.passiveRefresh ??= this.refresh().finally(() => {
+      this.passiveRefresh = null
+    }))
+  }
+
   /** Reads what's installed again; whether the skills were read. */
   async refresh() {
     const client = this.store.client
     if (!client) return false
+    const seq = ++this.refreshId
     const [c, s] = await Promise.allSettled([market.connectors(client), market.skills(client)])
-    if (c.status === 'fulfilled') this.installedConnectors = c.value
-    if (s.status === 'fulfilled') this.installedSkills = s.value
-    this.changed()
+    if (seq === this.refreshId) {
+      if (c.status === 'fulfilled') {
+        this.installedConnectors = c.value
+        this.refreshSeq += 1
+      }
+      if (s.status === 'fulfilled') this.installedSkills = s.value
+      this.changed()
+    }
     return s.status === 'fulfilled'
   }
 
@@ -101,6 +118,14 @@ export class Plugins extends Observable {
 
   async addSkill(name: string, description: string, instructions: string) {
     await this.after(market.addSkill(await this.store.ready(), name, description, instructions))
+  }
+
+  /** The host's returned list is the new library: don't refetch, and don't enable skills for bots. */
+  async importSkills(source: string, subpath: string): Promise<ImportSkillsResponse> {
+    const result = await market.importSkills(await this.store.ready(), source, subpath)
+    this.installedSkills = result.items
+    this.changed()
+    return result
   }
 
   async removeSkill(id: string) {

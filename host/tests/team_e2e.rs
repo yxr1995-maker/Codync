@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
 
-/// How long a team flow may take: a chain of 8 handoffs each way runs close to 20 s on Windows CI.
+/// How long a team flow may take: a chain of 50 handoffs each way runs close to 20 s on Windows CI.
 const FLOW: Duration = Duration::from_mins(1);
 
 struct Host {

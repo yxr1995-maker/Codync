@@ -4,7 +4,7 @@ import Foundation
 
 public struct Bot: Codable, Identifiable, Hashable, Sendable {
     public var id: String
-    /// `agent`, or `group`: several bots and the user in one chat (it has no agent, folder or harness).
+    /// `agent`, or `group`: several bots and the user in one chat (it has no agent, own folder or harness, and optionally shares one project workspace in `projects`).
     public var kind: String
     /// A group's bots.
     public var members: [String]

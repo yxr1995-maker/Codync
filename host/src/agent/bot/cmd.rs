@@ -72,6 +72,11 @@ pub enum Cmd {
         ask: super::RecallAsk,
         reply: tokio::sync::oneshot::Sender<std::result::Result<super::Recalled, super::RecallRefused>>,
     },
+    BotRequest(crate::chat::team::BotRequest),
+    /// Remote requester explicitly cancelled an in-flight `BotRequest` (`request_id`).
+    CancelRequest {
+        request_id: String,
+    },
     /// How a request this bot sent came out: a turn of its own, with any others that arrive meanwhile.
     BotReply(crate::chat::team::BotReply),
     /// A turn the host starts in the bot's own chat, with no message of the user's (the lead opening a call): its
@@ -150,6 +155,7 @@ pub enum Cmd {
         title: String,
         detail: String,
         reply: tokio::sync::oneshot::Sender<bool>,
+        allow_idle: bool,
     },
     /// The bot's main session starts over: who asked decides whether the chat shows it.
     NewSession(StartedBy),
@@ -194,6 +200,7 @@ pub(super) enum Queued {
         entry_id: String,
         text: String,
     },
+    BotRequest(crate::chat::team::BotRequest),
     BotReply(crate::chat::team::BotReply),
     Prompt {
         text: String,

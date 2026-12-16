@@ -8,7 +8,14 @@ import { app, type BrowserWindow } from 'electron'
 export const headless = !app.isPackaged && Boolean(process.env.CODYNC_HEADLESS)
 
 /** Every window's `webPreferences`: a page whose window is never shown must keep drawing and running its timers. */
-export const webPreferences = (preload: string) => ({ preload, sandbox: true, contextIsolation: true, backgroundThrottling: !headless })
+export const webPreferences = (preload: string) => ({
+  preload,
+  sandbox: true,
+  contextIsolation: true,
+  // Electron's built-in PDF viewer is a plugin: without it a blob: PDF opens as a download or a white page.
+  plugins: true,
+  backgroundThrottling: !headless,
+})
 
 /** Shows `win`, taking the keyboard unless `inactive`. A headless run leaves it hidden. */
 export function present(win: BrowserWindow, inactive = false) {

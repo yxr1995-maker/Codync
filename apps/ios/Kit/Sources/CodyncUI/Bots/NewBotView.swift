@@ -75,13 +75,14 @@ private extension BotStore {
     }
 }
 
-/// A new group chat, laid out like a new bot: who's in it and its name. What it works on is set
-/// afterwards in the group editor.
+/// A new group chat, laid out like a new bot: who's in it, an optional shared workspace, and its name.
 public struct NewGroupView: View {
     @Environment(BotStore.self) private var model
     @Environment(\.dismissModal) private var dismiss
     @State private var name = ""
     @State private var members: [String] = []
+    @State private var workspace: String?
+    @State private var pickingFolder = false
     @State private var saving = false
     @State private var error: String?
 
@@ -106,11 +107,74 @@ public struct NewGroupView: View {
                         ForEach(bots) { tile($0) }
                     }
                 }
+                workspacePicker
                 Text(L10n.tr("Everyone answers in turn unless you @mention someone."))
                     .font(.caption)
                     .foregroundStyle(Palette.tertiary)
                     .multilineTextAlignment(.center)
             }
+        }
+        .codyncSheet(isPresented: $pickingFolder) {
+            FolderPicker(start: workspace ?? model.hello?.home) { path in
+                workspace = path
+                pickingFolder = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var workspacePicker: some View {
+        if let workspace {
+            HStack(spacing: 10) {
+                Button { pickingFolder = true } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Palette.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: workspace.folderName)
+                                .font(.subheadline)
+                                .foregroundStyle(Palette.text)
+                                .lineLimit(1)
+                            Text(verbatim: workspace)
+                                .font(.caption)
+                                .foregroundStyle(Palette.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale())
+                IconButton("Remove workspace", systemImage: "xmark") {
+                    withAnimation(Motion.layout) { self.workspace = nil }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        } else {
+            Button { pickingFolder = true } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Palette.secondary)
+                    Text(L10n.tr("Choose workspace"))
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(L10n.tr("Optional"))
+                        .font(.caption)
+                        .foregroundStyle(Palette.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScale())
         }
     }
 
@@ -147,7 +211,7 @@ public struct NewGroupView: View {
         let name = typed.isEmpty ? defaultName : typed
         Task {
             do {
-                _ = try await model.createGroup(name: name, members: members)
+                _ = try await model.createGroup(name: name, members: members, projects: workspace.map { [$0] })
                 dismiss()
             } catch {
                 withAnimation(Motion.fade) { self.error = error.localizedDescription }

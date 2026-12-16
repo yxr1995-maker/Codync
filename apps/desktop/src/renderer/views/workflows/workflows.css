@@ -738,3 +738,32 @@
   .workflow-empty,
   .workflow-banner { animation: none; }
 }
+
+/* Distilled workflow drafts in sidebar and review sheet. */
+.workflow-draft-tag {
+  flex: none;
+}
+.workflow-draft-desc {
+  padding-top: 4px;
+}
+.workflow-draft-step {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+}
+.workflow-draft-bots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workflow-draft-bot-pill {
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+.workflow-draft-checkpoint {
+  width: 100%;
+  min-width: 0;
+}

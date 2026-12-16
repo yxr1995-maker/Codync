@@ -134,6 +134,12 @@ impl Routines {
         Duration::from_secs(seconds)
     }
 
+    /// Returns the optional workspace folder configured for `routine_id`, if known.
+    pub fn folder(&self, routine_id: &str) -> Option<String> {
+        let s = self.state.locked();
+        s.routines.iter().find(|r| r.id == routine_id && !r.deleted).and_then(|r| r.folder.clone())
+    }
+
     /// Starts run `id` as a thread takes it from the box. A paused, deleted or superseded run never starts.
     pub fn begin(&self, hub: &Hub, bot: &str, id: &str) -> Result<Option<Prepared>> {
         if self.stopping() {

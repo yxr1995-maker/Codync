@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test'
-import { api, attach, expectPlanUnavailable, planUnavailable } from './sandbox.ts'
+import { api, attach, expectPlanUnavailable, planUnavailable, useEnglish } from './sandbox.ts'
+
+useEnglish()
 
 test('typing / lists the bot\'s commands, and the keyboard moves, picks and hides', async () => {
   const { browser, page } = await attach()
@@ -62,13 +64,18 @@ test('typing / lists the bot\'s commands, and the keyboard moves, picks and hide
     await field.press('Tab')
     await expect(field).toHaveAttribute('data-value', `/${skill.id} `)
 
-    // Return on Side question fills in `/side ` for the question and sends nothing.
+    // Return on Side question opens the floating side-question window without editing or sending the draft.
     await field.fill('/side')
     await expect(rows).toHaveCount(1)
     await expect(rows.nth(0)).toContainText('Side question')
     await field.press('Enter')
-    await expect(field).toHaveAttribute('data-value', '/side ')
+    await expect(field).toHaveAttribute('data-value', '')
+    const sideWindow = page.locator('.floating-side-ask')
+    await expect(sideWindow).toBeVisible()
     expect(await sent()).toBe(0)
+    await sideWindow.getByRole('button', { name: 'Close side question' }).click()
+    await expect(sideWindow).toHaveCount(0)
+    await field.focus()
 
     // Return on Plan fills in `/plan ` for the topic and sends nothing; without plan mode here (no OS sandbox for its
     // agent) it says why instead and leaves the draft.

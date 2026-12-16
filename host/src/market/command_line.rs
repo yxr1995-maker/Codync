@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// A `command` line and an optional `args` list: the program, then its arguments.
 /// Without `args` (or with `null`) the line is split like a shell would (quotes work).
-pub(super) fn split_command(line: &str, args: Option<&Value>) -> Result<(Option<String>, Vec<String>)> {
+pub(crate) fn split_command(line: &str, args: Option<&Value>) -> Result<(Option<String>, Vec<String>)> {
     let line = line.trim();
     if line.is_empty() {
         bail!("give a command");

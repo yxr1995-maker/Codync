@@ -67,3 +67,31 @@ test("opening from the row's Reconnect on a key connector checks first, then ask
   await model.open(true)
   assert.equal(model.replacingKey, true)
 })
+
+test('Composio connector page opens ComposioConnectSheet on Reconnect and reloads after connecting', async () => {
+  const inactive = listed({ id: 'composio-gmail', name: 'Gmail', kind: 'composio', auth: 'signedOut', needsReconnect: true })
+  let active = false
+  const h = host({
+    listing: inactive,
+    details: async () => page({
+      id: 'composio-gmail',
+      name: 'Gmail',
+      source: 'composio',
+      signIn: 'oauth',
+      auth: active ? 'signedIn' : 'signedOut',
+      needsReconnect: !active,
+    }),
+  })
+  const model = new InstalledConnectorPage(h, inactive)
+  await model.open(true)
+  assert.equal(model.reconnectingComposio, true)
+  model.closeComposio()
+  assert.equal(model.reconnectingComposio, false)
+  await model.reconnect()
+  assert.equal(model.reconnectingComposio, true)
+  active = true
+  await model.composioConnected()
+  assert.equal(model.reconnectingComposio, false)
+  assert.equal(model.details?.needsReconnect, false)
+  assert.ok(h.calls.includes('refresh'))
+})

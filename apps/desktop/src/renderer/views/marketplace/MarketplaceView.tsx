@@ -10,18 +10,20 @@ import { useScreenViewed } from '../../store/analytics'
 import type { ComputerChoice } from '../computer-choice'
 import { ComputerBadge } from '../ComputerBadge'
 import { AgentSheet } from './AgentSheet'
+import { ComposioConnectSheet } from './ComposioViews'
 import { CredentialsView } from './CredentialsView'
-import { CustomConnectorSheet, NewSkillSheet } from './ConnectorSheets'
+import { CustomConnectorSheet, ImportSkillPackSheet, NewSkillSheet } from './ConnectorSheets'
 import { ConnectorDetailSheet } from './ConnectorDetail'
 import { InstallSheet } from './InstallSheet'
 import { InstalledConnectorSheet } from './InstalledConnectorSheet'
-import { hasConnectorPage, rowAction } from './installed-connector'
+import { composioAppOf, hasConnectorPage, rowAction } from './installed-connector'
 import { SkillSheet, type SkillRef } from './SkillSheet'
 import { useModel } from '../../lib/observable'
 import { ConnectorCatalog } from './connector-catalog'
-import { errorText, market, needsSignIn, type ExtensionFocus, type InstalledConnector, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
+import { errorText, market, needsSignIn, type ComposioApp, type ExtensionFocus, type InstalledConnector, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
 import { LoginProfilesPanel } from './LoginProfilesPanel'
 import { AgentsPanel, ConnectorsPanel, MarketPanel, SkillsPanel } from './MarketplacePanel'
+import { PluginsPanel } from './PluginsPanel'
 import { AppLogo, ExtensionTabs, FormSheet, ItemGrid, ItemRow, MarketSection, ScreenHeader, ServiceLogo, SkillGlyph, SlideStack } from './pieces'
 import { usePlugins } from './plugins'
 import { useTr } from '../../lib/use-language'
@@ -54,6 +56,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
   const [busySkill, setBusySkill] = useState<string | null>(null)
   const [addingConnector, setAddingConnector] = useState(false)
   const [writingSkill, setWritingSkill] = useState(false)
+  const [importingSkillPack, setImportingSkillPack] = useState(false)
   const [viewingSkill, setViewingSkill] = useState<SkillRef | null>(null)
   /** The agent sheet open; `install`: on its install's progress (from a notice). */
   const [agent, setAgent] = useState<{ backend: Backend; install: boolean } | null>(null)
@@ -74,6 +77,7 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
   const agents = query ? allAgents.filter((b) => matches(b.name)) : allAgents
   const shownSkills = query ? skills.filter((s) => matches(s.name) || matches(s.description)) : skills
   const installedCount = plugins.installedConnectors.length + plugins.installedSkills.length
+  const pluginCount = store.plugins.length
   const installedConnectorPreview = plugins.installedConnectors.slice(0, 3)
   const installedSkillPreview = plugins.installedSkills.slice(0, Math.max(0, 3 - installedConnectorPreview.length))
 
@@ -128,7 +132,17 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
       </HStack>
       <Spacer />
       <Button kind="secondary" onClick={() => setShowCredentials(true)}><Icon name="lock.shield" size={12} />{tr('Credentials')}</Button>
-      {installedCount > 0 ? (
+      {section === 'plugins' && pluginCount > 0 ? (
+        <div className="market-installed">
+          <HStack as="span" align="center" className="market-installed-logos">
+            <span className="market-logo"><Icon name="puzzlepiece" size={15} color="var(--secondary)" /></span>
+          </HStack>
+          <VStack as="span" align="flex-start" className="market-installed-text">
+            <Text tone="secondary">{tr('{count} plugins').replaceAll('{count}', String(pluginCount))}</Text>
+            <Text size="caption" tone="secondary">{tr('Installed here')}</Text>
+          </VStack>
+        </div>
+      ) : installedCount > 0 ? (
         <button className="press market-installed" onClick={() => setShowInstalled(true)}>
           <HStack as="span" align="center" className="market-installed-logos">
             {installedConnectorPreview.map((c) => (
@@ -196,6 +210,8 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
             />
           ) : section === 'logins' ? (
             <LoginProfilesPanel agents={agents} query={query} focus={focus?.agent} focusLogin={focus?.loginProfile ?? undefined} onAgent={(backend) => setAgent({ backend, install: false })} />
+          ) : section === 'plugins' ? (
+            <PluginsPanel connectors={plugins.installedConnectors} onConnectors={() => setSection('connectors')} />
           ) : section === 'connectors' ? (
             <ConnectorsPanel
               catalog={connectors}
@@ -212,8 +228,10 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
               isAdded={(s) => plugins.hasSkill(s)}
               busySkill={busySkill}
               onWriteSkill={() => setWritingSkill(true)}
+              onImportSkillPack={() => setImportingSkillPack(true)}
               onInstallSkill={(s) => void installSkill(s)}
               onViewSkill={setViewingSkill}
+              onSkillApproved={() => void plugins.refresh()}
             />
           )}
         </MarketPanel>
@@ -232,6 +250,9 @@ export function MarketplaceView({ computer, focus = null }: { computer: Computer
       </FormSheet>
       <FormSheet open={writingSkill} onClose={() => setWritingSkill(false)}>
         <NewSkillSheet />
+      </FormSheet>
+      <FormSheet open={importingSkillPack} onClose={() => setImportingSkillPack(false)}>
+        {importingSkillPack ? <ImportSkillPackSheet /> : null}
       </FormSheet>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>
         {viewingSkill ? <SkillSheet key={viewingSkill.name} skill={viewingSkill} /> : null}
@@ -257,6 +278,7 @@ function InstalledView({ back }: { back: () => void }) {
   const [viewingSkill, setViewingSkill] = useState<SkillRef | null>(null)
   // An installed connector's page; `reconnect`: opened from the row's Reconnect, which it starts at once.
   const [viewing, setViewing] = useState<{ connector: InstalledConnector; reconnect: boolean } | null>(null)
+  const [reconnectingComposio, setReconnectingComposio] = useState<ComposioApp | null>(null)
   // An older host has no page to open: its rows keep their buttons only.
   const opens = hasConnectorPage(store.hostVersion?.version)
   const empty = plugins.installedConnectors.length === 0 && plugins.installedSkills.length === 0
@@ -301,7 +323,15 @@ function InstalledView({ back }: { back: () => void }) {
                         // Its buttons' clicks stay here: the row's own open would replace the Reconnect page's start.
                         <HStack as="span" gap={14} onClick={(e) => e.stopPropagation()}>
                           {signingIn === c.id ? <Spinner /> : rowAction(c) === 'reconnect' ? (
-                            <Button onClick={() => setViewing({ connector: c, reconnect: true })}>Reconnect</Button>
+                            <Button
+                              onClick={() => {
+                                const composioApp = composioAppOf(c)
+                                if (composioApp) setReconnectingComposio(composioApp)
+                                else setViewing({ connector: c, reconnect: true })
+                              }}
+                            >
+                              Reconnect
+                            </Button>
                           ) : rowAction(c) === 'signIn' ? <Button onClick={() => void signIn(c.id)}>Sign in</Button> : null}
                           <RemoveButton title={c.name} onClick={() => setRemoving({ id: c.id, name: c.name, isSkill: false })} />
                         </HStack>
@@ -352,6 +382,11 @@ function InstalledView({ back }: { back: () => void }) {
       </FormSheet>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>
         {viewingSkill ? <SkillSheet key={viewingSkill.name} skill={viewingSkill} /> : null}
+      </FormSheet>
+      <FormSheet open={reconnectingComposio !== null} onClose={() => setReconnectingComposio(null)}>
+        {reconnectingComposio ? (
+          <ComposioConnectSheet app={reconnectingComposio} done={() => void plugins.refresh()} />
+        ) : null}
       </FormSheet>
     </SheetPage>
   )

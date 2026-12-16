@@ -45,7 +45,7 @@ export function CommandText({ botId, text, written }: { botId: string; text: str
   const plugins = usePlugins(store)
   const bot = store.bots.get(botId) ?? null
   const members = bot && isGroup(bot) ? store.members(bot) : []
-  const capsules = capsulesOf(chatCommands(slashCommands(bot, '', plugins.installedSkills, members, store.hasPlanThreads), inThread))
+  const capsules = capsulesOf(chatCommands(slashCommands(bot, '', plugins.installedSkills, members, store.hasPlanThreads, store.plugins), inThread))
   return (
     <span data-find-text>
       {sentPieces(text, capsules, written).map((piece, i) => {

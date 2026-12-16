@@ -158,8 +158,8 @@ impl Actor {
         done_tx: &mpsc::UnboundedSender<Done>,
     ) -> Result<()> {
         self.begin_task_source();
-        // A thread's own ceiling is only known now; retire a privileged process before any of its setup or prompt.
-        // The queue also checks before group turns and bot replies, where the ceiling comes with the queued item.
+        // Every entry point reaches here after setting this turn's ceiling: a Turbo process left over from a freer
+        // turn must not answer it. This covers threads, routines, follow-ups and user messages as well as requests.
         self.enforce_turn_turbo_boundary().await;
         let turn = entry_ids.last().and_then(|id| self.hub.store.entry(id)).map_or_else(
             // A resumed turn (hidden) carries on in the one that was cut off.
@@ -185,8 +185,36 @@ impl Actor {
         let opens = self.prompt_call.take().filter(|call| crate::chat::calls::is_live(&self.hub.store, call));
         self.turn_call = crate::chat::calls::of_turn(&self.hub.store, answered).or(opens);
         self.reset_turn_state();
-        let hops = self.reply_hops.or_else(|| self.active_group.as_ref().map(|g| g.asked.hops));
-        self.hub.team.start_turn(&self.cfg.id, hops.unwrap_or(0));
+        let conv_req = self
+            .active_group
+            .as_ref()
+            .filter(|g| g.asked.kind == crate::chat::group::TurnKind::Request)
+            .and_then(|g| g.asked.request.as_deref().map(|id| (id.to_owned(), g.asked.access, g.asked.hops)));
+        let hops = self.reply_hops.or_else(|| self.active_group.as_ref().map(|g| g.asked.hops)).unwrap_or(0);
+        let team_turn = if self.in_request() || conv_req.is_some() {
+            crate::chat::team::Turn::Request
+        } else {
+            crate::chat::team::Turn::Chat(hops)
+        };
+        self.hub.team.start_turn(&self.cfg.id, team_turn);
+        if let Some(req) = &self.active_request {
+            if let Some(relay) = req.relay().cloned() {
+                self.hub.team.set_active_relay(&self.cfg.id, req.request_id(), req.hops(), relay);
+            }
+            work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), req.request_id(), req.access());
+        } else if matches!(self.task_source, Source::Request { .. })
+            && let Some((request_id, _task_id, access, hops, relay)) = work::request_for_thread(&self.hub, &self.cfg)
+        {
+            if let Some(relay) = relay {
+                self.hub.team.set_active_relay(&self.cfg.id, &request_id, hops, relay);
+            }
+            work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), &request_id, access);
+        } else if let Some((req_id, access, hops)) = conv_req {
+            if let Some(relay) = self.hub.team.relay_for(&req_id) {
+                self.hub.team.set_active_relay(&self.cfg.id, &req_id, hops, relay);
+            }
+            work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), &req_id, access);
+        }
         if hidden {
             self.hidden_turn();
         } else {
@@ -214,6 +242,10 @@ impl Actor {
         self.leave_gone_folder().await;
         // A new thread that works beside another in one repository does so in a worktree of its own.
         let text = &self.enter_worktree(text).await;
+        if self.active_group.is_none() && self.turn_permit.is_none() {
+            let permit = self.acquire_turn_permit().await?;
+            self.turn_permit = Some(permit);
+        }
         // Memory files changed since (in an editor, say) reach the opening or the next notice.
         let (hub, cfg) = (self.hub.clone(), self.cfg.as_owner());
         let _ = tokio::task::spawn_blocking(move || memory::files::scan(&hub, &cfg)).await;
@@ -241,6 +273,8 @@ impl Actor {
             self.raw_prompt = false;
             self.turn_over(Outcome::Failed(Failure::Restart, work::CUT_OFF.into()));
             self.turn = None;
+            self.turn_permit = None;
+            work::wake_waiting_bots(&self.hub);
             self.end_host_turn(false);
             self.set_inflight(false);
             self.hub.end_turn(&self.cfg.id);
@@ -314,6 +348,27 @@ impl Actor {
         self.hub.set_runtime(&self.id(), |r| r.activity = "Thinking…".into());
         let acp = self.conn.as_ref().ok_or_else(|| anyhow!("agent not running"))?.acp.clone();
         let prompt = json!([{"type": "text", "text": prompt}]);
+        let hook_ctx = crate::plugins::HookContext {
+            bot_id: Some(self.cfg.owner().to_owned()),
+            chat_id: Some(lane.chat.clone()),
+            thread_id: self.cfg.is_thread().then(|| self.cfg.id.clone()),
+            group_id: self.active_group.as_ref().map(|g| g.lane.chat.clone()),
+            turn: self.turn,
+            source: Some(format!("{:?}", self.source())),
+            backend: Some(self.cfg.backend.clone()),
+            message_len: Some(text.len()),
+            reply_len: None,
+            meta: json!({
+                "hidden": hidden,
+                "entryCount": entry_ids.len(),
+                "isThread": self.cfg.is_thread(),
+                "isRoom": self.cfg.is_group_chat(),
+            }),
+        };
+        match self.hub.plugins.invoke_hook(Some(&self.hub), crate::plugins::EVENT_BEFORE_TURN, &hook_ctx).await {
+            crate::plugins::HookVerdict::Fuse { reason } => return Err(anyhow!("turn blocked by plugin: {reason}")),
+            other => crate::plugins::hooks::log_unsupported_verdict(crate::plugins::EVENT_BEFORE_TURN, &other),
+        }
         // The bot's own folder is saved as it is, so what this turn changes there is a version of its own.
         if let Some(version) = self.versions.before(&self.hub, &self.cfg, text).await {
             self.note_version(&version);
@@ -323,11 +378,13 @@ impl Actor {
         // thread started: what the user wants forgotten, the bot does in the chat.
         let asked = self.hub.runtime(&self.cfg.id).message.filter(|_| !self.cfg.is_thread());
         memory::turns::begin_turn(&self.cfg, &sid, asked);
+        self.turn_deadline = Some(Instant::now() + super::turn_timeout());
         // Written before this returns, so a Stop right after is sent after the prompt.
         let sent = SystemTime::now();
         let answer = acp.session(&sid).prompt(prompt).await?;
         self.prompt_id = Some(answer.id());
         self.prompt_sent = Some(sent);
+        self.last_progress = Some(Instant::now());
         if std::mem::take(&mut self.relay.handing_off) {
             self.handed_off(true);
         }
@@ -433,6 +490,11 @@ impl Actor {
     pub(super) fn reset_turn_state(&mut self) {
         self.prompt_id = None;
         self.prompt_sent = None;
+        self.turn_deadline = None;
+        self.turn_timed_out = false;
+        self.last_progress = None;
+        self.turn_silent_timed_out = false;
+        self.transient_start_retries = 0;
         self.turn_turbo = false;
         self.turn_memory_revision.clear();
         self.told = None;
@@ -469,6 +531,7 @@ impl Actor {
         if self.turn.is_none() {
             return false;
         }
+        self.turn_deadline = None;
         // Read before the turn's end clears it: the cards it raised are the ones made since.
         let started_at = self.hub.runtime(&self.id()).started_at;
         // A compaction is no use of the session: the agent still stops on the clock of the last turn before it.
@@ -492,6 +555,7 @@ impl Actor {
         self.close_attempt(stopped || done.is_err());
         let mut final_text = None;
         let grouped = self.active_group.is_some() || self.active_workflow.is_some();
+        let delegated = self.active_request.is_some();
         let sent = std::mem::take(&mut self.sent);
         let reacted = std::mem::take(&mut self.reacted);
         if !sent.is_empty() {
@@ -502,18 +566,42 @@ impl Actor {
         if !self.joined && (!sent.is_empty() || !matches!(reacted, Reacted::No)) {
             self.last_text = None;
         }
+        let mut suppressed_pass = false;
+        let exact_reply = self.in_request()
+            || self.active_workflow.is_some()
+            || self.active_group.as_ref().is_some_and(|g| g.asked.kind == crate::chat::group::TurnKind::Request);
         if let Some(id) = self.last_text.take().filter(|_| !stopped)
             && let Some(mut e) = self.hub.store.entry(&id)
         {
-            let text = e.data["text"].as_str().map(str::to_owned);
+            let mut text = e.data["text"].as_str().map(str::to_owned);
+            // Outside routines and exact-reply turns (bot requests, workflow steps, conversation requests),
+            // an answer with a parting pass is shown without it.
+            if !exact_reply
+                && !self.in_routine()
+                && let Some(kept) = text.as_deref().and_then(crate::chat::group::without_parting_pass)
+            {
+                e.data["text"] = kept.clone().into();
+                self.hub.set_entry(&id, &e.data);
+                text = Some(kept);
+            }
             // A pass stays in the trace: neither a room nor the user sees it. A routine's pass may follow a line of
-            // text and the run still says nothing.
+            // text and the run still says nothing. Exact-reply turns keep their payload verbatim.
             let pass: fn(&str) -> bool =
                 if self.in_routine() { crate::chat::group::ends_in_pass } else { crate::chat::group::is_pass };
-            if !text.as_deref().is_none_or(pass) {
-                e.data["final"] = true.into();
-                self.hub.set_entry(&id, &e.data);
-                final_text = text;
+            if exact_reply || !text.as_deref().is_none_or(pass) {
+                if !delegated {
+                    e.data["final"] = true.into();
+                    if !self.in_request() {
+                        crate::chat::visuals::apply_to_entry_data(&mut e.data);
+                        let ws_bot_id =
+                            self.active_group.as_ref().map_or(self.cfg.id.as_str(), |g| g.lane.chat.as_str());
+                        crate::chat::file_refs::apply_for_bot(&self.hub, ws_bot_id, &mut e.data);
+                    }
+                    self.hub.set_entry(&id, &e.data);
+                }
+                final_text = e.data["text"].as_str().map(str::to_owned).or(text);
+            } else if text.is_some() {
+                suppressed_pass = true;
             }
         }
         if final_text.is_none() {
@@ -572,11 +660,36 @@ impl Actor {
                 self.set_session(Some(&slot), None);
             }
         }
+        if delegated {
+            let has_children = work::request_wait::has_children_for_actor(&self.hub, &self.cfg.id);
+            let reply = if stopped {
+                Err(crate::chat::team::no_reply::stopped())
+            } else if stop_reason != "end_turn" {
+                Err(crate::chat::team::no_reply::did_not_finish(&stop_reason))
+            } else if let Some(text) = final_text.clone().filter(|s| !s.trim().is_empty()) {
+                Ok(text)
+            } else if has_children {
+                Ok(String::new())
+            } else {
+                Err(crate::chat::team::no_reply::no_text())
+            };
+            if let Some(request) = self.active_request.take() {
+                work::request_wait::finish_or_park(
+                    &self.hub,
+                    &self.cfg.id,
+                    Some(self.cfg.id.clone()),
+                    request,
+                    reply,
+                    stopped,
+                );
+            }
+        }
         self.complete_group(if stopped || failed || stop_reason != "end_turn" {
             Err(anyhow!("turn did not complete ({stop_reason})"))
         } else {
             Ok(final_text.clone())
         });
+        self.turn_permit = None;
         let goes_on = self.end_task(|| {
             if stopped {
                 Outcome::Stopped
@@ -592,10 +705,15 @@ impl Actor {
         });
         // Its task goes on with what it left running: nothing is done yet.
         let waits = goes_on == Some(Held::Background);
+        let prompt_turn = self.turn;
         if waits && let Some(Left::Detached(running)) = left {
             self.note_left_detached(running.clone());
         }
         self.turn = None;
+        if self.cfg.is_thread() {
+            tracing::info!(bot_id = %self.cfg.id, turn = ?prompt_turn, "thread prompt turn ended");
+        }
+        let bot_reply = self.reply_hops.is_some();
         self.reply_hops = None;
         let host_turn = self.end_host_turn(done.is_ok() && !stopped && stop_reason == "end_turn");
         self.set_inflight(false);
@@ -648,14 +766,17 @@ impl Actor {
         });
         self.wait_for_sign_in(goes_on.as_ref());
         self.hub.end_turn(&self.cfg.id);
+        work::wake_waiting_bots(&self.hub);
         // A room turn's news comes from the group once the room is done (see `group`).
         let more = self.queue.iter().any(|q| matches!(q, Queued::User { .. }));
         // It held back its only answer, a reaction: it said nothing, so there is nothing to tell either.
         let held_back = final_text.is_none() && matches!(reacted, Reacted::Refused);
-        // A turn the host started that found nothing worth saying (a follow-up's `(pass)`): the same.
-        let passed = final_text.is_none() && host_turn.is_some();
+        // A turn the host started, a bot-reply turn, or a direct pass (`(pass)` / `[PASS]`) that found nothing
+        // worth saying stays silent without pushing a generic "Finished." alert.
+        let passed = final_text.is_none() && (host_turn.is_some() || bot_reply || suppressed_pass);
         // Its card already said the user is needed, so the turn that asked doesn't also say it is done.
         if !self.stop_requested
+            && !delegated
             && !grouped
             && host_turn.is_none_or(HostTurn::alerts)
             && let Some(kind) = turn_alert(failed, &stop_reason, more || held_back || passed)
@@ -687,6 +808,127 @@ impl Actor {
 }
 
 impl Actor {
+    fn take_pending_permit_cancel(&mut self) -> Option<super::PermitCancelKind> {
+        use super::{Cmd, PermitCancelKind};
+        if let Some(pos) = self.pending_cmds.iter().position(|cmd| matches!(cmd, Cmd::Shutdown)) {
+            let _ = self.pending_cmds.remove(pos);
+            self.shutting_down = true;
+            self.stop_requested = true;
+            return Some(PermitCancelKind::Shutdown);
+        }
+        let found = self.pending_cmds.iter().enumerate().find_map(|(idx, cmd)| match cmd {
+            Cmd::Stop => Some((idx, PermitCancelKind::StopAll)),
+            Cmd::CancelGroup { .. } if self.cfg.is_group_chat() => Some((idx, PermitCancelKind::StopAll)),
+            Cmd::CancelGroup { chat } if self.active_group.as_ref().is_some_and(|g| g.lane.chat == *chat) => {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            Cmd::WorkflowStop { step_id } if self.active_workflow.as_deref() == Some(step_id.as_str()) => {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            Cmd::CancelRequest { request_id }
+                if self.active_request.as_ref().is_some_and(|r| r.request_id() == *request_id) =>
+            {
+                Some((idx, PermitCancelKind::CurrentTurn))
+            }
+            _ => None,
+        });
+        if let Some((idx, kind)) = found {
+            let _ = self.pending_cmds.remove(idx);
+            self.stop_requested = true;
+            return Some(kind);
+        }
+        None
+    }
+
+    pub(super) async fn acquire_turn_permit(&mut self) -> Result<crate::concurrency::GovernorPermit> {
+        use super::{Cmd, PermitCancelKind, PermitWaitCancelled};
+        if self.shutting_down {
+            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::Shutdown)));
+        }
+        if let Some(kind) = self.take_pending_permit_cancel() {
+            return Err(anyhow!(PermitWaitCancelled(kind)));
+        }
+        let (priority, isolation) = self.turn_priority_and_isolation();
+        let acquire_fut = self.hub.concurrency.acquire(priority, isolation);
+        tokio::pin!(acquire_fut);
+        let deadline = self.routine_deadline.map(tokio::time::Instant::from_std);
+        loop {
+            tokio::select! {
+                biased;
+                cmd = super::recv_cmd(&mut self.cmd_rx) => {
+                    match cmd {
+                        None | Some(Cmd::Shutdown) => {
+                            self.shutting_down = true;
+                            self.stop_requested = true;
+                            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::Shutdown)));
+                        }
+                        Some(Cmd::Stop) => {
+                            self.stop_requested = true;
+                            return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::StopAll)));
+                        }
+                        Some(Cmd::WorkflowStop { step_id }) => {
+                            if self.active_workflow.as_deref() == Some(step_id.as_str()) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::WorkflowStop { step_id });
+                        }
+                        Some(Cmd::CancelRequest { request_id }) => {
+                            if self.active_request.as_ref().is_some_and(|r| r.request_id() == request_id) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::CancelRequest { request_id });
+                        }
+                        Some(Cmd::CancelGroup { chat }) => {
+                            if self.cfg.is_group_chat() {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::StopAll)));
+                            }
+                            if self.active_group.as_ref().is_some_and(|g| g.lane.chat == chat) {
+                                self.stop_requested = true;
+                                return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::CurrentTurn)));
+                            }
+                            self.pending_cmds.push_back(Cmd::CancelGroup { chat });
+                        }
+                        Some(other) => {
+                            self.pending_cmds.push_back(other);
+                        }
+                    }
+                }
+                permit = &mut acquire_fut => return Ok(permit),
+                () = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    return Err(anyhow!(work::SetupTimedOut));
+                }
+            }
+        }
+    }
+
+    fn turn_priority_and_isolation(&self) -> (crate::concurrency::Priority, crate::concurrency::WorkIsolation) {
+        use crate::concurrency::{Priority, WorkIsolation};
+        let priority = if self.in_routine() || self.active_workflow.is_some() {
+            Priority::P3Routine
+        } else if self.in_request() {
+            Priority::P2CrossBot
+        } else if self.cfg.is_thread() {
+            if self.task_source.is_user() { Priority::P0Foreground } else { Priority::P1Interactive }
+        } else if self.source() == TurnSource::User {
+            Priority::P0Foreground
+        } else {
+            Priority::P1Interactive
+        };
+        let is_wt = work::is_worktree(&self.cfg.cwd);
+        let read_only = self.cfg.plan || self.active_group.is_some();
+        let isolation = WorkIsolation::classify(Some(&self.cfg.cwd), is_wt, read_only);
+        (priority, isolation)
+    }
+
     /// The card raised in the turn begun at `started_at` (ms) that still waits on the user, if any. A request card
     /// waits in the turn's own chat; a thread's choice waits in its bot's chat (`add_for_user`), where the bot's own
     /// turn must not take it for its own.
@@ -715,7 +957,7 @@ impl Actor {
     }
 
     /// Says why the running turn ended early; `stopReason` tells scripts (`codync-host send`) without the words.
-    fn stop_notice(&self, text: &str, reason: &str) {
+    pub(super) fn stop_notice(&self, text: &str, reason: &str) {
         self.notice_data(json!({"text": text, "style": NoticeStyle::Info, "stopReason": reason}));
     }
 
@@ -839,7 +1081,13 @@ impl Actor {
         matches!(self.task_source, Source::Routine { .. })
     }
 
-    /// The turn is the bot's own (a thread on the bot's own work counts): not a room's or a routine's run.
+    /// The turn is a thread's whose task is another bot's request, or an in-actor group-chat remote turn.
+    pub(super) fn in_request(&self) -> bool {
+        self.active_request.is_some() || matches!(self.task_source, Source::Request { .. })
+    }
+
+    /// The turn is the bot's own (a thread on the bot's own work counts): not a room's, a routine's run or another
+    /// bot's request.
     pub(super) fn in_own_chat(&self) -> bool {
         self.active_group.is_none() && !self.in_routine()
     }
@@ -986,5 +1234,319 @@ mod tests {
         context::invalidate(&hub.store, "b1").unwrap();
         let fresh = context::resolve(&hub.store, &bot, "s1").unwrap();
         assert!(fresh.told.is_empty() && fresh.system.contains(crate::routines::BRIEF));
+    }
+
+    fn run_finish_turn(
+        bot_id: &str,
+        reply_text: Option<&str>,
+        bot_reply: bool,
+        routine: bool,
+        sent: Vec<String>,
+        joined: bool,
+    ) -> (Option<Entry>, Vec<Value>) {
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = crate::chat::calls::context::tests::bot(bot_id, "TestBot", "/tmp");
+        if routine {
+            cfg.thread_of = Some("parent-bot".into());
+        }
+        hub.store.save_bot(&cfg).expect("save bot");
+        let mut rx = hub.events.subscribe();
+        let mut actor = super::super::fallback::tests::actor_with(cfg, hub.clone());
+        let lane = Lane::main(bot_id);
+        let entry_id = reply_text.map(|text| {
+            hub.store.insert_entry(&lane, EntryKind::Agent, 1, &json!({"text": text})).expect("insert agent entry").id
+        });
+        actor.turn = Some(1);
+        actor.last_text = entry_id.clone();
+        if bot_reply {
+            actor.reply_hops = Some(0);
+        }
+        if routine {
+            actor.task_source = Source::Routine { id: "r1".into(), run: "run1".into() };
+        }
+        actor.sent = sent;
+        actor.joined = joined;
+
+        let done = Ok(json!({"stopReason": "end_turn"}));
+        let _ = actor.finish_turn(&done, None);
+
+        let entry = entry_id.and_then(|id| hub.store.entry(&id));
+        let mut alerts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "alert" {
+                alerts.push(ev);
+            }
+        }
+        (entry, alerts)
+    }
+
+    #[tokio::test]
+    async fn finish_turn_silences_pass_markers_without_swallowing_real_content() {
+        for (idx, text) in ["[PASS]", "(pass)", "  [pass]  ", "pass"].into_iter().enumerate() {
+            let (entry, alerts) =
+                run_finish_turn(&format!("b-pass-main-{idx}"), Some(text), false, false, vec![], false);
+            let entry = entry.expect("trace entry exists");
+            assert_ne!(entry.data["final"], json!(true), "{text:?} must stay non-final in main chat");
+            assert!(alerts.is_empty(), "{text:?} must not push a Finished alert");
+
+            let (reply_entry, reply_alerts) =
+                run_finish_turn(&format!("b-pass-reply-{idx}"), Some(text), true, false, vec![], false);
+            let reply_entry = reply_entry.expect("reply trace entry exists");
+            assert_ne!(reply_entry.data["final"], json!(true), "{text:?} must stay non-final in BotReply turn");
+            assert!(reply_alerts.is_empty(), "{text:?} must not push an alert in BotReply turn");
+        }
+
+        // Parting pass is stripped cleanly from shown replies.
+        for (idx, (raw, want)) in
+            [("Saved to memory. [PASS]", "Saved to memory."), ("**Done. (pass)**", "**Done.**")].into_iter().enumerate()
+        {
+            let (entry, alerts) = run_finish_turn(&format!("b-parting-{idx}"), Some(raw), false, false, vec![], false);
+            let entry = entry.expect("entry exists");
+            assert_eq!(entry.data["final"], json!(true));
+            assert_eq!(entry.data["text"], json!(want));
+            assert_eq!(alerts.len(), 1, "stripped answer still alerts normally");
+        }
+
+        // Real answers mentioning pass markers are never swallowed or altered.
+        for (idx, real_text) in
+            ["Done. Result: [PASS]", "Use (pass) when silent.", "The test got [PASS] on CI"].into_iter().enumerate()
+        {
+            let (entry, alerts) =
+                run_finish_turn(&format!("b-keep-{idx}"), Some(real_text), false, false, vec![], false);
+            let entry = entry.expect("entry exists");
+            assert_eq!(entry.data["final"], json!(true), "{real_text:?} must stay visible");
+            assert_eq!(entry.data["text"], json!(real_text), "{real_text:?} must stay verbatim");
+            assert_eq!(alerts.len(), 1);
+        }
+
+        // Routine turn ending in [PASS] stays silent.
+        let (routine_entry, _) =
+            run_finish_turn("b-routine-pass", Some("All quiet. [PASS]"), false, true, vec![], false);
+        assert_ne!(routine_entry.expect("routine trace").data["final"], json!(true));
+
+        // Explicit send_message keeps its sent content even if trailing text was [PASS].
+        let (joined_entry, alerts) =
+            run_finish_turn("b-send-pass", Some("[PASS]"), false, false, vec!["Status delivered.".into()], true);
+        assert_ne!(joined_entry.expect("joined trace").data["final"], json!(true));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["alert"]["body"], json!("Status delivered."));
+
+        // TaskReport and FollowUp host turns still silence [PASS] without alerting.
+        for (idx, host_turn) in [HostTurn::TaskReport, HostTurn::FollowUp].into_iter().enumerate() {
+            let hub = crate::chat::calls::context::tests::hub();
+            let bot_id = format!("b-host-pass-{idx}");
+            let cfg = crate::chat::calls::context::tests::bot(&bot_id, "HostPassBot", "/tmp");
+            hub.store.save_bot(&cfg).expect("save bot");
+            let mut rx = hub.events.subscribe();
+            let mut actor = super::super::fallback::tests::actor_with(cfg, hub.clone());
+            let lane = Lane::main(&bot_id);
+            let entry_id =
+                hub.store.insert_entry(&lane, EntryKind::Agent, 1, &json!({"text": "[PASS]"})).expect("insert").id;
+            actor.turn = Some(1);
+            actor.last_text = Some(entry_id.clone());
+            actor.host_turn = Some(host_turn);
+            let _ = actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            assert_ne!(hub.store.entry(&entry_id).expect("entry").data["final"], json!(true));
+            let mut alerts = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if ev["type"] == "alert" {
+                    alerts.push(ev);
+                }
+            }
+            assert!(alerts.is_empty(), "silent host turn must not alert");
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_turn_preserves_exact_reply_for_bot_request_workflow_step_and_group_request() {
+        for (idx, raw) in ["[PASS]", "Checks.\n[PASS]"].into_iter().enumerate() {
+            // 1. Delegated BotRequest (active_request): no entry rewrite, verbatim BotReply delivered.
+            let hub = crate::chat::calls::context::tests::hub();
+            let sender = crate::chat::calls::context::tests::bot("sender", "Sender", "/tmp");
+            let target = crate::chat::calls::context::tests::bot("target", "Target", "/tmp");
+            hub.store.save_bot(&sender).expect("save sender");
+            hub.store.save_bot(&target).expect("save target");
+            let mut sender_rx = hub.attach_bot_for_test("sender");
+            let notice = hub
+                .store
+                .insert_entry(&Lane::main("sender"), EntryKind::Agent, 1, &json!({"text": "req"}))
+                .expect("notice");
+            let mut actor = super::super::fallback::tests::actor_with(target.clone(), hub.clone());
+            let entry = hub
+                .store
+                .insert_entry(&Lane::main(&target.id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("insert reply entry");
+            let rev_before = entry.rev;
+            let req_id = format!("req-delegated-{idx}");
+            let request = crate::chat::team::BotRequest::test_local_request(
+                &hub,
+                &req_id,
+                "sender",
+                &notice.id,
+                "run checks",
+                codync_network::Access::Allow,
+            );
+            work::request_wait::begin_turn(&hub, &target.id, target.owner(), &req_id, codync_network::Access::Allow);
+            actor.turn = Some(1);
+            actor.last_text = Some(entry.id.clone());
+            actor.active_request = Some(request);
+            let _ = actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let after_entry = hub.store.entry(&entry.id).expect("entry present");
+            assert_eq!(after_entry.rev, rev_before, "delegated BotRequest must not call set_entry on {raw:?}");
+            assert_eq!(after_entry.data["text"], json!(raw));
+            match sender_rx.try_recv().expect("sender receives BotReply") {
+                super::super::Cmd::BotReply(reply) => {
+                    assert_eq!(reply.request_id(), req_id);
+                    assert_eq!(reply.outcome(), Ok(raw));
+                }
+                _other => panic!("expected Cmd::BotReply"),
+            }
+
+            // 2. Boxed BotRequest thread (task_source = Source::Request): verbatim final text.
+            let thread_id = format!("req-thread-{idx}");
+            let mut thread_cfg = crate::chat::calls::context::tests::bot(&thread_id, "ReqThread", "/tmp");
+            thread_cfg.thread_of = Some("target".into());
+            hub.store.save_bot(&thread_cfg).expect("save thread bot");
+            let mut thread_actor = super::super::fallback::tests::actor_with(thread_cfg, hub.clone());
+            let thread_entry = hub
+                .store
+                .insert_entry(&Lane::main(&thread_id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("thread entry");
+            thread_actor.turn = Some(1);
+            thread_actor.last_text = Some(thread_entry.id.clone());
+            thread_actor.task_source = Source::Request { id: Some(format!("req-box-{idx}")) };
+            let _ = thread_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let saved_thread = hub.store.entry(&thread_entry.id).expect("thread entry after");
+            assert_eq!(saved_thread.data["final"], json!(true));
+            assert_eq!(saved_thread.data["text"], json!(raw));
+
+            // 3. WorkflowStep: verbatim final text and non-empty workflow_steps.output.
+            let wf_bot_id = format!("wf-bot-{idx}");
+            let wf_bot = crate::chat::calls::context::tests::bot(&wf_bot_id, "WfBot", "/tmp");
+            hub.store.save_bot(&wf_bot).expect("save wf bot");
+            let _wf_rx = hub.attach_bot_for_test(&wf_bot_id);
+            let graph: crate::workflows::Graph = serde_json::from_value(json!({
+                "nodes": [
+                    {"id": "n1", "kind": "trigger", "at": {"x": 0.0, "y": 0.0}, "fields": {"trigger": "manual"}},
+                    {"id": "n2", "kind": "agent", "at": {"x": 100.0, "y": 0.0}, "fields": {"botId": wf_bot_id, "task": "Check"}}
+                ],
+                "edges": [{"id": "e1", "from": "n1", "to": "n2", "type": "text"}],
+                "strokes": []
+            }))
+            .expect("valid graph");
+            let created = hub
+                .workflows
+                .create(&hub, &format!("ExactWf-{idx}"), Some(graph), None, None, None)
+                .expect("create wf");
+            let wf_id = created["workflow"]["id"].as_str().expect("wf id").to_owned();
+            let run =
+                crate::workflows::start_run(&hub, &wf_id, &format!("req-wf-{idx}"), None, "go").expect("start run");
+            let step_id = run["run"]["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|s| s["kind"] == "agent"))
+                .and_then(|s| s["id"].as_str())
+                .expect("agent step id")
+                .to_owned();
+            let mut wf_actor = super::super::fallback::tests::actor_with(wf_bot, hub.clone());
+            let wf_entry = hub
+                .store
+                .insert_entry(&Lane::main(&wf_bot_id), EntryKind::Agent, 1, &json!({"text": raw}))
+                .expect("wf entry");
+            wf_actor.turn = Some(1);
+            wf_actor.last_text = Some(wf_entry.id.clone());
+            wf_actor.active_workflow = Some(step_id.clone());
+            let _ = wf_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let saved_wf = hub.store.entry(&wf_entry.id).expect("wf entry after");
+            assert_eq!(saved_wf.data["final"], json!(true));
+            assert_eq!(saved_wf.data["text"], json!(raw));
+            let step_output: Option<String> = hub
+                .store
+                .with_immediate(|tx| {
+                    Ok(tx.query_row("SELECT output FROM workflow_steps WHERE id = ?1", [&step_id], |r| r.get(0))?)
+                })
+                .expect("query step output");
+            assert_eq!(step_output.as_deref(), Some(raw));
+
+            // 4. Two-bot conversation TurnKind::Request: exact Some(raw), never None / no_text.
+            let conv_bot_id = format!("conv-req-{idx}");
+            let conv_bot = crate::chat::calls::context::tests::bot(&conv_bot_id, "ConvBot", "/tmp");
+            hub.store.save_bot(&conv_bot).expect("save conv bot");
+            let conv_lane = Lane::main(&format!("conv-{idx}"));
+            let epoch = hub.groups.start_test_epoch(&conv_lane);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut conv_actor = super::super::fallback::tests::actor_with(conv_bot, hub.clone());
+            let conv_entry =
+                hub.store.insert_entry(&conv_lane, EntryKind::Agent, 1, &json!({"text": raw})).expect("conv entry");
+            conv_actor.lane = conv_lane.clone();
+            conv_actor.turn = Some(1);
+            conv_actor.last_text = Some(conv_entry.id.clone());
+            conv_actor.active_group = Some(crate::chat::group::GroupTurn {
+                lane: conv_lane,
+                asked: crate::chat::group::Asked {
+                    kind: crate::chat::group::TurnKind::Request,
+                    lead: None,
+                    hops: 0,
+                    access: codync_network::Access::Allow,
+                    fallback: None,
+                    request: None,
+                    delivers: None,
+                },
+                prompt: "request".into(),
+                shown: 0,
+                epoch,
+                member_gen: 0,
+                fresh: false,
+                reply: tx,
+                answers: Vec::new(),
+                since: None,
+                after_seq: None,
+                remote_workspace: None,
+            });
+            let _ = conv_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+            let reply_out = rx.await.expect("group turn reply sent").expect("turn succeeded");
+            assert_eq!(reply_out.as_deref(), Some(raw));
+            let saved_conv = hub.store.entry(&conv_entry.id).expect("conv entry after");
+            assert_eq!(saved_conv.data["final"], json!(true));
+            assert_eq!(saved_conv.data["text"], json!(raw));
+        }
+
+        // Contrast: TurnKind::Room replying [PASS] still passes silently (Ok(None)).
+        let hub = crate::chat::calls::context::tests::hub();
+        let room_bot = crate::chat::calls::context::tests::bot("room-pass-bot", "RoomBot", "/tmp");
+        hub.store.save_bot(&room_bot).expect("save room bot");
+        let room_lane = Lane::main("room-pass");
+        let epoch = hub.groups.start_test_epoch(&room_lane);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut room_actor = super::super::fallback::tests::actor_with(room_bot, hub.clone());
+        let room_entry =
+            hub.store.insert_entry(&room_lane, EntryKind::Agent, 1, &json!({"text": "[PASS]"})).expect("room entry");
+        room_actor.lane = room_lane.clone();
+        room_actor.turn = Some(1);
+        room_actor.last_text = Some(room_entry.id.clone());
+        room_actor.active_group = Some(crate::chat::group::GroupTurn {
+            lane: room_lane,
+            asked: crate::chat::group::Asked {
+                kind: crate::chat::group::TurnKind::Room,
+                lead: None,
+                hops: 0,
+                access: codync_network::Access::Allow,
+                fallback: None,
+                request: None,
+                delivers: None,
+            },
+            prompt: "room".into(),
+            shown: 0,
+            epoch,
+            member_gen: 0,
+            fresh: false,
+            reply: tx,
+            answers: Vec::new(),
+            since: None,
+            after_seq: None,
+            remote_workspace: None,
+        });
+        let _ = room_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
+        assert_eq!(rx.await.expect("room turn reply").expect("room succeeded"), None);
+        assert_ne!(hub.store.entry(&room_entry.id).expect("room entry").data["final"], json!(true));
     }
 }

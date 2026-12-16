@@ -395,6 +395,8 @@ pub(crate) mod tests {
             limits: crate::store::Limits::default(),
             lead: false,
             created_at: 0,
+            remote_workspace_access: None,
+            remote_group_workspace: None,
         }
     }
 

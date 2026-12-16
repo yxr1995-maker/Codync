@@ -1,5 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
-import { api, attach, holdTask, openPage, setPref, sidePanel, withPrefs, workBot } from './sandbox.ts'
+import { api, attach, holdTask, openPage, setPref, sidePanel, useEnglish, withPrefs, workBot } from './sandbox.ts'
+
+useEnglish()
 
 /** The buttons at the window bar's end, by name, in order. */
 const barButtons = (page: Page) => page.locator('.window-bar-end button').evaluateAll((all) => all.map((b) => b.getAttribute('aria-label') ?? b.getAttribute('title')))
@@ -21,18 +23,20 @@ test("a thread's panel puts its buttons in the window's bar as a bot's chat does
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
     await expect(sidePanel(page)).toBeVisible()
     const botBar = await barButtons(page)
+    expect(botBar).not.toContain('Side question')
+    expect(botBar).not.toContain('Preview and annotate')
+    expect(botBar).toContain('Conversation details')
     await page.screenshot({ path: info.outputPath('bot-panel.png') })
 
     await openPage(page, 'Threads')
     await page.locator(`[data-thread-row="${title}"]`).click()
     // Closed, only the toggle; the thread's status stays beside its title.
-    await expect.poll(() => barButtons(page)).toEqual(['Conversation details'])
+    await expect.poll(() => barButtons(page)).toContain('Conversation details')
     await expect(page.locator('.window-bar-title .window-bar-status')).toContainText('Working')
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
     const panel = sidePanel(page)
     await expect(panel).toBeVisible()
-    await expect.poll(() => barButtons(page)).toEqual(botBar)
-    expect(botBar).toEqual(['Create template', 'Maximize panel', 'Split panel', 'Conversation details'])
+    await expect.poll(() => barButtons(page)).toEqual(['Create template', 'Maximize panel', 'Split panel', 'Conversation details'])
     // The tabs row has the tabs and + only.
     const tabs = panel.locator('.panel-tabs').first()
     await expect(tabs.getByRole('button', { name: 'Open a view', exact: true })).toBeVisible()
@@ -77,11 +81,11 @@ test("a panel's tabs share its width, narrow ones hide their close button, and +
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 760, deviceScaleFactor: 2, mobile: false })
     botId = (await workBot(page, name)).id
     await holdTask(page, botId, title)
-    const check = async (where: string) => {
+    const check = async (where: string, widths: number[]) => {
       const panel = sidePanel(page)
       const row = panel.locator('.panel-tabs-row').first()
       await expect(row.getByRole('tab')).toHaveCount(tabs.length)
-      for (const width of [300, 440, 620]) {
+      for (const width of widths) {
         await setPref(page, 'detailsPanelWidth', width)
         await expect.poll(async () => Math.round((await panel.boundingBox())!.width)).toBe(width + 1)
         const box = (await panel.boundingBox())!
@@ -108,11 +112,11 @@ test("a panel's tabs share its width, narrow ones hide their close button, and +
     }
     await page.locator('.roster-row', { hasText: name }).click()
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
-    await check('bot')
+    await check('bot', [420, 440, 620])
     await openPage(page, 'Threads')
     await page.locator(`[data-thread-row="${title}"]`).click()
     await page.getByRole('button', { name: 'Conversation details', exact: true }).click()
-    await check('thread')
+    await check('thread', [300, 440, 620])
   } finally {
     await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
     await restore()

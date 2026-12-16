@@ -141,6 +141,11 @@ impl Writing<'_> {
         self.0.insert(cfg.id.clone(), Write { who: who.to_owned(), bot, from, left: Seen::of(hub, cfg) });
     }
 
+    /// Drops any tracked write state for a deleted bot.
+    pub(super) fn forgot(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
     /// The last change written to bot `id`, when it `accounts` for how the bot changed since a card.
     fn writer(&self, id: &str, accounts: impl Fn(&Write) -> bool) -> Option<&Write> {
         self.0.get(id).filter(|w| accounts(w))

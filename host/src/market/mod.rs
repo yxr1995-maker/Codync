@@ -44,15 +44,20 @@ mod updates;
 
 pub(crate) use asked::slash_words;
 pub use asked::{Askable, SkillsAsked, Words, asked_skills, expand_command, slash_command};
+pub(crate) use command_line::split_command;
 pub use connector_update::update_connector;
-pub use custom::add_custom_connector;
+pub use custom::{add_custom_connector, request_custom_connector};
+pub(crate) use custom::{ensure_public_host, validate_url};
 pub use install::{InstallRefused, import_connectors, install_connector, list_connectors, remove_connector};
 pub use registry::{browse_connectors, connector_info, refresh_first_page};
 pub use skills::{
-    add_custom_skill, browse_skills, install_skill, list_skills, remove_skill, skill_details, skills_brief,
-    turn_on_installed_once, update_custom_skill,
+    ImportSkillsResult, add_custom_skill, browse_skills, import_skills, install_skill, list_skills, remove_skill,
+    skill_details, skills_brief, turn_on_installed_once, update_custom_skill,
 };
-pub(crate) use skills::{body as skill_body, front_matter};
+pub(crate) use skills::{
+    SkillReadError, apply_distilled_skill_create, apply_distilled_skill_update, body as skill_body, front_matter,
+    import_plugin_skills_from_dir, read_installed_skill_md_safely, restore_plugin_skill, validate_skill_id,
+};
 
 pub use updates::{automatic_loop, refresh_connector};
 
@@ -74,6 +79,39 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The largest value a connector keeps in its environment or headers.
 pub const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
+
+/// A header that is the user's own credential rather than a sign-in hint. Setting one of these
+/// means header auth: the connector must never be switched to OAuth behind the user's back.
+pub(crate) fn is_credential_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "x-goog-api-key" | "x-auth-token" | "api-key"
+    )
+}
+
+pub(crate) fn header_auth_enabled(store: Option<&crate::store::Store>) -> bool {
+    if std::env::var_os("CODYNC_DISABLE_HEADER_AUTH").is_some()
+        || store.is_some_and(|s| s.kv_get("header_auth_disabled").as_deref() == Some("1"))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn credential_header_names() -> [&'static str; 6] {
+    ["authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "x-auth-token", "api-key"]
+}
+
+#[cfg(test)]
+pub(crate) fn clear_header_auth_disabled() {
+    // SAFETY: tests are single-threaded for this process-local environment mutation.
+    unsafe { std::env::remove_var("CODYNC_DISABLE_HEADER_AUTH") };
+}
+
+pub(crate) fn has_credential_header(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|name| is_credential_header(name))
+}
 
 // MARK: stored items
 
@@ -142,7 +180,7 @@ impl Connector {
         if self.oauth.as_ref().is_some_and(|o| !o.signed_in()) {
             return None;
         }
-        Some(crate::mcp::acp_server(&self.id, exe, &["remote", "--connector", &self.id], port))
+        Some(crate::mcp::acp_server(&self.id, exe, &["remote", "--connector", &self.id, "--bot", bot], port))
     }
 
     /// What clients see: everything but the secret values. `needsReconnect` here is a sign-in that ended;
@@ -197,7 +235,7 @@ impl Skill {
     }
 }
 
-fn skills_dir() -> PathBuf {
+pub(crate) fn skills_dir() -> PathBuf {
     crate::service::data_dir().join("skills")
 }
 
@@ -381,6 +419,10 @@ pub(crate) fn unique_id(base: &str, taken: &[String]) -> String {
     id
 }
 
+pub(crate) fn unique_connector_id(base: &str, taken: &[String]) -> String {
+    unique_id(base, taken)
+}
+
 async fn get_json(url: &str) -> Result<Value> {
     get_json_within(url, TIMEOUT).await
 }
@@ -431,6 +473,7 @@ mod tests {
         c.url = Some("https://example.com/mcp".into());
         let remote = c.acp(exe, 1, "b").unwrap();
         assert_eq!(remote["args"][1], "remote", "remote servers go through the proxy");
+        assert_eq!(remote["args"][5], "b", "names the bot whose chat hears when credentials fail");
         assert_eq!(remote["env"], only_data_dir);
         assert_eq!(c.public()["canSignIn"], false, "only servers Codync has its own app for");
         c.oauth = Some(oauth::OAuth::default());

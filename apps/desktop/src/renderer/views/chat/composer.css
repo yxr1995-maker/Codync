@@ -9,17 +9,18 @@
   flex: none;
 }
 .composer {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 8px 14px 14px;
+  padding: 8px 16px 16px;
   max-width: var(--column);
   margin: 0 auto;
   width: 100%;
 }
 /* The message being replied to, above the field. */
 .composer-reply {
-  padding: 8px 8px 0 14px;
+  padding: 8px 8px 0 16px;
 }
 .composer-reply-quote {
   flex: 1;
@@ -72,6 +73,36 @@
   margin: -6px -8px -6px -4px;
 }
 
+/* Review notes waiting to be sent: compact chips, not raw preview URLs in the editable field. */
+.review-note-chips {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px 0;
+  overflow-x: auto;
+}
+.review-note-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 4px 6px 4px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--secondary);
+}
+.review-note-chip-label {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.review-note-chip-location {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
 /* Files, as a round + at the row's start. */
 .composer-add {
   width: 25px;
@@ -82,6 +113,22 @@
   display: grid;
   place-items: center;
   flex: none;
+}
+.composer-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: var(--radius-l);
+  background: var(--frosted);
+  backdrop-filter: blur(16px);
+  color: var(--text);
+  font-size: var(--text-callout);
+  font-weight: 600;
+  pointer-events: none;
 }
 .composer-surface {
   position: relative;
@@ -292,4 +339,62 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .composer-recall-flash { animation: none; }
+}
+
+/* Explicit @Bot recipient chips in group chats to prevent accidental room-wide sends. */
+.mention-chips-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+.mention-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 4px 4px 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+}
+.mention-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.mention-chip-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.mention-chip-remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  color: var(--secondary);
+  cursor: pointer;
+}
+.mention-chip-remove:hover {
+  background: var(--field);
+  color: var(--text);
+}
+.mention-chips-hint {
+  font-size: 12px;
+  color: var(--secondary);
+  white-space: nowrap;
 }

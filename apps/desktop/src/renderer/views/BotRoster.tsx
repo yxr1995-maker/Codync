@@ -2,8 +2,17 @@ import { useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { runningAgent } from '@shared/fallbacks'
 import { rosterTip } from '@shared/model-path'
-import { isGroup, type Bot } from '@shared/models'
+import { draftOf, isGroup, type Bot, type BotDraft } from '@shared/models'
+import type { NetworkView } from '@shared/network'
 import type { BotStatusGroup } from '@shared/work'
+import { IconButton, Spinner } from '../components/Controls'
+import { AnchoredMenu } from '../components/Menu'
+import { Dialog, DialogButton, Sheet } from '../components/Overlay'
+import { Text } from '../components/Text'
+import { parseRemoteAddress, remoteDirectory, type RemoteMemberInfo } from '../lib/remote-members'
+import { useTr } from '../lib/use-language'
+import { BotEditorView, type RemoteBotEditTarget } from './bots/BotEditorView'
+import { errorText } from './bots/drafts'
 import { moveInOrder } from '../lib/computer-roster'
 import { MERGED } from '../lib/merged-roster'
 import { pointerDrag, type Point } from '../lib/pointer-drag'
@@ -14,7 +23,7 @@ import { reduceMotion } from '../lib/theme'
 import { useSlide } from '../lib/slide'
 import { sameRef, refKey } from '../lib/bot-ref'
 import type { RosterItem } from '../store/app-model'
-import type { BotStore } from '../store/bot-store'
+import { isRemoteHostOnline, type BotStore } from '../store/bot-store'
 import { analytics } from '../store/analytics'
 import type { useComputerRoster } from '../store/computer-roster'
 import { StoreContext, useApp } from '../store/context'
@@ -22,7 +31,6 @@ import { BotRow } from './BotRow'
 import { ComputerHeadingLabel, ComputerRosterSection } from './ComputerRosterSection'
 import { SectionRoster } from './SectionRoster'
 import { RosterSection } from './RosterSection'
-import { useTr } from '../lib/use-language'
 import { AppFloorCard, UpdateNeededCard } from './UpdateNeededCard'
 import { canOpenWorkflows } from './workflows/pins'
 import { WorkflowPins } from './workflows/WorkflowPins'
@@ -55,6 +63,18 @@ interface Lift {
   seq: number
 }
 
+export function visibleRemoteDirectoryEntries(
+  network: NetworkView | null | undefined,
+  stores: readonly Pick<BotStore, 'hostName'>[],
+): RemoteMemberInfo[] {
+  const connectedNames = new Set(stores.map((s) => s.hostName.trim().toLowerCase()).filter(Boolean))
+  return remoteDirectory(network).filter((entry) => {
+    const full = entry.computer.trim().toLowerCase()
+    const base = full.split('.')[0] ?? full
+    return !connectedNames.has(full) && !connectedNames.has(base)
+  })
+}
+
 export function BotRoster({ roster, onContext, onSectionContext, openExtensions, openWorkflows }: {
   roster: ReturnType<typeof useComputerRoster>
   onContext: (bot: Bot, store: BotStore, x: number, y: number) => void
@@ -64,14 +84,24 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
   /** Opens that computer's workflows, optionally on one pinned workflow. */
   openWorkflows: (computerId: string, workflowId?: string) => void
 }) {
+  const tr = useTr()
   const app = useApp()
+  const [editingRemote, setEditingRemote] = useState<{ draft: BotDraft; target: RemoteBotEditTarget } | null>(null)
+  const [confirmDeleteRemote, setConfirmDeleteRemote] = useState<{
+    targetHost: string
+    botId: string
+    botName: string
+    computerLabel: string
+  } | null>(null)
+  const [deletingRemote, setDeletingRemote] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [remoteMenu, setRemoteMenu] = useState<{ entry: RemoteMemberInfo; x: number; y: number } | null>(null)
   const ssh = useSSH()
   /** Its heading's Reconnect while it reads Offline (`computer_heading_tapped` reconnect). */
   const headingReconnect = (store: BotStore) => {
     const { reconnect, connecting } = computerReconnect(store, ssh.state, (id) => window.codync.ssh.connect(id))
     return { connecting, reconnect: reconnect && (() => { analytics.track({ event: 'computer_heading_tapped', target: 'reconnect' }); reconnect() }) }
   }
-  const tr = useTr()
   const selected = app.selection
   const [agentLogos] = usePref(prefs.agentLogos)
   const [agentPortrait] = usePref(prefs.agentPortrait)
@@ -301,13 +331,207 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
       const store = all.find((item) => item.bot.section === name)?.store
       if (store) onSectionContext(name, store, x, y)
     }} row={(item) => row(item, MERGED, all)} /> : null
+  const networkStore = app.local?.network
+    ? app.local
+    : ([...app.stores.values()].find((s) => s.network?.joined) ?? app.local)
+  const remoteEntries = networkStore
+    ? visibleRemoteDirectoryEntries(networkStore.network, roster.sections.map((s) => s.store))
+    : []
+
+  const openRemoteEdit = (entry: RemoteMemberInfo, handle: string, displayBot: Bot) => {
+    const cached = networkStore?.getRemoteBot(entry.computer, handle)
+    const botId = cached?.id || handle
+    const baseDraft = draftOf(displayBot)
+    setEditingRemote({
+      draft: {
+        ...baseDraft,
+        id: botId,
+        name: cached?.name || displayBot.name,
+        description: cached?.description ?? baseDraft.description,
+        backend: cached?.backend || baseDraft.backend,
+        model: cached?.model ?? baseDraft.model,
+        modelOptions: cached?.modelOptions ?? baseDraft.modelOptions,
+        fallbacks: cached?.fallbacks ?? baseDraft.fallbacks,
+        avatarColor: cached?.avatarColor || displayBot.avatarColor,
+        avatarShape: cached?.avatarShape || displayBot.avatarShape,
+      },
+      target: {
+        targetHost: entry.computer,
+        botId,
+        handle,
+        network: entry.network ?? null,
+        avatarColor: cached?.avatarColor || displayBot.avatarColor,
+        avatarShape: cached?.avatarShape || displayBot.avatarShape,
+      },
+    })
+  }
+
+  const openRemoteDelete = (entry: RemoteMemberInfo, handle: string, displayBot: Bot) => {
+    const cached = networkStore?.getRemoteBot(entry.computer, handle)
+    setDeleteError(null)
+    setConfirmDeleteRemote({
+      targetHost: entry.computer,
+      botId: cached?.id || handle,
+      botName: cached?.name || displayBot.name,
+      computerLabel: entry.computer,
+    })
+  }
+
+  const confirmDeleteOnline = !!(
+    confirmDeleteRemote &&
+    networkStore &&
+    networkStore.connection.kind === 'online' &&
+    isRemoteHostOnline(networkStore.network, confirmDeleteRemote.targetHost)
+  )
+
+  const confirmRemoteDelete = async () => {
+    if (!confirmDeleteRemote || !networkStore || deletingRemote || !confirmDeleteOnline) return
+    setDeletingRemote(true)
+    setDeleteError(null)
+    try {
+      await networkStore.deleteRemoteBot(confirmDeleteRemote.targetHost, confirmDeleteRemote.botId)
+      setConfirmDeleteRemote(null)
+    } catch (e: unknown) {
+      setDeleteError(`${tr("Couldn't delete bot")}: ${errorText(e)}`)
+    } finally {
+      setDeletingRemote(false)
+    }
+  }
+
+  const remoteSection = remoteEntries.length && networkStore ? (
+    <section className="remote-roster-section" aria-label={tr('Remote bots')}>
+      <div className="remote-roster-heading">{tr('Remote bots')}</div>
+      {remoteEntries.map((entry) => {
+        const parsed = parseRemoteAddress(entry.id)
+        const handle = parsed?.agent ?? entry.id
+        const cached = networkStore.getRemoteBot(entry.computer, handle)
+        const displayBot: Bot = cached
+          ? {
+              ...entry.bot,
+              name: cached.name || entry.bot.name,
+              description: cached.description,
+              backend: cached.backend || entry.bot.backend,
+              model: cached.model,
+              modelOptions: cached.modelOptions,
+              fallbacks: cached.fallbacks,
+              avatarColor: cached.avatarColor || entry.bot.avatarColor,
+              avatarShape: cached.avatarShape || entry.bot.avatarShape,
+            }
+          : entry.bot
+        return (
+          <div
+            key={entry.id}
+            className={`remote-roster-row${entry.online ? '' : ' offline'}`}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              setRemoteMenu({ entry, x: e.clientX, y: e.clientY })
+            }}
+          >
+            <button
+              type="button"
+              className="remote-roster-main"
+              onClick={() => openRemoteEdit(entry, handle, displayBot)}
+              title={`${displayBot.name} (${entry.computer})`}
+            >
+              <BotRow
+                bot={displayBot}
+                store={networkStore}
+                usingComputer={false}
+                members={noMembers}
+                agent={null}
+                source={{ computer: entry.computer, network: entry.network ?? null }}
+                statusText={!entry.online ? tr('Offline') : null}
+              />
+            </button>
+            <div className="remote-roster-actions">
+              <IconButton title="Edit" icon="pencil" size={24} onClick={() => openRemoteEdit(entry, handle, displayBot)} />
+              <IconButton title="Delete" icon="trash" size={24} onClick={() => openRemoteDelete(entry, handle, displayBot)} />
+            </div>
+          </div>
+        )
+      })}
+    </section>
+  ) : null
+
   return (
     <>
       <AppFloorCard />
       {sections}
       {merged}
+      {remoteSection}
       {all ? hiddenRows(MERGED) : null}
       {lift ? <RosterGhost key={lift.seq} lift={lift} ghost={ghost} logos={agentLogos} portrait={agentPortrait} /> : null}
+      {remoteMenu && networkStore ? (() => {
+        const entry = remoteMenu.entry
+        const handle = parseRemoteAddress(entry.id)?.agent ?? entry.id
+        const cached = networkStore.getRemoteBot(entry.computer, handle)
+        const displayBot = cached ? { ...entry.bot, name: cached.name || entry.bot.name } : entry.bot
+        return (
+          <AnchoredMenu
+            open
+            onClose={() => setRemoteMenu(null)}
+            point={{ x: remoteMenu.x, y: remoteMenu.y }}
+            kind="actions"
+            items={() => [
+              { title: 'Edit', action: () => openRemoteEdit(entry, handle, displayBot) },
+              { title: 'Delete bot', destructive: true, action: () => openRemoteDelete(entry, handle, displayBot) },
+            ]}
+          />
+        )
+      })() : null}
+      <Sheet open={editingRemote !== null} onClose={() => setEditingRemote(null)} width={520} height={640}>
+        {editingRemote && networkStore ? (
+          <StoreContext.Provider value={networkStore}>
+            <BotEditorView
+              key={`${editingRemote.target.targetHost}/${editingRemote.target.botId}`}
+              draft={editingRemote.draft}
+              remote={editingRemote.target}
+            />
+          </StoreContext.Provider>
+        ) : null}
+      </Sheet>
+      <Dialog
+        open={confirmDeleteRemote !== null}
+        title={tr('Delete {name} on {computer}?')
+          .replaceAll('{name}', () => confirmDeleteRemote?.botName ?? 'bot')
+          .replaceAll('{computer}', () => confirmDeleteRemote?.computerLabel ?? '')}
+        actions={[]}
+        cancel={null}
+        onClose={() => {
+          if (!deletingRemote) {
+            setConfirmDeleteRemote(null)
+            setDeleteError(null)
+          }
+        }}
+      >
+        {confirmDeleteRemote ? (
+          <>
+            {!confirmDeleteOnline ? <Text size="footnote" tone="secondary">{tr('Offline')}</Text> : null}
+            {deleteError ? <Text size="footnote" tone="danger">{deleteError}</Text> : null}
+            <div className="dialog-buttons">
+              <DialogButton
+                disabled={deletingRemote}
+                onClick={() => {
+                  if (!deletingRemote) {
+                    setConfirmDeleteRemote(null)
+                    setDeleteError(null)
+                  }
+                }}
+              >
+                {tr('Cancel')}
+              </DialogButton>
+              <DialogButton
+                kind="destructive"
+                disabled={deletingRemote || !confirmDeleteOnline}
+                onClick={() => void confirmRemoteDelete()}
+              >
+                {deletingRemote ? <Spinner size={12} /> : null}
+                {tr('Delete bot')}
+              </DialogButton>
+            </div>
+          </>
+        ) : null}
+      </Dialog>
     </>
   )
 }

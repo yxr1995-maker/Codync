@@ -113,7 +113,7 @@ pub struct BotConfig {
     #[serde(default)]
     pub cwd: String,
     /// The user's folders the bot sends work to (`hub::projects`): absolute paths, no two alike, the first its
-    /// default. Never a thread's or a group's.
+    /// default. Never a thread's; a group holds at most one shared project workspace.
     #[serde(default)]
     pub projects: Vec<String>,
     /// The user's answer to using the default project's own agent config in the chat (`agent::project_settings`):
@@ -291,8 +291,52 @@ pub struct BotConfig {
     /// The brakes on runaway work the user turned on (`limits`, see [`Limits`]): all off unless the user turns one on.
     #[serde(default)]
     pub limits: Limits,
+    /// Group remote workspace sharing level (`off` / `readOnly` / `readWrite`). `None` defaults to `readOnly`
+    /// when a group binds a project folder and includes remote (`@`) members, else `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_workspace_access: Option<RemoteWorkspaceAccess>,
+    /// Active remote workspace bound to a group chat thread (`BotConfig::is_group_chat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_group_workspace: Option<RemoteGroupWorkspace>,
     #[serde(default)]
     pub created_at: i64,
+}
+
+/// Group workspace access level exposed to remote group members (`off` | `readOnly` | `readWrite`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteWorkspaceAccess {
+    #[default]
+    Off,
+    ReadOnly,
+    ReadWrite,
+}
+
+impl RemoteWorkspaceAccess {
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn allows_write(self) -> bool {
+        self == Self::ReadWrite
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "readOnly",
+            Self::ReadWrite => "readWrite",
+        }
+    }
+}
+
+/// Remote group workspace binding attached to a reply thread turn (`is_room`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGroupWorkspace {
+    pub host_computer: String,
+    pub group_id: String,
+    pub access: RemoteWorkspaceAccess,
 }
 
 /// When a thread gets a git worktree (`worktreeMode`; older apps read and send `threadWorktrees`, a bool).
@@ -409,6 +453,18 @@ impl BotConfig {
             "thread"
         } else {
             "chat"
+        }
+    }
+
+    /// Effective workspace sharing access for a group.
+    pub fn effective_remote_workspace_access(&self) -> RemoteWorkspaceAccess {
+        if !self.is_group() || self.projects.is_empty() {
+            return RemoteWorkspaceAccess::Off;
+        }
+        match self.remote_workspace_access {
+            Some(access) => access,
+            None if self.members.iter().any(|m| m.contains('@')) => RemoteWorkspaceAccess::ReadOnly,
+            None => RemoteWorkspaceAccess::Off,
         }
     }
 
@@ -605,5 +661,45 @@ mod tests {
         assert!(saved["maxThreads"].is_null() && saved.get("maxThreads").is_some(), "kept as null, never left out");
         assert_eq!(serde_json::from_value::<BotConfig>(saved).expect("a bot").max_threads, None, "round trip");
         assert_eq!(bot(serde_json::json!({"maxThreads": 5})).max_threads, Some(5));
+    }
+
+    #[test]
+    fn effective_remote_workspace_access_defaults_and_bounds() {
+        let mk = |extra: Value| -> BotConfig {
+            let mut v = serde_json::json!({"id": "g1", "name": "Team", "kind": "group"});
+            v.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+            serde_json::from_value(v).expect("group config")
+        };
+        assert_eq!(
+            mk(serde_json::json!({"members": ["a", "b@laptop"]})).effective_remote_workspace_access(),
+            RemoteWorkspaceAccess::Off
+        );
+        assert_eq!(
+            mk(serde_json::json!({"projects": ["/tmp/ws"], "members": ["a", "b@laptop"]}))
+                .effective_remote_workspace_access(),
+            RemoteWorkspaceAccess::ReadOnly
+        );
+        assert_eq!(
+            mk(serde_json::json!({"projects": ["/tmp/ws"], "members": ["a"]})).effective_remote_workspace_access(),
+            RemoteWorkspaceAccess::Off
+        );
+        assert_eq!(
+            mk(serde_json::json!({
+                "projects": ["/tmp/ws"],
+                "members": ["a", "b@laptop"],
+                "remoteWorkspaceAccess": "readWrite"
+            }))
+            .effective_remote_workspace_access(),
+            RemoteWorkspaceAccess::ReadWrite
+        );
+        assert_eq!(
+            mk(serde_json::json!({
+                "members": ["a", "b@laptop"],
+                "remoteWorkspaceAccess": "readWrite"
+            }))
+            .effective_remote_workspace_access(),
+            RemoteWorkspaceAccess::Off,
+            "without bound workspace folder, effective access is always off"
+        );
     }
 }

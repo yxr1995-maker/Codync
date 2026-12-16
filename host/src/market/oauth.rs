@@ -407,6 +407,7 @@ pub async fn target(store: &Store, id: &str, stale: bool) -> Result<Value> {
 
 async fn target_of(store: &Store, c: &Connector, stale: bool) -> Result<Value> {
     let url = c.url.clone().ok_or_else(|| anyhow!("{} isn't a remote connector", c.name))?;
+    let oauth = c.oauth.is_some();
     if crate::remote::managed::is_managed(store) {
         if let Some(o) = &c.oauth {
             if !o.signed_in() {
@@ -418,6 +419,8 @@ async fn target_of(store: &Store, c: &Connector, stale: bool) -> Result<Value> {
             }
         }
         if let Some(target) = market::connector_keeper::target(store, c, &url).await? {
+            let mut target = target;
+            target["oauth"] = json!(oauth);
             return Ok(target);
         }
     }
@@ -429,7 +432,7 @@ async fn target_of(store: &Store, c: &Connector, stale: bool) -> Result<Value> {
         let o = fresh(store, c, &url, o, stale).await?;
         headers.insert("Authorization".into(), format!("Bearer {}", o.access_token));
     }
-    Ok(json!({"url":url,"connectorUrl":url,"headers":headers,"authRevision":c.auth_revision}))
+    Ok(json!({"url":url,"connectorUrl":url,"headers":headers,"authRevision":c.auth_revision,"oauth":oauth}))
 }
 
 /// `o`, or a new token when it's about to expire (or `stale`). `url`: the connector's.

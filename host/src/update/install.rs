@@ -38,7 +38,7 @@ pub fn require_standalone(executable: &Path) -> Result<()> {
 }
 
 pub async fn health(port: u16) -> Option<serde_json::Value> {
-    crate::http()
+    crate::local_http()
         .get(format!("http://127.0.0.1:{port}/health"))
         .timeout(Duration::from_secs(2))
         .send()

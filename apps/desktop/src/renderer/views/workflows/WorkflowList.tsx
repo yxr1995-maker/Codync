@@ -7,6 +7,7 @@ import { WORK_MARK, WorkDot } from '../chat/WorkMark'
 import { ComputerBadge } from '../ComputerBadge'
 import { ListSectionHeading } from '../ListSectionHeading'
 import { canOpenWorkflows, reachable } from './pins'
+import { WorkflowDraftsSection } from './WorkflowDraftsSection'
 import type { RunStatus } from './workflow'
 import '../threads-page.css'
 
@@ -30,6 +31,7 @@ export function WorkflowList({ stores, place, open }: {
   const listed = stores.filter((s) => canOpenWorkflows(s) || !reachable(s))
   return (
     <>
+      <WorkflowDraftsSection stores={listed} open={open} />
       {listed.map((store) => {
         const id = store.computer.id
         const ready = canOpenWorkflows(store)

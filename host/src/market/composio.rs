@@ -77,6 +77,22 @@ pub fn connections(store: &Store) -> Result<Vec<Connection>> {
     Ok(load(store)?.map(|c| c.connections).unwrap_or_default())
 }
 
+/// Connected apps deduplicated by `toolkit`, preferring an active connection over an inactive one
+/// when multiple accounts exist for the same toolkit.
+pub fn listed_connections(store: &Store) -> Result<Vec<Connection>> {
+    let mut listed: Vec<Connection> = Vec::new();
+    for conn in connections(store)? {
+        if let Some(existing) = listed.iter_mut().find(|x| x.toolkit == conn.toolkit) {
+            if !existing.active() && conn.active() {
+                *existing = conn;
+            }
+        } else {
+            listed.push(conn);
+        }
+    }
+    Ok(listed)
+}
+
 fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
@@ -209,7 +225,10 @@ pub async fn toolkits(store: &Store, search: &str, cursor: &str) -> Result<Value
             if slug.starts_with("composio") {
                 return None;
             }
-            let conn = connected.iter().find(|c| c.toolkit == slug);
+            let conn = connected
+                .iter()
+                .find(|c| c.toolkit == slug && c.active())
+                .or_else(|| connected.iter().find(|c| c.toolkit == slug));
             Some(json!({
                 "slug": slug,
                 "name": text(&t["name"]).unwrap_or_else(|| slug.clone()),
@@ -539,5 +558,42 @@ mod tests {
         assert!(checked_slug("../auth_configs").is_err());
         assert!(checked_slug("a/b").is_err());
         assert!(checked_slug("").is_err());
+    }
+
+    #[test]
+    fn listed_connections_deduplicates_by_toolkit_preferring_active() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let cfg = Config {
+            key: "k".into(),
+            user_id: "u".into(),
+            connections: vec![
+                Connection {
+                    id: "ca-old".into(),
+                    toolkit: "slack".into(),
+                    name: "Slack".into(),
+                    logo: None,
+                    status: "expired".into(),
+                },
+                Connection {
+                    id: "ca-gh".into(),
+                    toolkit: "github".into(),
+                    name: "GitHub".into(),
+                    logo: None,
+                    status: "failed".into(),
+                },
+                Connection {
+                    id: "ca-new".into(),
+                    toolkit: "slack".into(),
+                    name: "Slack".into(),
+                    logo: Some("https://logo".into()),
+                    status: "active".into(),
+                },
+            ],
+        };
+        save(&store, &cfg).unwrap();
+        let listed = listed_connections(&store).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].toolkit.as_str(), listed[0].id.as_str(), listed[0].active()), ("slack", "ca-new", true));
+        assert_eq!((listed[1].toolkit.as_str(), listed[1].id.as_str(), listed[1].active()), ("github", "ca-gh", false));
     }
 }

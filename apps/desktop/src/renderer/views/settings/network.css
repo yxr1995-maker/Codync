@@ -20,8 +20,114 @@
 .network-sheet-body {
   padding: 4px 20px 20px;
 }
+/* Hidden managed network section when host has no own cards and lacks remote-share support. */
+.network-section-hidden {
+  display: none;
+}
+
 /* An invite or recovery code: long, and copied whole. */
 .network-code {
   word-break: break-all;
   user-select: all;
+}
+
+/* Cross-machine read-only MCP & skill sharing (RemoteShareCard.tsx). */
+.remote-share-block {
+  width: 100%;
+  min-width: 0;
+}
+.remote-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+.remote-share-item {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background);
+}
+.remote-share-switch-auto {
+  width: auto;
+  flex: none;
+}
+.remote-share-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  white-space: nowrap;
+}
+.remote-share-badge.attention {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+}
+.remote-share-badge.added {
+  background: color-mix(in srgb, var(--added) 16%, transparent);
+}
+.remote-share-badge.danger {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+.remote-share-filter-panel {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+}
+.remote-share-filter-input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: var(--radius-xs);
+  background: var(--background);
+  font-family: var(--mono);
+  font-size: var(--text-caption);
+}
+.remote-share-filter-input:focus {
+  border-color: rgba(var(--text-rgb), 0.5);
+}
+.remote-share-notice {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.remote-share-preview-sheet {
+  width: 560px;
+  max-height: 80vh;
+  min-height: 0;
+}
+.remote-share-preview-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px 20px 20px;
+  overflow: hidden;
+}
+.remote-share-skill-pre {
+  margin: 0;
+  padding: 12px 14px;
+  flex: 1 1 auto;
+  min-height: 160px;
+  max-height: 52vh;
+  overflow-y: auto;
+  border-radius: var(--radius-m);
+  background: var(--code-background);
+  font-family: var(--mono);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.remote-share-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.remote-share-audit-row {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background);
 }

@@ -1,51 +1,97 @@
-import { useState } from 'react'
-import type { Limit } from '@shared/limits'
+import { useEffect, useRef, useState } from 'react'
 import { isGroup, type Bot } from '@shared/models'
-import { BotAvatar, GroupAvatar } from '../../components/Avatar'
-import { IconButton, Spinner } from '../../components/Controls'
+import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
+import { Button, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
-import { Dialog, ModalHeader, SheetPage, useDismiss } from '../../components/Overlay'
-import { VStack } from '../../components/Stack'
+import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
+import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
-import { errorText } from './drafts'
-import { GroupLimitsSection } from './Limits'
+import { errorText, lastPathComponent } from './drafts'
+import { FolderPicker } from './FolderPicker'
+import { createGroupEditorState, syncGroupEditorState } from './group-editor-draft'
+import {
+  REMOTE_WORKSPACE_ACCESS_OPTIONS,
+  REMOTE_WORKSPACE_WRITE_WARNING,
+  buildGroupWorkspaceDraftFields,
+  nextAccessForPickedWorkspace,
+} from './group-workspace'
 import { AutoTextArea } from './parts'
+import { CustomIconEditor } from './CustomIconEditor'
 import './bots.css'
+import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
-import { fill } from '@shared/fill'
 
 
 /**
- * Change a group chat's name, what it's for and who's in it. Bots are added from a
+ * Change a group chat's name, what it's for, its shared workspace and who's in it. Local and cross-machine bots are added from a
  * search of the ones not in it yet. New groups start in `NewGroupView`.
  */
 export function GroupEditorView({ group }: { group: Bot }) {
   const tr = useTr()
   const store = useStore()
   const dismiss = useDismiss()
-  const [name, setName] = useState(group.name)
-  const [about, setAbout] = useState(group.description)
-  const [members, setMembers] = useState<string[]>(group.members)
+  const current = store.bots.get(group.id)
+  const shownGroup = current ?? group
+  const [editor, setEditor] = useState(() => createGroupEditorState(shownGroup))
+  const [pickingFolder, setPickingFolder] = useState(false)
   const [query, setQuery] = useState('')
   const [adding, setAdding] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [confirmDelete, setConfirmDelete] = useState<Bot | null>(null)
-  // Only the limits changed here: the host keeps the others as they are.
-  const [limits, setLimits] = useState<Record<string, Limit> | undefined>(undefined)
+  const prevGroupIdRef = useRef(shownGroup.id)
 
-  const picked = members.map((id) => store.bots.get(id)).filter((b): b is Bot => !!b)
-  // Bots that can still join, filtered by the search.
+  useEffect(() => {
+    if (prevGroupIdRef.current !== shownGroup.id) {
+      prevGroupIdRef.current = shownGroup.id
+      setPickingFolder(false)
+      setQuery('')
+      setAdding(false)
+      setError(null)
+    }
+    setEditor((prev) => syncGroupEditorState(prev, shownGroup))
+  }, [shownGroup])
+
+  const { name, description: about, members, workspace, remoteWorkspaceAccess } = editor.draft
+  const setDraftField = <K extends keyof typeof editor.draft>(key: K, value: (typeof editor.draft)[K]) =>
+    setEditor((prev) => ({ ...prev, draft: { ...prev.draft, [key]: value } }))
+
+  const pickedRows = members
+    .map((id) => {
+      const local = store.bots.get(id)
+      if (local) return { id, bot: local, computer: null as string | null, online: true }
+      const remote = resolveRemoteMember(id, store.network)
+      return remote ? { id, bot: remote.bot, computer: remote.computer, online: remote.online } : null
+    })
+    .filter((row): row is NonNullable<typeof row> => row !== null)
+  const picked = pickedRows.map((r) => r.bot)
+  const hasMember = (id: string) => members.some((m) => m.toLowerCase() === id.toLowerCase())
+  // Local and cross-machine bots that can still join, filtered by name, computer, or address.
   const q = query.trim().toLowerCase()
-  const candidates = store.roster.filter((b) => !isGroup(b) && !members.includes(b.id) && (!q || b.name.toLowerCase().includes(q)))
+  const allCandidates = [
+    ...store.roster
+      .filter((b) => !isGroup(b))
+      .map((bot) => ({ id: bot.id, bot, computer: null as string | null, online: true })),
+    ...remoteDirectory(store.network).map((r) => ({ id: r.id, bot: r.bot, computer: r.computer as string | null, online: r.online })),
+  ]
+  const candidates = allCandidates.filter(
+    (c) =>
+      !hasMember(c.id)
+      && (!q || c.bot.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || (c.computer?.toLowerCase().includes(q) ?? false)),
+  )
   const canSave = members.length > 0 && !saving
   // "Alice, Bob" when no name is typed.
   const defaultName = picked.length ? picked.map((b) => b.name).join(', ') : 'Name'
-  const current = store.bots.get(group.id)
+  const selectedAccessOption = REMOTE_WORKSPACE_ACCESS_OPTIONS.find((o) => o.id === remoteWorkspaceAccess)
 
   const toggle = (id: string) => {
-    setMembers((list) => (list.includes(id) ? list.filter((m) => m !== id) : [...list, id]))
+    setEditor((prev) => {
+      const list = prev.draft.members
+      const nextMembers = list.some((m) => m.toLowerCase() === id.toLowerCase())
+        ? list.filter((m) => m.toLowerCase() !== id.toLowerCase())
+        : [...list, id]
+      return { ...prev, draft: { ...prev.draft, members: nextMembers } }
+    })
     setQuery('')
   }
 
@@ -53,7 +99,15 @@ export function GroupEditorView({ group }: { group: Bot }) {
     setSaving(true)
     setError(null)
     store
-      .updateGroup({ id: group.id, kind: 'group', name: name.trim() || defaultName, description: about.trim(), members, pinned: current?.pinned, limits })
+      .updateGroup({
+        id: group.id,
+        kind: 'group',
+        name: name.trim() || defaultName,
+        description: about.trim(),
+        members,
+        pinned: current?.pinned,
+        ...buildGroupWorkspaceDraftFields(workspace, remoteWorkspaceAccess),
+      })
       .then(dismiss)
       .catch((e: unknown) => setError(errorText(e)))
       .finally(() => setSaving(false))
@@ -65,17 +119,78 @@ export function GroupEditorView({ group }: { group: Bot }) {
       <div className="group-scroll scroll-edges">
         <div className="group-form">
           <div className="group-identity">
-            <GroupAvatar members={picked} size={84} />
-            <input className="group-name" value={name} placeholder={defaultName} aria-label={tr('Name')} onChange={(e) => setName(e.target.value)} />
-            <AutoTextArea className="group-about" value={about} placeholder="What this group works on" minRows={1} maxRows={4} onChange={setAbout} />
+            <BotOrGroupAvatar bot={shownGroup} members={picked} size={84} />
+            {store.hello?.icons ? <CustomIconEditor target={`bot:${shownGroup.id}`} title="Group avatar" allowTint={false} showPreview={false} /> : null}
+            <input className="group-name" value={name} placeholder={defaultName} aria-label={tr('Name')} onChange={(e) => setDraftField('name', e.target.value)} />
+            <AutoTextArea className="group-about" value={about} placeholder="What this group works on" minRows={1} maxRows={4} onChange={(value) => setDraftField('description', value)} />
           </div>
+          <VStack gap={10}>
+            <div className="group-section-title">{tr('Workspace')}</div>
+            <div className="group-workspace-card">
+              <HStack gap={10} align="center">
+                <Icon name="folder" size={16} color="var(--secondary)" />
+                {workspace ? (
+                  <VStack gap={2} grow shrink>
+                    <Text weight="medium" truncate>{lastPathComponent(workspace)}</Text>
+                    <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
+                  </VStack>
+                ) : (
+                  <Text tone="secondary" grow>{tr('No workspace folder selected')}</Text>
+                )}
+                <Button kind="secondary" onClick={() => setPickingFolder(true)}>
+                  {tr(workspace ? 'Change' : 'Choose folder')}
+                </Button>
+                {workspace ? (
+                  <IconButton
+                    title={tr('Clear workspace')}
+                    icon="xmark"
+                    onClick={() => {
+                      setEditor((prev) => ({
+                        ...prev,
+                        draft: { ...prev.draft, workspace: null, remoteWorkspaceAccess: 'off' },
+                      }))
+                    }}
+                  />
+                ) : null}
+              </HStack>
+              {workspace ? (
+                <VStack gap={8} className="group-workspace-access">
+                  <Text size="caption" tone="secondary">{tr('Remote workspace access')}</Text>
+                  <SegmentedChoice
+                    selection={remoteWorkspaceAccess}
+                    options={REMOTE_WORKSPACE_ACCESS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                    onChange={(access) => setDraftField('remoteWorkspaceAccess', access)}
+                  />
+                  {selectedAccessOption ? (
+                    <Text size="caption" tone="tertiary">{tr(selectedAccessOption.detail)}</Text>
+                  ) : null}
+                  {remoteWorkspaceAccess === 'readWrite' ? (
+                    <Text size="caption" tone="attention" className="group-workspace-warning">
+                      {tr(REMOTE_WORKSPACE_WRITE_WARNING)}
+                    </Text>
+                  ) : null}
+                </VStack>
+              ) : (
+                <Text size="caption" tone="tertiary">
+                  {tr('Bind one folder on this computer so remote agents in this group can access it through controlled RPC.')}
+                </Text>
+              )}
+            </div>
+          </VStack>
           <VStack>
             <div className="group-section-title">{tr('Members')}</div>
-            {picked.map((bot) => (
-              <div key={bot.id} className="member-row fade-in">
+            {pickedRows.map(({ id, bot, computer, online }) => (
+              <div key={id} className="member-row fade-in">
                 <BotAvatar bot={bot} size={32} animated={false} />
-                <span className="member-name">{bot.name}</span>
-                <IconButton title={tr('Remove {name}').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => toggle(bot.id)} />
+                <VStack gap={1} grow>
+                  <span className="member-name">{bot.name}</span>
+                  {computer ? (
+                    <Text size="compactSecondary" tone="secondary" className="member-name">
+                      {online ? `@ ${computer}` : `@ ${computer} · ${tr('Offline')}`}
+                    </Text>
+                  ) : null}
+                </VStack>
+                <IconButton title={tr('Remove {name}').replaceAll('{name}', () => bot.name)} icon="xmark" onClick={() => toggle(id)} />
               </div>
             ))}
             {adding ? (
@@ -91,10 +206,17 @@ export function GroupEditorView({ group }: { group: Bot }) {
                     if (e.key === 'Escape') setAdding(false)
                   }}
                 />
-                {candidates.map((bot) => (
-                  <button key={bot.id} className="member-row press fade-in" aria-label={tr('Add {name}').replaceAll('{name}', () => bot.name)} onClick={() => toggle(bot.id)}>
+                {candidates.map(({ id, bot, computer, online }) => (
+                  <button key={id} className="member-row press fade-in" aria-label={tr('Add {name}').replaceAll('{name}', () => bot.name)} onClick={() => toggle(id)}>
                     <BotAvatar bot={bot} size={32} animated={false} />
-                    <Text tone="secondary" className="member-name">{bot.name}</Text>
+                    <VStack as="span" gap={1} grow>
+                      <Text tone="secondary" className="member-name">{bot.name}</Text>
+                      {computer ? (
+                        <Text size="compactSecondary" tone="tertiary" className="member-name">
+                          {online ? `@ ${computer}` : `@ ${computer} · ${tr('Offline')}`}
+                        </Text>
+                      ) : null}
+                    </VStack>
                     <Icon name="plus.circle" size={18} color="var(--secondary)" />
                   </button>
                 ))}
@@ -109,40 +231,25 @@ export function GroupEditorView({ group }: { group: Bot }) {
             ) : null}
             <Text as="div" size="caption" tone="tertiary" className="group-note">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
           </VStack>
-          {current ? <GroupLimitsSection limits={limits} saved={current} set={(key, limit) => setLimits((l) => ({ ...l, [key]: limit }))} /> : null}
           {error ? <Text size="footnote" tone="danger" className="fade-in">{error}</Text> : null}
-          {current ? (
-            <button className="press group-delete" onClick={() => setConfirmDelete(current)}>
-              {tr('Delete group chat')}
-            </button>
-          ) : null}
         </div>
       </div>
-      <DeleteBotDialog bot={confirmDelete} onClose={() => setConfirmDelete(null)} onDeleted={dismiss} />
+      <Sheet open={pickingFolder} onClose={() => setPickingFolder(false)} width={460} height={520}>
+        <FolderPicker
+          start={workspace ?? store.hello?.home ?? null}
+          onPick={(path) => {
+            setEditor((prev) => ({
+              ...prev,
+              draft: {
+                ...prev.draft,
+                workspace: path,
+                remoteWorkspaceAccess: nextAccessForPickedWorkspace(prev.draft.remoteWorkspaceAccess),
+              },
+            }))
+            setPickingFolder(false)
+          }}
+        />
+      </Sheet>
     </SheetPage>
-  )
-}
-
-/** The one "Delete <bot>?" confirmation (kit `deleteBotConfirmation`). */
-function DeleteBotDialog({ bot, onClose, onDeleted }: { bot: Bot | null; onClose: () => void; onDeleted: () => void }) {
-  const store = useStore()
-  const tr = useTr()
-  return (
-    <Dialog
-      open={bot !== null}
-      title={fill(tr('Delete {name}?'), { name: bot?.name ?? 'bot' })}
-      message={tr(bot && isGroup(bot) ? 'Its bots and their own chats stay.' : 'Files it changed on your computer stay as they are.')}
-      actions={[
-        {
-          title: 'Delete bot and its conversation',
-          destructive: true,
-          action: () => {
-            if (bot) store.delete(bot)
-            onDeleted()
-          },
-        },
-      ]}
-      onClose={onClose}
-    />
   )
 }

@@ -135,6 +135,7 @@ async fn poll(hub: Arc<Hub>, target: Target, oauth: OAuth, device_code: String, 
                     return;
                 }
                 crate::market::health::clear(&hub.store, id);
+                crate::api::marketplace::refresh_tools_for_bots_using(&hub, id);
                 return;
             }
             Step::Wait(next) => interval = next,

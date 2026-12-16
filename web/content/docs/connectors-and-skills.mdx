@@ -18,7 +18,13 @@ If a connector's sign-in ends, or its service refuses the key you saved (for exa
 
 ## Add a connector from the registry
 
-Extensions opens on one section at a time: **Agents**, **Login profiles**, **Connectors**, or **Skills**. On the desktop they are a row of chips under the search field; on a wide phone they are a side list, and on a narrow phone tabs along the top. Each section is one list you scroll. The **Connectors** list starts with the first connectors from the official MCP Registry, and more load as you scroll down to the end; if that fails, **Try again** at the end of the list asks again. Search by service name. In the terminal, Tab switches sections, and moving down the Connectors list loads more as you near its end.
+Extensions opens on one section at a time: **Agents**, **Login profiles**, **Connectors**, or **Skills**; the desktop app also has **Plugins** between Login profiles and Connectors. On the desktop they are a row of chips under the search field; on a wide phone they are a side list, and on a narrow phone tabs along the top. Each section is one list you scroll. The **Connectors** list starts with the first connectors from the official MCP Registry, and more load as you scroll down to the end; if that fails, **Try again** at the end of the list asks again. Search by service name. In the terminal, Tab switches sections, and moving down the Connectors list loads more as you near its end.
+
+## Plugins (desktop)
+
+A plugin is a bundle of skills, connectors and workbench panels installed together. In **Extensions → Plugins**, install one from a local folder, a Git URL or a `marketplace.json`, after previewing what it contains. Each row shows its version, where it appears, what it brings, and where it came from (Codex, Claude or Codync). Turn it on or off there, or uninstall it; uninstalling keeps its skills installed but stops enabling them for bots. Plugins are managed only in the desktop app, where the plugin host runs.
+
+In a bot's settings, **Plugins** sits above **Connectors** and **Skills**. Its switch turns every skill and connector the plugin owns on or off at once and reads **All on**, **Some on** or **Off**; turning off one skill below leaves the plugin at **Some on**. Skills that belong to a plugin are folded under its name, and a connector added by a plugin says **From {plugin}**.
 
 1. Pick a connector, or press **Add** on its row. Its page opens: the logo, the name, what it lets a bot do, and a **Connection** card that says **Not connected**, **Connected**, **Not signed in** or **Needs** a runtime.
 2. Press **Connect**. If it can run more than one way, or needs keys, those appear first: choose under **Runs** (hosted by the service, or on your computer as a package) and fill in any **Setup** fields, such as an API key. Keys are saved on that computer only. Then press **Connect** again.
@@ -106,6 +112,7 @@ Claude Code and Codex also show an **MCP servers** card there, in place of the C
 A skill is a folder with a `SKILL.md` file: a name, a line saying when to use it, and the instructions. A bot with a skill on is told its name, its description and where its instructions are, so it can read them when the work calls for it.
 
 - **Install one:** the **Skills** section of Extensions lists Anthropic's published skills. Press **Add**. Click any skill to read its instructions first.
+- **Import a skill pack (desktop):** in the **Skills** section, choose **Import skill pack**, then give a GitHub repository URL or the path to a local folder and, if the skills aren't at the top level, a subpath. The result says how many skills were added, skipped, or failed, and lists the ones that need attention. Imported skills go into your library and stay off for existing bots until you turn them on in each bot's settings; new bots still start with them on.
 - **Write your own:** in the **Skills** section, choose **Your own skill**, above the list, and fill in **Name**, **When to use it** and **Instructions**.
 - **Let a bot write one:** ask a bot to save how it did something as a skill. A bot may also save one on its own after working out something you're likely to want again. The chat shows "Saved the skill …" or "Updated the skill …". A skill a bot writes is on for that bot only; turn it on for other bots in their settings. A bot can change only the skills it wrote, and you can remove any skill from your library.
 

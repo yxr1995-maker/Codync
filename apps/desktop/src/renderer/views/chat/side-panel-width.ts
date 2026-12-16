@@ -4,7 +4,8 @@ export const PANEL_MIN = 300
 export const CONVERSATION_MIN = 340
 
 /** Whether the panel fits beside a view `room` wide that keeps `keep`, with room left to drag it; if not, it covers the view. */
-export const fitsBeside = (room: number, keep: number) => room - keep > PANEL_MIN
+export const fitsBeside = (room: number, keep: number, minWidth = PANEL_MIN) => room - keep > minWidth
 
-/** `width` as the panel's width beside a view `room` wide that keeps `keep`: never under PANEL_MIN. */
-export const fitPanel = (width: number, room: number, keep: number) => Math.max(PANEL_MIN, Math.min(width, room - keep))
+/** `width` as the panel's width beside a view `room` wide that keeps `keep`: clamped between `minWidth` and `maxWidth`. */
+export const fitPanel = (width: number, room: number, keep: number, minWidth = PANEL_MIN, maxWidth = Infinity) =>
+  Math.max(minWidth, Math.min(width, maxWidth, room - keep))

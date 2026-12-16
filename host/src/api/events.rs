@@ -69,6 +69,11 @@ pub fn events_stream(
     catch_up.extend(crate::chat::artifacts::since(&hub.store, since));
     let icons = crate::icons::snapshot(&hub.store)?;
     catch_up.push(json!({"type": "icons", "icons": icons.icons, "iconsRevision": icons.icons_revision}));
+    let plugins = hub.plugins.snapshot(&hub.store)?;
+    let include_plugins = i64::try_from(plugins.rev).is_ok_and(|rev| rev > since) || !plugins.plugins.is_empty();
+    if include_plugins {
+        catch_up.push(json!({"type": "plugins.snapshot", "rev": plugins.rev, "plugins": plugins.plugins}));
+    }
     catch_up.sort_by_key(|v| v["rev"].as_i64().unwrap_or(0));
     // What the voice of a call this device holds should have heard while it was away.
     catch_up.extend(crate::chat::calls::replay(caller.device_key()));
@@ -77,6 +82,7 @@ pub fn events_stream(
         "hostId": hub.host_id,
         "computerId": hub.identity.computer_id(),
         "rev": hub.store.current_rev(),
+        "pluginsRev": plugins.rev,
         "usage": hub.usage.locked().visible(),
         "screen": hub.screen.state(),
         // Live state like the two above: a `network` event sent before this stream began is in it.

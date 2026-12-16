@@ -296,7 +296,12 @@ export function GroupAvatar({ members, size = 40, animated = true }: { members: 
 
 /** A bot's character, or a group's members (Android `BotAvatar`). */
 export function BotOrGroupAvatar({ bot, members = [], size = 44, animated = true }: { bot: Bot; members?: Bot[]; size?: number; animated?: boolean }) {
-  return isGroup(bot) && !bot.customIcon ? <GroupAvatar members={members} size={size} animated={animated} /> : <BotAvatar bot={bot} size={size} animated={animated} />
+  if (isGroup(bot)) {
+    return bot.customIcon
+      ? <CustomIcon icon={bot.customIcon} size={size} rounded color={avatarColor(bot.avatarColor)} fallback={<GroupAvatar members={members} size={size} animated={animated} />} />
+      : <GroupAvatar members={members} size={size} animated={animated} />
+  }
+  return <BotAvatar bot={bot} size={size} animated={animated} />
 }
 
 /** What a roster avatar shows as its face: the bot's character (a group's members), that with its agent's logo in the

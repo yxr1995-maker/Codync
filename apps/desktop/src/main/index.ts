@@ -3,16 +3,18 @@ import { registerAppearance } from './appearance'
 import { execFileSync } from 'node:child_process'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
-import { app, autoUpdater, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, session, shell, type IpcMainInvokeEvent, type OpenDialogOptions, type SaveDialogOptions } from 'electron'
+import { app, autoUpdater, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, protocol, session, shell, type IpcMainInvokeEvent, type OpenDialogOptions, type SaveDialogOptions } from 'electron'
 import type { HostSnapshot, TraySummary, WindowCommand } from '../shared/ipc'
 import { chatWindowMinHeight, chatWindowMinWidth } from '../shared/chat-layout'
 import { devPort, HostController } from './host-controller'
 import { registerFileSaves } from './file-saves'
-import { keepArtifactsInFrame, registerArtifacts, registerContentSchemes } from './artifacts'
+import { PRIVILEGED_SCHEMES } from '../shared/privileged-schemes'
+import { keepArtifactsInFrame, registerArtifacts } from './artifacts'
+import { keepPluginsInFrame, registerPlugins } from './plugins'
 import { registerPreviews } from './previews'
 import { registerRemoteKeyboard } from './remote-keyboard'
 import { registerHostProxy } from './host-proxy'
-import { readClipboardFiles, readFiles } from './files'
+import { readClipboardFiles, readFiles, registerDragFiles } from './files'
 import { Tray } from './tray'
 import { applyDockVisibility, setShowInDock, showInDock } from './dock'
 import { AccountService } from './account'
@@ -121,6 +123,7 @@ function openChat() {
   chat.on('closed', () => (chat = null))
   watchAttention(chat)
   keepArtifactsInFrame(chat.webContents)
+  keepPluginsInFrame(chat.webContents)
   void chat.loadURL(rendererURL('chat'))
   return chat
 }
@@ -158,6 +161,7 @@ function registerIPC(tray: Tray) {
   ipcMain.on('app:name', (e) => (e.returnValue = app.getName()))
   ipcMain.on('app:scheme', (e) => (e.returnValue = identity.scheme))
   registerFileSaves()
+  registerDragFiles()
   registerArtifacts()
   registerPreviews()
   registerRemoteKeyboard()
@@ -252,7 +256,7 @@ if (yieldsToInstall()) {
   app.quit()
 } else {
   registerSchemes()
-  registerContentSchemes()
+  protocol.registerSchemesAsPrivileged(PRIVILEGED_SCHEMES)
   app.on('second-instance', (_e, argv) => {
     const url = urlFromArgv(argv)
     if (url) handleURL(url)
@@ -284,6 +288,7 @@ if (yieldsToInstall()) {
     registerCloud(account)
     registerCloudAccess(account)
     registerChannels(account)
+    registerPlugins(account)
     registerSSH(() => BrowserWindow.getAllWindows(), (event) => track(host, event))
     registerSSHConfig()
     // Calls use the microphone (realtime voice); nothing else asks for permissions.

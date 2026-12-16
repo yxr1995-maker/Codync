@@ -62,3 +62,96 @@
 .browser-servers > :first-child {
   padding: 0 10px 2px;
 }
+
+.browser-mode-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 12px 8px;
+}
+
+.remote-browser {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.remote-browser-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.remote-browser-status[data-takeover='true'] {
+  background: var(--field);
+}
+
+.remote-browser-status-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-browser-action {
+  flex: none;
+  min-height: calc(24px * var(--scale));
+  padding: 0 12px;
+  font-size: var(--text-caption);
+}
+
+.remote-browser-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #000;
+}
+
+.remote-browser-stage[data-interactive='true'] {
+  cursor: default;
+}
+
+.remote-browser-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.remote-browser-keys {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  resize: none;
+  pointer-events: none;
+}
+
+.remote-browser-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  --secondary: rgba(255, 255, 255, 0.72);
+  --tertiary: rgba(255, 255, 255, 0.54);
+  --text: #fff;
+  --field: rgba(255, 255, 255, 0.16);
+}

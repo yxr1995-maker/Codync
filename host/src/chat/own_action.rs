@@ -58,7 +58,7 @@ pub(crate) async fn approve(
         );
     }
     let (reply, answer) = oneshot::channel();
-    hub.send_cmd(&source.id, Cmd::Approve { title, detail, reply })?;
+    hub.send_cmd(&source.id, Cmd::Approve { title, detail, reply, allow_idle: false })?;
     let why = match tokio::time::timeout_at(deadline, answer).await {
         Ok(Ok(true)) => return Ok(how),
         Ok(_) => "the user didn't allow this change; nothing changed",

@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test'
-import { api, attach, echoBot, setPref, setViewport } from './sandbox.ts'
+import { api, attach, echoBot, setPref, setViewport, useEnglish } from './sandbox.ts'
+
+useEnglish()
 
 // The details panel sits beside the chat whenever both fit (the chat narrows for it), and covers the chat only when
 // they don't (useSidePanelWidth). The viewport is emulated here, so this checks layout, not the OS window's bounds.

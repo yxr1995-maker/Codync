@@ -18,6 +18,7 @@ const hostAt = (url: string) => hosts.get(new URL(url).origin)!
 const none = () => () => {}
 /** What only the installed app does: the demo notice, and the call does nothing. */
 const notice = async <T>(value: T) => demoOnly(value)
+const unavailable = () => notice(undefined as never)
 /** For calls no demo screen makes without an account or another computer (relay, cloud): never reached in the story. */
 const UNREACHABLE = 'The web demo has no Codync account or relay.'
 
@@ -151,8 +152,24 @@ const bridge: CodyncBridge = {
   },
   updates: { state: async () => updates, onChange: none, check() {}, install() {}, setAutoCheck() {}, setAutoDownload() {} },
   artifacts: { show: async () => {}, openInBrowser: () => notice(undefined) },
+  plugins: {
+    registerTarget() {},
+    unregisterTarget() {},
+    noteSnapshot() {},
+    activateFrame() {},
+    invalidateSession() {},
+    list: async () => ({ rev: 0, plugins: [] }),
+    action: unavailable,
+    bridgeCall: unavailable,
+    issueAttachmentHandle: unavailable,
+    showContextMenu: unavailable,
+    clipboardWriteText: unavailable,
+    clipboardWriteImage: unavailable,
+    exportAttachmentFile: unavailable,
+    openExternal() {},
+  },
   previews: { show: () => notice(''), hide: async () => {} },
-  files: { begin: () => notice(null), write: async () => {}, finish: async () => {}, cancel: async () => {} },
+  files: { begin: () => notice(null), write: async () => {}, finish: async () => {}, cancel: async () => {}, prepareTempForDrag: unavailable, startDrag: async () => false },
   app: {
     attended: async () => true,
     onAttended: none,

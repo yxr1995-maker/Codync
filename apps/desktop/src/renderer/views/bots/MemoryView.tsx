@@ -165,9 +165,9 @@ export function MemoryCard({ botId }: { botId: string }) {
         hasNote={(name) => !!notesIn(file.shared)?.some((n) => n.name === name)}
         openNote={(name) => setFile({ name, shared: file.shared })} />}
     </Sheet>
-    <FormSheet open={editing !== null} onClose={() => setEditing(null)} width={editing?.kind === 'new' ? 640 : 520} height={editing?.kind === 'new' ? 760 : 600}>
+    <FormSheet open={editing !== null} onClose={() => setEditing(null)} width={editing?.kind === 'new' || editing?.kind === 'history' ? 640 : 520} height={editing?.kind === 'new' || editing?.kind === 'history' ? 760 : 600}>
       {editing?.kind === 'new' && <NewNoteEditor memory={memory} shared={editing.shared} onDone={finish} onClose={() => setEditing(null)} />}
-      {editing?.kind === 'history' && <NoteHistory memory={memory} shared={editing.shared} name={editing.name} onDone={finish} />}
+      {editing?.kind === 'history' && <NoteHistory key={`${editing.shared} ${editing.name}`} memory={memory} shared={editing.shared} name={editing.name} onDone={finish} />}
       {editing?.kind === 'import' && <MemoryImportSheet memory={memory} rememberPerson={bot?.rememberingPerson ?? true} />}
     </FormSheet>
     <Dialog open={confirm !== null} title={confirm?.title ?? ''} message={confirm?.message}

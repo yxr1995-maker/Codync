@@ -67,6 +67,10 @@ import kotlinx.coroutines.launch
     val play = { player?.let { scope.launch { it.toggle() } }; Unit }
     val save = { store.toggleFile(entry.id, entry.botId, file) }
     val share = { store.shareFile(entry.id, entry.botId, file) }
+    if (file.showsAsVideo) {
+        VideoPreviewCard(entry, file, menu, state, store)
+        return
+    }
     val view = if (file.showsAsImage) ({ viewing = true }) else null
     val preview = if (file.previewKind != null) ({ previewing = true }) else null
     Column(Modifier.fillMaxWidth().contextActions(reactions = menu.reactions, onClick = { focus.clearFocus(); preview?.invoke() }) {

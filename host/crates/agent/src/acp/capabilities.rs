@@ -65,6 +65,11 @@ impl Capabilities {
         }
     }
 
+    /// Antigravity should resume rather than replay the whole conversation.
+    pub fn reopen_resume_first(&self) -> Option<Reopen> {
+        self.resume.then_some(Reopen::Resume).or_else(|| self.load.then_some(Reopen::Load))
+    }
+
     /// An OpenCode older than 2 retries a model call its provider refused forever (a used-up free quota, a bad key), so
     /// such a turn never ends (anomalyco/opencode#41848); 2.x returns the error at once.
     pub fn never_ends_refused_turns(&self) -> bool {

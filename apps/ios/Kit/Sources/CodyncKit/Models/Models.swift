@@ -437,6 +437,10 @@ public struct Hello: Codable, Sendable {
     public var notificationLevels: Bool?
     /// The apps given MCP access can be listed and revoked here (`mcpClients`, `mcpClientRevoke`). Missing on older hosts.
     public var mcpAccess: Bool?
+    /// Current revision of the host's loaded plugins list. Missing on older hosts.
+    public var pluginsRev: Int64?
+    /// Plugin bridge capabilities announced by host (e.g. `["bridge/v1"]`). Missing on older hosts.
+    public var pluginCapabilities: [String]?
     /// A bot chat's message box picks its agent, login and model with `setChatModel`. Missing on older hosts: it saves
     /// the bot (`updateBot`).
     public var chatModel: Bool?
@@ -484,14 +488,18 @@ public struct GroupDraft: Codable, Hashable, Sendable {
     /// What the group is for; its bots are told.
     public var description = ""
     public var members: [String]
+    /// Optional single shared project workspace bound to the group chat.
+    /// Omitted when nil on create, `[path]` when bound, or `[]` when cleared on update.
+    public var projects: [String]?
     public var pinned: Bool?
     /// The group's limits (`groupRounds`, `groupReplies`); nil where the host has none, so it isn't sent.
     public var limits: [String: Limit]?
 
-    public init(name: String, description: String = "", members: [String]) {
+    public init(name: String, description: String = "", members: [String], projects: [String]? = nil) {
         self.name = name
         self.description = description
         self.members = members
+        self.projects = projects
     }
 
     public init(_ group: Bot) {
@@ -499,6 +507,7 @@ public struct GroupDraft: Codable, Hashable, Sendable {
         name = group.name
         description = group.description
         members = group.members
+        projects = group.projects
         pinned = group.pinned
         limits = group.limits
     }

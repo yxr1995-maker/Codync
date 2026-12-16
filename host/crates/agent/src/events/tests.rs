@@ -69,6 +69,20 @@ fn usage_carries_claudes_rate_limit() {
 }
 
 #[test]
+fn background_updates_are_recognized_even_when_the_report_has_no_details() {
+    let empty_progress = serde_json::json!({"sessionUpdate": "async_task_progress", "asyncTaskId": "work-1"});
+    assert!(is_background_update(&empty_progress));
+    assert!(matches!(Event::parse(&empty_progress), Event::Task(_)));
+
+    let running = serde_json::json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "work-1"});
+    assert!(is_background_update(&running));
+    assert_eq!(Event::parse(&running), Event::Other(running));
+
+    let usage = serde_json::json!({"sessionUpdate": "usage_update", "used": 7611, "size": 128000});
+    assert!(!is_background_update(&usage));
+}
+
+#[test]
 fn a_compaction_says_when_it_is_done_and_its_summary() {
     let going = event(json!({"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress"}));
     assert_eq!(going, Event::Compaction(Compaction { id: "c1".into(), done: false, summary: None }));

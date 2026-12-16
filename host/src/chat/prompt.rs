@@ -150,6 +150,22 @@ mod tests {
             json!({"text": "Do y", "from": "host", TOLD: Element::new(Tag::TaskBrief).data("Do y").to_string()});
         let later = hub.add_entry(&chat, EntryKind::User, 7, &later).unwrap();
         assert_eq!(of_entry(&hub, &bot, &later), Element::new(Tag::TaskBrief).data("Do y").to_string(), "its tags");
+        let side = hub
+            .add_entry(
+                &chat,
+                EntryKind::User,
+                8,
+                &json!({"text": "", "replyTo": replies::side_ask_quote("side-ask:1", "Use plan B").unwrap()}),
+            )
+            .unwrap();
+        assert_eq!(
+            of_entry(&hub, &bot, &side),
+            Element::new(Tag::UserMessage)
+                .attr("id", &side.id)
+                .child(&Element::new(Tag::ReplyingTo).ours("Brought back from a side question:").data("Use plan B"))
+                .to_string(),
+            "an empty message still carries the side conclusion"
+        );
     }
 
     #[test]

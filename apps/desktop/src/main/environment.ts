@@ -21,7 +21,9 @@ export const identity = environmentProfile(buildConfig.environment)
 // A development run against its own host data (`CODYNC_HOME`, a worktree's sandbox) keeps all of
 // that there too, under its own name, so it runs beside the main checkout's Codync Dev.
 if (identity.environment === 'dev') {
-  const sandbox = app.isPackaged ? undefined : process.env.CODYNC_HOME
+  // A self-built packaged app can also be started against its own host data: honour CODYNC_HOME
+  // before Electron creates its userData, so a Gate 2 cold start is isolated from an installed app.
+  const sandbox = process.env.CODYNC_HOME
   app.setName(sandbox ? sandboxLabel(identity.name, sandbox) : identity.name)
   app.setPath('userData', sandbox ? join(sandbox, 'desktop') : join(app.getPath('appData'), identity.name))
   // A sandbox leaves no Safe Storage item in the system's credential store: Keychain (first switch), a Linux keyring

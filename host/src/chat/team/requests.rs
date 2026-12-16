@@ -8,6 +8,9 @@ use codync_network::Access;
 use serde_json::Map;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use super::hops::{DEFAULT_MAX_HOPS, MAX_MAX_HOPS, MIN_MAX_HOPS};
 
 /// A request refused because its sender has as many waiting to start as its `limits.waitingRequests` allows (the
 /// `bot_message_queue_full` event). Only requests that wait to start count: a recipient taking one gives its place
@@ -27,15 +30,37 @@ impl std::fmt::Display for Full {
 
 impl std::error::Error for Full {}
 
+/// What kind of turn a bot is running for hop counting and re-delegation control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Bot's own chat turn (or a room/routine turn) with its current chain hop count (`0` for user's own turn).
+    Chat(u8),
+    /// Turn answering another bot's `BotRequest` (`message_bot` is refused unless an authorized relay is active).
+    Request,
+}
+
+impl From<u8> for Turn {
+    fn from(hops: u8) -> Self {
+        Self::Chat(hops)
+    }
+}
+
 /// Nothing waits on a message, so there is no wait graph: capacity bounds what bots can start, and a chain without the
-/// user pauses near the usage limit (`limit`). Hops are counted, capped only by the sender's `limits.botRounds`.
-#[derive(Default)]
-pub struct Requests(pub(super) Mutex<RequestState>);
+/// user pauses near the usage limit (`limit`). Hops are counted, not capped (while `max_hops` stays for the network guard).
+pub struct Requests(pub(super) Mutex<RequestState>, AtomicU8, pub(super) super::relay::RelayTracker);
+
+impl Default for Requests {
+    fn default() -> Self {
+        Self(Mutex::default(), AtomicU8::new(DEFAULT_MAX_HOPS), super::relay::RelayTracker::default())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RequestState {
-    /// Bots in a turn, and the handoffs each is into its chain (0 for the user's own turn).
-    pub(super) active: HashMap<String, u8>,
+    /// Bots in a turn, and whether it is a normal chat turn or answering another bot's request.
+    pub(super) active: HashMap<String, Turn>,
+    /// Bots that last finished a request turn (until they start a chat turn).
+    replied: HashSet<String>,
     pub(super) messages: usize,
     pub(super) messages_by_sender: HashMap<String, usize>,
     /// Turns whose chain already paused (`limit`): the user gets one notice per turn.
@@ -53,6 +78,16 @@ pub(super) struct Open {
 }
 
 impl Requests {
+    /// The handoff limit in force.
+    pub fn max_hops(&self) -> u8 {
+        self.1.load(Ordering::Acquire)
+    }
+
+    /// The user's new limit, clamped to the range it may hold.
+    pub fn set_max_hops(&self, limit: u8) {
+        self.1.store(limit.clamp(MIN_MAX_HOPS, MAX_MAX_HOPS), Ordering::Release);
+    }
+
     #[cfg(test)]
     pub(super) fn reserve_message(&self, from: &str, cap: Option<usize>) -> Result<u8> {
         self.reserve_message_in(from, from, cap)
@@ -62,8 +97,12 @@ impl Requests {
     /// its that acts as it, past none of `cap` (the sender's `limits.waitingRequests`, when on). The chain's hops so
     /// far are that turn's.
     pub(super) fn reserve_message_in(&self, from: &str, turn: &str, cap: Option<usize>) -> Result<u8> {
+        let relay_hops = self.2.active_relay_hops(turn, self.max_hops());
         let mut state = self.0.locked();
-        let hops = state.next_hop(turn)?;
+        let hops = match (state.active.get(turn), relay_hops) {
+            (Some(Turn::Request), Some((prev_hops, depth))) => prev_hops.max(depth).saturating_add(1),
+            _ => state.next_hop(turn)?,
+        };
         let count = state.messages_by_sender.entry(from.to_owned()).or_default();
         if let Some(cap) = cap.filter(|cap| *count >= *cap) {
             return Err(Full(cap).into());
@@ -90,6 +129,22 @@ impl Requests {
                 state.messages_by_sender.remove(from);
             }
         }
+    }
+
+    pub fn set_active_relay(&self, actor: &str, request_id: &str, hops: u8, relay: super::relay::RelayContext) {
+        self.2.set_active_turn(actor, request_id, hops, relay);
+    }
+
+    pub fn active_relay(&self, actor: &str) -> Option<(String, super::relay::RelayContext)> {
+        self.2.active_turn(actor)
+    }
+
+    pub(crate) fn relay_tracker(&self) -> &super::relay::RelayTracker {
+        &self.2
+    }
+
+    pub(super) fn mark_request_ended(&self, request_id: &str, status: super::RequestStatus) {
+        self.2.mark_ended(request_id, status);
     }
 
     /// Keeps `request` open until it is answered. `started`: its bot already took it up.
@@ -173,15 +228,34 @@ impl Requests {
         })
     }
 
-    pub fn start_turn(&self, bot: &str, hops: u8) {
+    pub fn start_turn(&self, bot: &str, turn: impl Into<Turn>) {
+        self.2.clear_active_turn(bot);
         let mut state = self.0.locked();
-        state.active.insert(bot.to_owned(), hops);
+        state.active.insert(bot.to_owned(), turn.into());
         state.paused.remove(bot);
+        state.replied.remove(bot);
+    }
+
+    /// Whether `turn`'s running turn is answering another bot's request.
+    pub(super) fn answering(&self, turn: &str) -> bool {
+        matches!(self.0.locked().active.get(turn), Some(Turn::Request))
+    }
+
+    /// The relay context carried by an open request `id`, if any.
+    pub fn relay_for(&self, id: &str) -> Option<super::relay::RelayContext> {
+        self.0.locked().open.iter().find(|(r, _)| r.lifetime.request_id == id).and_then(|(r, _)| r.relay.clone())
     }
 
     /// The handoffs `turn`'s running turn is into its chain (0: the user's own turn).
     pub(crate) fn chain_hops(&self, turn: &str) -> Option<u8> {
-        self.0.locked().active.get(turn).copied()
+        let active = self.0.locked().active.get(turn).copied();
+        match active {
+            Some(Turn::Chat(hops)) => Some(hops),
+            Some(Turn::Request) => {
+                self.2.active_relay_hops(turn, self.max_hops()).map(|(prev_hops, depth)| prev_hops.max(depth))
+            }
+            None => None,
+        }
     }
 
     /// Whether this is the first time `turn`'s running turn paused its chain: the user gets one notice a turn.
@@ -191,9 +265,22 @@ impl Requests {
 
     /// `bot`'s turn ended (or it was deleted): it can't send more until its next turn.
     pub fn end_turn(&self, bot: &str) {
-        let mut state = self.0.locked();
-        state.active.remove(bot);
-        state.paused.remove(bot);
+        {
+            let mut state = self.0.locked();
+            // Ended once more (a thread's turn ends with its turn and again with its task): what it answered stays.
+            // ponytail: an ended request thread's id stays until the host restarts; drop it with the thread if that grows.
+            match state.active.remove(bot) {
+                Some(Turn::Request) => {
+                    state.replied.insert(bot.to_owned());
+                }
+                Some(Turn::Chat(_)) => {
+                    state.replied.remove(bot);
+                }
+                None => {}
+            }
+            state.paused.remove(bot);
+        }
+        self.2.clear_active_turn(bot);
     }
 }
 
@@ -201,7 +288,8 @@ impl RequestState {
     fn next_hop(&self, from: &str) -> Result<u8> {
         match self.active.get(from) {
             None => bail!("message_bot works only while your turn runs"),
-            Some(hops) => Ok(hops.saturating_add(1)),
+            Some(Turn::Request) => bail!("message_bot isn't available while answering another bot's request"),
+            Some(Turn::Chat(hops)) => Ok(hops.saturating_add(1)),
         }
     }
 }
@@ -222,6 +310,28 @@ mod tests {
             u8::MAX,
             "the count stops at its top, the chain doesn't"
         );
+        requests.start_turn("a", Turn::Request);
+        assert_eq!(requests.chain_hops("a"), None);
+    }
+
+    #[test]
+    fn a_limit_past_the_range_is_clamped() {
+        let requests = Requests::default();
+        assert_eq!(requests.max_hops(), DEFAULT_MAX_HOPS);
+        requests.set_max_hops(0);
+        assert_eq!(requests.max_hops(), MIN_MAX_HOPS);
+        requests.set_max_hops(200);
+        assert_eq!(requests.max_hops(), MAX_MAX_HOPS);
+    }
+
+    #[test]
+    fn a_bot_answering_a_request_cannot_send() {
+        let requests = Requests::default();
+        requests.start_turn("a", Turn::Request);
+        assert!(
+            requests.reserve_message("a", None).unwrap_err().to_string().contains("answering another bot's request")
+        );
+        assert_eq!(requests.0.locked().messages, 0);
     }
 
     #[test]
@@ -285,5 +395,32 @@ mod tests {
             requests.release_message("a");
         }
         assert!(requests.0.locked().messages_by_sender.is_empty());
+    }
+
+    #[test]
+    fn relay_request_reservation_preserves_monotonic_upstream_hops() {
+        let requests = Requests::default();
+        requests.start_turn("b", Turn::Request);
+        let root =
+            super::super::relay::RelayContext::root("req-1", "a", "b", 3, Access::Allow, 50).expect("root relay");
+        requests.set_active_relay("b", "req-1", 10, root);
+        assert_eq!(requests.chain_hops("b"), Some(10));
+        assert_eq!(requests.reserve_message("b", None).unwrap(), 11);
+
+        let deeper = super::super::relay::RelayContext {
+            root_request_id: "req-0".into(),
+            parent_request_id: "req-1".into(),
+            call_chain: vec!["a".into(), "b".into(), "c".into()],
+            depth: 2,
+            max_depth: 4,
+            access: Access::Allow,
+        };
+        requests.set_active_relay("b", "req-2", 0, deeper);
+        assert_eq!(requests.chain_hops("b"), Some(2));
+        assert_eq!(requests.reserve_message("b", None).unwrap(), 3);
+
+        requests.release_message("b");
+        requests.release_message("b");
+        assert_eq!(requests.0.locked().messages, 0);
     }
 }

@@ -26,6 +26,12 @@ impl Hub {
         // Where the agent compacts on its own by the user's settings, shown beside Auto ("Default · 400K").
         v["agentCompactSize"] =
             compacts.then(|| crate::agent::bot::agents_own_size(&self.store, &cfg.id)).flatten().into();
+        // Which of its projects are in a git repository (`projectGitRepos`, in `projects`' order): where the
+        // worktree mode matters, and a client shows it. `gitRepo`, for older apps: its default project is one
+        // (the bot's own folder never gets worktrees). Computed for groups too so bound rooms report git status.
+        let repos: Vec<bool> = cfg.projects.iter().map(|p| crate::chat::work::in_repo(p)).collect();
+        v["gitRepo"] = repos.first().copied().unwrap_or_default().into();
+        v["projectGitRepos"] = repos.into();
         if !cfg.is_group() {
             v["harnessMemoryShared"] = crate::agent::own_memory::shared(cfg).into();
             v["sharedMemory"] = crate::chat::memory::shared(cfg).into();
@@ -39,15 +45,9 @@ impl Hub {
             v["work"] = crate::chat::work::wire(self, cfg);
             // Its group chats that work now: threads too, but outside its box and its seats.
             v["groupChats"] = crate::chat::group::chats::working(self, &cfg.id);
-            // Which of its projects are in a git repository (`projectGitRepos`, in `projects`' order): where the
-            // worktree mode matters, and a client shows it. `gitRepo`, for older apps: its default project is one
-            // (the bot's own folder never gets worktrees).
-            let repos: Vec<bool> = cfg.projects.iter().map(|p| crate::chat::work::in_repo(p)).collect();
             // Its default project's own agent config and whether the chat uses it (`agent::project_settings`), as
             // last built off this lock.
             v["projectSettings"] = crate::agent::project_settings::snapshot(self, cfg);
-            v["gitRepo"] = repos.first().copied().unwrap_or_default().into();
-            v["projectGitRepos"] = repos.into();
             // Whether the host can run git at all: without it a repository gets no worktrees either.
             v["gitInstalled"] = crate::git::installed().into();
             // Why the chat offers no plan mode (`/plan`), where the OS sandbox can't hold its agent there.
@@ -56,6 +56,7 @@ impl Hub {
                 .into();
         }
         let rt = if cfg.is_group() {
+            v["remoteWorkspaceAccess"] = json!(cfg.effective_remote_workspace_access());
             // A group has no agent: Fast mode belongs to its members.
             crate::hub::Runtime {
                 fast_mode: codync_agent::config::FastModeSupport::default(),
@@ -87,7 +88,7 @@ impl Hub {
                 // The step's model settings, for the message box's model panel; how the agent heading the chain rests
                 // (`headRest`: its login, or its own model on it), and whether it stopped (`headBack`): its next turn
                 // goes back to it.
-                let on = crate::agent::fallback::effective(cfg, step.step);
+                let on = crate::agent::fallback::effective_in(&self.store, cfg, step.step);
                 v["agentStep"]["modelOptions"] = json!(on.model_options);
                 let head_rest = crate::agent::fallback::head_rest(&self.store, cfg, crate::store::now_ms());
                 v["agentStep"]["headRest"] = head_rest.map(|r| json!({"until": r.until, "reason": r.reason})).into();

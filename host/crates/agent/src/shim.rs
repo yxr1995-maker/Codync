@@ -181,7 +181,7 @@ async fn launch(shim: &Shim, spec: &Spec, socket: &Path) -> Result<Launched> {
     let mut command = scoped(&shim.program);
     command.args(&shim.args).arg(socket).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     // A session of its own: the app's service manager stopping the app's process group leaves it running.
-    crate::process::own_tree(&mut command);
+    crate::process::own_detached_tree(&mut command);
     let mut child = command.spawn().with_context(|| format!("starting {}", shim.program.display()))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     stdin.write_all(&frame(spec)).await?;

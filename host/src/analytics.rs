@@ -41,11 +41,14 @@ pub use lifecycle::{
     remote_screen_finished,
 };
 pub use link_failure::LinkFailure;
-pub use observe::{answered, failed, observe_call};
+pub use observe::{answered, failed, observe_call, redact_request};
 pub use refused::{Refused, category};
 pub use reported::track;
 pub use sandbox::{app_thread_held_to_ask, sandbox_failed, sandbox_lock_restored, sandbox_started};
-pub use side::{SideCard, SideEnd, SideUnavailable, side_answered, side_asked, side_card, side_unavailable};
+pub use side::{
+    SideCard, SideEnd, SideOutcome, SideUnavailable, panel_side_answered, panel_side_asked, side_answered, side_asked,
+    side_card, side_unavailable,
+};
 pub use turns::{
     Carried, CompactBy, CompactionFailure, ConversationStart, IdleStop, IdleTimer, Missed, NetworkWait, Recall, Resend,
     Retired, Returned, Steer, StepKind, TurboLaunch, TurboTurn, TurnEnd, TurnOutcome, TurnSource, agent_command_sent,
@@ -186,6 +189,60 @@ pub fn approvals_sync_failed(hub: &Hub, stage: ApprovalsStage) {
     };
     p.insert("stage".into(), stage.into());
     capture(hub, Event::ApprovalsSyncFailed, p);
+}
+
+/// PII-free lifecycle actions recorded for `Event::PluginLifecycle`.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLifecycleAction {
+    Started,
+    Enabled,
+    Disabled,
+    Reloaded,
+    Uninstalled,
+    Crashed,
+    Degraded,
+}
+
+/// PII-free failure categories recorded for `Event::PluginHookFailed`.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginHookFailReason {
+    Timeout,
+    Crashed,
+    InvalidVerdict,
+    RpcError,
+}
+
+/// Reports a plugin lifecycle transition without PII, file paths, or plugin secrets.
+pub fn plugin_lifecycle(hub: &Hub, action: PluginLifecycleAction, crash_count: u32) {
+    let action = match action {
+        PluginLifecycleAction::Started => "started",
+        PluginLifecycleAction::Enabled => "enabled",
+        PluginLifecycleAction::Disabled => "disabled",
+        PluginLifecycleAction::Reloaded => "reloaded",
+        PluginLifecycleAction::Uninstalled => "uninstalled",
+        PluginLifecycleAction::Crashed => "crashed",
+        PluginLifecycleAction::Degraded => "degraded",
+    };
+    capture(
+        hub,
+        Event::PluginLifecycle,
+        Map::from_iter([("action".into(), action.into()), ("crash_count".into(), crash_count.into())]),
+    );
+}
+
+/// Reports an L2 plugin hook fail-open event without PII, prompts, or file paths.
+pub fn plugin_hook_failed(hub: &Hub, event: &str, reason: PluginHookFailReason) {
+    let reason = match reason {
+        PluginHookFailReason::Timeout => "timeout",
+        PluginHookFailReason::Crashed => "crashed",
+        PluginHookFailReason::InvalidVerdict => "invalid_verdict",
+        PluginHookFailReason::RpcError => "rpc_error",
+    };
+    capture(
+        hub,
+        Event::PluginHookFailed,
+        Map::from_iter([("hook_event".into(), event.into()), ("reason".into(), reason.into())]),
+    );
 }
 
 /// Reports how one of Codync's own actions was approved, with whether the bot's mode asks nothing (`free`): a card

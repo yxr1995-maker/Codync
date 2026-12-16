@@ -574,6 +574,8 @@ async fn message(hub: &Arc<Hub>, asker: &Asker, args: &Value) -> Result<Value> {
         hops: 1,
         origin: None,
         run: None,
+        relay: None,
+        relay_parent: None,
     };
     lifetime.entry = Some(super::conversation::open(hub, &conversation.id, &new)?);
     let from = hub.network.handle_of(&target.id).unwrap_or_else(|| target.id.clone());

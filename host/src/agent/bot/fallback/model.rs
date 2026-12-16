@@ -15,11 +15,11 @@ use serde_json::json;
 const USED_UP: f64 = 99.5;
 
 impl Actor {
-    /// Puts the bot on the model step `step` runs (`fallback::model_for`), on the login it is on already: its own, or
-    /// the agent's next one while its own rests. A move down says so in the chat. The session stays (`change_model`).
+    /// Puts the bot on the model step `step` runs (`fallback::model_for_in`), on the login it is on already: its own,
+    /// or the agent's next one while its own rests. A move down says so in the chat. The session stays (`change_model`).
     pub(in crate::agent::bot) async fn settle_model(&mut self, step: usize, now: i64) {
-        let own = fallback::effective(&self.base, step);
-        let wanted = fallback::model_for(&self.hub.store, &self.base, step, now);
+        let own = fallback::effective_in(&self.hub.store, &self.base, step);
+        let wanted = fallback::model_for_in(&self.hub.store, &self.base, step, now);
         if wanted == self.cfg.model {
             return;
         }
@@ -92,7 +92,11 @@ impl Actor {
         match reason {
             Reason::ModelMissing => return true,
             Reason::UsageLimit | Reason::RateLimited | Reason::Overloaded => {}
-            Reason::OutOfCredits | Reason::SignedOut | Reason::NotStarting | Reason::ModeMissing => return false,
+            Reason::OutOfCredits
+            | Reason::SignedOut
+            | Reason::NotStarting
+            | Reason::ModeMissing
+            | Reason::EmptyReply => return false,
         }
         let family = Family::of(&self.cfg.backend, self.cfg.model.as_deref());
         let profile = Login::of(&self.hub.store, &self.cfg).profile;
@@ -115,7 +119,7 @@ impl Actor {
     fn next_family_free(&self, now: i64) -> bool {
         let Some(family) = Family::of(&self.cfg.backend, self.cfg.model.as_deref()) else { return false };
         let login = fallback::login::of(&self.cfg);
-        let shared = self.step().is_some_and(|s| fallback::shares_login(&self.base, s));
+        let shared = self.step().is_some_and(|s| fallback::shares_login_in(&self.hub.store, &self.base, s));
         !shared && family.next().iter().any(|m| rest::model_resting(&self.hub.store, &login, m.as_str(), now).is_none())
     }
 
@@ -123,19 +127,21 @@ impl Actor {
     /// isn't resting.
     fn other_step_free(&self, now: i64) -> bool {
         let (login, current) = (fallback::login::of(&self.cfg), fallback::key_of(&self.cfg));
-        (0..fallback::steps(&self.base)).any(|s| {
-            let key = fallback::key(&self.base, s);
-            fallback::login(&self.base, s) == login
+        (0..fallback::steps_in(&self.hub.store, &self.base)).any(|s| {
+            let key = fallback::key_in(&self.hub.store, &self.base, s);
+            fallback::login_in(&self.hub.store, &self.base, s) == login
                 && key != current
                 && !self.passed(&key)
-                && fallback::step_rest(&self.hub.store, &self.base, s, now).is_none()
+                && fallback::step_rest_in(&self.hub.store, &self.base, s, now).is_none()
         })
     }
 
     /// The model the turn just failed on rests on its login for `reason` (a usage limit until that model's own window
-    /// resets, when the agent reports one); every bot on that login shows it. Its rest, unless the reason doesn't rest it.
-    pub(super) fn rest_model(&self, reason: Reason, now: i64) -> Option<rest::Rest> {
-        self.record_model_rest(reason, now, self.model_window_reset())
+    /// resets, when the agent reports one, or until any reset time named in `error`); every bot on that login shows it.
+    /// Its rest, unless the reason doesn't rest it.
+    pub(super) fn rest_model(&self, reason: Reason, error: &anyhow::Error, now: i64) -> Option<rest::Rest> {
+        let resets = self.model_window_reset().or_else(|| fallback::reason::parse_resets_at(&error.to_string(), now));
+        self.record_model_rest(reason, now, resets)
     }
 
     /// When the window of the model the bot runs (Claude Code's weekly Opus one) is used up: when it resets.

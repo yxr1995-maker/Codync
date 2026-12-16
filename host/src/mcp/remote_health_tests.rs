@@ -72,3 +72,78 @@ async fn a_refused_key_is_reported_once_and_a_working_one_clears_it() {
     server.abort();
     let _ = server.await;
 }
+
+/// With `--bot`, a proxy whose host already recorded `Rejected` still reports once with `botId` so the chat
+/// presents a reconnect notice without spamming on subsequent turns.
+#[tokio::test]
+async fn remote_proxy_with_bot_notifies_chat_once_even_when_already_rejected_and_clears() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/mcp");
+    let reports = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let heard = reports.clone();
+    let accepts = Arc::new(Mutex::new(false));
+    let accepting = accepts.clone();
+    let app = Router::new()
+        .route(
+            "/api/connectorTarget",
+            routing::post(move || {
+                let target = json!({"url": url, "connectorUrl": url, "authRevision": "r1", "healthEpoch": 7, "health": "rejected",
+                                    "headers": {"Authorization": "Bearer test-private-key"}});
+                async move { Json(target) }
+            }),
+        )
+        .route(
+            "/api/connectorHealth",
+            routing::post(move |Json(body): Json<Value>| async move {
+                heard.locked().push(body);
+                Json(json!({}))
+            }),
+        )
+        .route(
+            "/mcp",
+            routing::post(move || {
+                let ok = *accepting.locked();
+                async move {
+                    if ok {
+                        (StatusCode::OK, Json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let remote = Remote::new(address.port(), "fixture".into(), "remote".into()).for_bot(Some("bot-1".into()));
+    let message = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+    for _ in 0..2 {
+        let mut session = None;
+        let sent = remote.forward(&message, &mut session).await.map(Option::unwrap_or_default);
+        remote.report(&sent).await;
+    }
+    assert_eq!(
+        *reports.locked(),
+        vec![
+            json!({"id": "remote", "authRevision": "r1", "epoch": 7, "state": "rejected", "status": 401, "botId": "bot-1"})
+        ],
+        "notifies chat once even when host state started as rejected"
+    );
+
+    *accepts.locked() = true;
+    let mut session = None;
+    let sent = remote.forward(&message, &mut session).await.map(Option::unwrap_or_default);
+    remote.report(&sent).await;
+    assert_eq!(
+        reports.locked().last().unwrap(),
+        &json!({"id": "remote", "authRevision": "r1", "epoch": 7, "state": "ok", "status": null, "botId": "bot-1"})
+    );
+
+    *accepts.locked() = false;
+    let mut session = None;
+    let sent = remote.forward(&message, &mut session).await.map(Option::unwrap_or_default);
+    remote.report(&sent).await;
+    assert_eq!(reports.locked().len(), 3, "a later refusal after ok notifies again");
+    server.abort();
+    let _ = server.await;
+}

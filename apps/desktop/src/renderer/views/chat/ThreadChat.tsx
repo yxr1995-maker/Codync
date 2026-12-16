@@ -51,6 +51,7 @@ import { PlanLines } from './PlanLines'
 import { PlanNotice } from './PlanNotice'
 import { lastQueued } from './queued-messages'
 import { OpenThread } from '../NavRail'
+import { UserAvatarImage, useUserAvatarSrc } from '../ProfileAvatar'
 import { Icon } from '../../components/Icon'
 import './chat.css'
 import './composer.css'
@@ -79,6 +80,7 @@ const PLAN_THREAD_VIEWS = [PLAN_VIEW, ...THREAD_VIEWS]
 export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: Bot; task: WorkTask; openChat: () => void; keepsPanel?: boolean }) {
   const tr = useTr()
   const store = useStore()
+  const userAvatarSrc = useUserAvatarSrc(store)
   const threadId = task.thread ?? ''
   const thread = useMemo<ThreadRef>(() => ({ botId: bot.id, taskId: task.id }), [bot.id, task.id])
   useScreenViewed('thread', threadId)
@@ -140,7 +142,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
     setPlanVersion(version)
     changePanel({ open: true, planShown: true })
     if (bot.plain) setPane(showView([pane], PLAN_VIEW.id)[0] ?? pane)
-    else showPanelView('plan')
+    else showPanelView(bot.id, 'plan')
   }
   // Once a plan exists the panel opens on it beside the thread, once: after that it is as the user left it.
   const hasPlan = plan && !!task.planDoc && bar.end !== null
@@ -175,11 +177,21 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
       return <div className="chat-row notice"><PlanNotice icon="arrow.triangle.branch" text={e.data.text ?? ''} open={first && openTask ? () => openTask(first) : undefined} /></div>
     }
     if (e.kind === 'user') {
+      const mine = <div className="message-body"><Mine entry={e} thread={thread} draftKey={threadDraftKey} rewind={rewinds && rewindable(e) ? () => setRewinding({ entry: e, thread, draftKey: threadDraftKey }) : undefined} /></div>
       return (
         <VStack align="flex-end" gap={4} className={cls}>
           {/* A plan opened from the chat: the chat's messages it opened with, folded above its topic. */}
-          {e.data.planContext ? <div className="work-thread-from-chat"><Folded label="From the chat" text={e.data.planContext} /></div> : null}
-          <div className="message user"><div className="message-body"><Mine entry={e} thread={thread} draftKey={threadDraftKey} rewind={rewinds && rewindable(e) ? () => setRewinding({ entry: e, thread, draftKey: threadDraftKey }) : undefined} /></div></div>
+          {e.data.planContext ? <div className={userAvatarSrc ? 'work-thread-from-chat chat-row-user-indent' : 'work-thread-from-chat'}><Folded label="From the chat" text={e.data.planContext} /></div> : null}
+          <div className={userAvatarSrc ? 'message user with-avatar' : 'message user'}>
+            {userAvatarSrc ? (
+              <div className="message-user-row">
+                {mine}
+                <div className="message-user-avatar">
+                  {start ? <UserAvatarImage src={userAvatarSrc} size={26} /> : null}
+                </div>
+              </div>
+            ) : mine}
+          </div>
         </VStack>
       )
     }
@@ -235,6 +247,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
           <PlanLines task={task} work={bot.work} open={openTask} />
           {/* The bot's chat's buttons, in its order; a thread without a bot has no template and one pane, so only Maximize. */}
           {bar.end ? createPortal(<PanelBarButtons
+            botId={bot.id}
             open={panel.open}
             filled={panel.filled}
             setFilled={panel.setFilled}

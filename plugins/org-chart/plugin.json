@@ -1,0 +1,29 @@
+{
+  "id": "org-chart",
+  "name": "Org Chart",
+  "version": "0.1.0",
+  "apiVersion": "codync/plugin/v1",
+  "entry": "bin/run.sh",
+  "description": "Interactive organization chart and collaboration topology view for your bots.",
+  "scopes": [
+    "bots:read",
+    "routines:read",
+    "plugin:storage:read",
+    "plugin:storage:write"
+  ],
+  "slots": [
+    {
+      "slot": "main-nav",
+      "title": "Org Chart",
+      "icon": "flowchart",
+      "entry": "index.html"
+    }
+  ],
+  "ui": {
+    "dir": "ui",
+    "entry": "index.html",
+    "slots": [
+      "main-nav"
+    ]
+  }
+}

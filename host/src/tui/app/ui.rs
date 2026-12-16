@@ -467,6 +467,7 @@ impl Form {
 pub enum GroupField {
     Name,
     About,
+    Workspace,
     /// One of the group's limits (`groupRounds`, `groupReplies`); an edited group's, on a host that has it.
     Limit(LimitKey),
     Bots,
@@ -483,6 +484,7 @@ impl GroupForm {
         [GroupField::Name]
             .into_iter()
             .chain(about.then_some(GroupField::About))
+            .chain([GroupField::Workspace])
             .chain(limits)
             .chain([GroupField::Bots])
             .collect()
@@ -496,7 +498,7 @@ impl GroupForm {
     }
 }
 
-/// Create a group chat, or rename one and change who's in it.
+/// Create a group chat, or rename one, set its workspace and change who's in it.
 pub struct GroupForm {
     /// The group being edited; `None` creates one.
     pub group_id: Option<String>,
@@ -504,6 +506,8 @@ pub struct GroupForm {
     /// What the group is for; sent as `description`, shown to its members. Edited only:
     /// a new group starts without one.
     pub about: Editor,
+    /// Optional single shared project workspace bound to this group chat.
+    pub workspace: Option<String>,
     /// Picked bot ids, in the order they were picked.
     pub members: Vec<String>,
     /// Its limits, those the host has; none for a new group.

@@ -1,35 +1,61 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { artifactFrameURL, type Artifact } from '@shared/artifacts'
 import type { MenuItem } from '../../components/Menu'
+import { useDark, useReduceMotion } from '../../lib/theme'
 import type { BotStore } from '../../store/bot-store'
 import type { ArtifactHTML } from '../../store/artifacts'
 import { useTr } from '../../lib/use-language'
+import { buildInlineThemePayload, prepareArtifactDisplayBytes } from '../inline-app-frame-state'
+import { pluginThemeSnapshot } from '../plugin-theme'
 import './library.css'
 
-/**
- * An artifact in a frame of its own origin (`main/artifacts.ts`): the whole artifact, or for a card its top, scaled down and
- * out of reach of the pointer.
- */
-export function ArtifactFrame({ id, html, title, preview = false }: { id: string; html: ArtifactHTML; title: string; preview?: boolean }) {
+/** An artifact in a full-size frame of its own origin (`main/artifacts.ts`), synchronized with host theme and motion. */
+export function ArtifactFrame({ id, html, title }: { id: string; html: ArtifactHTML; title: string }) {
+  const dark = useDark()
+  const reducedMotion = useReduceMotion()
+  const theme = dark ? 'dark' : 'light'
+  const iframeRef = useRef<HTMLIFrameElement>(null)
   const [shown, setShown] = useState<number | null>(null)
+
+  const readTokens = useCallback(() => {
+    if (typeof document === 'undefined') return {}
+    return pluginThemeSnapshot(document.documentElement, dark).tokens
+  }, [dark])
+
+  const preparedBytes = useMemo(
+    () => prepareArtifactDisplayBytes(html.bytes, { theme, reducedMotion, tokens: readTokens() }),
+    [html.bytes, readTokens, reducedMotion, theme],
+  )
+
+  const postTheme = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      buildInlineThemePayload(theme, reducedMotion, readTokens()),
+      '*',
+    )
+  }, [readTokens, reducedMotion, theme])
+
   useEffect(() => {
     let live = true
-    void window.codync.artifacts.show(id, html.bytes).then(() => live && setShown(html.updatedAt), console.error)
+    void window.codync.artifacts.show(id, preparedBytes).then(() => live && setShown(html.updatedAt), console.error)
     return () => {
       live = false
     }
-  }, [id, html])
+  }, [id, html.updatedAt, preparedBytes])
+
+  useEffect(() => {
+    postTheme()
+  }, [postTheme])
+
   if (shown === null) return null
   return (
     <iframe
-      className={preview ? 'artifact-frame preview' : 'artifact-frame'}
-      src={artifactFrameURL(id, shown, preview)}
+      ref={iframeRef}
+      className="artifact-frame"
+      src={artifactFrameURL(id, shown, false)}
       title={title}
-      // Its own origin already keeps it from the app; same-origin lets the artifact keep its own storage. A card opens nothing.
-      sandbox={preview ? 'allow-scripts allow-same-origin' : 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads'}
-      tabIndex={preview ? -1 : undefined}
-      aria-hidden={preview || undefined}
+      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
       loading="lazy"
+      onLoad={postTheme}
     />
   )
 }

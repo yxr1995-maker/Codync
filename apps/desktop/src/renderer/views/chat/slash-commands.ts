@@ -7,11 +7,18 @@
 // symbol says where it comes from, the same in the list, the box and a sent bubble (docs/design/visual-language.md,
 // "Slash commands"). docs/features/marketplace.md, "Commands".
 import { runningAgent } from '../../../shared/fallbacks.ts'
-import type { AgentCommand, AgentCommandSource, Bot } from '../../../shared/models.ts'
+import type { AgentCommand, AgentCommandSource, Bot, PluginSummary } from '../../../shared/models.ts'
 import type { PlanUnavailable } from '../../../shared/plans.ts'
+import { extractPluginCommands, mergeSlashPluginCommands, type WhenContext } from '../../../shared/plugin-slots.ts'
 import type { Capsule, SlashPlace } from './command-capsules.ts'
 
-export type SlashAction = { kind: 'side' } | { kind: 'new' } | { kind: 'plan' } | { kind: 'skill'; id: string } | { kind: 'agent'; agent: string; skill: boolean }
+export type SlashAction =
+  | { kind: 'side' }
+  | { kind: 'new' }
+  | { kind: 'plan' }
+  | { kind: 'skill'; id: string }
+  | { kind: 'agent'; agent: string; skill: boolean }
+  | { kind: 'plugin'; pluginId: string; pluginName: string; command: string; slotTarget?: string }
 
 export interface SlashCommand {
   /** What follows the `/`. */
@@ -34,6 +41,15 @@ function slashQuery(draft: string): string | null {
   return /^\/\S*$/.test(draft) ? draft.slice(1) : null
 }
 
+/**
+ * The question a typed `/side` command carries, or null when `draft` is not that command. `/side` alone opens the
+ * side question with an empty question; `/side <text>` asks it at once. Only the whole word counts: `/sidebar` is
+ * a message as before.
+ */
+export function sideCommandQuestion(draft: string): { question: string } | null {
+  const match = /^\/side(?:\s+([\s\S]*))?$/.exec(draft.trim())
+  return match ? { question: (match[1] ?? '').trim() } : null
+}
 /** The symbol of each source of the agent's commands; the agent's own commands and skills show its logo (`agentMark`). */
 const SOURCE_ICON: Record<AgentCommandSource, string | null> = {
   command: null,
@@ -62,14 +78,10 @@ function sourceOf(command: AgentCommand): AgentCommandSource {
   return command.source && command.source in SOURCE_ICON ? command.source : command.skill ? 'skill' : 'command'
 }
 
-/** The bot's built-in commands; a group has none. `planThreads`: the host's `hello.planThreads`. Fast mode isn't one:
- * it is set in the chat's run options and the bot's settings. */
+/** The bot's built-in commands (`side`, `new`, `plan`). Floating `/side` opens client-side on any host, in bots and groups. */
 function builtIn(bot: Bot, planThreads: boolean): SlashCommand[] {
-  // `/side` is a host command: one read-only question from the chat so far, in the OS sandbox. Only a bot's own chat,
-  // never a group. Where no sandbox holds the bot's agent, the row says why (the host's words, as on every client).
-  const side = bot.kind !== 'group'
-  const sideDetail = bot.sideUnavailable ?? 'Ask one question about the chat so far, read only, without a new turn'
-  const sideCommand = side ? [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: sideDetail, action: { kind: 'side' as const } }] : []
+  // `/side` opens the floating side question: one read-only question about the chat so far, answered beside it.
+  const sideCommand = [{ name: 'side', icon: 'questionmark.circle', title: 'Side question', detail: 'Ask one question about the chat so far, without tools or a new turn', action: { kind: 'side' as const } }]
   // `/new`: the bot menu's New session, typed. Only a bot's own chat, as the menu.
   const newSession = bot.kind !== 'group'
   const newCommand = newSession ? [{ name: 'new', icon: 'arrow.counterclockwise', title: 'New session', detail: 'Start over with a fresh context; the messages above stay in the chat', action: { kind: 'new' as const } }] : []
@@ -98,14 +110,28 @@ export function isSkill(command: SlashCommand): boolean {
 /**
  * Built-in commands, then the bot's skills (ids in `bot.skills`; a group's `members` have them), then a bot's
  * agent's own commands, whose name (or, for Codync's, title) holds `query`.
+ * Plugin commands are merged after built-ins and never override reserved names (fast/side/skills).
  */
-export function slashCommands(bot: Bot | null, query: string, installedSkills: { id: string; name: string; description: string }[], members: Bot[] = [], planThreads = false): SlashCommand[] {
+export function slashCommands(
+  bot: Bot | null,
+  query: string,
+  installedSkills: { id: string; name: string; description: string }[],
+  members: Bot[] = [],
+  planThreads = false,
+  plugins: readonly PluginSummary[] = [],
+): SlashCommand[] {
   if (!bot) return []
   const enabled = bot.kind === 'group' ? members.flatMap((m) => m.skills) : bot.skills
   const skills = installedSkills
     .filter((s) => enabled.includes(s.id))
     .map((s): SlashCommand => ({ name: s.id, icon: 'book.pages', title: s.name, detail: s.description, action: { kind: 'skill', id: s.id } }))
-  const all = [...builtIn(bot, planThreads), ...skills, ...(bot.kind === 'group' ? [] : agentCommands(bot))]
+  const base = [...builtIn(bot, planThreads), ...skills, ...(bot.kind === 'group' ? [] : agentCommands(bot))]
+  const whenCtx: WhenContext = {
+    chatKind: bot.kind === 'group' ? 'group' : 'single',
+    botId: bot.id,
+    platform: 'desktop',
+  }
+  const all = [...base, ...pluginSlashCommands(plugins, '', reservedSlashNames(base, skills), whenCtx)]
   return matching(all, query)
 }
 
@@ -120,7 +146,94 @@ export function chatCommands(commands: SlashCommand[], inThread: boolean): Slash
 /** The commands whose name (or, for Codync's, title: an agent command's is its agent's name) holds `query`. */
 export function matching(commands: SlashCommand[], query: string): SlashCommand[] {
   const q = query.toLowerCase()
-  return commands.filter((c) => c.name.toLowerCase().includes(q) || (c.action.kind !== 'agent' && c.title.toLowerCase().includes(q)))
+  return commands.filter((c) =>
+    c.name.toLowerCase().includes(q)
+    || (c.action.kind !== 'agent' && c.title.toLowerCase().includes(q))
+    || (c.action.kind === 'plugin' && (c.detail.toLowerCase().includes(q) || c.action.pluginName.toLowerCase().includes(q))),
+  )
+}
+
+/** Reserved command names that plugin slash commands must not collide with. */
+export function reservedSlashNames(base: SlashCommand[], skills: SlashCommand[] = []): Set<string> {
+  const reserved = new Set<string>(['side', 'new', 'plan', 'skills'])
+  for (const command of [...base, ...skills]) {
+    reserved.add(command.name.toLowerCase())
+  }
+  return reserved
+}
+
+/** Plugin slash commands filtered by query, reserved names, and static `when` context. */
+export function pluginSlashCommands(
+  plugins: readonly PluginSummary[],
+  query: string,
+  reserved: Set<string> = new Set(['side', 'new', 'plan', 'skills']),
+  whenCtx?: WhenContext,
+): SlashCommand[] {
+  const extracted = extractPluginCommands(plugins).map((row) => {
+    const clean = (row.command.command ?? row.command.name ?? '').replace(/^\//, '')
+    return {
+      command: clean,
+      title: row.command.title || clean,
+      detail: row.command.detail ?? row.command.description,
+      pluginId: row.pluginId,
+      pluginName: row.pluginName,
+      when: row.command.when,
+      slotTarget: row.command.slotTarget ?? row.command.panel ?? row.command.slot,
+      icon: row.command.icon,
+    }
+  })
+  return mergeSlashPluginCommands(reserved, extracted, query, whenCtx).map((command) => {
+    const cleanName = command.command.replace(/^\//, '')
+    const detailText = command.detail && command.detail !== command.pluginName
+      ? `${command.detail} · ${command.pluginName}`
+      : command.title && command.title !== cleanName
+        ? `${command.title} · ${command.pluginName}`
+        : command.pluginName
+    return {
+      name: cleanName,
+      icon: command.icon || 'puzzlepiece',
+      title: `/${cleanName}`,
+      detail: detailText,
+      action: {
+        kind: 'plugin' as const,
+        pluginId: command.pluginId,
+        pluginName: command.pluginName,
+        command: cleanName,
+        slotTarget: command.slotTarget,
+      },
+    }
+  })
+}
+
+/** Matches a typed `/<pluginCommand> [args]` draft so Enter executes the plugin command instead of sending a chat message. */
+export function pluginSlashCommandMatch(
+  bot: Bot | null,
+  draft: string,
+  installedSkills: { id: string; name: string; description: string }[],
+  members: Bot[] = [],
+  planThreads = false,
+  plugins: readonly PluginSummary[] = [],
+): { command: SlashCommand; args: string } | null {
+  if (!bot) return null
+  const match = draft.trimStart().match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
+  if (!match) return null
+  const typedName = match[1]!.toLowerCase()
+  const args = (match[2] ?? '').trim()
+  const own = [...builtIn(bot, planThreads), ...installedSkills
+    .filter((s) => (bot.kind === 'group' ? members.flatMap((m) => m.skills) : bot.skills).includes(s.id))
+    .map((s): SlashCommand => ({ name: s.id, icon: 'book.pages', title: s.name, detail: s.description, action: { kind: 'skill', id: s.id } }))]
+  const base = bot.kind === 'group' ? own : [...own, ...agentCommands(bot)]
+  const reserved = reservedSlashNames(base)
+  if (reserved.has(typedName)) return null
+  const whenCtx: WhenContext = {
+    chatKind: bot.kind === 'group' ? 'group' : 'single',
+    botId: bot.id,
+    platform: 'desktop',
+  }
+  const found = pluginSlashCommands(plugins, typedName, reserved, whenCtx).find(
+    (item) => item.name.toLowerCase() === typedName,
+  )
+  return found ? { command: found, args } : null
 }
 
 /** A draft that is just a built-in command (`/new`): sending it runs the command. One unavailable here (`/plan` without
@@ -153,7 +266,7 @@ export function capsules(commands: SlashCommand[]): Map<string, Capsule> {
  * whose name is already typed out, which sends.
  */
 export function returnRuns(picked: SlashCommand, query: string): boolean {
-  return picked.action.kind === 'new' || isChatCommand(picked) || query !== picked.name
+  return picked.action.kind === 'new' || picked.action.kind === 'plugin' || isChatCommand(picked) || query !== picked.name
 }
 
 /** A host command that fills in `/<name> ` and works only in a bot's own chat, never in a thread: `/side`, `/plan`. */

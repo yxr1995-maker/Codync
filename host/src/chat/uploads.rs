@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 pub const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// Inside the bot's own folder, so reading an upload needs no extra approval.
-/// A group (no workspace) keeps its members' shared files in its data folder.
+/// A group (which has no own folder of its own) keeps its members' shared files in its data folder.
 pub fn root(cfg: &BotConfig) -> PathBuf {
     if workspace::is_managed(cfg) { Path::new(&cfg.cwd).join("uploads") } else { data_root(&cfg.id) }
 }
 
-/// Where the uploads of a bot without a folder of its own live (a thread, a group, a bot working elsewhere).
+/// Where the uploads of a bot without an own folder live (a thread, a group, a bot working elsewhere).
 pub fn data_root(bot: &str) -> PathBuf {
     service::data_dir().join("bots").join(bot).join("uploads")
 }

@@ -143,12 +143,59 @@ export interface MarketConnector {
   options: InstallOption[]
 }
 
-export interface InstalledSkill {
+/** A skill folder on this computer, exactly as the host's `skills` list returns it. */
+export interface SkillItem {
   id: string
   name: string
   description: string
   source: string
   path: string
+}
+
+export interface InstalledSkill extends SkillItem {}
+
+export interface ImportSkillsSkipped {
+  name: string
+  id?: string | null
+  reason: string
+}
+
+export interface ImportSkillsError {
+  path: string
+  error: string
+}
+
+export interface ImportSkillsResponse {
+  added: SkillItem[]
+  skipped: ImportSkillsSkipped[]
+  errors: ImportSkillsError[]
+  items: SkillItem[]
+}
+
+export interface SkillImportValues {
+  source: string
+  subpath: string
+}
+
+export type SkillImportValidation =
+  | { ok: true; source: string; subpath: string }
+  | { ok: false; reason: 'sourceRequired' }
+
+export interface SkillImportSummary {
+  added: number
+  skipped: number
+  failed: number
+}
+
+/** The host decides whether `source` is a GitHub URL or a local path; the form only trims it. */
+export function validateSkillImport(values: SkillImportValues): SkillImportValidation {
+  const source = values.source.trim()
+  if (!source) return { ok: false, reason: 'sourceRequired' }
+  return { ok: true, source, subpath: values.subpath.trim() }
+}
+
+export function summarizeSkillImport(result: Pick<ImportSkillsResponse, 'added' | 'skipped' | 'errors'>): SkillImportSummary {
+  return { added: result.added.length, skipped: result.skipped.length, failed: result.errors.length }
 }
 
 export interface MarketSkill {
@@ -182,6 +229,8 @@ export interface ConnectionRequest {
   loginProfile?: string | null
   /** App requests: the app's logo, when Composio lists it. */
   logo?: string | null
+  /** Custom connector requests: the definition the user completes with header values. */
+  custom?: { name?: string; description?: string; url: string; auth?: string; headerNames?: string[] } | null
 }
 
 /** A saved website or app login; the password stays on the computer. */
@@ -264,6 +313,9 @@ export const market = {
   composioConnection: (c: HostClient, id: string) => c.call<ComposioConnectionState>('composioConnection', { id }, s(30)),
   skills: async (c: HostClient) => (await c.call<{ items: InstalledSkill[] }>('skills')).items,
   marketSkills: async (c: HostClient) => (await c.call<{ items: MarketSkill[] }>('marketSkills', {}, s(60))).items,
+  /** A GitHub repo or local skill pack. Never sends `enableForBots`: imported skills stay off for bots. */
+  importSkills: (c: HostClient, source: string, subpath = '') =>
+    c.call<ImportSkillsResponse>('importSkills', { source, subpath }, s(60)),
   installSkill: (c: HostClient, source: string) => c.call('installSkill', { source }, s(60)),
   addSkill: (c: HostClient, name: string, description: string, instructions: string) => c.call('installSkill', { name, description, instructions }),
   removeSkill: (c: HostClient, id: string) => c.call('removeSkill', { id }),
@@ -273,8 +325,8 @@ export const market = {
   /** Starts the connector to list its tools, so it can take as long as a check. */
   connectorDetails: (c: HostClient, id: string) => c.call<ConnectorDetails>('connectorDetails', { id }, s(120)),
   verifyConnector: (c: HostClient, id: string) => c.call<{ status: string }>('connectorVerify', { id }, s(120)),
-  finishConnectionRequest: (c: HostClient, entryId: string, opts: { connectorId?: string; value?: string; username?: string } = {}) =>
-    c.call('connectorRequestFinish', { entryId, connectorId: opts.connectorId ?? null, value: opts.value ?? null, username: opts.username ?? null }, s(120)),
+  finishConnectionRequest: (c: HostClient, entryId: string, opts: { connectorId?: string; value?: string; username?: string; headers?: Record<string, string> } = {}) =>
+    c.call('connectorRequestFinish', { entryId, connectorId: opts.connectorId ?? null, value: opts.value ?? null, username: opts.username ?? null, headers: opts.headers ?? null }, s(120)),
   logins: async (c: HostClient) => (await c.call<{ items: SavedLogin[] }>('credentialLogins', {}, s(60))).items,
   saveLogin: (c: HostClient, site: string, username: string, password: string) => c.call('credentialSaveLogin', { site, username, password }, s(60)),
   removeLogin: (c: HostClient, id: string) => c.call('credentialRemoveLogin', { id }, s(60)),
@@ -308,7 +360,7 @@ export function appendPage<T>(page: MarketplacePage<T>, more: T[], id: (t: T) =>
 
 export const replacePage = <T>(items: T[], id: (t: T) => string) => appendPage(emptyPage<T>(), items, id)
 
-export type ExtensionSection = 'agents' | 'logins' | 'connectors' | 'skills'
+export type ExtensionSection = 'agents' | 'logins' | 'plugins' | 'connectors' | 'skills'
 
 /** Where Extensions opens: a tab, and on Login profiles the agent (and optionally its bot's login profile) to focus. */
 export interface ExtensionFocus {
@@ -321,6 +373,7 @@ export interface ExtensionFocus {
 export const EXTENSION_SECTIONS: { id: ExtensionSection; label: string; source: string }[] = [
   { id: 'agents', label: 'Agents', source: 'Agents come from the ACP registry and install on {name}.' },
   { id: 'logins', label: 'Login profiles', source: 'Each agent runs on the login {name} already has, or on a login profile of its own: another account or an API key.' },
+  { id: 'plugins', label: 'Plugins', source: 'Plugins add skills and connectors on {name}. Install one here, then choose it for a bot.' },
   { id: 'connectors', label: 'Connectors', source: 'Connectors come from the official MCP Registry and install on {name}.' },
   { id: 'skills', label: 'Skills', source: 'Skills come from Anthropic and install on {name}.' },
 ]

@@ -16,39 +16,43 @@ struct FileDownloadCard: View {
     private var source: ImageSource { .shared(file, entryId: entry.id, botId: entry.botId) }
 
     var body: some View {
-        let download = model.fileDownloads.states[file.id]
-        let caption = Self.detail(download, play: audio.state, elapsed: audio.elapsed, duration: audio.duration, size: file.size)
-        VStack(alignment: .leading, spacing: 12) {
-            if file.showsAsImage { picture }
-            row(caption: caption)
-        }
-        .padding(14)
-        .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 16))
-        .contentShape(RoundedRectangle(cornerRadius: 16))
-        // Only a card that opens takes the tap: on any other it stays the conversation's, which puts the keyboard away.
-        .gesture(TapGesture().onEnded { preview() }, isEnabled: file.preview != nil)
-        .contextActions(reactions: menu.reactions) {
-            (file.preview == nil ? [] : [MenuItem("Preview", icon: "eye", action: preview)])
-                + menu.items(copy: file.showsAsImage ? ImageCopy.menuItems(source, model: model) : menu.textCopy)
-        }
-        .onDisappear { audio.stop() }
-        // One element reads the whole card; its buttons become named actions.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(file.name), \(caption)")
-        .accessibilityAction { firstAction() }
-        .accessibilityActions {
-            if file.preview != nil {
-                Button(L10n.tr("Preview"), action: preview)
+        if file.showsAsVideo {
+            VideoPreviewCard(entry: entry, file: file, menu: menu)
+        } else {
+            let download = model.fileDownloads.states[file.id]
+            let caption = Self.detail(download, play: audio.state, elapsed: audio.elapsed, duration: audio.duration, size: file.size)
+            VStack(alignment: .leading, spacing: 12) {
+                if file.showsAsImage { picture }
+                row(caption: caption)
             }
-            if file.playsInChat {
-                Button(audio.state == .playing ? L10n.tr("Pause") : L10n.tr("Play"), action: play)
+            .padding(14)
+            .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+            // Only a card that opens takes the tap: on any other it stays the conversation's, which puts the keyboard away.
+            .gesture(TapGesture().onEnded { preview() }, isEnabled: file.preview != nil)
+            .contextActions(reactions: menu.reactions) {
+                (file.preview == nil ? [] : [MenuItem("Preview", icon: "eye", action: preview)])
+                    + menu.items(copy: file.showsAsImage ? ImageCopy.menuItems(source, model: model) : menu.textCopy)
             }
-            if file.showsAsImage {
-                Button(L10n.tr("View"), action: view)
+            .onDisappear { audio.stop() }
+            // One element reads the whole card; its buttons become named actions.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(file.name), \(caption)")
+            .accessibilityAction { firstAction() }
+            .accessibilityActions {
+                if file.preview != nil {
+                    Button(L10n.tr("Preview"), action: preview)
+                }
+                if file.playsInChat {
+                    Button(audio.state == .playing ? L10n.tr("Pause") : L10n.tr("Play"), action: play)
+                }
+                if file.showsAsImage {
+                    Button(L10n.tr("View"), action: view)
+                }
+                Button(L10n.tr(Self.action(download)), action: self.download)
             }
-            Button(L10n.tr(Self.action(download)), action: self.download)
+            .audioSeekAdjustable(file.playsInChat ? audio : nil)
         }
-        .audioSeekAdjustable(file.playsInChat ? audio : nil)
     }
 
     /// What the card leads with (Android's and the desktop's first action).

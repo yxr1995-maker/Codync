@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Network, NetworkComputer } from '@shared/network'
 import { SESSION_WAKES } from '@shared/limits'
+import { shouldShowManagedNetworkSection } from '@shared/remote-share'
 import { Button, CardSection } from '../../components/Controls'
 import { Dialog, Sheet } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
@@ -16,6 +17,7 @@ import { SessionsCard } from './SessionsCard'
 import { LimitRow } from '../bots/Limits'
 import { AccessRulesCard } from './AccessRulesCard'
 import { AccessRuleSheet } from './AccessRuleSheet'
+import { RemoteShareCard } from './RemoteShareCard'
 import { InviteSheet, NetworkSetupSheet, RecoverSheet, RecoveryCodeSheet } from './NetworkSheets'
 import { errorText } from './parts'
 import { RuleSheet } from './RuleSheet'
@@ -53,6 +55,7 @@ export function NetworkSection({ store, heading }: { store: BotStore; /** The co
   useModels(clouds)
   const [open, setOpen] = useState<Open | null>(null)
   const [busy, setBusy] = useState(false)
+  const [remoteShareVisible, setRemoteShareVisible] = useState(false)
   const view = store.network
   const manageable = store.connection.kind === 'online' && !store.mismatch
 
@@ -61,12 +64,23 @@ export function NetworkSection({ store, heading }: { store: BotStore; /** The co
     if (manageable) void refreshNetwork(store)
   }, [store, manageable])
 
+  useEffect(() => {
+    if (!view?.joined) setRemoteShareVisible(false)
+  }, [view?.joined])
+
   // A host without networks shows its page empty, with what they are for when it is the only computer.
   if (!view) return heading ? null : <Text size="callout" tone="secondary">{tr('Connect your computers so bots on one can message bots on another.')}</Text>
   const nets = master ? view.networks.filter((net) => !copyOf(net, master)) : view.networks
   // The account's assistants are the same on each of its computers: a managed one shows them only when this one can't.
   const assistants = !master || !master.network?.cloudAssistants?.length ? (view.cloudAssistants ?? []) : []
-  if (master && nets.length === 0 && assistants.length === 0) return null
+  if (master && nets.length === 0 && assistants.length === 0 && !view.joined) return null
+  const showSection = shouldShowManagedNetworkSection({
+    isManaged: Boolean(master),
+    ownNetworksCount: nets.length,
+    assistantsCount: assistants.length,
+    joined: view.joined,
+    remoteShareVisible,
+  })
 
   const run = (work: () => Promise<unknown>) => {
     setBusy(true)
@@ -90,10 +104,12 @@ export function NetworkSection({ store, heading }: { store: BotStore; /** The co
   const leaving = open?.kind === 'leave' ? open.net : null
 
   return (
-    <VStack gap={14}>
-      <div className="settings-section-header">
-        <Text as="h3" size="body" weight="semibold" tone="text">{heading ?? tr('Network')}</Text>
-      </div>
+    <VStack gap={14} className={showSection ? undefined : 'network-section-hidden'}>
+      {showSection ? (
+        <div className="settings-section-header">
+          <Text as="h3" size="body" weight="semibold" tone="text">{heading ?? tr('Network')}</Text>
+        </div>
+      ) : null}
       {nets.map((net) => (
         <NetworkCard
           key={net.id}
@@ -136,6 +152,15 @@ export function NetworkSection({ store, heading }: { store: BotStore; /** The co
           disabled={busy || !manageable}
           add={() => setOpen({ kind: 'access' })}
           change={(kind, at, level) => run(() => network.setAccessRow(store, kind, at, level))}
+        />
+      ) : null}
+      {view.joined ? (
+        <RemoteShareCard
+          store={store}
+          view={view}
+          isLocal={isLocal}
+          manageable={manageable}
+          onAvailabilityChange={setRemoteShareVisible}
         />
       ) : null}
       {master ? null : (

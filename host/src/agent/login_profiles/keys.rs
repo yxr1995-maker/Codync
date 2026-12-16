@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 
 /// Most variables one profile holds.
 const MAX_VARS: usize = 16;
+pub(crate) const MAX_SYNC_VARS: usize = MAX_VARS;
 /// The login shell's variables that are the shell's own, or the computer's, and never a key.
 const NOT_KEYS: [&str; 12] =
     ["PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "TERM", "TMPDIR", "LANG"];
@@ -30,6 +31,44 @@ fn offered(name: &str) -> bool {
         && !NOT_KEYS.contains(&name)
 }
 
+pub(crate) fn is_offered(name: &str) -> bool {
+    offered(name)
+}
+
+pub(crate) fn export_vars(store: &Store, id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    auth::saved_map(store, &slot(id))
+}
+
+pub(crate) fn proxied_names(store: &Store, id: &str) -> Result<Vec<String>> {
+    auth::proxied_names(store, &slot(id))
+}
+
+pub(crate) fn replace_vars(store: &Store, id: &str, vars: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    if vars.len() > MAX_VARS {
+        return Err(Refused::error("too_many", format!("a login profile holds at most {MAX_VARS} variables")));
+    }
+    if let Some(name) = vars.keys().find(|name| !offered(name)) {
+        return Err(Refused::error("bad_name", format!("`{name}` can't be a login profile's variable")));
+    }
+    if vars.values().any(|value| value.trim().is_empty()) {
+        bail!("synced API key variables must have non-empty values");
+    }
+    if vars.is_empty() {
+        return auth::forget_env(store, &slot(id));
+    }
+    let existing = auth::saved_names(store, &slot(id))?;
+    let mut changes = Vec::new();
+    for name in existing {
+        if !vars.contains_key(&name) {
+            changes.push((name, None));
+        }
+    }
+    for (name, value) in vars {
+        changes.push((name.clone(), Some(value.clone())));
+    }
+    auth::save_env(store, &slot(id), &changes)
+}
+
 /// Profile `id`'s variables, for its agent's process, with the grants a cloud computer's proxied keys are on.
 pub(super) fn env(store: &Store, id: &str) -> Result<(Vec<(String, String)>, Grants)> {
     let (mut env, grants) = auth::env_without(store, &slot(id), &[])?;
@@ -43,7 +82,7 @@ pub(super) fn value(store: &Store, id: &str, name: &str) -> Result<Option<String
 }
 
 /// Forgets profile `id`'s variables.
-pub(super) fn forget(store: &Store, id: &str) -> Result<()> {
+pub(crate) fn forget(store: &Store, id: &str) -> Result<()> {
     auth::forget_env(store, &slot(id))
 }
 

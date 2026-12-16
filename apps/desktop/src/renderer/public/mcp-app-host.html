@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>MCP App Host</title>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent;}iframe{display:block;width:100%;height:100%;border:0;}</style>
+</head>
+<body>
+<iframe id="mcp-app-inner" sandbox="allow-scripts" referrerpolicy="no-referrer" title="MCP app content"></iframe>
+<script>
+(function(){
+  var inner = document.getElementById('mcp-app-inner');
+  var channel = null;
+  function notifyParent(type, detail) {
+    if (!channel) return;
+    try {
+      window.parent.postMessage({ channelId: channel, type: type, detail: detail || '' }, '*');
+    } catch (_err) {}
+  }
+  document.addEventListener('securitypolicyviolation', function(e) {
+    notifyParent('csp', e.violatedDirective || '');
+  }, true);
+  window.addEventListener('message', function(ev) {
+    if (ev.source === inner.contentWindow && ev.data && typeof ev.data === 'object') {
+      var request = ev.data;
+      var forwarded = request;
+      if (request.jsonrpc === '2.0' && typeof request.method === 'string') {
+        forwarded = { channelId: channel, type: 'rpc-request', request: request };
+      } else if (channel && request.channelId === channel && request.type === 'rpc-request') {
+        forwarded = { channelId: channel, type: 'rpc-request', request: request.request };
+      } else if (channel && request.channelId === channel && (request.type === 'csp' || request.type === 'navigation')) {
+        forwarded = { channelId: channel, type: request.type, detail: request.detail || '' };
+      } else {
+        return;
+      }
+      if (channel) {
+        try { window.parent.postMessage(forwarded, '*'); } catch (_err) {}
+      }
+      return;
+    }
+    if (ev.source !== window.parent || !ev.data || typeof ev.data !== 'object') return;
+    var message = ev.data;
+    if (message.type === 'render') {
+      channel = typeof message.channelId === 'string' ? message.channelId : null;
+      inner.srcdoc = typeof message.html === 'string' ? message.html : '';
+      return;
+    }
+    if (message.type === 'rpc-response' && channel && message.channelId === channel) {
+      try { inner.contentWindow.postMessage(message.response, '*'); } catch (_err) {}
+    }
+  });
+  inner.addEventListener('load', function() {
+    notifyParent('inner-load');
+  });
+  try {
+    window.parent.postMessage({ type: 'ready' }, '*');
+  } catch (_err) {}
+})();
+</script>
+</body>
+</html>

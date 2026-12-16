@@ -499,6 +499,8 @@ pub enum Event {
     FileShared,
     /// A voice note played from its start, or failed to (`outcome`).
     VoiceNotePlayed,
+    /// A chat video preview started from its beginning, or failed.
+    ChatVideoPreviewPlayed,
     /// A shared PDF or text file shown in the app, or why it couldn't be (`kind`, `outcome`).
     FilePreviewOpened,
     /// A bot's `send_message` or `send_file` with `reply_to` (`tool`), quoted or sent without it (`outcome`).
@@ -558,6 +560,10 @@ pub enum Event {
     PanelSplit,
     PanelMaximized,
     PreviewOpened,
+    /// The group details' embedded project board was opened, saved, or quoted into the chat draft.
+    GroupKanban,
+    /// The group details' reply routing (who answers) was read or changed, or a save lost a revision race.
+    GroupMeta,
     /// Group by computer or Group by status was switched on the desktop's Bots or Threads list.
     ListLayoutChanged,
     /// A folded Threads heading showed a coral mark: whose thread gave it and whether bot threads' status shows.
@@ -609,6 +615,10 @@ pub enum Event {
     AssistantTool,
     /// `codync-host network setup` set up (or removed) one agent (`reported::SetupOutcome`).
     NetworkSetup,
+    /// A plugin changed lifecycle state (`action`, `crash_count`); never carries paths, prompts, or secrets.
+    PluginLifecycle,
+    /// A plugin L2 hook failed and failed open (`event`, `reason`); never carries paths, prompts, or secrets.
+    PluginHookFailed,
     /// Error tracking (`errors`): a panic or an uncaught error.
     Exception,
 }
@@ -856,6 +866,7 @@ impl Event {
             Self::VoiceNoteSent => "voice_note_sent",
             Self::FileShared => "file_shared",
             Self::VoiceNotePlayed => "voice_note_played",
+            Self::ChatVideoPreviewPlayed => "chat_video_preview_played",
             Self::FilePreviewOpened => "file_preview_opened",
             Self::BotQuoted => "bot_quoted",
             Self::CredentialSaved => "credential_saved",
@@ -887,6 +898,8 @@ impl Event {
             Self::PanelSplit => "panel_split",
             Self::PanelMaximized => "panel_maximized",
             Self::PreviewOpened => "preview_opened",
+            Self::GroupKanban => "group_kanban",
+            Self::GroupMeta => "group_meta",
             Self::ListLayoutChanged => "list_layout_changed",
             Self::ThreadsHeadingMark => "threads_heading_mark",
             Self::MarkdownMarkerShown => "markdown_marker_shown",
@@ -913,6 +926,8 @@ impl Event {
             Self::AssistantClient => "assistant_client",
             Self::AssistantTool => "assistant_tool",
             Self::NetworkSetup => "network_setup",
+            Self::PluginLifecycle => "plugin_lifecycle",
+            Self::PluginHookFailed => "plugin_hook_failed",
             Self::Exception => "$exception",
         }
     }

@@ -12,6 +12,7 @@ import { ThinkingOrb } from '../../components/ThinkingOrb'
 import type { ConnectorCatalog } from './connector-catalog'
 import { EXTENSION_SECTIONS, type ExtensionSection, type MarketConnector, type MarketSkill } from './market-models'
 import { ItemGrid, LoadMoreRow, MarketRow, ServiceLogo, SkeletonGrid, SkillGlyph, TileIcon } from './pieces'
+import { SkillProposalsSection } from './SkillProposalsSection'
 
 /** One tab of Extensions: the line saying where its items come from, the tab, and an error under it. */
 export function MarketPanel({ section, hostName, error, children }: { section: ExtensionSection; hostName: string; error: string | null; children: ReactNode }) {
@@ -103,19 +104,22 @@ export function ConnectorsPanel({ catalog, query, isAdded, onAddConnector, onOpe
   )
 }
 
-export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWriteSkill, onInstallSkill, onViewSkill }: {
+export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWriteSkill, onImportSkillPack, onInstallSkill, onViewSkill, onSkillApproved }: {
   skills: MarketSkill[]
   loading: boolean
   query: string
   isAdded: (skill: MarketSkill) => boolean
   busySkill: string | null
   onWriteSkill: () => void
+  onImportSkillPack: () => void
   onInstallSkill: (skill: MarketSkill) => void
   onViewSkill: (skill: MarketSkill) => void
+  onSkillApproved: () => void
 }) {
   const tr = useTr()
   return (
     <>
+      <SkillProposalsSection onApproved={onSkillApproved} />
       <MarketRow
         title={tr('Your own skill')}
         subtitle={tr('Write instructions a bot can follow')}
@@ -123,6 +127,14 @@ export function SkillsPanel({ skills, loading, query, isAdded, busySkill, onWrit
         addLabel="New"
         icon={<TileIcon name="square.and.pencil" />}
         onAdd={onWriteSkill}
+      />
+      <MarketRow
+        title={tr('Import skill pack')}
+        subtitle={tr('Add a GitHub repository or a local folder to your library')}
+        added={false}
+        addLabel="Import"
+        icon={<TileIcon name="square.and.arrow.down" />}
+        onAdd={onImportSkillPack}
       />
       <div className="market-panel-scroll scroll-edges fade-in">
         {loading ? (

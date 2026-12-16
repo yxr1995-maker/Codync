@@ -71,7 +71,8 @@ async fn actor_unwinding_releases_its_process_tree() {
 #[tokio::test]
 async fn a_stopped_onefile_agent_leaves_no_unpacked_folder() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onefile_agent.py");
-    let unpacked = std::env::temp_dir().join(format!("codync-_MEI-{}", uuid::Uuid::new_v4()));
+    let dir = crate::TempDir::new("codync-_MEI");
+    let unpacked = dir.join("unpacked");
     let python = if cfg!(windows) { "python" } else { "python3" };
     let quote = |path: &std::path::Path| crate::shell::quote(&path.display().to_string());
     let command = format!("{python} -u {} {}", quote(&script), quote(&unpacked));
@@ -86,9 +87,7 @@ async fn a_stopped_onefile_agent_leaves_no_unpacked_folder() {
     while unpacked.exists() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let left = unpacked.exists();
-    let _ = std::fs::remove_dir_all(&unpacked);
-    assert!(!left, "stopping the agent left its unpacked folder behind");
+    assert!(!unpacked.exists(), "stopping the agent left its unpacked folder behind");
 }
 
 #[tokio::test]
@@ -394,6 +393,23 @@ async fn an_agent_behind_a_socks_proxy_reaches_its_loopback_helper_direct() {
     let session = acp.request("session/new", json!({})).await;
     acp.kill().await;
     assert_eq!(session.unwrap()["sessionId"], "s1");
+}
+
+#[tokio::test]
+async fn writer_write_times_out_when_pipe_stalled() {
+    use tokio::io::duplex;
+
+    let (client, _server) = duplex(16);
+    let writer = Writer(tokio::sync::Mutex::new(Some(Sink::Test(client))));
+    // Fill the small duplex buffer so the next write blocks with no reader draining it.
+    let fill = json!({"method": "fill", "params": {"pad": "x".repeat(64)}});
+    let err =
+        writer.write_with_timeout(fill, Duration::from_millis(50)).await.expect_err("stalled pipe write must time out");
+    let io_err = err.downcast_ref::<std::io::Error>().expect("std::io::Error TimedOut");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+    // Subsequent write sees closed sink (`Exited`), not hanging on half-written frame.
+    let after = writer.write_with_timeout(json!({"method": "next"}), Duration::from_millis(50)).await;
+    assert!(after.is_err(), "sink should be closed after write timeout");
 }
 
 #[test]

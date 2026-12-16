@@ -67,24 +67,25 @@ impl Workflows {
         owner: Option<&str>,
     ) -> Result<Value> {
         let _gate = self.gate.locked();
-        let graph = match (triggers, graph) {
-            (Some(triggers), Some(mut graph)) => {
-                let kept: Vec<_> = triggers
-                    .nodes
-                    .into_iter()
-                    .filter(|n| n.kind == crate::workflows::model::NodeKind::Trigger)
-                    .collect();
-                if !kept.is_empty() {
-                    graph.nodes.retain(|n| n.kind != crate::workflows::model::NodeKind::Trigger);
-                    for (index, node) in kept.into_iter().enumerate() {
-                        graph.nodes.insert(index, node);
-                    }
-                }
-                Some(graph)
-            }
-            (_, graph) => graph,
-        };
+        let graph = merge_triggers(triggers, graph);
         let id = store::create(&hub.store, title, graph, script, owner)?;
+        self.changed();
+        emit(hub, "graph", &id, &json!({}));
+        detail(hub, &id, false)
+    }
+
+    pub fn create_draft(
+        &self,
+        hub: &Hub,
+        title: &str,
+        graph: Option<Graph>,
+        script: Option<&str>,
+        triggers: Option<Graph>,
+        owner: Option<&str>,
+    ) -> Result<Value> {
+        let _gate = self.gate.locked();
+        let graph = merge_triggers(triggers, graph);
+        let id = store::create_draft(&hub.store, title, graph, script, owner)?;
         self.changed();
         emit(hub, "graph", &id, &json!({}));
         detail(hub, &id, false)
@@ -268,6 +269,23 @@ impl Workflows {
 
     pub(crate) fn changed(&self) {
         self.hooks.send_modify(|n| *n = n.saturating_add(1));
+    }
+}
+
+fn merge_triggers(triggers: Option<Graph>, graph: Option<Graph>) -> Option<Graph> {
+    match (triggers, graph) {
+        (Some(triggers), Some(mut graph)) => {
+            let kept: Vec<_> =
+                triggers.nodes.into_iter().filter(|n| n.kind == crate::workflows::model::NodeKind::Trigger).collect();
+            if !kept.is_empty() {
+                graph.nodes.retain(|n| n.kind != crate::workflows::model::NodeKind::Trigger);
+                for (index, node) in kept.into_iter().enumerate() {
+                    graph.nodes.insert(index, node);
+                }
+            }
+            Some(graph)
+        }
+        (_, graph) => graph,
     }
 }
 

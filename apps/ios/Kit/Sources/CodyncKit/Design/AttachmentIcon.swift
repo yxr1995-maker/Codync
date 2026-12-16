@@ -8,7 +8,7 @@ public enum AttachmentIcon {
         return switch (name as NSString).pathExtension.lowercased() {
         case "pdf": "doc.richtext"
         case "zip", "gz", "tar", "7z": "doc.zipper"
-        case "mov", "mp4", "m4v": "film"
+        case "mov", "mp4", "m4v", "webm": "film"
         default: "doc"
         }
     }

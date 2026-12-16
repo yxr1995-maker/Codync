@@ -22,6 +22,7 @@ permission = threading.Event()
 permission_reply = None
 servers = []
 session_params = {}
+model_requests = []
 # The mode the session is in, and how many times the host switched it.
 current_mode = None
 switches = 0
@@ -52,10 +53,13 @@ def mcp_call(server_name, tool, arguments):
         tools = rpc(2, "tools/list", {})
         assert any(t["name"] == tool for t in tools["result"]["tools"])
         if server_name == "team":
-            assert {"list_bots", "message_bot"} <= {t["name"] for t in tools["result"]["tools"]}
-            roster = json.loads(rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})["result"]["content"][0]["text"])
-            # The roster comes a page at a time: on a later page (a sandbox full of bots) the target isn't in the first.
-            assert roster.get("next") or any(b["id"] == arguments["botId"] for b in roster["bots"])
+            assert {"list_bots", "message_bot", "list_groups", "create_group", "update_group", "message_group"} <= {
+                t["name"] for t in tools["result"]["tools"]
+            }
+            if tool == "message_bot":
+                roster = json.loads(rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})["result"]["content"][0]["text"])
+                # The roster comes a page at a time: on a later page (a sandbox full of bots) the target isn't in the first.
+                assert roster.get("next") or any(b["id"] == arguments["botId"] for b in roster["bots"])
         response = rpc(4, "tools/call", {"name": tool, "arguments": arguments})
         mcp.stdin.close()
         return response["result"]
@@ -145,9 +149,28 @@ def prompt(request):
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
-    if "ROOM_DECISION" in text and has(text, "group_chat"):
-        response = mcp_call("chat", "request_decision", {"question": "Which way?", "options": ["Left", "Right"]})
-        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Refused: " + response["content"][0]["text"]}})
+    if text.split("\n\n")[-1].strip() == "TRY_INSPECT":
+        reply = json.dumps({
+            "options": session_params.get("_meta", {}).get("claudeCode", {}).get("options"),
+            "mcpServers": session_params.get("mcpServers"),
+            "modelRequests": model_requests,
+        })
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+    if text.split("\n\n")[-1].startswith(("Question: TRY_ECHO", "Question:\nTRY_ECHO")):
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+        send({"id": request["id"], "result": {"stopReason": "end_turn"}})
+        return
+    if ("ROOM_DECISION" in text or "ROOM_SIGNOFF" in text) and has(text, "group_chat"):
+        if "ROOM_SIGNOFF" in text:
+            arguments = {"question": "Release approval?", "options": ["Allow", "Reject"], "durable": True,
+                "approval": {"title": "Release 2.57", "action": "Publish release", "risk": "high", "target": "production",
+                    "summary": "Deploy the candidate", "rollback": "Restore previous release", "evidence": ["Checks passed"]}}
+        else:
+            arguments = {"question": "Which way?", "options": ["Left", "Right"]}
+        response = mcp_call("chat", "request_decision", arguments)
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ("Refused: " if response.get("isError") else "Asked: ") + response["content"][0]["text"]}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
     # A routine's run: RUN_ASK <target> <message> asks another bot and ends the turn; the answer comes back to the
@@ -310,7 +333,7 @@ def prompt(request):
         lines = find(room.body, "room_message")
         by_user = bool(lines) and lines[-1].get("from") == "user"
         last = lines[-1].body if lines else ""
-        reply = "reply: group" if by_user else "(pass)"
+        reply = "reply: group" if by_user or "TRIGGER_REPLY" in last else "(pass)"
         if by_user and "PING" in last:
             reply = "@b over to you"
         # Speaking up by itself (a report, a follow-up): what it says comes from what it speaks up about.
@@ -365,6 +388,7 @@ for line in sys.stdin:
     elif method in ("session/new", "session/load", "session/fork"):
         servers = request["params"]["mcpServers"]
         session_params = request["params"]
+        model_requests = []
         with open("sessions.jsonl", "a") as log:
             log.write(json.dumps(request) + "\n")
         # `--fork-fails`: it offers `session/fork` and refuses every one.
@@ -397,14 +421,21 @@ for line in sys.stdin:
     elif method == "session/cancel":
         cancel.set()
     elif method == "session/set_config_option":
-        current_mode = request["params"]["value"]
-        switches += 1
+        params = request["params"]
+        if params.get("configId") == "mode":
+            current_mode = params["value"]
+            switches += 1
+        else:
+            model_requests.append({"method": method, "params": params})
         send({"id": request["id"], "result": {}})
     elif method == "session/set_mode":
         current_mode = request["params"]["modeId"]
         switches += 1
         with open("modes.jsonl", "a") as log:
             log.write(json.dumps(request["params"]["modeId"]) + "\n")
+        send({"id": request["id"], "result": {}})
+    elif method == "session/set_model":
+        model_requests.append({"method": method, "params": request["params"]})
         send({"id": request["id"], "result": {}})
     elif request.get("id") == "permission":
         permission_reply = request.get("result")

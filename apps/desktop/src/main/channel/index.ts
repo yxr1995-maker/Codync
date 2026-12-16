@@ -1,8 +1,9 @@
 import { app, BrowserWindow, ipcMain, type WebContents } from 'electron'
 import { appHeader } from '../../shared/compat'
 import type { AccountService } from '../account'
-import { isAttended, onAttention } from '../attention'
+import { isAttended, onAttention, onWake } from '../attention'
 import { identity, signatureHeader } from '../cloud'
+import { isValidBrowserSessionId } from '../../shared/bot-browser.ts'
 import { unb64url } from './crypto.ts'
 import { RelayChannel, unreachable, type ChannelError, type Socket } from './relay-channel.ts'
 
@@ -51,12 +52,35 @@ async function channelFor(account: AccountService, computerId: string, signKey: 
   return channel
 }
 
-/** `/events?since&client` and `/term/{id}`, the loopback stream paths, as channel subscriptions (§6.5). */
-function subscription(path: string): { sub: 'events' | 'term'; body: unknown } | null {
-  const url = new URL(path, 'http://host')
+/** `/events?since&client`, `/term/{id}`, and `/browser/{sessionId}`, the loopback stream paths, as channel subscriptions (§6.5). */
+export function subscription(path: string): { sub: 'events' | 'term' | 'browser'; body: unknown } | null {
+  let url: URL
+  try {
+    url = new URL(path, 'http://host')
+  } catch {
+    return null
+  }
   if (url.pathname === '/events') return { sub: 'events', body: { since: Number(url.searchParams.get('since') ?? 0), client: url.searchParams.get('client') ?? 'desktop' } }
   const term = /^\/term\/([^/]+)$/.exec(url.pathname)
-  return term ? { sub: 'term', body: { term: decodeURIComponent(term[1]!) } } : null
+  if (term) {
+    try {
+      return { sub: 'term', body: { term: decodeURIComponent(term[1]!) } }
+    } catch {
+      return null
+    }
+  }
+  const browser = /^\/browser\/([^/]+)$/.exec(url.pathname)
+  if (browser) {
+    let sessionId: string
+    try {
+      sessionId = decodeURIComponent(browser[1]!)
+    } catch {
+      return null
+    }
+    if (!isValidBrowserSessionId(sessionId)) return null
+    return { sub: 'browser', body: { sessionId } }
+  }
+  return null
 }
 
 function openStream(account: AccountService, sender: WebContents, id: string, computerId: string, signKey: string, path: string) {
@@ -77,11 +101,22 @@ function openStream(account: AccountService, sender: WebContents, id: string, co
   }, (error: ChannelError) => end(error))
 }
 
+export async function callChannel(
+  account: AccountService,
+  computerId: string,
+  signKey: string,
+  method: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<unknown> {
+  const channel = await channelFor(account, computerId, signKey)
+  return channel.call(method, body, timeoutMs)
+}
+
 export function registerChannels(account: AccountService) {
   ipcMain.handle('channel:call', async (_e, computerId: string, signKey: string, method: string, body: unknown, timeoutMs: number) => {
     try {
-      const channel = await channelFor(account, computerId, signKey)
-      return { ok: true, value: await channel.call(method, body, timeoutMs) }
+      return { ok: true, value: await callChannel(account, computerId, signKey, method, body, timeoutMs) }
     } catch (error) {
       const e = error as Partial<ChannelError>
       return { ok: false, error: typeof e?.status === 'number' ? e : unreachable() }
@@ -93,8 +128,15 @@ export function registerChannels(account: AccountService) {
     streams.delete(id)
     stop?.()
   })
-  onAttention((on) => {
+  const offAttention = onAttention((on) => {
     for (const channel of channels.values()) channel.setAttended(on)
+  })
+  const offWake = onWake(() => {
+    for (const channel of channels.values()) channel.onWake()
+  })
+  app.once('before-quit', () => {
+    offAttention()
+    offWake()
   })
   // Another account (or none): this one's channels go.
   let user = account.state.user?.userId ?? null
