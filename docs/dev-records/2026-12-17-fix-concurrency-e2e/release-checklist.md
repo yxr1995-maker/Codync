@@ -1,7 +1,15 @@
 # 发版与合入检查清单: `fix/concurrency-e2e`
 
 - **日期**: 2026-12-17
-- **目标分支 / Worktree**: `fix/concurrency-e2e` (`/tmp/codync-wt-fix-concurrency-e2e`)
+- **源分支 / Worktree**: `fix/concurrency-e2e` (`/tmp/codync-wt-fix-concurrency-e2e`)
+- **本地整合分支 / Worktree**: `integration/v2640-concurrency-e2e` (`/tmp/codync-wt-integration-v2640-concurrency-e2e`)
+- **远端主线基线**: `origin/main` = `83e8706c47c55e76fe0688ce8f03c2390a9c2f23`（未推送；本地旧 `main` 仍停在 `d0d40c6058615e38925eb2a49464747695f05eb1` 且占用脏主 checkout，未触碰）
+- **整合提交链（5 个提交线性基于 `origin/main`，无需 rebase/cherry-pick，原 hash 不变）**:
+  1. `2759f3a30f27c227d0c81adaa529aebe0d5d15a2` — `fix(host): unblock foreground chat and own-folder concurrency`
+  2. `ec6944ddd56e916657f588c4b687c5eb3c6a1d74` — `fix(desktop): remove user avatar from chat and thread bubbles`
+  3. `972be3fe6b5e7653bb0933870cadc4cfecfba998` — `fix(concurrency,tests): prevent idle P3 starvation and align work_e2e`
+  4. `7d8ffc8f39b4d2ce781cd7faaf583e56bae10471` — `fix(concurrency): disable automatic concurrency throttling`
+  5. `9a93e33662962f3f51cbc2988eab2ce46d3d5b9e` — `docs(concurrency): add dev records and test evidence for e2e fix`
 - **文档落仓范围**: `docs/dev-records/2026-12-17-fix-concurrency-e2e/`（仅含脱敏记录与本地日志索引，不含原始大日志）
 
 ---
@@ -28,8 +36,29 @@
 
 ## 3. 安全红线与审批门禁（合入前必核）
 
-- [x] 未操作脏主 checkout `/Users/earan/Codync-builds/wave23-verify-20261203/repo`
-- [x] 未推送 GitHub、未修改 `~/.codync/codync.db`、未替换 `/Applications/Codync.app`
-- [ ] **独立 Auditor (`67dc6dcd-4879-46df-8d69-804605dadcdf`) 验收**：待总控派发只读复核并出具通过结论
-- [ ] **用户睡醒后明确确认本地合并**：未获用户再次确认前，严禁合入目标分支
-- [ ] **可选发版后续（默认禁止，须另行明确授权）**：替换 `/Applications/Codync.app` 前需完整桌面构建与 `apps/desktop` 全套检查；`git push` 须单独授权
+- [x] 未操作脏主 checkout `/Users/earan/Codync-builds/wave23-verify-20261203/repo`（本地旧 `main` 保持 `d0d40c605` 未动）
+- [x] 未推送 GitHub（`origin/main` 保持 `83e8706c4`）、未修改 `~/.codync/codync.db`、未替换 `/Applications/Codync.app`
+- [x] **独立验收官只读验收 PASS**：已复核通过并出具审计报告（基线 `9a93e33662962f3f51cbc2988eab2ce46d3d5b9e`）
+- [x] **用户明确确认本地合并**：已获授权，在干净新 worktree `/tmp/codync-wt-integration-v2640-concurrency-e2e` 以 `--ff-only` 整合至本地分支 `integration/v2640-concurrency-e2e`（合入时工作树 clean）
+- [ ] **可选发版后续（默认禁止，须另行明确授权）**：`git push` 至 GitHub `origin/main` 须单独授权；替换 `/Applications/Codync.app` 前需完整桌面构建与 `apps/desktop` 全套检查
+
+## 4. 本地合并后快检记录（实跑于 `integration/v2640-concurrency-e2e` @ `9a93e33662962f3f51cbc2988eab2ce46d3d5b9e`）
+
+- **环境**：`rustc 1.99.0 (b940084d7 2026-09-28)`、`CARGO_TARGET_DIR=/tmp/codync-target-fix-concurrency-e2e`、`node tools/temp-home.mjs`、`ulimit -n 4096`
+- `(cd host && cargo fmt --all --check)`：`EXIT=0`
+- `cargo clippy --locked --manifest-path host/Cargo.toml --test work_e2e --test ex15_bot_request_subtasks_e2e --test relay_context_e2e --test team_e2e -- -D warnings`：`EXIT=0`（0 warnings）
+- `cargo clippy --locked --manifest-path host/Cargo.toml --bin codync-host`：`EXIT=0`（0 errors，40 项未改文件/未改行既有告警）
+- `node --experimental-strip-types --test apps/desktop/src/renderer/views/user-avatar-entry.test.ts`：`EXIT=0`（3/3 passed, 83.68ms）
+- Host 核心单元测试（10 个模块全部 `EXIT=0`，合计 **155/155**）：
+  - `concurrency::tests`: 18/18 (0.07s, `EXIT=0`)
+  - `chat::group::concurrency`: 9/9 (0.08s, `EXIT=0`)
+  - `chat::group::tests`: 47/47 (8.68s, `EXIT=0`)
+  - `chat::work::dispatch::tests`: 29/29 (5.39s, `EXIT=0`)
+  - `agent::bot::queue::tests`: 14/14 (0.35s, `EXIT=0`)
+  - `agent::bot::turn::tests`: 8/8 (0.55s, `EXIT=0`)
+  - `agent::workspace::tests`: 3/3 (0.00s, `EXIT=0`)
+  - `chat::work::plain::tests`: 2/2 (0.03s, `EXIT=0`)
+  - `chat::work::worktree::tests`: 16/16 (6.15s, `EXIT=0`)
+  - `api::group_meta`: 9/9 (0.26s, `EXIT=0`)
+- `work_e2e` 全量：`EXIT=0`（**97 passed; 0 failed; 0 ignored**, 78.26s）
+- **合并与快检后工作树状态**：`clean — nothing to commit`（本记录提交前）
