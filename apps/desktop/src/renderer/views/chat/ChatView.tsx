@@ -755,6 +755,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       close={() => setWorkbenchMode(null)}
       focusComposer={() => setComposerFocus((value) => value + 1)}
       openPreview={openPreviewPath}
+      onJumpToMessage={jumpToMessage}
       onSendToSideAsk={(text) => showSideAsk({ id: 'doc-selection', author: 'Document', text, part: true })}
       onComposerDraft={draftText}
       onSendText={store.mismatch ? undefined : sendVisualPick}

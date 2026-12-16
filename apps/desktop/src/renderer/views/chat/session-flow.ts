@@ -159,7 +159,7 @@ function mapKanbanStatus(status: KanbanStatus): WorkStatus {
   switch (status) {
     case 'in_progress':
       return 'working'
-    case 'blocked':
+    case 'review':
       return 'needsYou'
     case 'done':
       return 'done'
@@ -407,8 +407,9 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
   }
 
   // Turn step & subagent breakdown (newest turns first, capped cleanly).
-  const activeTurn = runningTurn(entries, isWorking(bot))
-  const sortedTurns = traceTurns(entries)
+  const mutableEntries = [...entries]
+  const activeTurn = runningTurn(mutableEntries, isWorking(bot))
+  const sortedTurns = traceTurns(mutableEntries)
   const turnLimit = input.maxTurns ?? MAX_DEFAULT_TURNS
   const recentTurns = sortedTurns.slice(-turnLimit).reverse()
   let totalSteps = 0
@@ -482,8 +483,8 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
       isActive: item.docId === workbench.activeId,
       artifactId: null,
       entryId: null,
-      line: item.openDoc?.focus?.line ?? null,
-      paragraph: item.openDoc?.focus?.paragraph ?? null,
+      line: item.openDoc?.focus && 'line' in item.openDoc.focus ? item.openDoc.focus.line : null,
+      paragraph: item.openDoc?.focus && 'paragraph' in item.openDoc.focus ? item.openDoc.focus.paragraph : null,
     })
   }
 
@@ -503,8 +504,8 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
       isActive: doc.id === workbench.activeId,
       artifactId: null,
       entryId: null,
-      line: doc.focus?.line ?? null,
-      paragraph: doc.focus?.paragraph ?? null,
+      line: doc.focus && 'line' in doc.focus ? doc.focus.line : null,
+      paragraph: doc.focus && 'paragraph' in doc.focus ? doc.focus.paragraph : null,
     })
   }
 

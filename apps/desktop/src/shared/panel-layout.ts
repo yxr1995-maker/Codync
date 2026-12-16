@@ -10,6 +10,7 @@ export type PanelLayout = PanelPane[]
 /** Every view of a bot, in the order the chooser lists them, each with the key that opens it there. */
 export const PANEL_VIEWS = [
   { id: 'details', label: 'Details', icon: 'checklist', key: 'd' },
+  { id: 'flow', label: 'Session map', icon: 'flowchart', key: 'v' },
   { id: 'computer', label: 'Computer', icon: 'display', key: 'c' },
   { id: 'library', label: 'Library', icon: 'folder', key: 'l' },
   { id: 'memory', label: 'Memory', icon: 'brain', key: 'm' },

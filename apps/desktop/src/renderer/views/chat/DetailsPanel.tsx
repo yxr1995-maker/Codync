@@ -8,7 +8,7 @@ import type { WorkTask } from '@shared/work'
 import { createContext, type ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
 import { BotAvatar, BotOrGroupAvatar } from '../../components/Avatar'
-import { CardSection, ChoicePicker, IconButton, RowLabel, ValueRow } from '../../components/Controls'
+import { CardSection, ChoicePicker, IconButton, RowLabel, SegmentedChoice, ValueRow } from '../../components/Controls'
 import { Dialog, ModalHeader, Sheet, SheetPage } from '../../components/Overlay'
 import { analytics, useScreenViewed } from '../../store/analytics'
 import { LeadAgentBadge } from '../../components/LeadAgentBadge'
@@ -46,6 +46,8 @@ import { useTr } from '../../lib/use-language'
 import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-meta'
 import { GroupKanbanPanel } from './GroupKanbanPanel'
 import { hasGroupExtensionViews } from './group-kanban-view'
+import { SessionFlowView } from './SessionFlowView'
+import type { PluginPreviewAnchor } from '../plugin-chat-context'
 
 /** A tab of the panel: a view, the side chat, the plan, one of the bot's threads, or a conversation with another bot. */
 export type DetailsTab = PanelView | 'chat' | 'plan' | ThreadTab | ConversationTab
@@ -108,7 +110,7 @@ export function splitPanel(botId: string) {
  * any extension views, and group settings. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
  * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view; beside a plan thread, so is its plan (`plan`).
  */
-export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat, plan, openPreview, onSendToSideAsk, onComposerDraft, onSendText, sentPickCards, onMarkPickSent, onOpenGalleryItem }: {
+export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat, plan, openPreview, onJumpToMessage, onSendToSideAsk, onComposerDraft, onSendText, sentPickCards, onMarkPickSent, onOpenGalleryItem }: {
   botId: string
   routineId: string | null
   editGroup: () => void
@@ -127,7 +129,8 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   sideChat?: ReactNode
   /** The plan, as a view beside a plan thread (`PlanPanel`). */
   plan?: ReactNode
-  openPreview?: (target: string) => void
+  openPreview?: (target: string, anchor?: PluginPreviewAnchor) => void
+  onJumpToMessage?: (entryId: string) => void
   onSendToSideAsk?: (text: string) => void
   onComposerDraft?: (text: string) => void
   onSendText?: PickSendFn
@@ -155,6 +158,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
     ...conversations.map((c) => ({ id: conversationTab(c.id), label: c.name, icon: 'bubble.left.and.bubble.right', verbatim: true })),
   ]
   const [stored, setStored] = usePref(prefs.panelLayout)
+  const [groupView, setGroupView] = useState<'overview' | 'flow'>('overview')
   const [openedPluginTab, setOpenedPluginTab] = useState<PluginGroupDetailsTabEntry | null>(null)
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<Bot | null>(null)
   const groupPluginTabs = useMemo(
@@ -165,6 +169,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
     [botId, group, store.computer.id, store.plugins],
   )
   useEffect(() => {
+    setGroupView('overview')
     setOpenedPluginTab(null)
     setConfirmDeleteGroup(null)
   }, [botId])
@@ -200,6 +205,28 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
         <RoutinesView botId={botId} initialId={routineId} />
         <DevServersSection bot={bot} />
       </WorkTimeline>
+    ) : id === 'flow' ? (
+      <SessionFlowView
+        bot={bot}
+        openThread={(taskId) => showTab(threadTab(taskId), at)}
+        openCard={openCard}
+        openConversation={(convId) => showTab(conversationTab(convId), at)}
+        openBot={(targetId) => store.setSelection(targetId)}
+        openArtifact={openArtifact}
+        openPreview={(target, anchor) => {
+          if (openPreview) openPreview(target, anchor)
+          else {
+            const tab = preview.openPreviewTab(botId, base, at)
+            const focus = anchor?.paragraph
+              ? { relativePath: target, paragraph: anchor.paragraph, ...(anchor.query ? { query: anchor.query } : {}) }
+              : anchor?.line
+                ? { relativePath: target, line: anchor.line, ...(anchor.query ? { query: anchor.query } : {}) }
+                : null
+            preview.showInTab(botId, tab, { id: workspaceDocumentId(botId, target), source: 'workspace', path: target }, focus)
+          }
+        }}
+        onJumpToMessage={onJumpToMessage}
+      />
     ) : id === 'computer' ? (
       <ComputerTab bot={bot} />
     ) : id === 'library' ? (
@@ -219,24 +246,50 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
             {docked ? null : <div className="details-actions"><IconButton title="Close details" icon="xmark" size={26} onClick={close} /></div>}
             <div className="details-scroll scroll-edges" tabIndex={-1} data-autofocus>
               <Identity bot={bot} />
-              <div className="group-details-flow">
-                <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
-                <GroupMembersList
-                  key={`members-${botId}`}
-                  group={bot}
-                  botId={botId}
-                  editGroup={editGroup}
-                />
-                {hasGroupExtensionViews(groupPluginTabs) ? (
-                  <GroupExtensionViews tabs={groupPluginTabs} onOpen={setOpenedPluginTab} />
-                ) : null}
-                <GroupSidebarLimitsSection key={`limits-${botId}`} group={bot} />
-                <GroupSettingsSection
-                  group={bot}
-                  editGroup={editGroup}
-                  onRequestDelete={() => setConfirmDeleteGroup(bot)}
+              <div className="group-details-mode">
+                <SegmentedChoice
+                  selection={groupView}
+                  options={[
+                    { id: 'overview', label: 'Overview' },
+                    { id: 'flow', label: 'Session map' },
+                  ]}
+                  onChange={setGroupView}
                 />
               </div>
+              {groupView === 'flow' ? (
+                <SessionFlowView
+                  bot={bot}
+                  openThread={(taskId) => {
+                    const owner = store.bots.get(botId)
+                    if (owner) store.setSelection(botId)
+                    void taskId
+                  }}
+                  openCard={openCard}
+                  openBot={(targetId) => store.setSelection(targetId)}
+                  openArtifact={openArtifact}
+                  openPreview={openPreview}
+                  onJumpToMessage={onJumpToMessage}
+                />
+              ) : (
+                <div className="group-details-flow">
+                  <GroupKanbanPanel key={botId} group={bot} botId={botId} onFocusComposer={focusComposer ?? (() => undefined)} />
+                  <GroupMembersList
+                    key={`members-${botId}`}
+                    group={bot}
+                    botId={botId}
+                    editGroup={editGroup}
+                  />
+                  {hasGroupExtensionViews(groupPluginTabs) ? (
+                    <GroupExtensionViews tabs={groupPluginTabs} onOpen={setOpenedPluginTab} />
+                  ) : null}
+                  <GroupSidebarLimitsSection key={`limits-${botId}`} group={bot} />
+                  <GroupSettingsSection
+                    group={bot}
+                    editGroup={editGroup}
+                    onRequestDelete={() => setConfirmDeleteGroup(bot)}
+                  />
+                </div>
+              )}
             </div>
             <Sheet open={openedPluginTab !== null} onClose={() => setOpenedPluginTab(null)} width={680} height={560}>
               {openedPluginTab ? (

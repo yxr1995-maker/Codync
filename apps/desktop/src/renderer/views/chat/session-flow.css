@@ -1,0 +1,259 @@
+.session-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px 16px 24px;
+}
+
+.session-flow-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.session-flow-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-flow-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.session-flow-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--background);
+  border: 1px solid var(--border);
+}
+
+.session-flow-meter {
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+}
+
+.session-flow-meter-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--chart-2);
+  transition: width 180ms ease-out;
+}
+
+.session-flow-goal {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--background);
+  border: 1px solid var(--border);
+}
+
+.session-flow-filters {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.session-flow-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-flow-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.session-flow-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-flow-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.session-flow-node {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--background);
+  border: 1px solid var(--border);
+  text-align: left;
+  transition: border-color var(--hover), background-color var(--hover);
+}
+
+button.session-flow-node:hover {
+  border-color: var(--outline);
+  background: var(--chip-on);
+}
+
+.session-flow-node-track {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 4px;
+  flex: none;
+}
+
+.session-flow-node-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.session-flow-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-flow-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-flow-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.session-flow-badge.draft {
+  color: var(--chart-1);
+  border-color: color-mix(in srgb, var(--chart-1) 35%, transparent);
+}
+
+.session-flow-badge.reference {
+  color: var(--chart-2);
+  border-color: color-mix(in srgb, var(--chart-2) 35%, transparent);
+}
+
+.session-flow-badge.template {
+  color: var(--attention);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+
+.session-flow-badge.artifact {
+  color: var(--chart-4);
+  border-color: color-mix(in srgb, var(--chart-4) 35%, transparent);
+}
+
+.session-flow-badge.attention {
+  color: var(--attention);
+}
+
+.session-flow-badge.failed {
+  color: var(--dot-failed);
+}
+
+.session-flow-peer-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-flow-turn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-s);
+  background: var(--background);
+  border: 1px solid var(--border);
+}
+
+.session-flow-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+}
+
+.session-flow-plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
+}
+
+.session-flow-plan-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-flow-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-flow-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-left: calc(var(--flow-depth, 0) * 16px);
+  border-left: 2px solid var(--border);
+  border-radius: var(--radius-xs);
+  text-align: left;
+}
+
+button.session-flow-step-row:hover {
+  background: var(--surface);
+}
+
+.session-flow-empty {
+  padding: 16px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.group-details-mode {
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 12px;
+}
