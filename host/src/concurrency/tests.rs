@@ -651,3 +651,44 @@ fn note_waiting_bot_if_epoch_rejects_stale_epoch_atomically() {
     assert!(!gov.note_waiting_bot_if_epoch("bot-step-up", ep_low));
     assert!(!gov.has_waiting_bots());
 }
+
+#[test]
+fn high_pressure_allows_single_idle_p3_routine_without_starvation_while_yielding_to_active_work() {
+    // On macOS, transient 1-minute CPU loadavg spikes can keep PressureLevel at High for 30s+ even
+    // when RAM/swap and API limits are healthy; P3Routine must yield to active work without starving at 0.
+    let probe =
+        MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), load_avg_1m: Some(45.0), ..snap(10, 64) });
+    let gov = Governor::with_probe(probe.clone(), fast_config());
+    let t0 = Instant::now();
+
+    assert!(gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
+    let p3 = gov
+        .try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0)
+        .expect("idle High CPU loadavg must still allow one P3Routine slot");
+
+    // Second P3Routine waits; any active P0/P1/P2 blocks P3Routine completely.
+    assert!(!gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
+    drop(p3);
+
+    let p1 = gov
+        .try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0)
+        .expect("P1Interactive enters under High loadavg");
+    assert!(!gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
+    drop(p1);
+
+    let p0 = gov
+        .try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0)
+        .expect("P0Foreground enters under High loadavg");
+    assert!(
+        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0).is_none(),
+        "P3Routine yields whenever foreground P0 is active"
+    );
+    drop(p0);
+
+    // Moderate/Severe API backpressure and Critical host pressure still shed P3Routine to 0 even when idle.
+    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0 + Duration::from_secs(1));
+    assert!(
+        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1)).is_none(),
+        "UsageLimit backpressure still pauses P3Routine even when idle"
+    );
+}

@@ -424,10 +424,10 @@ fn tier_cap(
             }
         }
         Priority::P3Routine => {
-            if high {
+            if severe || backpressure >= BackpressureState::Moderate {
                 0
-            } else if elevated {
-                usize::from(budget >= 3)
+            } else if high || elevated {
+                usize::from(active_p0 == 0)
             } else {
                 budget.saturating_sub(1).max(1)
             }
