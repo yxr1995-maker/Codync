@@ -20,6 +20,29 @@ test('group and user avatar editors each keep a single entry point without dupli
   assert.doesNotMatch(navRail, /CustomIconEditor|setUserAvatar/)
 })
 
+test('user chat and thread bubbles do not render user avatars while rail and settings avatars stay intact', () => {
+  const chatRows = read('./chat/ChatRows.tsx')
+  const threadChat = read('./chat/ThreadChat.tsx')
+  const chatCss = read('./chat/chat.css')
+  const profileAvatar = read('./ProfileAvatar.tsx')
+  const navRail = read('./NavRail.tsx')
+  const settingsView = read('./settings/SettingsView.tsx')
+
+  const forbiddenInBubble = /UserAvatarImage|UserAvatar|useUserAvatarSrc|message-user-avatar|message-user-row|with-avatar|chat-row-user-indent/
+  assert.doesNotMatch(chatRows, forbiddenInBubble)
+  assert.doesNotMatch(threadChat, forbiddenInBubble)
+  assert.doesNotMatch(chatCss, /\.chat-row-user-indent|\.message-user-row|\.message\.user\.with-avatar|\.message-user-avatar/)
+
+  assert.match(chatRows, /<AuthorLabel\b/)
+  assert.match(chatRows, /<BotAvatar\b/)
+  assert.match(navRail, /<ProfileAvatar\b/)
+  assert.match(settingsView, /<UserAvatar\b/)
+  assert.match(profileAvatar, /export function ProfileAvatar\b/)
+  assert.match(profileAvatar, /export function UserAvatar\b/)
+  assert.match(profileAvatar, /export function userAvatarStoreOf\b/)
+  assert.doesNotMatch(profileAvatar, /export function (?:UserAvatarImage|useUserAvatarSrc)\b/)
+})
+
 test('avatar renderers and editors never use dangerouslySetInnerHTML', () => {
   for (const path of [
     '../components/CustomIcon.tsx',

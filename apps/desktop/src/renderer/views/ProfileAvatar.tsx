@@ -20,7 +20,7 @@ export function userAvatarStoreOf(app: AppModel | null): BotStore | null {
 }
 
 /** Reactive resolved user avatar `src` (custom normalized PNG first, then safe HTTPS account avatar URL). */
-export function useUserAvatarSrc(store?: BotStore | null): string | null {
+function useUserAvatarSrc(store?: BotStore | null): string | null {
   const app = useModel(useContext(AppContext))
   const fallbackStore = userAvatarStoreOf(app)
   const livePrimary = useModel(store ?? null)
@@ -31,42 +31,34 @@ export function useUserAvatarSrc(store?: BotStore | null): string | null {
   return resolveUserAvatarSrc(customIcon, user?.avatarURL)
 }
 
-/** Safe circular user avatar image rendered from a pre-resolved URL, with fallback person icon. */
-export function UserAvatarImage({ src, size = 28, className }: { src: string | null; size?: number; className?: string }) {
+function AvatarFace({ src, iconSize }: { src: string | null; iconSize: number }) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null)
   const safeSrc = safeAvatarImageSrc(src)
   const showImage = safeSrc !== null && failedSrc !== safeSrc
-  return (
-    <span className={className ? `profile-avatar ${className}` : 'profile-avatar'} style={{ width: size, height: size }} aria-hidden>
-      {showImage ? (
-        <img src={safeSrc} alt="" className="profile-avatar-image" onError={() => setFailedSrc(safeSrc)} />
-      ) : (
-        <Icon name="person.fill" size={Math.max(12, Math.round(size * 0.54))} weight="medium" color="var(--secondary)" />
-      )}
-    </span>
+  return showImage ? (
+    <img src={safeSrc} alt="" className="profile-avatar-image" onError={() => setFailedSrc(safeSrc)} />
+  ) : (
+    <Icon name="person.fill" size={iconSize} weight="medium" color="var(--secondary)" />
   )
 }
 
 /** Reactive circular user avatar bound to the active host store and account session. */
 export function UserAvatar({ store, size = 28, className }: { store?: BotStore | null; size?: number; className?: string }) {
   const src = useUserAvatarSrc(store)
-  return <UserAvatarImage src={src} size={size} className={className} />
+  return (
+    <span className={className ? `profile-avatar ${className}` : 'profile-avatar'} style={{ width: size, height: size }} aria-hidden>
+      <AvatarFace src={src} iconSize={Math.max(12, Math.round(size * 0.54))} />
+    </span>
+  )
 }
 
 /** The account's avatar (on the rail, where it opens Settings). */
 export function ProfileAvatar() {
   const { isBusy, isReady } = useAccount()
   const src = useUserAvatarSrc()
-  const [failedSrc, setFailedSrc] = useState<string | null>(null)
-  const safeSrc = safeAvatarImageSrc(src)
-  const showImage = safeSrc !== null && failedSrc !== safeSrc
   return (
     <span className="profile-avatar" aria-hidden>
-      {isBusy || !isReady ? <Spinner size={14} /> : showImage ? (
-        <img src={safeSrc} alt="" className="profile-avatar-image" onError={() => setFailedSrc(safeSrc)} />
-      ) : (
-        <Icon name="person.fill" size={15} weight="medium" color="var(--secondary)" />
-      )}
+      {isBusy || !isReady ? <Spinner size={14} /> : <AvatarFace src={src} iconSize={15} />}
     </span>
   )
 }

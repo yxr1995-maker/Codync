@@ -180,9 +180,6 @@
 .chat-row-indent {
   padding-left: 34px;
 }
-.chat-row-user-indent {
-  padding-right: 34px;
-}
 .time-separator {
   text-align: center;
   padding: 18px 0 6px;
@@ -251,23 +248,6 @@
   align-items: flex-end;
   margin-left: 88px;
   max-width: calc(100% - 88px);
-}
-.message-user-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: flex-end;
-  gap: 8px;
-  width: 100%;
-}
-.message.user.with-avatar .message-body {
-  max-width: calc(100% - 122px);
-}
-.message-user-avatar {
-  width: 26px;
-  flex: none;
-  padding-top: 2px;
-  display: flex;
-  justify-content: center;
 }
 /* The widest an agent bubble or card gets: most of the column, with room for a bubble's actions
    (resolved against the conversation's container where it's used). */
