@@ -1173,9 +1173,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_concurrency_governs_null_max_threads_defers_same_folder_and_sheds_routines() {
+    fn concurrency_caps_respect_env_override_default_16_and_shared_folder_without_backpressure_shedding() {
         let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
-        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("2"));
+        let env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("2"));
 
         let dir = std::env::temp_dir().join(format!("codync-dispatch-auto-{}", uuid::Uuid::new_v4()));
         let sub_a = dir.join("a");
@@ -1199,7 +1199,7 @@ mod tests {
             .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
             .expect("saved");
         let planned = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
-        assert_eq!(planned.start.len(), 2, "max_threads=None must respect global auto budget (2)");
+        assert_eq!(planned.start.len(), 2, "max_threads=None must respect explicit CODYNC_MAX_CONCURRENCY (2)");
         assert_eq!(
             tasks::load(&hub.store, "b-auto").iter().filter(|t| t.status == Status::Waiting).count(),
             1,
@@ -1222,7 +1222,7 @@ mod tests {
         let resumed = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
         assert_eq!(resumed.start.len(), 1, "releasing folder lease admits deferred task");
 
-        // Severe backpressure sheds P3 routine while allowing P0 user task on non-contended worktree/plan.
+        // Backpressure telemetry no longer sheds P3 routine: both R and P0 plan under cap=2.
         hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
         hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
         let routine = json!({"name": "Check", "instruction": "x", "triggers": [{"type": "interval", "seconds": 1800}]});
@@ -1248,9 +1248,23 @@ mod tests {
         hub.store
             .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&mixed).expect("json"))
             .expect("saved");
-        let shed = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
-        assert_eq!(shed.start.len(), 1);
-        assert_eq!(shed.start[0].1.title, "P0", "P3 routine yields while P0 plan starts");
+        let kept = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(kept.start.len(), 2, "P3 routine and P0 plan both start with auto throttling off");
+
+        // Without CODYNC_MAX_CONCURRENCY, default 16 admits >8 concurrent tasks when folders do not contend.
+        drop(env);
+        let _unset = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
+        let subs: Vec<_> = (0..12).map(|i| dir.join(format!("s{i}"))).collect();
+        for s in &subs {
+            std::fs::create_dir_all(s).expect("mkdir sub");
+        }
+        let wide_box: Vec<Task> =
+            subs.iter().enumerate().map(|(i, p)| with_dir(&format!("w{i}"), p, i64::try_from(i).unwrap())).collect();
+        hub.store
+            .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&wide_box).expect("json"))
+            .expect("saved");
+        let wide_plan = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(wide_plan.start.len(), 12, "max_threads=None opens directly up to default 16");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1408,7 +1422,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_watcher_wakes_deferred_waiting_bots_after_backpressure_cooldown() {
+    async fn recovery_watcher_wakes_deferred_waiting_bots_after_folder_lease_release() {
         struct FixedProbe;
         impl crate::concurrency::probe::SystemProbe for FixedProbe {
             fn sample(&self) -> crate::concurrency::probe::SystemSnapshot {
@@ -1426,10 +1440,6 @@ mod tests {
             Arc::new(FixedProbe),
             crate::concurrency::GovernorConfig {
                 probe_ttl: std::time::Duration::ZERO,
-                drop_debounce: std::time::Duration::ZERO,
-                recovery_cooldown: std::time::Duration::from_millis(60),
-                rise_debounce: std::time::Duration::from_millis(20),
-                step_up_interval: std::time::Duration::from_millis(20),
                 backpressure_window: std::time::Duration::from_millis(60),
                 backpressure_cooldown: std::time::Duration::from_millis(60),
                 wait_recheck_interval: std::time::Duration::from_millis(20),
@@ -1443,9 +1453,14 @@ mod tests {
         let cfg = BotConfig { max_threads: None, ..bot("b-watch", "Watch", dir.to_str().unwrap()) };
         hub.store.save_bot(&cfg).expect("saved");
 
-        // Trigger Severe backpressure so P3 Routine is shed while zero active tasks run.
-        hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
-        hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
+        // Hold SharedFolder(dir) so the bot's task stays deferred until the lease drops.
+        let lease = hub
+            .concurrency
+            .try_acquire(
+                crate::concurrency::Priority::P1Interactive,
+                &crate::concurrency::WorkIsolation::SharedFolder(dir.clone()),
+            )
+            .expect("acquire shared folder lease");
 
         let routine =
             json!({"name": "WatchJob", "instruction": "x", "triggers": [{"type": "interval", "seconds": 1800}]});
@@ -1470,11 +1485,12 @@ mod tests {
             .expect("saved");
 
         dispatch(&hub, "b-watch");
-        assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Waiting, "shed initially under Severe");
+        assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Waiting, "deferred by SharedFolder lease");
         assert!(hub.concurrency.has_waiting_bots());
-        assert_eq!(hub.concurrency.status().active_count, 0);
+        assert_eq!(hub.concurrency.status().active_count, 1);
 
         crate::chat::work::start_recovery_watcher_with_interval(&hub, std::time::Duration::from_millis(20));
+        drop(lease);
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while tasks::load(&hub.store, "b-watch").first().is_some_and(|t| t.status == Status::Waiting) {
@@ -1482,7 +1498,7 @@ mod tests {
             }
         })
         .await
-        .expect("recovery watcher must wake deferred routine after cooldown without any completion event");
+        .expect("recovery watcher must wake deferred routine after folder lease drops");
 
         assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Working);
         hub.shutdown().await;

@@ -1,8 +1,6 @@
 use super::folder_guard::canonicalize_folder;
 use super::governor::{BackpressureState, GovernorConfig};
-use super::probe::{
-    LiveSystemProbe, SystemProbe, SystemSnapshot, hardware_cap, parse_meminfo, parse_proc_loadavg, parse_psi,
-};
+use super::probe::{LiveSystemProbe, SystemProbe, SystemSnapshot, parse_meminfo, parse_proc_loadavg, parse_psi};
 use super::*;
 use crate::LockExt;
 use std::sync::Arc;
@@ -37,10 +35,6 @@ fn snap(cpus: usize, total_gib: u64) -> SystemSnapshot {
 fn fast_config() -> GovernorConfig {
     GovernorConfig {
         probe_ttl: Duration::ZERO,
-        drop_debounce: Duration::from_secs(3),
-        recovery_cooldown: Duration::from_secs(20),
-        rise_debounce: Duration::from_secs(10),
-        step_up_interval: Duration::from_secs(15),
         backpressure_window: Duration::from_mins(1),
         backpressure_cooldown: Duration::from_secs(30),
         wait_recheck_interval: Duration::from_millis(20),
@@ -135,134 +129,106 @@ SwapFree:        3145728 kB
 }
 
 #[test]
-fn other_platform_snapshot_degrades_safely_and_hardware_cap_clamps() {
-    assert_eq!(classify_pressure(&snap(4, 16)), PressureLevel::Normal);
-    assert_eq!(hardware_cap(&snap(0, 0)), 1);
-    assert_eq!(hardware_cap(&snap(4, 16)), 4);
-    assert_eq!(hardware_cap(&snap(4, 8)), 2);
-    assert_eq!(hardware_cap(&snap(64, 512)), MAX_CONCURRENCY);
-}
-
-#[test]
-fn smooth_stepping_fast_fall_debounce_and_slow_rise_cooldown() {
-    let probe = MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
+fn auto_throttling_disabled_defaults_to_max_concurrency_under_small_hardware_and_pressure() {
+    let probe = MockProbe::new(snap(0, 0));
     let gov = Governor::with_probe(probe.clone(), fast_config());
     let t0 = Instant::now();
 
-    assert_eq!(gov.current_budget_at(t0), 8);
+    assert_eq!(gov.hardware_cap(), MAX_CONCURRENCY);
+    assert_eq!(gov.current_budget_at(t0), MAX_CONCURRENCY);
 
-    // Transient High pressure shorter than drop_debounce (3s) does not thrash.
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(2), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(1)), 8);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(2)), 8);
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(3)), 8);
+    for snapshot in [
+        snap(1, 1),
+        snap(4, 8),
+        snap(8, 32),
+        SystemSnapshot { macos_vm_pressure_level: Some(2), load_avg_1m: Some(45.0), ..snap(10, 64) },
+        SystemSnapshot { macos_vm_pressure_level: Some(4), load_avg_1m: Some(90.0), ..snap(10, 64) },
+    ] {
+        probe.set(snapshot);
+        let st = gov.status_at(t0 + Duration::from_secs(1));
+        assert_eq!(st.hardware_cap, MAX_CONCURRENCY);
+        assert_eq!(st.auto_budget, MAX_CONCURRENCY);
+        assert_eq!(st.target_budget, MAX_CONCURRENCY);
+        assert!(!st.in_cooldown);
+    }
 
-    // Sustained High past drop_debounce (3s) drops to half (4).
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(2), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(10)), 8);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(13)), 4);
-
-    // Critical pressure drops to 1 immediately without waiting for drop_debounce.
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(14)), 1);
-
-    // Returns to Normal at t=15s, but recovery_cooldown (20s from t=14s => t=34s) holds budget at 1.
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(20)), 1);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(33)), 1);
-
-    // Cooldown ends at t=34s, rise_debounce=10s begins -> first +1 step at t=44s.
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(34)), 1);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(43)), 1);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(44)), 2);
-
-    // Subsequent step-ups advance strictly +1 per step_up_interval (15s).
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(58)), 2);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(59)), 3);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(74)), 4);
+    // Even under Critical host pressure, P0/P1/P2/P3 all open concurrently up to 16 without shedding.
+    let mut permits = Vec::new();
+    for prio in [
+        Priority::P3Routine,
+        Priority::P3Routine,
+        Priority::P2CrossBot,
+        Priority::P1Interactive,
+        Priority::P0Foreground,
+    ] {
+        permits.push(
+            gov.try_acquire_at(prio, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(2))
+                .expect("all tiers admitted under Critical pressure"),
+        );
+    }
+    assert_eq!(gov.status_at(t0 + Duration::from_secs(2)).active_count, 5);
+    drop(permits);
 }
 
 #[test]
-fn upstream_429_and_usage_limit_backpressure_shrinks_and_recovers() {
+fn upstream_backpressure_telemetry_records_without_throttling_or_cooldown() {
     let probe = MockProbe::new(snap(8, 32));
     let gov = Governor::with_probe(probe, fast_config());
     let t0 = Instant::now();
 
-    assert_eq!(gov.current_budget_at(t0), 8);
+    assert_eq!(gov.current_budget_at(t0), MAX_CONCURRENCY);
 
-    // First 429 contracts immediately to Mild (5).
     gov.record_backpressure_at(BackpressureKind::RateLimit, "claude", t0 + Duration::from_secs(1));
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(1)), 5);
-
-    // UsageLimit contracts to Moderate (4).
     gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0 + Duration::from_secs(2));
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(2)), 4);
-
-    // Second UsageLimit contracts immediately to Severe (1).
     gov.record_backpressure_at(BackpressureKind::UsageLimit, "codex", t0 + Duration::from_secs(3));
     let st = gov.status_at(t0 + Duration::from_secs(3));
     assert_eq!(st.backpressure, BackpressureState::Severe);
-    assert_eq!(st.auto_budget, 1);
+    assert_eq!(st.backpressure_events, 3);
+    assert_eq!(st.auto_budget, MAX_CONCURRENCY);
+    assert_eq!(st.target_budget, MAX_CONCURRENCY);
+    assert!(!st.in_cooldown);
 
-    // After 60s window expires (t=64s) and cooldown ends (t=33s), target returns to 8 and slowly steps up.
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(64)), 1);
+    // P3Routine still acquires normally during UsageLimit telemetry.
+    let p3 = gov
+        .try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(3))
+        .expect("P3Routine must not be paused by backpressure");
+    drop(p3);
+
+    // Telemetry clears after window expires without affecting capacity.
     let st_clear = gov.status_at(t0 + Duration::from_secs(64));
     assert_eq!(st_clear.backpressure, BackpressureState::None);
-    // rise_debounce (10s) from t=64s -> steps 1 -> 2 at t=74s.
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(74)), 2);
+    assert_eq!(st_clear.auto_budget, MAX_CONCURRENCY);
 }
 
 #[test]
-fn p0_never_starves_under_critical_pressure_and_p3_yields() {
-    let probe = MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
-    let gov = Governor::with_probe(probe.clone(), fast_config());
+fn p0_foreground_floor_guaranteed_when_pool_is_saturated_with_background_work() {
+    let probe = MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(8, 32) });
+    let gov = Governor::with_probe(probe, fast_config());
     let t0 = Instant::now();
 
-    // Start a P3 Routine while system is Normal.
-    let p3_running =
-        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0).expect("P3 runs when idle");
-
-    // Pressure jumps to Critical (budget drops to 1).
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(1)), 1);
-
-    // New P3 and P2 and P1 cannot enter while budget is 1 and occupied.
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        held.push(
+            gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0)
+                .expect("fills all 16 default slots"),
+        );
+    }
     assert!(
-        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1)).is_none()
-    );
-    assert!(
-        gov.try_acquire_at(Priority::P2CrossBot, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1)).is_none()
-    );
-    assert!(
-        gov.try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1))
-            .is_none()
+        gov.try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0).is_none(),
+        "background P1 waits once all 16 slots are full"
     );
 
-    // P0 foreground STILL acquires its guaranteed 1 floor slot immediately despite P3 holding the slot!
+    // P0 foreground still acquires its guaranteed 1 floor slot immediately.
     let p0 = gov
-        .try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1))
-        .expect("P0 must never starve");
-    // A second P0 must wait since P0 already has 1 active and budget is 1.
+        .try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0)
+        .expect("P0 must never starve even when 16 slots are full");
     assert!(
-        gov.try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1))
-            .is_none()
+        gov.try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0).is_none(),
+        "second P0 waits while pool is over 16"
     );
 
     drop(p0);
-    drop(p3_running);
-
-    // Even when idle at Critical, P3 and P2 yield completely (tier_cap == 0) while P0/P1 can run.
-    assert!(
-        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(2)).is_none()
-    );
-    assert!(
-        gov.try_acquire_at(Priority::P2CrossBot, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(2)).is_none()
-    );
-    let p1 = gov
-        .try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(2))
-        .expect("P1 runs when idle at Critical");
-    drop(p1);
+    drop(held);
 }
 
 #[tokio::test]
@@ -270,8 +236,11 @@ async fn async_priority_queue_wakes_p0_then_p1_then_p2_then_p3() {
     let probe = MockProbe::new(snap(1, 4));
     let gov = Governor::with_probe(probe, fast_config());
 
-    // Hold the single slot as P0 so all 4 tiers queue deterministically.
-    let holder = gov.acquire(Priority::P0Foreground, WorkIsolation::ReadOnlyOrChat).await;
+    // Hold all 16 slots as P0 so all 4 tiers queue deterministically.
+    let mut holders = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        holders.push(gov.acquire(Priority::P0Foreground, WorkIsolation::ReadOnlyOrChat).await);
+    }
     let order = Arc::new(Mutex::new(Vec::new()));
 
     let mut handles = Vec::new();
@@ -298,7 +267,7 @@ async fn async_priority_queue_wakes_p0_then_p1_then_p2_then_p3() {
         .expect("waiter registered");
     }
 
-    drop(holder);
+    drop(holders);
     for h in handles {
         tokio::time::timeout(Duration::from_secs(2), h).await.expect("join timeout").expect("join ok");
     }
@@ -310,7 +279,10 @@ async fn cancelled_high_priority_waiter_unblocks_lower_priority_waiter() {
     let probe = MockProbe::new(snap(1, 4));
     let gov = Governor::with_probe(probe, fast_config());
 
-    let holder = gov.acquire(Priority::P0Foreground, WorkIsolation::ReadOnlyOrChat).await;
+    let mut holders = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        holders.push(gov.acquire(Priority::P0Foreground, WorkIsolation::ReadOnlyOrChat).await);
+    }
     let p0_waiter = tokio::spawn({
         let gov = gov.clone();
         async move {
@@ -334,7 +306,7 @@ async fn cancelled_high_priority_waiter_unblocks_lower_priority_waiter() {
 
     p0_waiter.abort();
     let _ = p0_waiter.await;
-    drop(holder);
+    drop(holders);
 
     tokio::time::timeout(Duration::from_secs(2), p1_waiter)
         .await
@@ -454,10 +426,10 @@ fn protocol_null_vs_legacy_and_env_escape_hatches() {
     let probe = MockProbe::new(snap(8, 32));
     let gov = Governor::with_probe(probe, GovernorConfig { honor_env_overrides: true, ..fast_config() });
 
-    assert_eq!(gov.effective_group_limit(None), 8);
-    assert_eq!(gov.effective_group_limit(Some(0)), 8);
+    assert_eq!(gov.effective_group_limit(None), MAX_CONCURRENCY);
+    assert_eq!(gov.effective_group_limit(Some(0)), MAX_CONCURRENCY);
     assert_eq!(gov.effective_group_limit(Some(3)), 3);
-    assert_eq!(gov.effective_group_limit(Some(16)), 8);
+    assert_eq!(gov.effective_group_limit(Some(16)), MAX_CONCURRENCY);
 
     {
         let _global = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, Some("3"));
@@ -468,22 +440,22 @@ fn protocol_null_vs_legacy_and_env_escape_hatches() {
     }
     {
         let _group = EnvGuard::set(&env_guard, ENV_GROUP_MAX, Some("2"));
-        assert_eq!(gov.hardware_cap(), 8);
+        assert_eq!(gov.hardware_cap(), MAX_CONCURRENCY);
         assert_eq!(gov.group_hardware_cap(), 2);
         assert_eq!(gov.effective_group_limit(None), 2);
     }
     {
         let _bad_zero = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, Some("0"));
-        assert_eq!(gov.hardware_cap(), 8, "0 env override must be ignored");
+        assert_eq!(gov.hardware_cap(), MAX_CONCURRENCY, "0 env override must be ignored");
     }
     {
         let _bad_str = EnvGuard::set(&env_guard, ENV_GROUP_MAX, Some("not-a-number"));
-        assert_eq!(gov.group_hardware_cap(), 8, "invalid env override must be ignored");
+        assert_eq!(gov.group_hardware_cap(), MAX_CONCURRENCY, "invalid env override must be ignored");
     }
 }
 
 #[test]
-fn can_dispatch_work_respects_auto_budget_tiers_and_folder_leases() {
+fn can_dispatch_work_respects_default_16_cap_and_folder_leases() {
     let probe = MockProbe::new(snap(4, 16));
     let gov = Governor::with_probe(probe.clone(), fast_config());
     let t0 = Instant::now();
@@ -495,14 +467,14 @@ fn can_dispatch_work_respects_auto_budget_tiers_and_folder_leases() {
     let lease_a = gov.try_acquire_at(Priority::P1Interactive, &iso_a, t0).expect("lease a");
     // Same folder is denied for all priorities while leased.
     assert!(!gov.can_dispatch_work_at(Priority::P0Foreground, &iso_a, None, 0, t0));
-    // Worktree is allowed while 1/4 budget is used.
+    // Worktree is allowed up to default 16 budget (1 active + 14 extra < 16; 1 + 15 >= 16).
     assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso_wt, None, 0, t0));
-    assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso_wt, None, 2, t0));
-    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso_wt, None, 3, t0));
+    assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso_wt, None, 14, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso_wt, None, 15, t0));
 
-    // Under Critical pressure, P3 yields (false) even with legacy max_threads: Some(3), while P0 stays true.
+    // Critical pressure no longer sheds P3Routine when slots are free.
     probe.set(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(4, 16) });
-    assert!(!gov.can_dispatch_work_at(Priority::P3Routine, &iso_wt, Some(3), 0, t0 + Duration::from_secs(1)));
+    assert!(gov.can_dispatch_work_at(Priority::P3Routine, &iso_wt, Some(3), 0, t0 + Duration::from_secs(1)));
     assert!(gov.can_dispatch_work_at(Priority::P0Foreground, &iso_wt, Some(3), 0, t0 + Duration::from_secs(1)));
 
     drop(lease_a);
@@ -571,33 +543,24 @@ fn canonicalize_folder_unifies_single_segment_nonexistent_relative_and_absolute_
 }
 
 #[test]
-fn poll_recovery_wake_bots_wakes_deferred_bots_after_backpressure_and_pressure_recovery() {
+fn poll_recovery_wake_bots_wakes_deferred_bots_after_slot_release() {
     let probe = MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
-    let gov = Governor::with_probe(probe.clone(), fast_config());
+    let gov = Governor::with_probe(probe, fast_config());
     let t0 = Instant::now();
 
-    assert_eq!(gov.current_budget_at(t0), 8);
+    assert_eq!(gov.current_budget_at(t0), MAX_CONCURRENCY);
 
-    // 1. Severe backpressure defers a bot and must not wake during cooldown.
-    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0 + Duration::from_secs(1));
-    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0 + Duration::from_secs(1));
-    gov.note_waiting_bot("bot-bp");
+    let p1 = gov
+        .try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1))
+        .expect("slot 1");
+    gov.note_waiting_bot("bot-wait");
     assert!(gov.has_waiting_bots());
-    assert!(gov.poll_recovery_wake_bots_at(t0 + Duration::from_secs(10)).is_empty(), "still in cooldown");
+    assert!(gov.poll_recovery_wake_bots_at(t0 + Duration::from_secs(2)).is_empty(), "unchanged epoch");
 
-    // Once backpressure window (60s) and cooldown (30s) expire, recovery watcher wakes waiting bot.
-    let woken = gov.poll_recovery_wake_bots_at(t0 + Duration::from_secs(62));
-    assert_eq!(woken, vec!["bot-bp".to_owned()]);
+    drop(p1);
+    let woken = gov.poll_recovery_wake_bots_at(t0 + Duration::from_secs(3));
+    assert_eq!(woken, vec!["bot-wait".to_owned()]);
     assert!(!gov.has_waiting_bots());
-
-    // 2. Pressure drop Critical -> Normal wakes waiting bot once cooldown + rise_debounce pass.
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(8, 32) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(63)), 1);
-    gov.note_waiting_bot("bot-press");
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(8, 32) });
-    // Even if pressure dropped immediately at t=64, check recovery wake triggers when pressure improves.
-    let woken_pressure = gov.poll_recovery_wake_bots_at(t0 + Duration::from_secs(64));
-    assert_eq!(woken_pressure, vec!["bot-press".to_owned()]);
 }
 
 #[test]
@@ -621,8 +584,11 @@ fn can_dispatch_work_treats_zero_max_threads_as_auto_and_enforces_env_cap_on_leg
 
 #[test]
 fn note_waiting_bot_if_epoch_rejects_stale_epoch_atomically() {
+    let env_guard = TEST_ENV_LOCK.locked();
+    let _g1 = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, None);
+
     let probe = MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(2, 16) });
-    let gov = Governor::with_probe(probe.clone(), fast_config());
+    let gov = Governor::with_probe(probe, GovernorConfig { honor_env_overrides: true, ..fast_config() });
     let t0 = Instant::now();
 
     let p1 = gov.try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0).expect("slot 1");
@@ -641,54 +607,36 @@ fn note_waiting_bot_if_epoch_rejects_stale_epoch_atomically() {
     assert!(gov.note_waiting_bot_if_epoch("bot-race", ep2));
     assert_eq!(gov.take_waiting_bots(), vec!["bot-race".to_owned()]);
 
-    // Budget step-up recovery also invalidates a stale snapshot epoch.
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(4), ..snap(4, 16) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(1)), 1);
+    // Explicit env cap increase also invalidates a stale snapshot epoch.
+    {
+        let _low = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, Some("1"));
+        assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(1)), 1);
+    }
     let ep_low = gov.recovery_epoch();
-    probe.set(SystemSnapshot { macos_vm_pressure_level: Some(1), ..snap(4, 16) });
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(21)), 1);
-    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(31)), 2);
+    assert_eq!(gov.current_budget_at(t0 + Duration::from_secs(2)), MAX_CONCURRENCY);
     assert!(!gov.note_waiting_bot_if_epoch("bot-step-up", ep_low));
     assert!(!gov.has_waiting_bots());
 }
 
 #[test]
-fn high_pressure_allows_single_idle_p3_routine_without_starvation_while_yielding_to_active_work() {
-    // On macOS, transient 1-minute CPU loadavg spikes can keep PressureLevel at High for 30s+ even
-    // when RAM/swap and API limits are healthy; P3Routine must yield to active work without starving at 0.
+fn high_pressure_and_backpressure_never_starve_or_throttle_p3_routines() {
     let probe =
-        MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(1), load_avg_1m: Some(45.0), ..snap(10, 64) });
-    let gov = Governor::with_probe(probe.clone(), fast_config());
+        MockProbe::new(SystemSnapshot { macos_vm_pressure_level: Some(2), load_avg_1m: Some(85.0), ..snap(10, 64) });
+    let gov = Governor::with_probe(probe, fast_config());
     let t0 = Instant::now();
 
-    assert!(gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
-    let p3 = gov
-        .try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0)
-        .expect("idle High CPU loadavg must still allow one P3Routine slot");
+    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0);
+    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0);
 
-    // Second P3Routine waits; any active P0/P1/P2 blocks P3Routine completely.
-    assert!(!gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
-    drop(p3);
-
-    let p1 = gov
-        .try_acquire_at(Priority::P1Interactive, &WorkIsolation::ReadOnlyOrChat, t0)
-        .expect("P1Interactive enters under High loadavg");
-    assert!(!gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
-    drop(p1);
-
-    let p0 = gov
-        .try_acquire_at(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat, t0)
-        .expect("P0Foreground enters under High loadavg");
-    assert!(
-        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0).is_none(),
-        "P3Routine yields whenever foreground P0 is active"
-    );
-    drop(p0);
-
-    // Moderate/Severe API backpressure and Critical host pressure still shed P3Routine to 0 even when idle.
-    gov.record_backpressure_at(BackpressureKind::UsageLimit, "claude", t0 + Duration::from_secs(1));
-    assert!(
-        gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0 + Duration::from_secs(1)).is_none(),
-        "UsageLimit backpressure still pauses P3Routine even when idle"
-    );
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        assert!(gov.can_dispatch_work_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, None, 0, t0));
+        held.push(
+            gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0)
+                .expect("P3Routine can scale to full 16 concurrency without loadavg/backpressure throttling"),
+        );
+    }
+    assert_eq!(gov.status_at(t0).active_count, MAX_CONCURRENCY);
+    assert!(gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0).is_none());
+    drop(held);
 }

@@ -4,7 +4,6 @@
 use super::folder_guard::WorkIsolation;
 use super::probe::{
     LiveSystemProbe, MAX_CONCURRENCY, MIN_CONCURRENCY, PressureLevel, SystemProbe, SystemSnapshot, classify_pressure,
-    hardware_cap, target_for_pressure,
 };
 use crate::LockExt;
 use serde::{Deserialize, Serialize};
@@ -109,14 +108,10 @@ pub struct ConcurrencyStatus {
     pub env_override: Option<usize>,
 }
 
-/// Timing and debounce parameters for [`Governor`].
+/// Configuration parameters for [`Governor`].
 #[derive(Clone, Debug)]
 pub struct GovernorConfig {
     pub probe_ttl: Duration,
-    pub drop_debounce: Duration,
-    pub recovery_cooldown: Duration,
-    pub rise_debounce: Duration,
-    pub step_up_interval: Duration,
     pub backpressure_window: Duration,
     pub backpressure_cooldown: Duration,
     pub wait_recheck_interval: Duration,
@@ -127,10 +122,6 @@ impl Default for GovernorConfig {
     fn default() -> Self {
         Self {
             probe_ttl: Duration::from_secs(2),
-            drop_debounce: Duration::from_secs(3),
-            recovery_cooldown: Duration::from_secs(20),
-            rise_debounce: Duration::from_secs(10),
-            step_up_interval: Duration::from_secs(15),
             backpressure_window: Duration::from_mins(1),
             backpressure_cooldown: Duration::from_secs(30),
             wait_recheck_interval: Duration::from_millis(500),
@@ -161,10 +152,6 @@ struct GovernorState {
     env_override: Option<usize>,
     current_budget: usize,
     target_budget: usize,
-    last_drop_at: Option<Instant>,
-    last_rise_at: Option<Instant>,
-    drop_pending_since: Option<Instant>,
-    rise_stable_since: Option<Instant>,
     backpressure_events: VecDeque<BackpressureEvent>,
     last_backpressure_at: Option<Instant>,
     backpressure: BackpressureState,
@@ -187,14 +174,10 @@ impl GovernorState {
             last_probe_at: None,
             snapshot: SystemSnapshot::default(),
             pressure: PressureLevel::Normal,
-            hardware_cap: MIN_CONCURRENCY,
+            hardware_cap: MAX_CONCURRENCY,
             env_override: None,
-            current_budget: MIN_CONCURRENCY,
-            target_budget: MIN_CONCURRENCY,
-            last_drop_at: None,
-            last_rise_at: None,
-            drop_pending_since: None,
-            rise_stable_since: None,
+            current_budget: MAX_CONCURRENCY,
+            target_budget: MAX_CONCURRENCY,
             backpressure_events: VecDeque::new(),
             last_backpressure_at: None,
             backpressure: BackpressureState::None,
@@ -211,17 +194,8 @@ impl GovernorState {
         }
     }
 
-    fn recompute(
-        &mut self,
-        now: Instant,
-        probe: &dyn SystemProbe,
-        cfg: &GovernorConfig,
-        force_probe: bool,
-        force_immediate_drop: bool,
-    ) {
+    fn recompute(&mut self, now: Instant, probe: &dyn SystemProbe, cfg: &GovernorConfig, force_probe: bool) {
         let was_initialized = self.initialized;
-        let prev_pressure = self.pressure;
-        let prev_backpressure = self.backpressure;
         let should_probe = !self.initialized
             || force_probe
             || self.last_probe_at.is_none_or(|t| now.saturating_duration_since(t) >= cfg.probe_ttl);
@@ -231,16 +205,12 @@ impl GovernorState {
             self.pressure = classify_pressure(&self.snapshot);
         }
 
-        let base_cap = hardware_cap(&self.snapshot);
+        // Auto-throttling is disabled: global pool defaults to MAX_CONCURRENCY (16),
+        // respecting explicit CODYNC_MAX_CONCURRENCY when provided.
         let env_cap = if self.honor_env_overrides { read_env_cap(ENV_GLOBAL_MAX) } else { None };
-        let hw_cap = env_cap.map_or(base_cap, |cap| base_cap.min(cap)).clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
-        self.hardware_cap = hw_cap;
+        let cap = env_cap.map_or(MAX_CONCURRENCY, |c| c.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY));
+        self.hardware_cap = cap;
         self.env_override = env_cap;
-
-        if !self.initialized {
-            self.current_budget = target_for_pressure(hw_cap, self.pressure).clamp(MIN_CONCURRENCY, hw_cap);
-            self.initialized = true;
-        }
 
         while let Some(front) = self.backpressure_events.front() {
             if now.saturating_duration_since(front.at) > cfg.backpressure_window {
@@ -266,67 +236,15 @@ impl GovernorState {
             BackpressureState::Mild
         };
 
-        let pressure_target = target_for_pressure(hw_cap, self.pressure);
-        let bp_target = target_for_backpressure(hw_cap, self.backpressure);
-        let desired = pressure_target.min(bp_target).clamp(MIN_CONCURRENCY, hw_cap);
-        self.target_budget = desired;
-
         let prev_budget = self.current_budget;
-        self.current_budget = self.current_budget.clamp(MIN_CONCURRENCY, hw_cap);
+        self.target_budget = cap;
+        self.current_budget = cap;
+        self.initialized = true;
 
-        match desired.cmp(&self.current_budget) {
-            std::cmp::Ordering::Less => {
-                self.rise_stable_since = None;
-                let since = *self.drop_pending_since.get_or_insert(now);
-                let drop_ready = force_immediate_drop
-                    || desired == MIN_CONCURRENCY
-                    || cfg.drop_debounce.is_zero()
-                    || now.saturating_duration_since(since) >= cfg.drop_debounce;
-                if drop_ready {
-                    self.current_budget = desired;
-                    self.last_drop_at = Some(now);
-                    self.drop_pending_since = None;
-                }
-            }
-            std::cmp::Ordering::Greater => {
-                self.drop_pending_since = None;
-                let in_drop_cooldown =
-                    self.last_drop_at.is_some_and(|t| now.saturating_duration_since(t) < cfg.recovery_cooldown);
-                if in_drop_cooldown {
-                    self.rise_stable_since = None;
-                } else {
-                    let stable_since = *self.rise_stable_since.get_or_insert(now);
-                    let debounce_ok =
-                        cfg.rise_debounce.is_zero() || now.saturating_duration_since(stable_since) >= cfg.rise_debounce;
-                    let interval_ok =
-                        self.last_rise_at.is_none_or(|t| now.saturating_duration_since(t) >= cfg.step_up_interval);
-                    if debounce_ok && interval_ok {
-                        self.current_budget = (self.current_budget + 1).min(desired);
-                        self.last_rise_at = Some(now);
-                    }
-                }
-            }
-            std::cmp::Ordering::Equal => {
-                self.drop_pending_since = None;
-                self.rise_stable_since = None;
-            }
-        }
-
-        if was_initialized
-            && (self.current_budget > prev_budget
-                || self.pressure < prev_pressure
-                || self.backpressure < prev_backpressure)
-        {
+        if was_initialized && self.current_budget > prev_budget {
             self.recovery_epoch = self.recovery_epoch.wrapping_add(1);
             wake_eligible_waiters_locked(self);
         }
-    }
-
-    fn in_cooldown(&self, now: Instant, cfg: &GovernorConfig) -> bool {
-        let drop_cool = self.last_drop_at.is_some_and(|t| now.saturating_duration_since(t) < cfg.recovery_cooldown);
-        let bp_cool =
-            self.last_backpressure_at.is_some_and(|t| now.saturating_duration_since(t) < cfg.backpressure_cooldown);
-        drop_cool || bp_cool
     }
 
     fn is_folder_leased(&self, folder_key: Option<&Path>) -> bool {
@@ -345,21 +263,14 @@ impl GovernorState {
         if higher_waiting {
             return false;
         }
+        let budget = self.current_budget.max(MIN_CONCURRENCY);
         if priority == Priority::P0Foreground {
-            return self.active_by_priority[Priority::P0Foreground.index()] == 0
-                || self.active_total < self.current_budget.max(MIN_CONCURRENCY);
+            return self.active_by_priority[Priority::P0Foreground.index()] == 0 || self.active_total < budget;
         }
-        let cap = tier_cap(
-            self.current_budget,
-            self.pressure,
-            self.backpressure,
-            self.active_by_priority[Priority::P0Foreground.index()],
-            priority,
-        );
-        cap > 0 && self.active_total < cap
+        self.active_total < budget
     }
 
-    fn status(&self, now: Instant, cfg: &GovernorConfig) -> ConcurrencyStatus {
+    fn status(&self) -> ConcurrencyStatus {
         ConcurrencyStatus {
             hardware_cap: self.hardware_cap,
             auto_budget: self.current_budget,
@@ -376,61 +287,8 @@ impl GovernorState {
             pressure: self.pressure,
             backpressure: self.backpressure,
             backpressure_events: self.backpressure_events.len(),
-            in_cooldown: self.in_cooldown(now, cfg),
+            in_cooldown: false,
             env_override: self.env_override,
-        }
-    }
-}
-
-fn target_for_backpressure(hardware_cap: usize, state: BackpressureState) -> usize {
-    let cap = hardware_cap.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
-    match state {
-        BackpressureState::None => cap,
-        BackpressureState::Mild => ((cap * 2) / 3).max(1).min(cap.saturating_sub(1).max(1)),
-        BackpressureState::Moderate => (cap / 2).max(1),
-        BackpressureState::Severe => MIN_CONCURRENCY,
-    }
-}
-
-fn tier_cap(
-    budget: usize,
-    pressure: PressureLevel,
-    backpressure: BackpressureState,
-    active_p0: usize,
-    priority: Priority,
-) -> usize {
-    let budget = budget.max(MIN_CONCURRENCY);
-    let severe = pressure >= PressureLevel::Critical || backpressure >= BackpressureState::Severe;
-    let high = pressure >= PressureLevel::High || backpressure >= BackpressureState::Moderate;
-    let elevated = pressure >= PressureLevel::Elevated || backpressure >= BackpressureState::Mild;
-    match priority {
-        Priority::P0Foreground => budget,
-        Priority::P1Interactive => {
-            if severe && active_p0 > 0 {
-                0
-            } else {
-                budget
-            }
-        }
-        Priority::P2CrossBot => {
-            if severe {
-                0
-            } else if high {
-                (budget / 2).max(usize::from(budget >= 2))
-            } else if elevated {
-                budget.saturating_sub(1).max(1)
-            } else {
-                budget
-            }
-        }
-        Priority::P3Routine => {
-            if severe || backpressure >= BackpressureState::Moderate {
-                0
-            } else if high || elevated {
-                usize::from(active_p0 == 0)
-            } else {
-                budget.saturating_sub(1).max(1)
-            }
         }
     }
 }
@@ -496,13 +354,13 @@ impl Governor {
     #[cfg(test)]
     pub fn hardware_cap(&self) -> usize {
         let mut state = self.inner.state.locked();
-        state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false);
         state.hardware_cap
     }
 
     pub fn group_hardware_cap(&self) -> usize {
         let mut state = self.inner.state.locked();
-        state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false);
         let cap = state.hardware_cap;
         let group_cap = if state.honor_env_overrides { read_env_cap(ENV_GROUP_MAX) } else { None };
         group_cap.map_or(cap, |g| cap.min(g)).max(MIN_CONCURRENCY)
@@ -511,7 +369,7 @@ impl Governor {
     #[cfg(test)]
     pub fn current_budget_at(&self, now: Instant) -> usize {
         let mut state = self.inner.state.locked();
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         state.current_budget
     }
 
@@ -521,7 +379,7 @@ impl Governor {
 
     pub fn effective_group_limit_at(&self, configured: Option<u8>, now: Instant) -> usize {
         let mut state = self.inner.state.locked();
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         let auto = state.current_budget;
         let group_cap = if state.honor_env_overrides { read_env_cap(ENV_GROUP_MAX) } else { None };
         let cap = group_cap.map_or(auto, |g| auto.min(g)).max(MIN_CONCURRENCY);
@@ -537,8 +395,8 @@ impl Governor {
 
     pub fn status_at(&self, now: Instant) -> ConcurrencyStatus {
         let mut state = self.inner.state.locked();
-        state.recompute(now, &*self.inner.probe, &self.inner.config, true, false);
-        state.status(now, &self.inner.config)
+        state.recompute(now, &*self.inner.probe, &self.inner.config, true);
+        state.status()
     }
 
     pub fn record_backpressure(&self, kind: BackpressureKind, backend: &str) {
@@ -549,7 +407,7 @@ impl Governor {
         let mut state = self.inner.state.locked();
         state.backpressure_events.push_back(BackpressureEvent { at: now, kind });
         state.last_backpressure_at = Some(now);
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, true);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         tracing::info!(
             backend,
             kind = ?kind,
@@ -582,23 +440,19 @@ impl Governor {
     ) -> bool {
         let folder_key = isolation.shared_folder_key();
         let mut state = self.inner.state.locked();
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         if state.is_folder_leased(folder_key.as_deref()) {
             return false;
         }
+        let budget = state.current_budget.max(MIN_CONCURRENCY);
         let active_p0 = state.active_by_priority[Priority::P0Foreground.index()];
         if priority == Priority::P0Foreground {
             return active_p0.saturating_add(extra_planned) == 0
-                || state.active_total.saturating_add(extra_planned) < state.current_budget.max(MIN_CONCURRENCY);
-        }
-        let tier = tier_cap(state.current_budget, state.pressure, state.backpressure, active_p0, priority);
-        if tier == 0 {
-            return false;
+                || state.active_total.saturating_add(extra_planned) < budget;
         }
         let configured_limit = configured_max_threads.filter(|&v| v > 0);
-        let under_pressure = state.pressure >= PressureLevel::High || state.backpressure >= BackpressureState::Moderate;
-        if configured_limit.is_none() || under_pressure || state.env_override.is_some() {
-            state.active_total.saturating_add(extra_planned) < tier
+        if configured_limit.is_none() || state.env_override.is_some() {
+            state.active_total.saturating_add(extra_planned) < budget
         } else {
             true
         }
@@ -616,7 +470,7 @@ impl Governor {
     ) -> Option<GovernorPermit> {
         let folder_key = isolation.shared_folder_key();
         let mut state = self.inner.state.locked();
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         self.try_acquire_locked(&mut state, priority, folder_key, None)
     }
 
@@ -624,7 +478,7 @@ impl Governor {
         let folder_key = isolation.shared_folder_key();
         let (waiter_id, waiter_notify) = {
             let mut state = self.inner.state.locked();
-            state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false, false);
+            state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false);
             if let Some(permit) = self.try_acquire_locked(&mut state, priority, folder_key.clone(), None) {
                 return permit;
             }
@@ -645,7 +499,7 @@ impl Governor {
         loop {
             let _ = tokio::time::timeout(self.inner.config.wait_recheck_interval, waiter_notify.notified()).await;
             let mut state = self.inner.state.locked();
-            state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false, false);
+            state.recompute(Instant::now(), &*self.inner.probe, &self.inner.config, false);
             if let Some(permit) = self.try_acquire_locked(&mut state, priority, folder_key.clone(), Some(waiter_id)) {
                 state.waiters.retain(|w| w.id != waiter_id);
                 guard.armed = false;
@@ -705,7 +559,7 @@ impl Governor {
         if state.waiting_bots.is_empty() {
             return Vec::new();
         }
-        state.recompute(now, &*self.inner.probe, &self.inner.config, false, false);
+        state.recompute(now, &*self.inner.probe, &self.inner.config, false);
         if state.recovery_epoch == state.last_wake_epoch {
             Vec::new()
         } else {

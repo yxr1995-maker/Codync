@@ -20,8 +20,8 @@
 //! don't call each other by @-mention there), and a request from one wakes only the other.
 
 pub mod chats;
+#[cfg(test)]
 mod concurrency;
-use concurrency::HostResources;
 mod rooms;
 pub mod speak;
 pub mod work;
@@ -298,28 +298,18 @@ async fn dispatch_member(
     ctx: Arc<DispatchContext>,
     member: GroupMember,
     semaphore: Arc<Semaphore>,
-    pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
 ) -> MemberOutcome {
-    dispatch_member_inner(
-        &ctx,
-        &member,
-        Some(semaphore),
-        pressure_resources,
-        gate,
-        crate::concurrency::Priority::P1Interactive,
-    )
-    .await
+    dispatch_member_inner(&ctx, &member, Some(semaphore), gate, crate::concurrency::Priority::P1Interactive).await
 }
 
 async fn dispatch_member_pooled(
     ctx: Arc<DispatchContext>,
     member: GroupMember,
-    pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
     priority: crate::concurrency::Priority,
 ) -> MemberOutcome {
-    dispatch_member_inner(&ctx, &member, None, pressure_resources, gate, priority).await
+    dispatch_member_inner(&ctx, &member, None, gate, priority).await
 }
 
 struct GroupPermitGuard {
@@ -338,7 +328,6 @@ async fn dispatch_member_inner(
     ctx: &DispatchContext,
     member: &GroupMember,
     semaphore: Option<Arc<Semaphore>>,
-    pressure_resources: Arc<dyn HostResources>,
     gate: Arc<DispatchGate>,
     priority: crate::concurrency::Priority,
 ) -> MemberOutcome {
@@ -358,7 +347,7 @@ async fn dispatch_member_inner(
         member_gen: ctx.member_gen,
     };
     let permit = match semaphore {
-        Some(sem) => acquire_permit(&sem, pressure_resources, &gate).await,
+        Some(sem) => acquire_permit(&sem, &gate).await,
         None => None,
     };
     let _global_permit = if permit.is_none() {
@@ -575,25 +564,13 @@ async fn dispatch_member_inner(
     }
 }
 
-async fn acquire_permit(
-    semaphore: &Arc<Semaphore>,
-    resources: Arc<dyn HostResources>,
-    gate: &Arc<DispatchGate>,
-) -> Option<GatePermit> {
-    loop {
-        let pressure = concurrency::runtime_pressure_cap(&*resources);
-        let previous = gate.active.fetch_add(1, Ordering::SeqCst);
-        if pressure == 1 && previous > 0 {
-            gate.active.fetch_sub(1, Ordering::SeqCst);
-            let _ = tokio::time::timeout(Duration::from_millis(50), gate.notify.notified()).await;
-            continue;
-        }
-        if let Ok(permit) = semaphore.clone().acquire_owned().await {
-            return Some(GatePermit { _permit: permit, gate: gate.clone() });
-        }
-        gate.active.fetch_sub(1, Ordering::SeqCst);
-        return None;
+async fn acquire_permit(semaphore: &Arc<Semaphore>, gate: &Arc<DispatchGate>) -> Option<GatePermit> {
+    gate.active.fetch_add(1, Ordering::SeqCst);
+    if let Ok(permit) = semaphore.clone().acquire_owned().await {
+        return Some(GatePermit { _permit: permit, gate: gate.clone() });
     }
+    gate.active.fetch_sub(1, Ordering::SeqCst);
+    None
 }
 
 fn current(hub: &Hub, lane: &Lane, epoch: u64) -> bool {
@@ -643,7 +620,7 @@ fn group_meta_max_concurrency(hub: &Hub, group_id: &str) -> Option<u8> {
         .get("maxConcurrency")
         .and_then(Value::as_u64)
         .and_then(|n| u8::try_from(n).ok())
-        .filter(|&n| n >= 1 && n <= u8::try_from(concurrency::MAX_CONCURRENCY).unwrap_or(u8::MAX))
+        .filter(|&n| n >= 1 && n <= u8::try_from(crate::concurrency::MAX_CONCURRENCY).unwrap_or(u8::MAX))
 }
 
 /// Existing local agent bots or valid remote network addresses (not groups, not the group itself).
@@ -1198,7 +1175,6 @@ fn promote_next_queued_into_asks(
 
 async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64) -> Result<()> {
     let wake = hub.groups.room_wake(group_id);
-    let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
     let mut asked: HashMap<String, i64> = HashMap::new();
     let mut in_flight_shown: HashMap<String, i64> = HashMap::new();
     let mut budgets: HashMap<u64, BudgetState> = HashMap::new();
@@ -1254,15 +1230,13 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let dispatched_seq =
                 hub.store.messages_after(lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq)).unwrap_or(0);
             in_flight_shown.insert(member.id.clone(), dispatched_seq);
-            let resources = pressure_resources.clone();
             let mid = member.id.clone();
             let mgen = ask.member_gen;
             let bid = ask.budget_id;
             let round = ask.round;
             let handle = joins.spawn(async move {
                 let outcome =
-                    dispatch_member_pooled(ctx, member, resources, gate, crate::concurrency::Priority::P0Foreground)
-                        .await;
+                    dispatch_member_pooled(ctx, member, gate, crate::concurrency::Priority::P0Foreground).await;
                 (mid, mgen, outcome)
             });
             active.insert(ask.member_id, (mgen, bid, round, handle));
@@ -1329,14 +1303,13 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let dispatched_seq =
                 hub.store.messages_after(lane, 0, 1).ok().and_then(|v| v.last().map(|e| e.seq)).unwrap_or(0);
             in_flight_shown.insert(member.id.clone(), dispatched_seq);
-            let resources = pressure_resources.clone();
             let mid = member.id.clone();
             let mgen = ask.member_gen;
             let bid = ask.budget_id;
             let round = ask.round;
             let priority = ask_priority(hub, &ask, &member);
             let handle = joins.spawn(async move {
-                let outcome = dispatch_member_pooled(ctx, member, resources, gate, priority).await;
+                let outcome = dispatch_member_pooled(ctx, member, gate, priority).await;
                 (mid, mgen, outcome)
             });
             active.insert(ask.member_id, (mgen, bid, round, handle));
@@ -1777,9 +1750,6 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         return Ok(());
     }
     let baseline_kanban_rev = kanban_revision(hub, group_id);
-    let configured = group_meta_max_concurrency(hub, group_id).or(meta.max_concurrency);
-    let host_cap = hub.concurrency.group_hardware_cap();
-    let pressure_resources: Arc<dyn HostResources> = Arc::new(concurrency::SystemResources);
     // The group's limits (off by default): the room turn stops at the rounds or replies the user set.
     let limits = group(hub, group_id)?.limits;
     let (max_rounds, max_replies) = (limits.count(LimitKey::GroupRounds), limits.count(LimitKey::GroupReplies));
@@ -1822,8 +1792,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             capped = Some((LimitKey::GroupReplies, replies));
             break 'rounds;
         }
-        let pressure_cap = concurrency::runtime_pressure_cap(&*pressure_resources);
-        let effective = concurrency::effective_concurrency(&*pressure_resources, configured, host_cap, pressure_cap);
+        let effective = effective_limit(hub, group_id);
         let semaphore = Arc::new(Semaphore::new(effective));
         let gate = Arc::new(DispatchGate::default());
         let _ = gate.baseline_kanban_rev.set(baseline_kanban_rev);
@@ -1853,9 +1822,8 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             }
             let ctx = ctx.clone();
             let semaphore = semaphore.clone();
-            let resources = pressure_resources.clone();
             let gate = gate.clone();
-            joins.spawn(async move { dispatch_member(ctx, member, semaphore, resources, gate).await });
+            joins.spawn(async move { dispatch_member(ctx, member, semaphore, gate).await });
         }
         while let Some(joined) = joins.join_next().await {
             let outcome = match joined {

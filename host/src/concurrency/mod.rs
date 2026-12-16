@@ -16,7 +16,9 @@ pub use governor::{BackpressureKind, ConcurrencyStatus, Governor, GovernorPermit
 pub use governor::{ENV_GLOBAL_MAX, ENV_GROUP_MAX, GovernorConfig, parse_env_cap_str};
 #[cfg(test)]
 pub use probe::GIB;
-pub use probe::{MAX_CONCURRENCY, MEMORY_SAFE_FLOOR_BYTES, MIN_CONCURRENCY, PressureLevel, classify_pressure};
+pub use probe::MAX_CONCURRENCY;
+#[cfg(test)]
+pub use probe::{MIN_CONCURRENCY, PressureLevel, classify_pressure};
 
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

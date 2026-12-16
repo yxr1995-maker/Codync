@@ -617,14 +617,8 @@ async fn losing_member_dispatch_keeps_the_existing_flight() {
         since_user: vec![],
     });
     assert!(room.hub.groups.begin_member(&room.group, turn.epoch, &member.id));
-    let outcome = dispatch_member(
-        ctx,
-        member.clone(),
-        Arc::new(Semaphore::new(1)),
-        Arc::new(concurrency::SystemResources),
-        Arc::new(DispatchGate::default()),
-    )
-    .await;
+    let outcome =
+        dispatch_member(ctx, member.clone(), Arc::new(Semaphore::new(1)), Arc::new(DispatchGate::default())).await;
     assert_eq!(outcome.shown, 0);
     assert_eq!(room.hub.groups.inflight_len(&room.group), 1);
     assert!(!room.hub.groups.begin_member(&room.group, turn.epoch, &member.id));
@@ -2009,8 +2003,9 @@ async fn speak_report_acquires_and_releases_governor_slot() {
     let main = Lane::main(&room.group);
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
 
+    let cap = room.hub.concurrency.status().auto_budget;
     let mut held = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..cap {
         held.push(
             room.hub
                 .concurrency
@@ -2018,24 +2013,24 @@ async fn speak_report_acquires_and_releases_governor_slot() {
                 .await,
         );
     }
-    assert_eq!(room.hub.concurrency.status().active_count, 8);
+    assert_eq!(room.hub.concurrency.status().active_count, cap);
 
     // speak::report must wait for a Governor slot before starting member `a`.
     speak::report(&room.hub, "a", &crew, report("t1", "BLOCK hold_speak"));
     room.until(|| room.hub.concurrency.status().waiting_count == 1, "speak waits for governor permit").await;
     assert!(!room.asked("a"), "member must not run while governor slots are saturated");
 
-    // Free 1 slot -> member `a` starts and holds EXACTLY 1 permit (7 held + 1 speak = 8, neither 0 nor 2).
+    // Free 1 slot -> member `a` starts and holds EXACTLY 1 permit (cap-1 held + 1 speak = cap, neither 0 nor 2).
     held.pop();
     room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a starts speak turn").await;
     let during = room.hub.concurrency.status();
-    assert_eq!(during.active_count, 8, "speak turn must hold exactly 1 governor permit");
+    assert_eq!(during.active_count, cap, "speak turn must hold exactly 1 governor permit");
     assert_eq!(during.waiting_count, 0);
 
-    // Finish member `a` -> speak permit releases cleanly (back to 7).
+    // Finish member `a` -> speak permit releases cleanly (back to cap - 1).
     std::fs::write(room.dir.join("a/release"), "go").unwrap();
     room.until(|| room.replies(&main).len() == 1, "a completes speak reply").await;
-    room.until(|| room.hub.concurrency.status().active_count == 7, "speak permit released on completion").await;
+    room.until(|| room.hub.concurrency.status().active_count == cap - 1, "speak permit released on completion").await;
 
     // Re-saturate and stop while speak waits -> ask_member drops its waiting permit immediately and falls back home.
     held.push(

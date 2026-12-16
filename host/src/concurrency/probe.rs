@@ -251,14 +251,6 @@ pub(crate) fn parse_proc_loadavg(text: &str) -> Option<f64> {
     text.split_whitespace().next()?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// Computes the static hardware concurrency cap from CPU count and RAM, clamped to `1..=16`.
-pub fn hardware_cap(snapshot: &SystemSnapshot) -> usize {
-    let cpus = snapshot.logical_cpus.max(MIN_CONCURRENCY);
-    let ram_gib = snapshot.total_ram_bytes / GIB;
-    let ram_budget = usize::try_from((ram_gib / 3).max(MIN_CONCURRENCY as u64)).unwrap_or(MAX_CONCURRENCY);
-    cpus.min(ram_budget).clamp(MIN_CONCURRENCY, MAX_CONCURRENCY)
-}
-
 /// Evaluates system pressure across kernel memory pressure, `MemAvailable`, swap, PSI, and CPU load.
 pub fn classify_pressure(snapshot: &SystemSnapshot) -> PressureLevel {
     let mut level = PressureLevel::Normal;
@@ -354,15 +346,4 @@ pub fn classify_pressure(snapshot: &SystemSnapshot) -> PressureLevel {
     }
 
     level
-}
-
-/// Maps hardware cap and current [`PressureLevel`] to a target slot budget.
-pub fn target_for_pressure(hardware_cap: usize, level: PressureLevel) -> usize {
-    let cap = hardware_cap.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
-    match level {
-        PressureLevel::Normal => cap,
-        PressureLevel::Elevated => ((cap * 3) / 4).max(1).min(cap.saturating_sub(1).max(1)),
-        PressureLevel::High => (cap / 2).max(1),
-        PressureLevel::Critical => MIN_CONCURRENCY,
-    }
 }

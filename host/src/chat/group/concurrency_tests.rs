@@ -8,44 +8,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-const GIB: u64 = 1024 * 1024 * 1024;
-
-fn resources(cpus: usize, total_gib: u64, available_gib: u64) -> FakeResources {
-    FakeResources { logical_cpus: cpus, total_ram_bytes: total_gib * GIB, available_ram_bytes: available_gib * GIB }
+fn resources(_cpus: usize, _total_gib: u64, _available_gib: u64) -> FakeResources {
+    FakeResources
 }
 
 #[test]
-fn static_cap_hardware_examples() {
+fn static_cap_defaults_to_max_without_hardware_clamping() {
     let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
     let _env = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
-    let fixture = resources(4, 16, 8);
-    assert_eq!(host_concurrency_cap(&fixture), 4);
-    let fixture = resources(4, 8, 4);
-    assert_eq!(host_concurrency_cap(&fixture), 2);
-    let fixture = resources(8, 32, 16);
-    assert_eq!(host_concurrency_cap(&fixture), 8);
-}
-
-#[test]
-fn static_cap_never_leaves_1_to_16() {
-    let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
-    let _env = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
-    let fixture = resources(0, 0, 0);
-    assert_eq!(host_concurrency_cap(&fixture), 1);
-    let fixture = resources(1, 1, 1);
-    assert_eq!(host_concurrency_cap(&fixture), 1);
-    let fixture = resources(64, 1024, 512);
-    assert_eq!(host_concurrency_cap(&fixture), 16);
+    let _global = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
+    for fixture in [
+        resources(4, 16, 8),
+        resources(4, 8, 4),
+        resources(8, 32, 16),
+        resources(0, 0, 0),
+        resources(1, 1, 1),
+        resources(64, 1024, 512),
+    ] {
+        assert_eq!(host_concurrency_cap(&fixture), MAX_CONCURRENCY);
+    }
 }
 
 #[test]
 fn env_override_is_clamped_and_never_zero() {
     let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
     let _restore = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, None);
+    let _global = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
     let fixture = resources(4, 16, 8);
     {
         let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("9"));
-        assert_eq!(host_concurrency_cap(&fixture), 4);
+        assert_eq!(host_concurrency_cap(&fixture), 9);
     }
     {
         let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("1"));
@@ -53,27 +45,35 @@ fn env_override_is_clamped_and_never_zero() {
     }
     {
         let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("0"));
-        assert!(host_concurrency_cap(&fixture) >= 1);
+        assert_eq!(host_concurrency_cap(&fixture), MAX_CONCURRENCY);
     }
     {
         let _g = crate::concurrency::EnvGuard::set(&env_lock, ENV_OVERRIDE, Some("not-a-number"));
-        assert!(host_concurrency_cap(&fixture) >= 1);
+        assert_eq!(host_concurrency_cap(&fixture), MAX_CONCURRENCY);
     }
 }
 
 #[test]
-fn runtime_pressure_demotes_and_recovers() {
-    let mut fixture = resources(8, 16, 1);
-    assert_eq!(runtime_pressure_cap(&fixture), 1);
-    assert_eq!(effective_concurrency(&fixture, None, 8, runtime_pressure_cap(&fixture)), 1);
-    fixture.available_ram_bytes = 4 * GIB;
+fn runtime_pressure_throttling_disabled() {
+    let fixture = resources(8, 16, 1);
     assert_eq!(runtime_pressure_cap(&fixture), MAX_CONCURRENCY);
-    assert_eq!(effective_concurrency(&fixture, None, 8, runtime_pressure_cap(&fixture)), 8);
+    assert_eq!(effective_concurrency(&fixture, None, MAX_CONCURRENCY, runtime_pressure_cap(&fixture)), MAX_CONCURRENCY);
+    let fixture_more = resources(8, 16, 4);
+    assert_eq!(runtime_pressure_cap(&fixture_more), MAX_CONCURRENCY);
+    assert_eq!(
+        effective_concurrency(&fixture_more, None, MAX_CONCURRENCY, runtime_pressure_cap(&fixture_more)),
+        MAX_CONCURRENCY
+    );
 }
 
 #[test]
-fn configured_concurrency_cannot_exceed_host_cap() {
+fn configured_concurrency_respects_per_group_and_explicit_cap() {
     let fixture = resources(4, 8, 4);
+    assert_eq!(
+        effective_concurrency(&fixture, Some(16), MAX_CONCURRENCY, runtime_pressure_cap(&fixture)),
+        MAX_CONCURRENCY
+    );
+    assert_eq!(effective_concurrency(&fixture, Some(3), MAX_CONCURRENCY, runtime_pressure_cap(&fixture)), 3);
     assert_eq!(effective_concurrency(&fixture, Some(16), 2, runtime_pressure_cap(&fixture)), 2);
     assert_eq!(effective_concurrency(&fixture, None, 2, runtime_pressure_cap(&fixture)), 2);
     assert_eq!(effective_concurrency(&fixture, Some(0), 2, runtime_pressure_cap(&fixture)), 2);

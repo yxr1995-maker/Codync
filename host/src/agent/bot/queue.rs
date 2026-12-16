@@ -1413,8 +1413,9 @@ for line in sys.stdin:
         hub.store.save_bot(&cfg).expect("save bot");
         hub.spawn_bot(cfg.clone());
 
+        let cap = hub.concurrency.status().auto_budget;
         let mut held = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..cap {
             held.push(
                 hub.concurrency
                     .acquire(
@@ -1424,7 +1425,7 @@ for line in sys.stdin:
                     .await,
             );
         }
-        assert_eq!(hub.concurrency.status().active_count, 8);
+        assert_eq!(hub.concurrency.status().active_count, cap);
 
         let lane = Lane::main(&cfg.id);
         let e1 =
@@ -1510,8 +1511,9 @@ for line in sys.stdin:
         let created = hub.workflows.create(&hub, "CancelTest", Some(graph), None, None, None).expect("create wf");
         let wf_id = created["workflow"]["id"].as_str().expect("wf id").to_owned();
 
+        let cap = hub.concurrency.status().auto_budget;
         let mut held = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..cap {
             held.push(
                 hub.concurrency
                     .acquire(
@@ -1615,8 +1617,9 @@ for line in sys.stdin:
         let created2 = hub.workflows.create(&hub, "DrainStopTest2", Some(graph), None, None, None).expect("create wf2");
         let wf2_id = created2["workflow"]["id"].as_str().expect("wf2 id").to_owned();
 
+        let cap = hub.concurrency.status().auto_budget;
         let mut held = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..cap {
             held.push(
                 hub.concurrency
                     .acquire(
@@ -1661,7 +1664,7 @@ for line in sys.stdin:
         hub.send_cmd(&cfg.id, Cmd::WorkflowStop { step_id: step2.clone() }).expect("stop step2");
         hub.send_cmd(&cfg.id, Cmd::WorkflowStop { step_id: step1.clone() }).expect("stop step1");
 
-        // While all 8 permits remain held, BOTH steps must settle immediately and waiting_count must drop to 0.
+        // While all permits remain held, BOTH steps must settle immediately and waiting_count must drop to 0.
         tokio::time::timeout(Duration::from_secs(1), async {
             while hub.concurrency.status().waiting_count > 0
                 || hub.runtime(&cfg.id).status != BotStatus::Idle
@@ -1863,8 +1866,9 @@ for line in sys.stdin:
             notice.id
         };
 
+        let cap = hub.concurrency.status().auto_budget;
         let mut held = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..cap {
             held.push(
                 hub.concurrency
                     .acquire(
