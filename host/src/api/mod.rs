@@ -6,6 +6,8 @@ mod bots;
 mod browser;
 pub mod devices;
 pub(crate) mod distill;
+mod doc_revisions;
+mod docx_tools;
 mod events;
 mod files;
 mod folders;
@@ -190,7 +192,7 @@ async fn route(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value) -> Resul
     if method == "readFile" {
         return files::read(hub, &b).await;
     }
-    if let Some(result) = workspace::call(hub, caller, method, &b)? {
+    if let Some(result) = workspace::call(hub, caller, method, &b).await? {
         return Ok(result);
     }
     if let Some(result) = group_kanban::call(hub, method, &b)? {

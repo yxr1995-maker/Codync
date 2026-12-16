@@ -773,6 +773,7 @@ export interface VerifiedWorkspaceFile {
   kind: string
   size: number
   line?: number
+  paragraph?: number
   sheet?: string
   page?: number
 }

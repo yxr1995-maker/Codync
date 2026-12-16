@@ -202,3 +202,14 @@ test('decodeWireAnchor prioritizes page, line, and sheet anchors over quote valu
     { sheet: 'Summary', row: 2, column: 3, header: 'Notes', value: 'visual: foo' },
   )
 })
+
+test('parsePreviewAnchor parses paragraph and query source anchors cleanly', () => {
+  assert.deepEqual(
+    parsePreviewAnchor('codync-preview:contracts%2Fmsa.docx?para=5&q=indemnity%20cap'),
+    {
+      relativePath: 'contracts/msa.docx',
+      paragraph: 5,
+      query: 'indemnity cap',
+    },
+  )
+})

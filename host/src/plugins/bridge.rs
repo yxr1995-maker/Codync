@@ -1625,7 +1625,7 @@ pub(crate) fn resolve_existing_workspace_path(canon_root: &Path, parts: &[String
     Ok(canon)
 }
 
-fn resolve_write_workspace_target(canon_root: &Path, parts: &[String]) -> Result<PathBuf, BridgeError> {
+pub(crate) fn resolve_write_workspace_target(canon_root: &Path, parts: &[String]) -> Result<PathBuf, BridgeError> {
     let (parents, leaf) = parts.split_at(parts.len() - 1);
     let mut cur = canon_root.to_path_buf();
     for part in parents {

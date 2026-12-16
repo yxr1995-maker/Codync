@@ -46,11 +46,13 @@ export function canonicalAnnotationFileId(rawId: string): string {
 export function buildVerifiedFilePreviewTarget(file: {
   relativePath: string
   line?: number
+  paragraph?: number
   page?: number
   sheet?: string
 }): string {
   const params = new URLSearchParams()
   if (typeof file.line === 'number' && file.line > 0) params.set('line', String(file.line))
+  if (typeof file.paragraph === 'number' && file.paragraph > 0) params.set('para', String(file.paragraph))
   if (typeof file.page === 'number' && file.page > 0) params.set('page', String(file.page))
   if (file.sheet) params.set('sheet', file.sheet)
   const query = params.toString()

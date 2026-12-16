@@ -168,7 +168,13 @@ const bridge: CodyncBridge = {
     exportAttachmentFile: unavailable,
     openExternal() {},
   },
-  previews: { show: () => notice(''), hide: async () => {} },
+  previews: {
+    show: () => notice(''),
+    hide: async () => {},
+    saveBytes: () => notice({ saved: false }),
+    exportPdf: () => notice({ saved: false }),
+    pickDocx: async () => null,
+  },
   files: { begin: () => notice(null), write: async () => {}, finish: async () => {}, cancel: async () => {}, prepareTempForDrag: unavailable, startDrag: async () => false },
   app: {
     attended: async () => true,

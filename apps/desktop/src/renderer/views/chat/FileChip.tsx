@@ -9,6 +9,7 @@ export interface FileChipTarget {
   kind: FileChipKind | string
   size?: number
   line?: number
+  paragraph?: number
   page?: number
   sheet?: string
 }
@@ -31,6 +32,7 @@ function normalizeChipKind(kind: string): FileChipKind {
 
 function formatAnchor(file: FileChipTarget): string | null {
   if (typeof file.line === 'number' && file.line > 0) return `:L${file.line}`
+  if (typeof file.paragraph === 'number' && file.paragraph > 0) return `#P${file.paragraph}`
   if (typeof file.page === 'number' && file.page > 0) return `P.${file.page}`
   if (file.sheet) return file.sheet
   return null

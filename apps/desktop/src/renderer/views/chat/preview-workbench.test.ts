@@ -265,3 +265,102 @@ test('a preview tab in a second pane survives another bot unsplitting the panel'
   assert.deepEqual(workbench.layout('bot-a', merged), [{ tabs: ['details', 'settings', tab], shown: tab }])
   assert.deepEqual(workbench.layout('bot-b', merged), merged, 'the other bot never sees the preview tab')
 })
+
+test('draft vs reference isolation enforces a single active draft and read-only references', async () => {
+  const { isDocumentReadOnly } = await import('./preview-workbench.ts')
+  const workbench = new PreviewWorkbench()
+  const draftA = documentAt('draft-a.md')
+  const draftB = documentAt('draft-b.md')
+  const refDoc = documentAt('reference.pdf')
+  const attach = documentAt('upload.docx', attachment)
+
+  workbench.openDocument('bot-iso', draftA)
+  workbench.openDocument('bot-iso', draftB)
+  workbench.openDocument('bot-iso', refDoc)
+
+  workbench.setDocumentRole('bot-iso', draftA.id, 'draft')
+  workbench.setDocumentRole('bot-iso', refDoc.id, 'reference')
+  assert.equal(workbench.activeDraftId('bot-iso'), draftA.id)
+  assert.deepEqual(workbench.referenceIds('bot-iso'), [refDoc.id])
+  assert.equal(isDocumentReadOnly(draftA, workbench.documentRole('bot-iso', draftA.id)), false)
+  assert.equal(isDocumentReadOnly(refDoc, workbench.documentRole('bot-iso', refDoc.id)), true)
+  assert.equal(isDocumentReadOnly(attach, null), true)
+
+  const tpl = documentAt('templates/red-header.docx')
+  workbench.openDocument('bot-iso', tpl)
+  workbench.setDocumentRole('bot-iso', tpl.id, 'template')
+  assert.deepEqual(workbench.templateIds('bot-iso'), [tpl.id])
+  assert.equal(isDocumentReadOnly(tpl, workbench.documentRole('bot-iso', tpl.id)), true)
+
+  // Promoting draftB demotes draftA automatically, while keeping refDoc as reference and tpl as locked template.
+  workbench.setDocumentRole('bot-iso', draftB.id, 'draft')
+  assert.equal(workbench.activeDraftId('bot-iso'), draftB.id)
+  assert.equal(workbench.documentRole('bot-iso', draftA.id), null)
+  assert.equal(workbench.documentRole('bot-iso', refDoc.id), 'reference')
+  assert.equal(workbench.documentRole('bot-iso', tpl.id), 'template')
+})
+
+test('templates directory is inherently locked and hydrateHostRoles syncs host roles', async () => {
+  const { isDocumentReadOnly, isTemplateWorkspacePath } = await import('./preview-workbench.ts')
+  const workbench = new PreviewWorkbench()
+  const tpl = documentAt('templates/official.docx')
+  workbench.openDocument('bot-1', tpl)
+
+  assert.equal(isTemplateWorkspacePath('templates/official.docx'), true)
+  assert.equal(workbench.documentRole('bot-1', tpl.id), 'template')
+  assert.equal(isDocumentReadOnly(tpl, null), true)
+
+  // Attempting to unlock or demote a templates/ document is ignored.
+  workbench.setDocumentRole('bot-1', tpl.id, 'draft')
+  workbench.setDocumentRole('bot-1', tpl.id, null)
+  assert.equal(workbench.documentRole('bot-1', tpl.id), 'template')
+
+  const customTpl = documentAt('contracts/locked.docx')
+  const activeDraft = documentAt('drafts/letter.docx')
+  workbench.hydrateHostRoles('bot-1', {
+    'contracts/locked.docx': 'template',
+    'drafts/letter.docx': 'draft',
+  })
+  assert.equal(workbench.documentRole('bot-1', customTpl.id), 'template')
+  assert.equal(isDocumentReadOnly(customTpl, workbench.documentRole('bot-1', customTpl.id)), true)
+  assert.equal(workbench.documentRole('bot-1', activeDraft.id), 'draft')
+})
+
+test('hydrateHostRoles authoritatively prunes stale workspace roles while keeping templates/ locked', async () => {
+  const { isDocumentReadOnly } = await import('./preview-workbench.ts')
+  const workbench = new PreviewWorkbench()
+  const tpl = documentAt('templates/locked.docx')
+  const oldDraft = documentAt('drafts/old.docx')
+  const staleRef = documentAt('notes/stale-ref.md')
+  const attachRef = documentAt('upload.docx', attachment)
+
+  workbench.openDocument('bot-1', tpl)
+  workbench.openDocument('bot-1', oldDraft)
+  workbench.openDocument('bot-1', staleRef)
+  workbench.openDocument('bot-1', attachRef)
+
+  workbench.setDocumentRole('bot-1', tpl.id, 'template')
+  workbench.setDocumentRole('bot-1', oldDraft.id, 'draft')
+  workbench.setDocumentRole('bot-1', staleRef.id, 'reference')
+  workbench.setDocumentRole('bot-1', attachRef.id, 'reference')
+
+  // Host drops oldDraft & staleRef and assigns a new active draft without mentioning templates/locked.docx.
+  const nextDraft = documentAt('drafts/new.docx')
+  workbench.hydrateHostRoles('bot-1', {
+    'drafts/new.docx': 'draft',
+  })
+
+  assert.equal(workbench.documentRole('bot-1', oldDraft.id), null)
+  assert.equal(workbench.documentRole('bot-1', staleRef.id), null)
+  assert.equal(workbench.documentRole('bot-1', nextDraft.id), 'draft')
+  assert.equal(workbench.activeDraftId('bot-1'), nextDraft.id)
+  assert.equal(workbench.documentRole('bot-1', attachRef.id), 'reference')
+  assert.equal(workbench.documentRole('bot-1', tpl.id), 'template')
+  assert.deepEqual(workbench.templateIds('bot-1'), [tpl.id])
+  assert.equal(isDocumentReadOnly(tpl, workbench.documentRole('bot-1', tpl.id)), true)
+
+  // Even if Host sends an empty role map, templates/ remains locked and cannot be demoted.
+  workbench.hydrateHostRoles('bot-1', {})
+  assert.equal(workbench.documentRole('bot-1', nextDraft.id), null)
+  assert.equal(workbench.documentRole('bot-1', tpl.id), 'template')
+})

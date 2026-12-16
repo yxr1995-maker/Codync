@@ -11,7 +11,7 @@ import type { GalleryItem } from './gallery-items'
 import { sanitizePreviewError } from './file-preview-snippet'
 import { isUnknownMethodError } from './preview-panel'
 import { buildPreviewDocumentMenuItems, collectPreviewGalleryItems } from './preview-document-menu'
-import type { PreviewDocument } from './preview-workbench'
+import { usePreviewWorkbench, type PreviewDocument } from './preview-workbench'
 
 /** The preview's existing + opens documents, workspace files, chat gallery items, and permanent views in one native menu. */
 export function PreviewDocumentMenu({
@@ -37,6 +37,7 @@ export function PreviewDocumentMenu({
 }) {
   const store = useStore()
   const tr = useTr()
+  const workbench = usePreviewWorkbench()
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [files, setFiles] = useState<PreviewFile[]>([])
@@ -85,6 +86,7 @@ export function PreviewDocumentMenu({
       loading,
       error: error ? sanitizePreviewError(error) : '',
       truncated,
+      getRole: (id) => workbench.documentRole(botId, id),
       activateDocument,
       openDocument,
       openGalleryItem: onOpenGalleryItem,

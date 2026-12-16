@@ -385,6 +385,12 @@ export interface CodyncBridge {
     /** Serves these PDF bytes from an origin of its own until `hide`; the address to frame. */
     show(id: string, pdf: Uint8Array): Promise<string>
     hide(id: string): Promise<void>
+    /** Prompts native Save dialog and writes document bytes atomically. */
+    saveBytes(filename: string, bytes: Uint8Array): Promise<{ saved: boolean; filename?: string }>
+    /** Renders sanitized print HTML through an offscreen Chromium window to A4 PDF and saves via native dialog. */
+    exportPdf(filename: string, html: string): Promise<{ saved: boolean; filename?: string }>
+    /** Prompts native Open dialog for a local `.docx` template file and returns its filename and base64 bytes. */
+    pickDocx(): Promise<{ filename: string; dataBase64: string } | null>
   }
   files: {
     begin(file: SharedFile): Promise<string | null>

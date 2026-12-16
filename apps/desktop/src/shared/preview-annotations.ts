@@ -264,6 +264,8 @@ export function buildAnnotationReflow(existing: string, annotations: readonly Pr
 export function parsePreviewAnchor(href: string): {
   relativePath: string
   line?: number
+  paragraph?: number
+  query?: string
   sheet?: string
   row?: number
   column?: number
@@ -283,6 +285,8 @@ export function parsePreviewAnchor(href: string): {
   }
   const params = new URLSearchParams(match[2])
   const line = Number(params.get('line'))
+  const paragraph = Number(params.get('para'))
+  const query = params.get('q')?.trim() || undefined
   const row = Number(params.get('row'))
   const column = Number(params.get('column'))
   const page = Number(params.get('page'))
@@ -294,6 +298,8 @@ export function parsePreviewAnchor(href: string): {
   return {
     relativePath,
     ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
+    ...(Number.isSafeInteger(paragraph) && paragraph > 0 ? { paragraph } : {}),
+    ...(query ? { query } : {}),
     ...(params.has('sheet') ? { sheet: params.get('sheet') ?? '', row, column } : {}),
     ...(Number.isSafeInteger(page) && page > 0 ? { page } : {}),
     ...(selectionRectsPt ? { selectionRectsPt } : {}),

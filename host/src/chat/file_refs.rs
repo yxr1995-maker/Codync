@@ -24,6 +24,8 @@ pub struct VerifiedWorkspaceFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub paragraph: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
@@ -35,9 +37,12 @@ struct ParsedCandidate {
     relative_path: String,
     name: String,
     line: Option<u32>,
+    paragraph: Option<u32>,
     sheet: Option<String>,
     page: Option<u32>,
 }
+
+type VerifiedFileKey = (String, Option<u32>, Option<u32>, Option<String>, Option<u32>);
 
 /// Scans `markdown` for file references and returns up to `MAX_VERIFIED_FILE_REFS` deduplicated entries
 /// that exist as regular files inside `workspace_root` and pass all security checks.
@@ -54,7 +59,7 @@ pub fn extract_verified_workspace_files(markdown: &str, workspace_root: &Path) -
 
     let candidates = scan_markdown_candidates(markdown);
     let mut results = Vec::new();
-    let mut seen: HashSet<(String, Option<u32>, Option<String>, Option<u32>)> = HashSet::new();
+    let mut seen: HashSet<VerifiedFileKey> = HashSet::new();
 
     for raw in candidates {
         if results.len() >= MAX_VERIFIED_FILE_REFS {
@@ -63,7 +68,8 @@ pub fn extract_verified_workspace_files(markdown: &str, workspace_root: &Path) -
         let Some(parsed) = parse_candidate(&raw) else {
             continue;
         };
-        let dedup_key = (parsed.relative_path.clone(), parsed.line, parsed.sheet.clone(), parsed.page);
+        let dedup_key =
+            (parsed.relative_path.clone(), parsed.line, parsed.paragraph, parsed.sheet.clone(), parsed.page);
         if seen.contains(&dedup_key) {
             continue;
         }
@@ -79,6 +85,7 @@ pub fn extract_verified_workspace_files(markdown: &str, workspace_root: &Path) -
             kind,
             size,
             line: parsed.line,
+            paragraph: parsed.paragraph,
             sheet: parsed.sheet,
             page: parsed.page,
         });
@@ -506,6 +513,7 @@ fn parse_candidate(raw: &str) -> Option<ParsedCandidate> {
     let mut page: Option<u32> = None;
     let mut sheet: Option<String> = None;
     let mut line: Option<u32> = None;
+    let mut paragraph: Option<u32> = None;
 
     if let Some(frag) = fragment {
         let frag_trim = frag.trim();
@@ -521,6 +529,13 @@ fn parse_candidate(raw: &str) -> Option<ParsedCandidate> {
             if !val.is_empty() {
                 sheet = Some(percent_decode_lossy(val));
             }
+        } else if let Some(rest) = frag_lower.strip_prefix('p') {
+            let num_part = rest.split('-').next().unwrap_or_default();
+            if let Ok(num) = num_part.parse::<u32>()
+                && num > 0
+            {
+                paragraph = Some(num);
+            }
         } else if let Some(rest) = frag_lower.strip_prefix('l') {
             let num_part = rest.split('-').next().unwrap_or_default();
             if let Ok(num) = num_part.parse::<u32>()
@@ -531,9 +546,12 @@ fn parse_candidate(raw: &str) -> Option<ParsedCandidate> {
         }
     }
 
-    let (path_str, suffix_line) = strip_line_suffix(before_hash);
+    let (path_str, suffix_line, suffix_para) = strip_line_or_para_suffix(before_hash);
     if line.is_none() {
         line = suffix_line;
+    }
+    if paragraph.is_none() {
+        paragraph = suffix_para;
     }
 
     let mut clean_path = path_str.trim();
@@ -545,16 +563,19 @@ fn parse_candidate(raw: &str) -> Option<ParsedCandidate> {
     let relative_path = parts.join("/");
     let name = parts.last()?.clone();
 
-    Some(ParsedCandidate { parts, relative_path, name, line, sheet, page })
+    Some(ParsedCandidate { parts, relative_path, name, line, paragraph, sheet, page })
 }
 
-fn strip_line_suffix(raw: &str) -> (&str, Option<u32>) {
-    // Handle `:L42`, `:42`, `:L42:10`, `:42:10`, `:L42-L50`, `:42-50`.
+fn strip_line_or_para_suffix(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    // Handle `:L42`, `:42`, `:L42:10`, `:42:10`, `:L42-L50`, `:42-50`, and `:P5`.
     let Some((head, tail)) = raw.rsplit_once(':') else {
-        return (raw, None);
+        return (raw, None, None);
     };
+    if let Some(para) = parse_para_token(tail) {
+        return (head, None, Some(para));
+    }
     if let Some(parsed) = parse_line_token(tail) {
-        return (head, Some(parsed));
+        return (head, Some(parsed), None);
     }
     // Check for `path:line:col` where tail is numeric column.
     if !tail.is_empty()
@@ -562,9 +583,19 @@ fn strip_line_suffix(raw: &str) -> (&str, Option<u32>) {
         && let Some((head2, line_tok)) = head.rsplit_once(':')
         && let Some(parsed) = parse_line_token(line_tok)
     {
-        return (head2, Some(parsed));
+        return (head2, Some(parsed), None);
     }
-    (raw, None)
+    (raw, None, None)
+}
+
+fn parse_para_token(token: &str) -> Option<u32> {
+    let start_tok = token.split('-').next().unwrap_or(token);
+    let digits = start_tok.strip_prefix('P').or_else(|| start_tok.strip_prefix('p'))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = digits.parse::<u32>().ok()?;
+    (num > 0).then_some(num)
 }
 
 fn parse_line_token(token: &str) -> Option<u32> {
@@ -837,12 +868,13 @@ Only `real.rs` outside fences and HTML is verified.
 
     #[test]
     fn enforces_max_32_deduplicated_hits_per_message() {
+        use std::fmt::Write as _;
         let ws = TempWorkspace::new("cap32");
         let mut md = String::new();
         for idx in 0..40 {
             let rel = format!("files/f{idx:02}.txt");
             ws.write(&rel, b"x");
-            md.push_str(&format!("`{rel}` "));
+            let _ = write!(md, "`{rel}` ");
         }
         let hits = extract_verified_workspace_files(&md, &ws.root);
         assert_eq!(hits.len(), MAX_VERIFIED_FILE_REFS);
@@ -873,5 +905,18 @@ Only `real.rs` outside fences and HTML is verified.
         assert_eq!(verified[0]["relativePath"], "docs/summary.pdf");
         assert_eq!(verified[0]["page"], 2);
         assert_eq!(verified[0]["kind"], "pdf");
+    }
+
+    #[test]
+    fn parses_docx_paragraph_anchors() {
+        let ws = TempWorkspace::new("para");
+        ws.write("contracts/msa.docx", b"PK\x03\x04");
+        let hits = extract_verified_workspace_files(
+            "Clause check: `contracts/msa.docx#P5` and `contracts/msa.docx:P12`.",
+            &ws.root,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].paragraph, Some(5));
+        assert_eq!(hits[1].paragraph, Some(12));
     }
 }

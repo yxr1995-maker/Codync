@@ -3,6 +3,8 @@ import type { AttachmentPreviewTarget } from '@shared/preview'
 
 export interface PluginPreviewAnchor {
   line?: number
+  paragraph?: number
+  query?: string
   sheet?: string
   row?: number
   column?: number

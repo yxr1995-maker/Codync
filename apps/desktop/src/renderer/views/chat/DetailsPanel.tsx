@@ -108,7 +108,7 @@ export function splitPanel(botId: string) {
  * any extension views, and group settings. Beside one of the bot's threads (`thread`) the panel leaves that thread's own
  * tab out, its Terminal opens in the thread's folder, and `sideChat` (the bot's chat) is one more view; beside a plan thread, so is its plan (`plan`).
  */
-export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat, plan, openPreview, onComposerDraft, onSendText, sentPickCards, onMarkPickSent, onOpenGalleryItem }: {
+export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCard, share, close, focusComposer, docked, thread, sideChat, plan, openPreview, onSendToSideAsk, onComposerDraft, onSendText, sentPickCards, onMarkPickSent, onOpenGalleryItem }: {
   botId: string
   routineId: string | null
   editGroup: () => void
@@ -128,6 +128,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
   /** The plan, as a view beside a plan thread (`PlanPanel`). */
   plan?: ReactNode
   openPreview?: (target: string) => void
+  onSendToSideAsk?: (text: string) => void
   onComposerDraft?: (text: string) => void
   onSendText?: PickSendFn
   sentPickCards?: ReadonlySet<string>
@@ -311,11 +312,13 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                       key={pane.shown}
                       tabId={pane.shown}
                       botId={botId}
+                      documentId={shownPreview?.id ?? null}
                       initialPath={shownPreview?.source === 'workspace' ? shownPreview.path : null}
                       focus={shownPreview?.focus ?? null}
                       attachment={shownPreview?.attachment ?? null}
                       visual={shownPreview?.visual ?? null}
                       onOpenPreview={openPreview}
+                      onSendToSideAsk={onSendToSideAsk}
                       onDraft={onComposerDraft}
                       onSend={onSendText}
                       pickSent={shownPreview?.visual ? sentPickCards?.has(pickCardKey(shownPreview.visual.entryId, shownPreview.visual.index)) ?? false : false}

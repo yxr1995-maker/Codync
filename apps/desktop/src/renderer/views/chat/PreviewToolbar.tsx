@@ -26,6 +26,8 @@ export interface PreviewToolbarProps {
   onSearchStep?: (delta: -1 | 1) => void
   onDownload?: () => void
   onClose?: () => void
+  roleBadge?: React.ReactNode
+  extraControls?: React.ReactNode
 }
 
 function toolbarFileIcon(filename: string): string {
@@ -69,6 +71,8 @@ export function PreviewToolbar({
   onSearchStep,
   onDownload,
   onClose,
+  roleBadge,
+  extraControls,
 }: PreviewToolbarProps) {
   const tr = useTr()
   const [searchOpen, setSearchOpen] = useState(false)
@@ -106,11 +110,13 @@ export function PreviewToolbar({
         <div className="preview-toolbar-left">
           <Icon name={fileIconName ?? toolbarFileIcon(filename)} size={14} color="var(--secondary)" />
           <span className="preview-toolbar-filename" title={filename}>{filename}</span>
+          {roleBadge}
           {chipText ? (
             <span className="preview-toolbar-page preview-tb-optional">{chipText}</span>
           ) : null}
         </div>
         <div className="preview-toolbar-controls">
+          {extraControls}
           {onZoomPercentChange ? (
             <>
               <button
@@ -187,8 +193,8 @@ export function PreviewToolbar({
             <button
               type="button"
               className="preview-tb-btn preview-tb-optional"
-              title="Locate"
-              aria-label="Locate"
+              title={tr('Locate')}
+              aria-label={tr('Locate')}
               onClick={onLocate}
             >
               <LocateTargetIcon />
@@ -305,6 +311,7 @@ export function PreviewSelectionPopover({
   bottomY,
   hasText,
   onAnnotate,
+  onRewrite,
   onCopy,
   onDismiss,
 }: {
@@ -313,6 +320,7 @@ export function PreviewSelectionPopover({
   bottomY?: number
   hasText: boolean
   onAnnotate: () => void
+  onRewrite?: () => void
   onCopy?: () => void
   onDismiss?: () => void
 }) {
@@ -355,6 +363,9 @@ export function PreviewSelectionPopover({
       >
         {tr('Annotation')}
       </button>
+      {hasText && onRewrite ? (
+        <button type="button" onClick={onRewrite}>{tr('Rewrite')}</button>
+      ) : null}
       {hasText && onCopy ? (
         <button type="button" onClick={onCopy}>{tr('Copy')}</button>
       ) : null}
@@ -367,6 +378,7 @@ export function PreviewContextMenu({
   y,
   hasText,
   onAnnotate,
+  onRewrite,
   onCopy,
   onDismiss,
 }: {
@@ -374,6 +386,7 @@ export function PreviewContextMenu({
   y: number
   hasText: boolean
   onAnnotate: () => void
+  onRewrite?: () => void
   onCopy?: () => void
   onDismiss: () => void
 }) {
@@ -416,6 +429,17 @@ export function PreviewContextMenu({
         <span>{tr('Annotation')}</span>
         <span className="preview-context-shortcut">⇧⌘X</span>
       </button>
+      {hasText && onRewrite ? (
+        <button
+          type="button"
+          onClick={() => {
+            onDismiss()
+            onRewrite()
+          }}
+        >
+          <span>{tr('Rewrite')}</span>
+        </button>
+      ) : null}
       {hasText && onCopy ? (
         <button
           type="button"
