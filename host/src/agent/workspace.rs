@@ -15,6 +15,33 @@ pub fn workflow_path(id: &str) -> PathBuf {
     service::data_dir().join("workflows").join(id)
 }
 
+/// Whether `folder` is a workflow's default Codync-managed workspace (`workflows/<id>`).
+pub fn is_workflow_folder(folder: &str) -> bool {
+    is_direct_child_folder(&service::data_dir().join("workflows"), folder)
+}
+
+fn canonical_pair(anchor: &std::path::Path, folder: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = std::path::Path::new(trimmed);
+    if !candidate.is_absolute() && anchor.is_absolute() {
+        return None;
+    }
+    Some((crate::concurrency::canonicalize_folder(anchor), crate::concurrency::canonicalize_folder(candidate)))
+}
+
+/// Whether `folder` resolves directly under `root` (one component deeper), rejecting empty paths, `.`, and `..`.
+pub(crate) fn is_direct_child_folder(root: &std::path::Path, folder: &str) -> bool {
+    canonical_pair(root, folder)
+        .is_some_and(|(canon_root, canon)| canon.parent() == Some(canon_root.as_path()) && canon.file_name().is_some())
+}
+
+fn is_same_folder(target: &std::path::Path, cwd: &str) -> bool {
+    canonical_pair(target, cwd).is_some_and(|(canon_target, canon)| canon == canon_target)
+}
+
 /// `cfg` is a bot working in its own folder.
 pub fn is_managed(cfg: &BotConfig) -> bool {
     !cfg.is_thread() && own_folder(cfg).is_some()
@@ -25,10 +52,25 @@ pub fn is_managed(cfg: &BotConfig) -> bool {
 pub fn own_folder(cfg: &BotConfig) -> Option<PathBuf> {
     // A thread without a bot works in a folder of its own, unless the user picked one (`chat::work::plain`).
     if cfg.plain && cfg.is_thread() && crate::chat::work::plain::is_own_folder(&cfg.cwd) {
-        return Some(PathBuf::from(&cfg.cwd));
+        return Some(PathBuf::from(cfg.cwd.trim()));
     }
     let dir = path(cfg.owner());
-    (!cfg.is_group() && std::path::Path::new(&cfg.cwd) == dir).then_some(dir)
+    (!cfg.is_group() && is_same_folder(&dir, &cfg.cwd)).then_some(dir)
+}
+
+/// Whether `cwd` is `cfg`'s (or its plain thread's) Codync-managed own folder (`bots/<owner>/workspace` or
+/// `threads/<task>`).
+pub fn is_own_folder_for(cfg: &BotConfig, cwd: &str) -> bool {
+    if cfg.plain && crate::chat::work::plain::is_own_folder(cwd) {
+        return true;
+    }
+    !cfg.is_group() && is_same_folder(&path(cfg.owner()), cwd)
+}
+
+/// Whether `cwd` is a Codync-managed bot/thread own folder or workflow workspace that allows concurrent turns
+/// without same-folder serialization.
+pub fn is_own_or_workflow_folder(cfg: &BotConfig, cwd: &str) -> bool {
+    is_own_folder_for(cfg, cwd) || is_workflow_folder(cwd)
 }
 
 /// The bot's default project (its first), if it has one.
@@ -233,5 +275,74 @@ mod tests {
             assert!(check_project_folder(&link.to_string_lossy()).is_err(), "symlink to {target} should be rejected");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_and_workflow_folder_matching_normalizes_paths_and_rejects_traversal() {
+        let bot_id = format!("ws-own-{}", uuid::Uuid::new_v4());
+        let own_dir = path(&bot_id);
+        let own_str = own_dir.to_string_lossy().into_owned();
+        let cfg = crate::chat::calls::context::tests::bot(&bot_id, "OwnBot", &own_str);
+
+        assert_eq!(own_folder(&cfg), Some(own_dir.clone()));
+        assert!(is_managed(&cfg));
+        assert!(is_own_folder_for(&cfg, &own_str));
+        assert!(is_own_folder_for(&cfg, &format!("{own_str}/")));
+        assert!(is_own_folder_for(&cfg, &format!("{own_str}/.")));
+        assert!(is_own_or_workflow_folder(&cfg, &format!("{own_str}/")));
+
+        assert!(!is_own_folder_for(&cfg, ""));
+        assert!(!is_own_folder_for(&cfg, "   "));
+        assert!(!is_own_folder_for(&cfg, "workspace"));
+        assert!(!is_own_folder_for(&cfg, &format!("{own_str}/..")));
+        assert!(!is_own_folder_for(&cfg, &format!("{own_str}/sub")));
+
+        let mut trailing_cfg = cfg.clone();
+        trailing_cfg.cwd = format!("{own_str}/");
+        assert_eq!(own_folder(&trailing_cfg), Some(own_dir.clone()));
+
+        let mut group_cfg = cfg.clone();
+        group_cfg.id = format!("{}room", crate::store::GROUP_CHAT_PREFIX);
+        assert!(own_folder(&group_cfg).is_none());
+        assert!(!is_own_folder_for(&group_cfg, &own_str));
+
+        let wf_root = service::data_dir().join("workflows");
+        let wf_dir = workflow_path("wf-norm");
+        let wf_str = wf_dir.to_string_lossy().into_owned();
+        assert!(is_workflow_folder(&wf_str));
+        assert!(is_workflow_folder(&format!("{wf_str}/")));
+        assert!(is_workflow_folder(&format!("{wf_str}/.")));
+        assert!(is_own_or_workflow_folder(&cfg, &wf_str));
+        assert!(!is_workflow_folder(""));
+        assert!(!is_workflow_folder("wf-norm"));
+        assert!(!is_workflow_folder(&wf_root.to_string_lossy()));
+        assert!(!is_workflow_folder(&format!("{}/.", wf_root.display())));
+        assert!(!is_workflow_folder(&format!("{}/..", wf_root.display())));
+        assert!(!is_workflow_folder(&format!("{wf_str}/..")));
+        assert!(!is_workflow_folder(&format!("{wf_str}/nested")));
+
+        let plain_task_id = uuid::Uuid::new_v4().to_string();
+        let plain_dir = service::data_dir().join("threads").join(&plain_task_id);
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+        assert!(crate::chat::work::plain::is_own_folder(&plain_str));
+        assert!(crate::chat::work::plain::is_own_folder(&format!("{plain_str}/")));
+        assert!(!crate::chat::work::plain::is_own_folder(&format!("{plain_str}/..")));
+        assert!(!crate::chat::work::plain::is_own_folder(&format!("{plain_str}/sub")));
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp_root = std::env::temp_dir().join(format!("codync-canon-{}", uuid::Uuid::new_v4()));
+            let child = tmp_root.join("wf-1");
+            std::fs::create_dir_all(&child).expect("mkdir canon test");
+            let canon_root = tmp_root.canonicalize().expect("canon root");
+            if let Ok(rel) = child.strip_prefix("/private") {
+                let var_path = Path::new("/").join(rel);
+                assert!(is_direct_child_folder(&canon_root, &var_path.to_string_lossy()));
+            } else {
+                let priv_path = Path::new("/private").join(child.strip_prefix("/").unwrap_or(&child));
+                assert!(is_direct_child_folder(&canon_root, &priv_path.to_string_lossy()));
+            }
+            let _ = std::fs::remove_dir_all(&tmp_root);
+        }
     }
 }

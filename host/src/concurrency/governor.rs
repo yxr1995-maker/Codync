@@ -604,12 +604,10 @@ impl Governor {
         }
     }
 
-    #[cfg(test)]
     pub fn try_acquire(&self, priority: Priority, isolation: &WorkIsolation) -> Option<GovernorPermit> {
         self.try_acquire_at(priority, isolation, Instant::now())
     }
 
-    #[cfg(test)]
     pub fn try_acquire_at(
         &self,
         priority: Priority,

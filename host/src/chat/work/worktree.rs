@@ -152,7 +152,16 @@ fn root() -> PathBuf {
 
 /// Whether `cwd` is in a worktree Codync made.
 pub fn is_worktree(cwd: &str) -> bool {
-    Path::new(cwd).starts_with(root())
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let root = root();
+    let path = Path::new(trimmed);
+    path.starts_with(&root)
+        || (path.is_absolute()
+            && crate::concurrency::canonicalize_folder(path)
+                .starts_with(crate::concurrency::canonicalize_folder(&root)))
 }
 
 /// The top folder of the checkout `cwd` is in (`git rev-parse --show-toplevel`: a repository's own, or one of its
@@ -1059,5 +1068,26 @@ mod tests {
         assert!(!in_repo(&plain));
         assert!(create(&plain, BOT, &task(), "x").await.is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn is_worktree_normalizes_trailing_slash_and_symlinks_and_rejects_relative() {
+        let wt = root().join("bot-1").join("task-1");
+        let wt_str = wt.to_string_lossy().into_owned();
+        assert!(is_worktree(&wt_str));
+        assert!(is_worktree(&format!("{wt_str}/")));
+        assert!(is_worktree(&format!("  {wt_str}/sub  ")));
+        assert!(!is_worktree(""));
+        assert!(!is_worktree("   "));
+        assert!(!is_worktree("worktrees/bot-1/task-1"));
+        assert!(!is_worktree("/tmp/some-other-folder"));
+
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::create_dir_all(&wt).expect("mkdir worktree");
+            let canon = wt.canonicalize().expect("canonicalize worktree");
+            assert!(is_worktree(&canon.to_string_lossy()));
+            let _ = std::fs::remove_dir_all(root().join("bot-1"));
+        }
     }
 }

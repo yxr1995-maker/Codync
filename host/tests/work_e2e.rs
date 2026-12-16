@@ -3521,3 +3521,43 @@ async fn plan_tools_are_a_plan_threads_alone_and_plan_opens_from_the_chat() {
     );
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[tokio::test]
+async fn own_folder_runs_concurrently_and_shared_folder_never_blocks_foreground_chat() {
+    let host = Host::start().await;
+
+    // 1. Multiple own_folder tasks run concurrently even with maxThreads: null, without locking foreground chat.
+    let own_bot = host.fixture_bot("Mika", "work_agent.py", "").await;
+    host.call("updateBot", json!({"id": own_bot, "maxThreads": null})).await;
+    host.reply(&own_bot, "ADD Own1|HOLD:own1").await;
+    host.reply(&own_bot, "ADD Own2|HOLD:own2").await;
+    task(&host, &own_bot, "Own1", "working").await;
+    task(&host, &own_bot, "Own2", "working").await;
+    wait("both own_folder prompts", async || {
+        let dir = host.workspace(&own_bot);
+        (!task_prompts_in(&dir, "Own1").is_empty() && !task_prompts_in(&dir, "Own2").is_empty()).then_some(())
+    })
+    .await;
+    host.reply(&own_bot, "foreground ping").await;
+    release(&host, &own_bot, "own1");
+    release(&host, &own_bot, "own2");
+    task(&host, &own_bot, "Own1", "done").await;
+    task(&host, &own_bot, "Own2", "done").await;
+
+    // 2. External non-git folder serializes same-folder tasks, while foreground chat stays completely unblocked.
+    let (ext_bot, ext_dir) = project_bot(&host, 3).await;
+    host.reply(&ext_bot, "ADD Ext1|HOLD:ext1").await;
+    task(&host, &ext_bot, "Ext1", "working").await;
+    wait("Ext1 prompt in external folder", async || task_prompts_in(&ext_dir, "Ext1").pop()).await;
+    host.reply(&ext_bot, "ADD Ext2|HOLD:ext2").await;
+    assert_eq!(task(&host, &ext_bot, "Ext2", "waiting").await["status"], "waiting");
+
+    host.reply(&ext_bot, "foreground during shared folder lock").await;
+    assert_eq!(task(&host, &ext_bot, "Ext2", "waiting").await["status"], "waiting");
+
+    std::fs::write(ext_dir.join("release-ext1"), "").unwrap();
+    task(&host, &ext_bot, "Ext1", "done").await;
+    task(&host, &ext_bot, "Ext2", "working").await;
+    std::fs::write(ext_dir.join("release-ext2"), "").unwrap();
+    task(&host, &ext_bot, "Ext2", "done").await;
+}

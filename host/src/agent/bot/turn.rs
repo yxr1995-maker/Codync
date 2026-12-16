@@ -157,6 +157,12 @@ impl Actor {
         hidden: bool,
         done_tx: &mpsc::UnboundedSender<Done>,
     ) -> Result<()> {
+        // Resolve the turn's final working directory (gone-folder recovery / git worktree creation) before
+        // `begin_task_source` (sandbox ceiling) and permit classification so worktrees are never misclassified as
+        // `SharedFolder` and non-contended threads start directly without flashing `"Queued"`.
+        self.leave_gone_folder().await;
+        // A new thread that works beside another in one repository does so in a worktree of its own.
+        let prompt_text = self.enter_worktree(text).await;
         self.begin_task_source();
         // Every entry point reaches here after setting this turn's ceiling: a Turbo process left over from a freer
         // turn must not answer it. This covers threads, routines, follow-ups and user messages as well as requests.
@@ -215,37 +221,48 @@ impl Actor {
             }
             work::request_wait::begin_turn(&self.hub, &self.cfg.id, self.cfg.owner(), &req_id, access);
         }
-        if hidden {
-            self.hidden_turn();
-        } else {
-            self.relay_turn(&lane, entry_ids, text).await;
+        let starting_activity = match (self.compacting.is_some(), hidden) {
+            (true, _) => "Summarizing the earlier conversation…",
+            (false, true) => "Picking up where it left off…",
+            (false, false) => "Starting…",
+        };
+        let needs_permit = self.active_group.is_none() && self.turn_permit.is_none();
+        if needs_permit && let Some(permit) = self.try_acquire_turn_permit_now()? {
+            self.turn_permit = Some(permit);
         }
-        // A reply turn is marked only once its prompt is out and its replies are relayed (`queue`): a restart before
-        // that sends them again from their notices, and resuming as well would hand them over twice.
-        self.set_inflight(self.resumes() && self.reply_hops.is_none());
+        let has_permit = !needs_permit || self.turn_permit.is_some();
         // A message the host wrote in the user's place (`from: host`) isn't the user asking.
         let typed = |id: &&String| self.hub.store.entry(id).is_some_and(|e| e.data["from"] != "host");
         let message = if from_user { entry_ids.iter().rev().find(typed).cloned() } else { None };
         self.hub.set_runtime(&self.id(), |r| {
             r.status = BotStatus::Working;
-            r.activity = match (self.compacting.is_some(), hidden) {
-                (true, _) => "Summarizing the earlier conversation…",
-                (false, true) => "Picking up where it left off…",
-                (false, false) => "Starting…",
-            }
-            .into();
+            r.activity = if has_permit { starting_activity } else { "Queued" }.into();
             r.started_at = Some(now_ms());
             r.lane = Some(lane.clone());
             r.message = message;
         });
 
-        self.leave_gone_folder().await;
-        // A new thread that works beside another in one repository does so in a worktree of its own.
-        let text = &self.enter_worktree(text).await;
-        if self.active_group.is_none() && self.turn_permit.is_none() {
+        if !has_permit {
             let permit = self.acquire_turn_permit().await?;
             self.turn_permit = Some(permit);
+            self.set_activity(starting_activity);
         }
+        let before_login = (self.cfg.backend.clone(), self.cfg.login_profile.clone());
+        if hidden {
+            self.hidden_turn();
+        } else {
+            self.relay_turn(&lane, entry_ids, text).await;
+            if self.cfg.is_thread()
+                && !self.cfg.is_group_chat()
+                && (&self.cfg.backend, &self.cfg.login_profile) != (&before_login.0, &before_login.1)
+            {
+                self.hub.ceilings.set(&self.cfg.id, work::ceiling_of(&self.hub, &self.cfg).0);
+            }
+        }
+        // A reply turn is marked only once its prompt is out and its replies are relayed (`queue`): a restart before
+        // that sends them again from their notices, and resuming as well would hand them over twice.
+        self.set_inflight(self.resumes() && self.reply_hops.is_none());
+        let text = &prompt_text;
         // Memory files changed since (in an editor, say) reach the opening or the next notice.
         let (hub, cfg) = (self.hub.clone(), self.cfg.as_owner());
         let _ = tokio::task::spawn_blocking(move || memory::files::scan(&hub, &cfg)).await;
@@ -840,14 +857,24 @@ impl Actor {
         None
     }
 
-    pub(super) async fn acquire_turn_permit(&mut self) -> Result<crate::concurrency::GovernorPermit> {
-        use super::{Cmd, PermitCancelKind, PermitWaitCancelled};
+    fn try_acquire_turn_permit_now(&mut self) -> Result<Option<crate::concurrency::GovernorPermit>> {
+        use super::{PermitCancelKind, PermitWaitCancelled};
         if self.shutting_down {
             return Err(anyhow!(PermitWaitCancelled(PermitCancelKind::Shutdown)));
         }
         if let Some(kind) = self.take_pending_permit_cancel() {
             return Err(anyhow!(PermitWaitCancelled(kind)));
         }
+        let (priority, isolation) = self.turn_priority_and_isolation();
+        Ok(self.hub.concurrency.try_acquire(priority, &isolation))
+    }
+
+    pub(super) async fn acquire_turn_permit(&mut self) -> Result<crate::concurrency::GovernorPermit> {
+        use super::{Cmd, PermitCancelKind, PermitWaitCancelled};
+        if let Some(permit) = self.try_acquire_turn_permit_now()? {
+            return Ok(permit);
+        }
+        self.set_activity("Queued");
         let (priority, isolation) = self.turn_priority_and_isolation();
         let acquire_fut = self.hub.concurrency.acquire(priority, isolation);
         tokio::pin!(acquire_fut);
@@ -924,8 +951,15 @@ impl Actor {
             Priority::P1Interactive
         };
         let is_wt = work::is_worktree(&self.cfg.cwd);
-        let read_only = self.cfg.plan || self.active_group.is_some();
-        let isolation = WorkIsolation::classify(Some(&self.cfg.cwd), is_wt, read_only);
+        let managed_own = crate::agent::workspace::is_own_or_workflow_folder(&self.cfg, &self.cfg.cwd);
+        // Main bot chat (non-thread, non-workflow) and group chat rooms never block on or hold a
+        // directory lease so background threads cannot starve foreground user turns or ask_chat/reports.
+        let chat_only = !self.cfg.in_box() && self.active_workflow.is_none();
+        let isolation = if self.cfg.plan || self.active_group.is_some() || managed_own || chat_only {
+            WorkIsolation::ReadOnlyOrChat
+        } else {
+            WorkIsolation::classify(Some(&self.cfg.cwd), is_wt, false)
+        };
         (priority, isolation)
     }
 
@@ -1171,6 +1205,7 @@ fn activity<'a>(tools: &'a [Value], seg: &Seg) -> (Option<&'a str>, Option<SegKi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LockExt;
 
     #[test]
     fn a_forced_stop_names_what_the_turn_was_doing() {
@@ -1548,5 +1583,262 @@ mod tests {
         let _ = room_actor.finish_turn(&Ok(json!({"stopReason": "end_turn"})), None);
         assert_eq!(rx.await.expect("room turn reply").expect("room succeeded"), None);
         assert_ne!(hub.store.entry(&room_entry.id).expect("room entry").data["final"], json!(true));
+    }
+
+    #[test]
+    fn own_and_workflow_threads_and_main_bot_foreground_bypass_shared_folder_lock() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("8"));
+
+        let hub = crate::chat::calls::context::tests::hub();
+        let owner_id = format!("own-turn-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&owner_id);
+        let own_str = own_dir.to_string_lossy().into_owned();
+
+        let owner_cfg = crate::chat::calls::context::tests::bot(&owner_id, "OwnOwner", &own_str);
+        let owner_actor = super::super::fallback::tests::actor_with(owner_cfg.clone(), hub.clone());
+        let (owner_prio, owner_iso) = owner_actor.turn_priority_and_isolation();
+        assert_eq!(owner_prio, crate::concurrency::Priority::P0Foreground);
+        assert_eq!(owner_iso, crate::concurrency::WorkIsolation::ReadOnlyOrChat);
+
+        let thread_cfg = |suffix: &str, cwd: &str, plain: bool| BotConfig {
+            id: format!("{}{suffix}", crate::store::THREAD_PREFIX),
+            thread_of: Some(owner_id.clone()),
+            plain,
+            ..crate::chat::calls::context::tests::bot(&format!("{}{suffix}", crate::store::THREAD_PREFIX), "Th", cwd)
+        };
+
+        let mut t_bot = super::super::fallback::tests::actor_with(thread_cfg("t1", &own_str, false), hub.clone());
+        t_bot.task_source = Source::Bot;
+        let (p1, iso1) = t_bot.turn_priority_and_isolation();
+        assert_eq!(
+            (p1, iso1.clone()),
+            (crate::concurrency::Priority::P1Interactive, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+
+        let mut t_user = super::super::fallback::tests::actor_with(thread_cfg("t2", &own_str, false), hub.clone());
+        t_user.task_source = Source::User;
+        let (p2, iso2) = t_user.turn_priority_and_isolation();
+        assert_eq!(
+            (p2, iso2.clone()),
+            (crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+
+        let plain_task_id = uuid::Uuid::new_v4().to_string();
+        let plain_dir = crate::service::data_dir().join("threads").join(&plain_task_id);
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+        let mut t_plain = super::super::fallback::tests::actor_with(thread_cfg("tp", &plain_str, true), hub.clone());
+        t_plain.task_source = Source::User;
+        let (pp, isop) = t_plain.turn_priority_and_isolation();
+        assert_eq!(
+            (pp, isop.clone()),
+            (crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+
+        let wf_dir = crate::agent::workspace::workflow_path(&format!("wf-turn-{}", uuid::Uuid::new_v4()));
+        let wf_str = wf_dir.to_string_lossy().into_owned();
+        let mut t_wf = super::super::fallback::tests::actor_with(
+            crate::chat::calls::context::tests::bot(&owner_id, "WfOwner", &wf_str),
+            hub.clone(),
+        );
+        t_wf.active_workflow = Some("step-1".into());
+        let (pwf, isowf) = t_wf.turn_priority_and_isolation();
+        assert_eq!(
+            (pwf, isowf.clone()),
+            (crate::concurrency::Priority::P3Routine, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+
+        let mut group_cfg = crate::chat::calls::context::tests::bot(
+            &format!("{}g1", crate::store::GROUP_CHAT_PREFIX),
+            "GroupRoom",
+            &own_str,
+        );
+        group_cfg.thread_of = None;
+        let group_actor = super::super::fallback::tests::actor_with(group_cfg, hub.clone());
+        assert_eq!(group_actor.turn_priority_and_isolation().1, crate::concurrency::WorkIsolation::ReadOnlyOrChat);
+
+        // All own_folder, plain, workflow, and foreground turns acquire permits simultaneously without blocking.
+        let _g0 = hub.concurrency.try_acquire(owner_prio, &owner_iso).expect("owner fg permit");
+        let _g1 = hub.concurrency.try_acquire(p1, &iso1).expect("own_folder bot thread permit");
+        let _g2 = hub.concurrency.try_acquire(p2, &iso2).expect("own_folder user thread permit");
+        let _gp = hub.concurrency.try_acquire(pp, &isop).expect("plain own_folder permit");
+        let _gw = hub.concurrency.try_acquire(pwf, &isowf).expect("workflow folder permit");
+
+        let _ = std::fs::remove_dir_all(&plain_dir);
+    }
+
+    #[test]
+    fn external_folder_serializes_background_threads_but_never_blocks_main_bot_chat_or_ask_chat() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("8"));
+
+        let hub = crate::chat::calls::context::tests::hub();
+        let ext_dir = std::env::temp_dir().join(format!("codync-turn-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        let ext_str = ext_dir.to_string_lossy().into_owned();
+
+        let owner_cfg = crate::chat::calls::context::tests::bot("ext-owner", "ExtOwner", &ext_str);
+        let make_thread = |id_suffix: &str| BotConfig {
+            id: format!("{}{id_suffix}", crate::store::THREAD_PREFIX),
+            thread_of: Some(owner_cfg.id.clone()),
+            ..crate::chat::calls::context::tests::bot(
+                &format!("{}{id_suffix}", crate::store::THREAD_PREFIX),
+                "ExtThread",
+                &ext_str,
+            )
+        };
+
+        let mut th1 = super::super::fallback::tests::actor_with(make_thread("e1"), hub.clone());
+        th1.task_source = Source::Bot;
+        let (p1, iso1) = th1.turn_priority_and_isolation();
+        assert_eq!(p1, crate::concurrency::Priority::P1Interactive);
+        assert_eq!(iso1, crate::concurrency::WorkIsolation::SharedFolder(ext_dir.clone()));
+
+        let mut th2 = super::super::fallback::tests::actor_with(make_thread("e2"), hub.clone());
+        th2.task_source = Source::Routine { id: "r1".into(), run: "run1".into() };
+        let (p2, iso2) = th2.turn_priority_and_isolation();
+        assert_eq!(p2, crate::concurrency::Priority::P3Routine);
+        assert_eq!(iso2, crate::concurrency::WorkIsolation::SharedFolder(ext_dir.clone()));
+
+        // While thread 1 holds the external SharedFolder lease, thread 2 and workflow on external dir wait.
+        let held = hub.concurrency.try_acquire(p1, &iso1).expect("ext thread 1 acquires");
+        assert!(hub.concurrency.try_acquire(p2, &iso2).is_none(), "second external thread must serialize");
+
+        let mut wf_ext = super::super::fallback::tests::actor_with(owner_cfg.clone(), hub.clone());
+        wf_ext.active_workflow = Some("wf-ext-step".into());
+        let (pwf, isowf) = wf_ext.turn_priority_and_isolation();
+        assert_eq!(
+            (pwf, isowf.clone()),
+            (crate::concurrency::Priority::P3Routine, crate::concurrency::WorkIsolation::SharedFolder(ext_dir.clone()))
+        );
+        assert!(hub.concurrency.try_acquire(pwf, &isowf).is_none(), "workflow on external dir must still serialize");
+
+        // Main bot foreground user message AND ask_chat/TaskAnswer NEVER block on that SharedFolder lease.
+        let main_fg = super::super::fallback::tests::actor_with(owner_cfg.clone(), hub.clone());
+        let (p_fg, iso_fg) = main_fg.turn_priority_and_isolation();
+        assert_eq!(
+            (p_fg, iso_fg.clone()),
+            (crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+        let fg_permit = hub.concurrency.try_acquire(p_fg, &iso_fg);
+        assert!(fg_permit.is_some(), "main bot foreground turn must not block on external SharedFolder lease");
+
+        let mut main_ask = super::super::fallback::tests::actor_with(owner_cfg, hub.clone());
+        main_ask.host_turn = Some(HostTurn::TaskAnswer);
+        let (p_ask, iso_ask) = main_ask.turn_priority_and_isolation();
+        assert_eq!(
+            (p_ask, iso_ask.clone()),
+            (crate::concurrency::Priority::P1Interactive, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+        );
+        assert!(
+            hub.concurrency.try_acquire(p_ask, &iso_ask).is_some(),
+            "ask_chat TaskAnswer must not deadlock behind thread SharedFolder lease"
+        );
+
+        drop(fg_permit);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
+    #[tokio::test]
+    async fn start_turn_reports_queued_while_blocked_and_never_flashes_queued_when_permit_is_free() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let ext_dir = std::env::temp_dir().join(format!("codync-start-queued-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        let ext_str = ext_dir.to_string_lossy().into_owned();
+
+        let owner_id = format!("start-owner-{}", uuid::Uuid::new_v4());
+        let owner_cfg = crate::chat::calls::context::tests::bot(&owner_id, "StartOwner", &ext_str);
+        hub.store.save_bot(&owner_cfg).expect("save owner");
+
+        // Part 1: External folder thread waits behind an active SharedFolder lease -> shows "Queued", then "Starting…".
+        let th_id = format!("{}queued", crate::store::THREAD_PREFIX);
+        let th_cfg = BotConfig {
+            id: th_id.clone(),
+            thread_of: Some(owner_id.clone()),
+            backend: "nonexistent-test-backend".into(),
+            ..crate::chat::calls::context::tests::bot(&th_id, "QueuedThread", &ext_str)
+        };
+        hub.store.save_bot(&th_cfg).expect("save thread");
+        let lane = Lane::main(&th_id);
+        let entry = hub.store.insert_entry(&lane, EntryKind::User, 1, &json!({"text": "hi"})).expect("insert entry");
+
+        let blocker = hub
+            .concurrency
+            .try_acquire(
+                crate::concurrency::Priority::P3Routine,
+                &crate::concurrency::WorkIsolation::SharedFolder(ext_dir.clone()),
+            )
+            .expect("hold external folder lock");
+
+        let mut actor = super::super::fallback::tests::actor_with(th_cfg, hub.clone());
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        let entry_id = entry.id.clone();
+        let first_done_tx = done_tx.clone();
+        let handle = tokio::spawn(async move {
+            let _ = actor.start_turn(lane, &[entry_id], "hi", false, &first_done_tx).await;
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rt = hub.runtime(&th_id);
+            if rt.status == BotStatus::Working && rt.activity == "Queued" {
+                break;
+            }
+            assert_ne!(rt.activity, "Starting…", "blocked turn must not show Starting… before acquiring permit");
+            assert!(Instant::now() < deadline, "timed out waiting for Queued runtime activity: {rt:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(hub.runtime(&th_id).activity, "Queued", "activity must stay Queued until permit is released");
+
+        drop(blocker);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("start_turn finishes after permit")
+            .expect("join ok");
+        assert_eq!(hub.runtime(&th_id).activity, "Starting…", "activity switches to Starting… once permit is granted");
+
+        // Part 2: Uncontended own_folder thread starts directly in "Starting…" without flashing "Queued".
+        let own_owner_id = format!("own-direct-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&own_owner_id);
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        let own_str = own_dir.to_string_lossy().into_owned();
+        let own_owner_cfg = crate::chat::calls::context::tests::bot(&own_owner_id, "OwnDirect", &own_str);
+        hub.store.save_bot(&own_owner_cfg).expect("save own owner");
+
+        let own_th_id = format!("{}direct", crate::store::THREAD_PREFIX);
+        let own_th_cfg = BotConfig {
+            id: own_th_id.clone(),
+            thread_of: Some(own_owner_id.clone()),
+            backend: "nonexistent-test-backend".into(),
+            ..crate::chat::calls::context::tests::bot(&own_th_id, "DirectThread", &own_str)
+        };
+        hub.store.save_bot(&own_th_cfg).expect("save own thread");
+        let own_lane = Lane::main(&own_th_id);
+        let own_entry =
+            hub.store.insert_entry(&own_lane, EntryKind::User, 1, &json!({"text": "go"})).expect("insert own entry");
+
+        let _fg_held = hub
+            .concurrency
+            .try_acquire(crate::concurrency::Priority::P0Foreground, &crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+            .expect("hold foreground permit");
+        let mut rx = hub.events.subscribe();
+        let mut own_actor = super::super::fallback::tests::actor_with(own_th_cfg, hub.clone());
+        let _ = own_actor.start_turn(own_lane, &[own_entry.id], "go", false, &done_tx).await;
+
+        assert_eq!(hub.runtime(&own_th_id).activity, "Starting…");
+        let mut saw_bot_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "bot" {
+                saw_bot_event = true;
+                let serialized = serde_json::to_string(&ev["bot"]).expect("serialize bot event");
+                assert!(!serialized.contains("\"Queued\""), "uncontended thread must never flash Queued: {serialized}");
+            }
+        }
+        assert!(saw_bot_event, "expected bot runtime event during start_turn");
+
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
     }
 }

@@ -491,7 +491,7 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
                 // A bot's own folder keeps all its work in one place, with its versions (`agent::versions`); a routine's
                 // run and another bot's request work where the bot said.
                 let beside = task.source.own()
-                    && crate::agent::workspace::own_folder(&thread).is_none()
+                    && !crate::agent::workspace::is_own_or_workflow_folder(&thread, &thread.cwd)
                     && worktree::wanted(task.setup.place, cfg.worktree_mode, &thread.cwd, &others);
                 task.place = if task.worktree.is_some() || beside { Place::Worktree } else { Place::Folder };
                 task.thread = Some(thread.id.clone());
@@ -559,16 +559,20 @@ fn task_isolation_for_plan(
     if is_join {
         let has_wt = inherited.is_some() || task.worktree.as_ref().is_some_and(|w| w.left == worktree::Left::InUse);
         let cwd = inherited.map(|w| w.path.as_str()).or(before_folder).map_or_else(|| task.folder(cfg), str::to_owned);
+        if !has_wt && crate::agent::workspace::is_own_or_workflow_folder(cfg, &cwd) {
+            return WorkIsolation::ReadOnlyOrChat;
+        }
         return WorkIsolation::classify(Some(&cwd), has_wt, false);
     }
     let cwd = match &task.source {
         Source::Routine { id, .. } => hub.routines.folder(id).unwrap_or_else(|| task.folder(cfg)),
         _ => task.folder(cfg),
     };
+    if crate::agent::workspace::is_own_or_workflow_folder(cfg, &cwd) {
+        return WorkIsolation::ReadOnlyOrChat;
+    }
     let has_wt = task.worktree.as_ref().is_some_and(worktree::usable)
-        || (task.source.own()
-            && crate::agent::workspace::own_folder(cfg).is_none()
-            && worktree::wanted(task.setup.place, cfg.worktree_mode, &cwd, others));
+        || (task.source.own() && worktree::wanted(task.setup.place, cfg.worktree_mode, &cwd, others));
     WorkIsolation::classify(Some(&cwd), has_wt, false)
 }
 
@@ -1483,5 +1487,151 @@ mod tests {
         assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Working);
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_folder_and_workflow_folder_run_multiple_tasks_concurrently_without_shared_folder_lock() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("4"));
+
+        let hub = hub();
+        let bot_id = format!("b-own-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&bot_id);
+        std::fs::create_dir_all(&own_dir).expect("mkdir own workspace");
+        let own_str = own_dir.to_string_lossy().into_owned();
+        let cfg = BotConfig { max_threads: None, ..bot(&bot_id, "OwnConc", &own_str) };
+        hub.store.save_bot(&cfg).expect("save owner");
+
+        let with_source = |title: &str, order: i64, source: Source, cwd: Option<&str>| -> Task {
+            let mut t = task(title, Status::Waiting, order);
+            t.source = source;
+            t.setup.cwd = cwd.map(str::to_owned);
+            t
+        };
+
+        let t1 = with_source("T1", 0, Source::Bot, None);
+        let t2 = with_source("T2", 1, Source::Bot, Some(&own_str));
+        let t3 = with_source("T3", 2, Source::User, Some(&own_str));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t1, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "bot own_folder task must be exempt from SharedFolder lock"
+        );
+        let own_slash = format!("{own_str}/");
+        let t1_slash = with_source("T1-slash", 0, Source::Bot, Some(&own_slash));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t1_slash, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "trailing-slash own_folder task must remain exempt from SharedFolder lock"
+        );
+
+        let wf_id = format!("wf-{}", uuid::Uuid::new_v4());
+        let wf_dir = crate::agent::workspace::workflow_path(&wf_id);
+        std::fs::create_dir_all(&wf_dir).expect("mkdir workflow workspace");
+        let wf_str = wf_dir.to_string_lossy().into_owned();
+        let t_wf = with_source("WF1", 3, Source::Bot, Some(&wf_str));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t_wf, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "workflow workspace task must be exempt from SharedFolder lock"
+        );
+        let wf_slash = format!("{wf_str}/");
+        let t_wf_slash = with_source("WF1-slash", 4, Source::Bot, Some(&wf_slash));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t_wf_slash, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "trailing-slash workflow workspace task must remain exempt from SharedFolder lock"
+        );
+
+        let box_ = [t1, t2, t3];
+        hub.store
+            .kv_set(&format!("{}{bot_id}", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("save box");
+
+        // Even while a foreground ReadOnlyOrChat turn holds a slot, all 3 own_folder tasks plan concurrently.
+        let _fg = hub
+            .concurrency
+            .try_acquire(crate::concurrency::Priority::P0Foreground, &crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+            .expect("fg permit");
+        let planned = tasks::change(&hub, &bot_id, |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["T1", "T2", "T3"], "own_folder tasks must not serialize on SharedFolder");
+        assert!(
+            planned.start.iter().all(|(thread, _)| thread.cwd == own_str),
+            "all own_folder tasks stay in own_folder"
+        );
+
+        let plain_cfg = BotConfig { plain: true, ..bot("b-plain", "Plain", "/tmp") };
+        let plain_task_id = uuid::Uuid::new_v4().to_string();
+        let plain_dir = super::super::plain::own_folder(&plain_task_id).expect("plain own folder");
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+        let mut t_plain = with_source("Plain1", 5, Source::User, Some(&plain_str));
+        t_plain.id = plain_task_id;
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &plain_cfg, &t_plain, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "plain thread own_folder task must be exempt from SharedFolder lock"
+        );
+        let _ = std::fs::remove_dir_all(&plain_dir);
+
+        let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
+        let _ = std::fs::remove_dir_all(&wf_dir);
+    }
+
+    #[test]
+    fn external_folder_retains_shared_folder_serialization_even_when_owner_has_projects() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("4"));
+
+        let hub = hub();
+        let ext_dir = std::env::temp_dir().join(format!("codync-dispatch-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        let ext_str = ext_dir.to_string_lossy().into_owned();
+
+        // Owner whose own workspace is an external folder (not bots/<id>/workspace).
+        let cfg_ext = BotConfig { max_threads: None, ..bot("b-ext", "ExtBot", &ext_str) };
+        hub.store.save_bot(&cfg_ext).expect("save ext bot");
+        let e1 =
+            Task { setup: Setup { cwd: Some(ext_str.clone()), ..Setup::default() }, ..task("E1", Status::Waiting, 0) };
+        let e2 =
+            Task { setup: Setup { cwd: Some(ext_str.clone()), ..Setup::default() }, ..task("E2", Status::Waiting, 1) };
+        hub.store
+            .kv_set(&format!("{}b-ext", tasks::PREFIX), &serde_json::to_string(&[e1, e2]).expect("json"))
+            .expect("save box");
+        let planned = tasks::change(&hub, "b-ext", |tasks| plan(&hub, &cfg_ext, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["E1"], "external SharedFolder tasks still serialize");
+        assert_eq!(
+            tasks::load(&hub.store, "b-ext").iter().find(|t| t.title == "E2").map(|t| t.status),
+            Some(Status::Waiting)
+        );
+
+        // Owner in own_folder with an external project still gets SharedFolder when running non-worktree in ext_dir.
+        let own_bot_id = format!("b-ownproj-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&own_bot_id);
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        let cfg_own = BotConfig {
+            projects: vec![ext_str.clone()],
+            ..bot(&own_bot_id, "OwnWithProj", &own_dir.to_string_lossy())
+        };
+        let t_proj = Task { setup: Setup { cwd: Some(ext_str), ..Setup::default() }, ..task("P1", Status::Waiting, 0) };
+        let iso = task_isolation_for_plan(&hub, &cfg_own, &t_proj, None, None, &[], false);
+        assert!(
+            matches!(iso, crate::concurrency::WorkIsolation::SharedFolder(ref p) if p == &ext_dir),
+            "task in external project directory must keep SharedFolder protection: {iso:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
     }
 }

@@ -10,7 +10,7 @@ pub mod probe;
 #[cfg(test)]
 mod tests;
 
-pub use folder_guard::WorkIsolation;
+pub use folder_guard::{WorkIsolation, canonicalize_folder};
 pub use governor::{BackpressureKind, ConcurrencyStatus, Governor, GovernorPermit, Priority};
 #[cfg(test)]
 pub use governor::{ENV_GLOBAL_MAX, ENV_GROUP_MAX, GovernorConfig, parse_env_cap_str};
