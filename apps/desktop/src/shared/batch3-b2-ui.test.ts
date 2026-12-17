@@ -234,16 +234,21 @@ test('isUnknownMethodError and auto-concurrency old-host fallback behave silentl
   assert.equal(storeOk.concurrencyStatus?.activeCount, 1)
 })
 
-test('UI subtraction removed manual concurrency controls while preserving non-concurrency limits', () => {
+test('UI restores single-entry manual concurrency controls while keeping slow brake and duplicate panels off', () => {
   const botEditor = readFileSync(new URL('../renderer/views/bots/BotEditorView.tsx', import.meta.url), 'utf8')
+  const newBot = readFileSync(new URL('../renderer/views/bots/NewBotView.tsx', import.meta.url), 'utf8')
+  const groupEditor = readFileSync(new URL('../renderer/views/bots/GroupEditorView.tsx', import.meta.url), 'utf8')
   const details = readFileSync(new URL('../renderer/views/chat/DetailsPanel.tsx', import.meta.url), 'utf8')
   const limits = readFileSync(new URL('../renderer/views/bots/Limits.tsx', import.meta.url), 'utf8')
   const workRows = readFileSync(new URL('../renderer/views/chat/WorkRows.tsx', import.meta.url), 'utf8')
   const computers = readFileSync(new URL('../renderer/views/settings/ComputersView.tsx', import.meta.url), 'utf8')
   const statusRow = readFileSync(new URL('../renderer/views/ConcurrencyStatusRow.tsx', import.meta.url), 'utf8')
 
+  assert.match(limits, /<ValueRow label="Threads at once"/)
   assert.doesNotMatch(botEditor, /Threads at once/)
-  assert.doesNotMatch(details, /Group concurrency limit/)
+  assert.doesNotMatch(newBot, /Threads at once/)
+  assert.match(details, /<ValueRow label="Group concurrency limit"/)
+  assert.doesNotMatch(groupEditor, /Group concurrency limit/)
   assert.doesNotMatch(limits, /spec=\{SLOW\}/)
   assert.doesNotMatch(workRows, /title="Slow down near usage limit"/)
   assert.match(limits, /spec=\{PAUSE\}/)

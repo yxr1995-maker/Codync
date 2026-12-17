@@ -536,3 +536,10 @@ button.member-row:hover {
   opacity: 0.4;
   pointer-events: none;
 }
+
+/* Threads at once: the number typed in under the Unlimited / Specific number choice. */
+.threads-input {
+  width: 64px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

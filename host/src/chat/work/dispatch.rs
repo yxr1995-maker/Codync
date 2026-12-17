@@ -1650,4 +1650,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ext_dir);
         let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
     }
+
+    #[test]
+    fn high_max_threads_caps_plan_at_global_16_budget_and_defers_remaining() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _g1 = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
+        let _g2 = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GROUP_MAX, None);
+
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-cap16-{}", uuid::Uuid::new_v4()));
+        let subs: Vec<_> = (0..20).map(|i| dir.join(format!("d{i}"))).collect();
+        for s in &subs {
+            std::fs::create_dir_all(s).expect("mkdir");
+        }
+        let hub = hub();
+        hub.concurrency.set_honor_env_overrides(true);
+        let cfg = BotConfig { max_threads: Some(20), ..bot("b-cap16", "Cap16", dir.to_str().expect("dir str")) };
+        hub.store.save_bot(&cfg).expect("saved");
+
+        let box_: Vec<Task> = subs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Task {
+                setup: Setup { cwd: Some(p.to_string_lossy().into_owned()), ..Setup::default() },
+                order: i64::try_from(i).expect("index fits i64"),
+                ..Task::waiting(&format!("t{i}"), "x", None, None, 0)
+            })
+            .collect();
+        hub.store
+            .kv_set(&format!("{}b-cap16", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-cap16", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.len(), 16, "maxThreads=20 must be capped by global budget 16 in plan");
+        assert_eq!(tasks::load(&hub.store, "b-cap16").iter().filter(|t| t.status == Status::Waiting).count(), 4);
+        assert!(hub.concurrency.has_waiting_bots(), "deferred waiting tasks must register bot for wake");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

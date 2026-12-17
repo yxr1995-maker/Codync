@@ -24,7 +24,8 @@ test('host limits filter the picker to levels this computer can run', () => {
   assert.deepEqual(groupConcurrencyOptions(4, t).map((option) => option.label), ['Auto (up to 4)', '1', '2', '4'])
   assert.deepEqual(groupConcurrencyOptions(2, t).map((option) => option.label), ['Auto (up to 2)', '1', '2'])
   assert.deepEqual(groupConcurrencyOptions(8, t).map((option) => option.label), ['Auto (up to 8)', '1', '2', '4', '6', '8'])
-  assert.deepEqual(groupConcurrencyOptions(null, t).map((option) => option.label), ['Auto', '1', '2', '4', '6', '8'])
+  assert.deepEqual(groupConcurrencyOptions(16, t).map((option) => option.label), ['Auto (up to 16)', '1', '2', '4', '6', '8', '12', '16'])
+  assert.deepEqual(groupConcurrencyOptions(null, t).map((option) => option.label), ['Auto', '1', '2', '4', '6', '8', '12', '16'])
   assert.equal(hostConcurrencyCap(meta({ hostMaxConcurrency: 4 })), 4)
   assert.equal(hostConcurrencyCap(meta({ hostMaxConcurrency: 0 })), null)
   assert.equal(hostConcurrencyCap(meta({ hostMaxConcurrency: -2 })), null)
@@ -71,20 +72,24 @@ test('parsing keeps host hints but a save sends only writable fields', () => {
   })
 })
 
-test('DetailsPanel removes manual Group concurrency limit picker and shows read-only Auto concurrency status', () => {
-  assert.doesNotMatch(details, /<ValueRow label="Group concurrency limit"/)
+test('DetailsPanel restores manual Group concurrency limit picker while keeping Auto concurrency status', () => {
+  const groupEditor = readFileSync(new URL('../bots/GroupEditorView.tsx', import.meta.url), 'utf8')
+  assert.match(details, /<ValueRow label="Group concurrency limit"/)
+  assert.doesNotMatch(groupEditor, /Group concurrency limit/)
   assert.match(details, /<ValueRow label="Who answers">/)
   assert.match(details, /useConcurrencyStatus\(store,\s*store\.connection\.kind === 'online'\)/)
   assert.match(details, /\{concurrency \? <ConcurrencyStatusValueRow store=\{store\} status=\{concurrency\} \/> : null\}/)
   assert.doesNotMatch(details, /accent-fill|box-shadow:\s*inset|margin[^;]*:-|padding:\s*(?:6|10|14|18)px|gap:\s*(?:6|10|14|18)px/)
 })
 
-test('Who answers and read-only auto concurrency status stay separate direct children of Members', () => {
+test('Who answers, Group concurrency limit and Auto concurrency status stay separate direct children of Members', () => {
   const membersSection = details.slice(details.indexOf('<CardSection title="Members">'), details.indexOf('{policy === \'admin\' && meta ?'))
   assert.match(membersSection, /\{meta \? \(\s*<ValueRow label="Who answers">[\s\S]*?<\/ValueRow>\s*\) : null\}/)
+  assert.match(membersSection, /<\/ValueRow>\s*\) : null\}\s*\{meta \? \(\s*<ValueRow label="Group concurrency limit"/)
   assert.match(membersSection, /<\/ValueRow>\s*\) : null\}\s*\{concurrency \? <ConcurrencyStatusValueRow store=\{store\} status=\{concurrency\} \/> : null\}/)
   assert.doesNotMatch(membersSection, /\{meta \? \(\s*<>/)
   assert.equal((membersSection.match(/<ValueRow label="Who answers">/g) ?? []).length, 1)
+  assert.equal((membersSection.match(/<ValueRow label="Group concurrency limit"/g) ?? []).length, 1)
   assert.equal((membersSection.match(/<ConcurrencyStatusValueRow /g) ?? []).length, 1)
 })
 

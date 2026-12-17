@@ -357,4 +357,57 @@ mod tests {
         let persisted = hub.store.kv_read(&key("g1")).unwrap().unwrap();
         assert!(!persisted.contains("avatarImage"));
     }
+
+    #[test]
+    fn group_meta_get_reports_auto_16_and_honors_manual_and_env_caps() {
+        use crate::LockExt;
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _g1 = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
+        let _g2 = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GROUP_MAX, None);
+
+        let hub = fixture();
+        hub.concurrency.set_honor_env_overrides(true);
+
+        let initial = get(&hub);
+        assert!(initial["meta"].get("maxConcurrency").is_none());
+        assert_eq!(initial["meta"]["hostMaxConcurrency"], 16);
+        assert_eq!(initial["meta"]["effectiveConcurrency"], 16);
+        assert_eq!(crate::chat::group::effective_limit(&hub, "g1"), 16);
+
+        let rev1 = initial["meta"]["revision"].as_u64().expect("revision");
+        save(
+            &hub,
+            json!({"groupId": "g1", "revision": rev1, "replyPolicy": "auto", "adminId": "", "maxConcurrency": 4}),
+        );
+        let after4 = get(&hub);
+        assert_eq!(after4["meta"]["maxConcurrency"], 4);
+        assert_eq!(after4["meta"]["hostMaxConcurrency"], 16);
+        assert_eq!(after4["meta"]["effectiveConcurrency"], 4);
+        assert_eq!(crate::chat::group::effective_limit(&hub, "g1"), 4);
+
+        let rev2 = after4["meta"]["revision"].as_u64().expect("revision");
+        save(
+            &hub,
+            json!({"groupId": "g1", "revision": rev2, "replyPolicy": "auto", "adminId": "", "maxConcurrency": 16}),
+        );
+        let after16 = get(&hub);
+        assert_eq!(after16["meta"]["maxConcurrency"], 16);
+        assert_eq!(after16["meta"]["effectiveConcurrency"], 16);
+
+        let _group_env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GROUP_MAX, Some("3"));
+        let capped = get(&hub);
+        assert_eq!(capped["meta"]["hostMaxConcurrency"], 3);
+        assert_eq!(capped["meta"]["effectiveConcurrency"], 3);
+        assert_eq!(crate::chat::group::effective_limit(&hub, "g1"), 3);
+
+        let rev3 = capped["meta"]["revision"].as_u64().expect("revision");
+        save(
+            &hub,
+            json!({"groupId": "g1", "revision": rev3, "replyPolicy": "auto", "adminId": "", "maxConcurrency": 2}),
+        );
+        let lower = get(&hub);
+        assert_eq!(lower["meta"]["hostMaxConcurrency"], 3);
+        assert_eq!(lower["meta"]["effectiveConcurrency"], 2);
+        assert_eq!(crate::chat::group::effective_limit(&hub, "g1"), 2);
+    }
 }

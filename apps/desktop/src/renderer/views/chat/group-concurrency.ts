@@ -1,9 +1,9 @@
 import type { GroupMeta } from '@shared/group-meta'
 
-export const GROUP_CONCURRENCY_LEVELS = [1, 2, 4, 6, 8] as const
+export const GROUP_CONCURRENCY_LEVELS = [1, 2, 4, 6, 8, 12, 16] as const
 export const GROUP_CONCURRENCY_AUTO = 'auto'
 
-export type ConcurrencyChoice = typeof GROUP_CONCURRENCY_AUTO | '1' | '2' | '4' | '6' | '8'
+export type ConcurrencyChoice = typeof GROUP_CONCURRENCY_AUTO | '1' | '2' | '4' | '6' | '8' | '12' | '16'
 
 export interface ConcurrencyOption {
   id: ConcurrencyChoice
