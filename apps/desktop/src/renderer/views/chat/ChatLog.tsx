@@ -6,7 +6,10 @@ import { isMine, rowIn, useRowArrivals } from './arrivals'
 import type { ChatItem } from './chat-items'
 import { MacChatButton } from './MacChatButton'
 
+import { applySavedDomChatScroll, captureDomChatScroll, type SavedChatScroll } from './scroll-restore'
+
 const PAGE = 40
+const savedScrollByChat = new Map<string, SavedChatScroll>()
 
 /** Where the shown rows start: at the row `first`, or with the newest `PAGE` rows. */
 function startOf(list: ChatItem[], first: string | null) {
@@ -29,7 +32,9 @@ export function useDockHeight(root: RefObject<HTMLElement | null>, dock: RefObje
  * A conversation's rows, a chat's or a thread's: the newest page first and earlier ones as the reader nears the top,
  * brought to the newest as it changes while the reader is at the bottom.
  */
-export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed = null, intro, row, working }: {
+export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, revealed = null, preserveScroll = false, intro, row, working }: {
+  /** Key of the active conversation (`botId`) for persisting scroll state across preview/view switches. */
+  chatKey?: string
   /** Every loaded row, oldest first: a new list only when the conversation changes. */
   items: ChatItem[]
   /** That list as it is now, read after waiting on the computer. */
@@ -41,6 +46,8 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
   /** A loaded entry to bring into the middle, a new object for each asking. One that can't be found leaves the rows
    *  where they were. */
   revealed?: { entryId: string } | null
+  /** True while preview/detail pane is open or covering the chat so resize reflows preserve the pre-preview anchor. */
+  preserveScroll?: boolean
   /** In the rows' place while there are none. */
   intro?: ReactNode
   row: (item: ChatItem) => ReactNode
@@ -66,6 +73,11 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
   const scroller = useRef<HTMLDivElement>(null)
   const lastScrollTop = useRef(0)
   const keepPlace = useRef<number | null>(null)
+  const prePreviewScrollRef = useRef<SavedChatScroll | null>(chatKey ? (savedScrollByChat.get(chatKey) ?? null) : null)
+  const prevPreserveRef = useRef(preserveScroll)
+  const restoringFromPreviewRef = useRef(false)
+  const preserveScrollRef = useRef(preserveScroll)
+  preserveScrollRef.current = preserveScroll
   const last = items[items.length - 1]
   const jump = usePresence(!following && items.length > 0, 200)
   const arrivals = useRowArrivals(items, following)
@@ -74,6 +86,45 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
     const el = scroller.current
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
   }
+
+  // Restore scroll when returning to this chat from history / preview.
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    const wasPreserving = prevPreserveRef.current
+    prevPreserveRef.current = preserveScroll
+    if (!wasPreserving && preserveScroll) {
+      // Entering preview / covered pane: capture current reading position & entry anchor before width reflow.
+      const snap = captureDomChatScroll(el, followingRef.current)
+      prePreviewScrollRef.current = snap
+      if (chatKey) savedScrollByChat.set(chatKey, snap)
+      return
+    }
+    if (wasPreserving && !preserveScroll) {
+      const saved = prePreviewScrollRef.current ?? (chatKey ? savedScrollByChat.get(chatKey) : undefined)
+      if (!saved) return
+      restoringFromPreviewRef.current = true
+      if (saved.following) {
+        setFollowing(true)
+        toBottom()
+      } else {
+        setFollowing(false)
+        applySavedDomChatScroll(el, saved)
+        lastScrollTop.current = el.scrollTop
+      }
+      const raf = window.requestAnimationFrame(() => {
+        if (!scroller.current) return
+        if (saved.following) {
+          toBottom()
+        } else {
+          applySavedDomChatScroll(scroller.current, saved)
+          lastScrollTop.current = scroller.current.scrollTop
+        }
+        restoringFromPreviewRef.current = false
+      })
+      return () => window.cancelAnimationFrame(raf)
+    }
+  }, [preserveScroll, chatKey])
 
   useEffect(() => {
     if (!firstShown && items[0]) setFirstShown(items[0].id)
@@ -162,6 +213,7 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
     const el = scroller.current
     if (!el) return
     const observer = new ResizeObserver(() => {
+      if (preserveScrollRef.current) return
       if (followingRef.current) toBottom()
       // Shown again, or grown taller: it may not fill the view any more.
       fill.current()
@@ -181,9 +233,20 @@ export function ChatLog({ items: all, fresh, canLoadOlder, loadOlder, revealed =
         aria-label={tr('Messages')}
         onScroll={(e) => {
           const el = e.currentTarget
+          if (preserveScrollRef.current || restoringFromPreviewRef.current) {
+            lastScrollTop.current = el.scrollTop
+            return
+          }
           const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 8
-          if (el.scrollTop < lastScrollTop.current - 1 && !atEnd) setFollowing(false)
-          else if (atEnd) setFollowing(true)
+          const nextFollowing = el.scrollTop < lastScrollTop.current - 1 && !atEnd
+            ? false
+            : atEnd
+              ? true
+              : followingRef.current
+          if (nextFollowing !== followingRef.current) setFollowing(nextFollowing)
+          const snap = captureDomChatScroll(el, nextFollowing)
+          prePreviewScrollRef.current = snap
+          if (chatKey) savedScrollByChat.set(chatKey, snap)
           lastScrollTop.current = el.scrollTop
           if (more && el.scrollTop < 200 && !loadingEarlier) void showEarlier()
         }}

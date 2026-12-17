@@ -5,8 +5,8 @@ import {
   type PreviewPtRect,
 } from '../../../shared/preview-annotations.ts'
 
-export const COMMENT_EDITOR_WIDTH = 294
-export const COMMENT_EDITOR_HEIGHT = 208
+export const COMMENT_EDITOR_WIDTH = 248
+export const COMMENT_EDITOR_HEIGHT = 116
 
 export interface RectBoxPx {
   left: number
@@ -24,8 +24,8 @@ export interface CommentEditorPosition {
 }
 
 /**
- * Places the fixed 294x208 comment editor below the active selection/marker by default,
- * flipping above if bottom space is insufficient, and clamping horizontally without covering the anchor.
+ * Places the compact contextual comment editor near the active selection/marker (below by default),
+ * flipping above if bottom space is tight, and shrinking/clamping within narrow containers without covering the selection.
  */
 export function computeCommentEditorPosition(params: {
   anchorRect?: RectBoxPx | null
@@ -35,18 +35,20 @@ export function computeCommentEditorPosition(params: {
   margin?: number
   gap?: number
 }): CommentEditorPosition {
-  const width = params.width ?? COMMENT_EDITOR_WIDTH
-  const height = params.height ?? COMMENT_EDITOR_HEIGHT
   const margin = params.margin ?? 12
   const gap = params.gap ?? 8
   const c = params.containerRect
-  const containerW = Math.max(width + margin * 2, c.right - c.left)
-  const containerH = Math.max(height + margin * 2, c.bottom - c.top)
+  const rawW = Math.max(204, c.right - c.left)
+  const rawH = Math.max(140, c.bottom - c.top)
+  const width = Math.min(params.width ?? COMMENT_EDITOR_WIDTH, Math.max(180, rawW - margin * 2))
+  const height = Math.min(params.height ?? COMMENT_EDITOR_HEIGHT, Math.max(96, rawH - margin * 2))
+  const containerW = Math.max(width + margin * 2, rawW)
+  const containerH = Math.max(height + margin * 2, rawH)
 
   if (!params.anchorRect) {
     return {
-      left: Math.max(margin, containerW - width - 20),
-      top: Math.max(margin, containerH - height - 76),
+      left: Math.round(Math.max(margin, containerW - width - 16)),
+      top: Math.round(Math.max(margin, containerH - height - 68)),
       width,
       height,
       placement: 'below',

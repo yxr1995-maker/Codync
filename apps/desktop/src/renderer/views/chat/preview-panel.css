@@ -210,6 +210,7 @@
   display: flex;
   flex-direction: column;
   user-select: text;
+  -webkit-user-select: text;
 }
 
 .preview-line {
@@ -242,6 +243,7 @@
   font-size: var(--text-caption);
   text-align: right;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .preview-line-text {
@@ -249,6 +251,8 @@
   min-width: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .preview-line-dot {
@@ -814,23 +818,29 @@
   color: var(--text) !important;
 }
 
-/* Fixed 294x208 comment editor layered cleanly inside .preview-panel */
+/* Compact contextual comment popover anchored near the active selection */
 .preview-comment-editor {
   position: absolute;
   right: auto;
   bottom: auto;
   z-index: 45;
-  width: 294px;
-  height: 208px;
+  width: min(248px, calc(100% - 24px));
+  min-width: 192px;
+  height: auto;
+  max-height: 220px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border-radius: var(--radius-s);
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-m);
   background: var(--panel);
   box-shadow: var(--shadow-m);
-  outline: 1px solid var(--outline);
+}
+
+.preview-comment-editor .preview-popover-head {
+  gap: 6px;
+  font-size: 11px;
 }
 
 .preview-comment-editor .preview-popover-head span {
@@ -838,21 +848,38 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
+  font-size: 10px;
+  color: var(--tertiary);
 }
 
 .preview-comment-editor textarea {
-  flex: 1;
-  min-height: 0;
+  flex: 0 1 auto;
+  min-height: 44px;
+  max-height: 112px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.4;
   resize: none;
+}
+
+.preview-comment-editor .preview-popover-actions {
+  gap: 6px;
+}
+
+.preview-comment-editor .preview-popover-actions button {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
 }
 
 .preview-comment-editor .preview-popover-shot {
   flex: none;
-  max-height: 44px;
+  max-height: 36px;
 }
 
 .preview-comment-editor .preview-popover-shot img {
-  max-height: 44px;
+  max-height: 36px;
 }
 
 .preview-popover-delete {
@@ -1266,6 +1293,7 @@
   justify-content: space-between;
   box-sizing: border-box;
   user-select: text;
+  -webkit-user-select: text;
 }
 
 .paged-doc-sheet-body {

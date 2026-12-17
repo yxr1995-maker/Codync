@@ -308,22 +308,30 @@ pub fn all(store: &Store) -> Vec<BotConfig> {
     rows.into_iter().map(|row| row.config).filter(BotConfig::is_group_chat).collect()
 }
 
-/// `member`'s group chats that work now (or wait on the user, a card in their group), oldest first: the bot's
-/// `groupChats` on the wire, `{group, status, activity, startedAt}`. They take no seat under `maxThreads`, so the
-/// apps list them with the bot's threads outside its seats. Their runtime changing goes out as the member's state
-/// (`Hub::emit_bot` of a side row), so this stays current.
-pub fn working(hub: &Hub, member: &str) -> Value {
+/// `member`'s group chats that work now (or wait on the user, a card in their group), oldest first, as `(group_id, Runtime)`.
+pub fn working_runtimes(hub: &Hub, member: &str) -> Vec<(String, crate::hub::Runtime)> {
     let suffix = format!(".{member}");
     let mut rows: Vec<(String, crate::hub::Runtime)> = hub
         .runtimes(|id| id.starts_with(GROUP_CHAT_PREFIX) && id.ends_with(&suffix))
         .into_iter()
         .filter(|(_, rt)| matches!(rt.status, BotStatus::Working | BotStatus::NeedsYou))
+        .filter_map(|(id, rt)| {
+            let group = id.strip_prefix(GROUP_CHAT_PREFIX)?.strip_suffix(&suffix)?.to_owned();
+            Some((group, rt))
+        })
         .collect();
     rows.sort_by_key(|(_, rt)| rt.started_at);
-    let rows = rows.into_iter().filter_map(|(id, rt)| {
-        let group = id.strip_prefix(GROUP_CHAT_PREFIX)?.strip_suffix(&suffix)?.to_owned();
-        Some(json!({"group": group, "status": rt.status, "activity": rt.activity, "startedAt": rt.started_at}))
-    });
+    rows
+}
+
+/// `member`'s group chats that work now (or wait on the user, a card in their group), oldest first: the bot's
+/// `groupChats` on the wire, `{group, status, activity, startedAt}`. They take no seat under `maxThreads`, so the
+/// apps list them with the bot's threads outside its seats. Their runtime changing goes out as the member's state
+/// (`Hub::emit_bot` of a side row), so this stays current.
+pub fn working(hub: &Hub, member: &str) -> Value {
+    let rows = working_runtimes(hub, member).into_iter().map(
+        |(group, rt)| json!({"group": group, "status": rt.status, "activity": rt.activity, "startedAt": rt.started_at}),
+    );
     Value::Array(rows.collect())
 }
 

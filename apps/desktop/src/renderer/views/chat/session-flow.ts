@@ -6,12 +6,16 @@ import {
   asksInChat,
   cardAsk,
   contextPercent,
+  groupChatLine,
+  isLive,
+  outsideStatus,
   phaseWords,
   waitText,
   whereLine,
   type WorkStatus,
   type WorkTask,
 } from '../../../shared/work.ts'
+import type { PreviewFile } from '../../../shared/preview.ts'
 import type { DocumentRole, PreviewDocument } from './preview-workbench.ts'
 import { nestedSteps, runningTurn, traceTurns } from './trace-turns.ts'
 
@@ -24,6 +28,7 @@ export interface SessionFlowTaskNode {
   taskId: string | null
   botId: string
   botName: string | null
+  botColor: string | null
   title: string
   status: WorkStatus
   detail: string
@@ -46,6 +51,7 @@ export interface SessionFlowPeerNode {
   detail: string
   direction: 'incoming' | 'outgoing' | 'member'
   botId: string | null
+  botColor: string | null
   conversationId: string | null
   activeTaskCount: number
   entryId: string | null
@@ -56,13 +62,26 @@ export interface SessionFlowStepNode {
   entryId: string
   depth: number
   kind: 'thought' | 'narration' | 'tool' | 'plan'
+  toolKind: string | null
   label: string
+  detailText: string | null
   status: 'running' | 'completed' | 'failed' | 'pending' | 'info'
   subagentKind: string | null
+  subagentModel: string | null
+  toolUses: number | null
   tokens: number | null
   durationMs: number | null
   background: boolean
   filePath: string | null
+}
+
+export interface SessionFlowHandoffNode {
+  id: string
+  name: string
+  color: string | null
+  status: SessionFlowPeerNode['status']
+  incoming: boolean
+  entryId: string
 }
 
 export interface SessionFlowTurnNode {
@@ -70,7 +89,13 @@ export interface SessionFlowTurnNode {
   entryId: string
   prompt: string
   speaker: string | null
+  speakerBotId: string | null
+  speakerColor: string | null
+  replyPreview: string | null
+  handoffs: SessionFlowHandoffNode[]
   running: boolean
+  tokens: number | null
+  durationMs: number | null
   planItems: PlanItem[]
   steps: SessionFlowStepNode[]
 }
@@ -102,6 +127,11 @@ export interface SessionFlowSummary {
   activeDraftPath: string | null
   groupGoal: string | null
   progressPercent: number | null
+  botStatus: 'working' | 'needsYou' | 'failed' | 'idle'
+  botActivity: string
+  totalTokens: number
+  totalDurationMs: number
+  totalTurns: number
 }
 
 export interface SessionFlowModel {
@@ -126,6 +156,7 @@ export interface SessionFlowInput {
     roles: ReadonlyMap<string, DocumentRole>
   }
   kanban?: KanbanBoard | null
+  workspaceFiles?: readonly PreviewFile[]
   maxTurns?: number
 }
 
@@ -208,6 +239,61 @@ function stepLabel(entry: Entry): string {
   return entry.data.tool?.title || entry.data.title || entry.data.command || 'Tool call'
 }
 
+function stepDetailText(entry: Entry): string | null {
+  if (entry.kind === 'thought' || entry.kind === 'agent') {
+    const body = (entry.data.text ?? '').trim()
+    return body.length > 80 ? body.slice(0, 320) : null
+  }
+  if (entry.kind === 'plan') {
+    const list = entry.data.entries ?? []
+    return list.length ? list.map((item) => `• ${item.content}`).join('\n').slice(0, 320) : null
+  }
+  const parts: string[] = []
+  if (entry.data.command) parts.push(entry.data.command)
+  if (entry.data.diffs?.length) {
+    parts.push(entry.data.diffs.map((d) => d.path).join(', '))
+  }
+  const text = (entry.data.text ?? '').trim()
+  if (text && !parts.includes(text)) parts.push(text)
+  const combined = parts.join(' · ').trim()
+  return combined ? combined.slice(0, 320) : null
+}
+
+function resolveEffectiveBotStatus(bot: Bot): 'working' | 'needsYou' | 'failed' | 'idle' {
+  const outside = outsideStatus(bot)
+  if (
+    outside === 'needsYou'
+    || bot.status === 'needsYou'
+    || bot.work.some((t) => t.status === 'needsYou')
+    || bot.groupChats.some((c) => c.status === 'needsYou')
+  ) {
+    return 'needsYou'
+  }
+  if (
+    outside === 'working'
+    || bot.status === 'working'
+    || bot.work.some(isLive)
+    || bot.groupChats.some((c) => c.status === 'working')
+  ) {
+    return 'working'
+  }
+  if (bot.status === 'failed') return 'failed'
+  return 'idle'
+}
+
+function resolveEffectiveBotActivity(bot: Bot, groupId?: string): string {
+  if (groupId) {
+    const gc = bot.groupChats.find((chat) => chat.group === groupId)
+    if (gc) return groupChatLine(gc, noopTr)
+  }
+  if (isWorking(bot) && bot.activity) return bot.activity
+  const liveTask = bot.work.find((t) => t.status === 'needsYou') ?? bot.work.find(isLive)
+  if (liveTask) return phaseWords(liveTask) ?? liveTask.activity ?? liveTask.title
+  const liveGroup = bot.groupChats.find((c) => c.status === 'needsYou') ?? bot.groupChats.find((c) => c.status === 'working')
+  if (liveGroup) return groupChatLine(liveGroup, noopTr)
+  return bot.activity || ''
+}
+
 function stepFilePath(entry: Entry): string | null {
   const diffPath = entry.data.diffs?.[0]?.path
   if (diffPath) return diffPath
@@ -233,7 +319,7 @@ export function matchesSessionFilter(status: WorkStatus, filter: SessionFlowFilt
 }
 
 export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
-  const { bot, entries, conversations, members, allBots, artifacts, workbench, kanban } = input
+  const { bot, entries, conversations, members, allBots, artifacts, workbench, kanban, workspaceFiles } = input
   const group = isGroup(bot)
   const tasks: SessionFlowTaskNode[] = []
   const seenTaskKeys = new Set<string>()
@@ -251,6 +337,7 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         taskId: task.id,
         botId: bot.id,
         botName: null,
+        botColor: bot.avatarColor ?? null,
         title: task.title || task.id,
         status: task.status,
         detail: taskDetail(task),
@@ -287,6 +374,7 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         taskId: liveWork ? liveWork.id : null,
         botId: gt.bot,
         botName: owner?.name ?? gt.bot,
+        botColor: owner?.avatarColor ?? null,
         title: liveWork?.title || gt.title,
         status,
         detail: liveWork ? taskDetail(liveWork) : (gt.summary ?? ''),
@@ -307,12 +395,14 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     for (const kt of kanban?.tasks ?? []) {
       if (seenTaskKeys.has(kt.id)) continue
       seenTaskKeys.add(kt.id)
-      const ownerName = kt.owner ? (allBots.get(kt.owner)?.name ?? members.find((m) => m.id === kt.owner)?.name ?? kt.owner) : null
+      const owner = kt.owner ? (allBots.get(kt.owner) ?? members.find((m) => m.id === kt.owner)) : undefined
+      const ownerName = owner ? owner.name : (kt.owner || null)
       tasks.push({
         id: `kanban:${kt.id}`,
         taskId: null,
         botId: kt.owner || bot.id,
         botName: ownerName,
+        botColor: owner?.avatarColor ?? null,
         title: kt.title,
         status: mapKanbanStatus(kt.status),
         detail: kt.description || kt.priority,
@@ -334,16 +424,32 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
   const seenPeerIds = new Set<string>()
   if (group) {
     for (const member of members) {
-      const workingInGroup = isWorking(member)
+      const groupChat = member.groupChats.find((c) => c.group === bot.id)
       const activeTaskCount = tasks.filter((t) => t.botId === member.id && (t.status === 'working' || t.status === 'needsYou')).length
+      const hasNeedsYouTask = tasks.some((t) => t.botId === member.id && t.status === 'needsYou')
+      const memberStatus = resolveEffectiveBotStatus(member)
+      const workingInGroup =
+        Boolean(groupChat)
+        || memberStatus === 'working'
+        || memberStatus === 'needsYou'
+        || activeTaskCount > 0
+      const peerStatus: SessionFlowPeerNode['status'] =
+        groupChat?.status === 'needsYou' || memberStatus === 'needsYou' || hasNeedsYouTask
+          ? 'needsYou'
+          : workingInGroup
+            ? 'working'
+            : 'idle'
       peers.push({
         id: `member:${member.id}`,
         kind: 'member',
         name: member.name,
-        status: workingInGroup ? (member.status === 'needsYou' ? 'needsYou' : 'working') : 'idle',
-        detail: workingInGroup ? (member.activity || 'Working…') : (member.model || member.backend),
+        status: peerStatus,
+        detail: workingInGroup
+          ? (resolveEffectiveBotActivity(member, bot.id) || (activeTaskCount > 0 ? `${activeTaskCount} active` : 'Working…'))
+          : (member.model || member.backend),
         direction: 'member',
         botId: member.id,
+        botColor: member.avatarColor ?? null,
         conversationId: null,
         activeTaskCount,
         entryId: null,
@@ -361,6 +467,7 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         detail: chat.activity || 'Working in group',
         direction: 'member',
         botId: chat.group,
+        botColor: g?.avatarColor ?? null,
         conversationId: g?.conversation ? chat.group : null,
         activeTaskCount: 1,
         entryId: null,
@@ -369,16 +476,19 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     for (const conv of conversations) {
       if (seenPeerIds.has(conv.id)) continue
       seenPeerIds.add(conv.id)
+      const convStatus = resolveEffectiveBotStatus(conv)
+      const convWorking = convStatus === 'working' || convStatus === 'needsYou'
       peers.push({
         id: `conv:${conv.id}`,
         kind: 'conversation',
         name: conv.name,
-        status: isWorking(conv) ? (conv.status === 'needsYou' ? 'needsYou' : 'working') : 'idle',
-        detail: conv.activity || conv.conversation?.peer?.name || '',
+        status: convWorking ? (convStatus === 'needsYou' ? 'needsYou' : 'working') : 'idle',
+        detail: (convWorking ? resolveEffectiveBotActivity(conv) : '') || conv.conversation?.peer?.name || '',
         direction: 'outgoing',
         botId: conv.id,
+        botColor: conv.avatarColor ?? null,
         conversationId: conv.id,
-        activeTaskCount: isWorking(conv) ? 1 : 0,
+        activeTaskCount: convWorking ? 1 : 0,
         entryId: null,
       })
     }
@@ -391,6 +501,7 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     for (const { entry, link } of convLinks.values()) {
       if (seenPeerIds.has(link.id)) continue
       seenPeerIds.add(link.id)
+      const peerBot = allBots.get(link.id)
       peers.push({
         id: `convlink:${link.id}`,
         kind: 'conversation',
@@ -399,6 +510,7 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         detail: link.status,
         direction: link.incoming ? 'incoming' : 'outgoing',
         botId: link.id,
+        botColor: peerBot?.avatarColor ?? null,
         conversationId: conversations.some((c) => c.id === link.id) ? link.id : null,
         activeTaskCount: link.status === 'sent' || link.status === 'queued' ? 1 : 0,
         entryId: entry.id,
@@ -408,18 +520,43 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
 
   // Turn step & subagent breakdown (newest turns first, capped cleanly).
   const mutableEntries = [...entries]
-  const activeTurn = runningTurn(mutableEntries, isWorking(bot))
+  const baseStatus = resolveEffectiveBotStatus(bot)
+  const botStatus = baseStatus !== 'idle'
+    ? baseStatus
+    : tasks.some((t) => t.status === 'needsYou') || peers.some((p) => p.status === 'needsYou')
+      ? 'needsYou'
+      : tasks.some((t) => t.status === 'working') || peers.some((p) => p.status === 'working')
+        ? 'working'
+        : baseStatus
+  const botActivity = resolveEffectiveBotActivity(bot)
+  const activeTurn = runningTurn(mutableEntries, botStatus === 'working' || botStatus === 'needsYou')
   const sortedTurns = traceTurns(mutableEntries)
   const turnLimit = input.maxTurns ?? MAX_DEFAULT_TURNS
   const recentTurns = sortedTurns.slice(-turnLimit).reverse()
   let totalSteps = 0
+  let totalTokens = 0
+  let totalDurationMs = 0
   const turns: SessionFlowTurnNode[] = recentTurns.map(([turn, turnEntries]) => {
     const userEntry = turnEntries.find((e) => e.kind === 'user')
     const anchorEntry = userEntry ?? turnEntries[0]!
     const planItems: PlanItem[] = []
+    const handoffs: SessionFlowHandoffNode[] = []
     for (const entry of turnEntries) {
       if (entry.kind === 'plan' && Array.isArray(entry.data.entries)) {
         planItems.push(...entry.data.entries)
+      }
+      if (entry.data.conversation) {
+        const conv = entry.data.conversation
+        const linked = allBots.get(conv.id)
+        const convBot = linked?.conversation?.peer ? allBots.get(linked.conversation.peer.id) : linked
+        handoffs.push({
+          id: conv.id,
+          name: conv.name,
+          color: convBot?.avatarColor ?? null,
+          status: normalizeStatusToPeer(conv.status),
+          incoming: Boolean(conv.incoming),
+          entryId: entry.id,
+        })
       }
     }
     const steps: SessionFlowStepNode[] = nestedSteps(turnEntries)
@@ -429,24 +566,47 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         entryId: entry.id,
         depth,
         kind: entry.kind === 'agent' ? 'narration' : (entry.kind as 'thought' | 'tool' | 'plan'),
+        toolKind: entry.data.toolKind ?? entry.data.tool?.icon ?? null,
         label: stepLabel(entry),
+        detailText: stepDetailText(entry),
         status: stepStatus(entry),
         subagentKind: entry.data.subagent?.kind ?? null,
+        subagentModel: entry.data.subagent?.model ?? null,
+        toolUses: typeof entry.data.subagent?.toolUses === 'number' ? entry.data.subagent.toolUses : null,
         tokens: typeof entry.data.subagent?.tokens === 'number' ? entry.data.subagent.tokens : null,
         durationMs: typeof entry.data.subagent?.durationMs === 'number' ? entry.data.subagent.durationMs : null,
         background: entry.data.subagent?.background === true,
         filePath: stepFilePath(entry),
       }))
     totalSteps += steps.length
-    const speaker = group
-      ? (turnEntries.find((e) => e.data.author && e.data.author !== 'user')?.data.author ?? null)
-      : null
+    let turnTokens = 0
+    let turnDurationMs = 0
+    for (const s of steps) {
+      if (s.tokens !== null) turnTokens += s.tokens
+      if (s.durationMs !== null) turnDurationMs += s.durationMs
+    }
+    totalTokens += turnTokens
+    totalDurationMs += turnDurationMs
+    const speakerEntry = turnEntries.find((e) => e.data.author && e.data.author !== 'user')
+    const rawAuthor = speakerEntry?.data.author ?? null
+    const resolvedSpeaker = rawAuthor
+      ? (allBots.get(rawAuthor) ?? [...allBots.values()].find((b) => b.name === rawAuthor) ?? null)
+      : (!group ? bot : null)
+    const finalAgent = [...turnEntries].reverse().find((e) => e.kind === 'agent' && e.data.final) ?? [...turnEntries].reverse().find((e) => e.kind === 'agent')
+    const replyRaw = (finalAgent?.data.text ?? '').trim()
+    const replyPreview = replyRaw ? (replyRaw.length > 140 ? `${replyRaw.slice(0, 140)}…` : replyRaw) : null
     return {
       turn,
       entryId: anchorEntry.id,
       prompt: (userEntry?.data.text ?? '').trim().split('\n')[0]?.slice(0, 96) || `Turn ${turn}`,
-      speaker,
+      speaker: group ? (resolvedSpeaker?.name ?? rawAuthor) : null,
+      speakerBotId: resolvedSpeaker?.id ?? (group ? rawAuthor : bot.id),
+      speakerColor: resolvedSpeaker?.avatarColor ?? null,
+      replyPreview,
+      handoffs,
       running: turn === activeTurn,
+      tokens: turnTokens > 0 ? turnTokens : null,
+      durationMs: turnDurationMs > 0 ? turnDurationMs : null,
       planItems,
       steps,
     }
@@ -550,6 +710,30 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     }
   }
 
+  let extraWorkspaceCount = 0
+  for (const wf of workspaceFiles ?? []) {
+    const docId = `workspace:${bot.id}:${wf.relativePath}`
+    if (seenDocIds.has(docId) || seenFiles.has(wf.relativePath)) continue
+    const template = isTemplatePath(wf.relativePath)
+    const important = template || wf.kind === 'image'
+    if (!important && extraWorkspaceCount >= 4) continue
+    if (!important) extraWorkspaceCount += 1
+    seenFiles.add(wf.relativePath)
+    contexts.push({
+      id: `wsfile:${wf.relativePath}`,
+      kind: template ? 'template' : 'file',
+      title: wf.name || leafName(wf.relativePath) || wf.relativePath,
+      path: wf.relativePath,
+      role: template ? 'template' : null,
+      isOpen: false,
+      isActive: false,
+      artifactId: null,
+      entryId: null,
+      line: null,
+      paragraph: null,
+    })
+  }
+
   const activeCount = tasks.filter((t) => t.status === 'working').length
   const needsYouCount = tasks.filter((t) => t.status === 'needsYou').length
   const queuedCount = tasks.filter((t) => t.status === 'waiting').length
@@ -575,6 +759,11 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
       activeDraftPath,
       groupGoal: kanban?.goal.trim() || null,
       progressPercent,
+      botStatus,
+      botActivity,
+      totalTokens,
+      totalDurationMs,
+      totalTurns: sortedTurns.length,
     },
     tasks,
     peers,

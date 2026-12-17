@@ -84,3 +84,15 @@
 .md-rule {
   margin: 4px 0;
 }
+.md-bot-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bot-pill-bg, rgba(var(--text-rgb), 0.08));
+  color: var(--bot-accent-ink, var(--text));
+  font-weight: 600;
+  vertical-align: -2px;
+  line-height: 1.35;
+}

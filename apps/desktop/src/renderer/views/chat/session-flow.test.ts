@@ -299,3 +299,120 @@ test('buildSessionFlow merges group member tasks, kanban checklist progress, and
   assert.equal(model.peers[0]?.activeTaskCount, 1)
   assert.equal(model.turns[0]?.speaker, 'Drafter')
 })
+
+test('buildSessionFlow keeps group-chat active members non-idle and preserves speaker avatar color & reply previews', () => {
+  const executor = makeBot({
+    id: 'exec',
+    name: '工程执行官',
+    avatarColor: 'orange',
+    status: 'idle',
+    groupChats: [{ group: 'room-1', status: 'working', activity: 'Executing step 2', startedAt: 500 }],
+    outside: { status: 'working', startedAt: 500 },
+  })
+  const reviewer = makeBot({
+    id: 'rev',
+    name: '独立审查官',
+    avatarColor: 'violet',
+    status: 'idle',
+  })
+  const room = makeBot({
+    id: 'room-1',
+    name: 'Delivery Room',
+    kind: 'group',
+    members: ['exec', 'rev'],
+    status: 'idle',
+  })
+  const entries: Entry[] = [
+    makeEntry({ id: 'u1', botId: 'room-1', kind: 'user', turn: 1, data: { text: 'Ship the patch' } }),
+    makeEntry({
+      id: 't1',
+      botId: 'room-1',
+      kind: 'tool',
+      turn: 1,
+      data: {
+        author: 'exec',
+        title: 'Run tests',
+        command: 'npm test',
+        status: 'completed',
+        subagent: { kind: 'verify', model: 'sonnet', toolUses: 3, tokens: 900, durationMs: 1200 },
+      },
+    }),
+    makeEntry({
+      id: 'c1',
+      botId: 'room-1',
+      kind: 'notice',
+      turn: 1,
+      data: { conversation: { id: 'rev', name: '独立审查官', status: 'sent', incoming: false } },
+    }),
+    makeEntry({
+      id: 'a1',
+      botId: 'room-1',
+      kind: 'agent',
+      turn: 1,
+      data: { author: 'exec', final: true, text: 'All tests passed and ready for review.' },
+    }),
+  ]
+
+  const model = buildSessionFlow({
+    bot: room,
+    entries,
+    conversations: [],
+    members: [executor, reviewer],
+    allBots: new Map([
+      ['exec', executor],
+      ['rev', reviewer],
+      ['room-1', room],
+    ]),
+    artifacts: new Map(),
+    workbench: { documents: [], activeId: null, roles: new Map() },
+  })
+
+  assert.equal(model.summary.botStatus, 'working')
+  assert.equal(model.summary.totalTokens, 900)
+  assert.equal(model.peers[0]?.name, '工程执行官')
+  assert.equal(model.peers[0]?.status, 'working', 'member working in group chat must not show idle')
+  assert.equal(model.peers[0]?.botColor, 'orange')
+  assert.equal(model.peers[1]?.botColor, 'violet')
+  assert.equal(model.turns[0]?.speakerBotId, 'exec')
+  assert.equal(model.turns[0]?.speakerColor, 'orange')
+  assert.equal(model.turns[0]?.replyPreview, 'All tests passed and ready for review.')
+  assert.equal(model.turns[0]?.handoffs[0]?.color, 'violet')
+  assert.equal(model.turns[0]?.steps[0]?.detailText, 'npm test')
+  assert.equal(model.turns[0]?.steps[0]?.subagentModel, 'sonnet')
+})
+
+test('buildSessionFlow surfaces workspace templates, images, and role-assigned docs before Preview opens', () => {
+  const bot = makeBot({ id: 'doc-bot', name: 'Drafter' })
+  const model = buildSessionFlow({
+    bot,
+    entries: [],
+    conversations: [],
+    members: [],
+    allBots: new Map([['doc-bot', bot]]),
+    artifacts: new Map(),
+    workbench: {
+      documents: [],
+      activeId: null,
+      roles: new Map([
+        ['workspace:doc-bot:draft-plan.md', 'draft'],
+        ['workspace:doc-bot:ref-checklist.md', 'reference'],
+      ]),
+    },
+    workspaceFiles: [
+      { name: 'draft-plan.md', relativePath: 'draft-plan.md', kind: 'document', size: 120 },
+      { name: 'ref-checklist.md', relativePath: 'ref-checklist.md', kind: 'document', size: 80 },
+      { name: 'contract.docx', relativePath: 'templates/contract.docx', kind: 'docx', size: 500 },
+      { name: 'wireframe.png', relativePath: 'shots/wireframe.png', kind: 'image', size: 240 },
+    ],
+  })
+
+  assert.deepEqual(
+    model.contexts.map((c) => [c.path, c.kind, c.role]),
+    [
+      ['draft-plan.md', 'draft', 'draft'],
+      ['ref-checklist.md', 'reference', 'reference'],
+      ['templates/contract.docx', 'template', 'template'],
+      ['shots/wireframe.png', 'file', null],
+    ],
+  )
+})

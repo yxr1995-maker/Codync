@@ -13,28 +13,37 @@ import {
   upsertPreviewAnnotation,
 } from './preview-doc-utils.ts'
 
-test('294x208 comment editor places below selection when room allows and flips above near bottom edge', () => {
-  assert.equal(COMMENT_EDITOR_WIDTH, 294)
-  assert.equal(COMMENT_EDITOR_HEIGHT, 208)
+test('compact comment editor places below selection when room allows, flips above near bottom, and clamps in narrow containers', () => {
+  assert.equal(COMMENT_EDITOR_WIDTH, 248)
+  assert.equal(COMMENT_EDITOR_HEIGHT, 116)
   const container = { left: 100, top: 80, right: 720, bottom: 780 }
 
   const below = computeCommentEditorPosition({
     anchorRect: { left: 180, top: 160, right: 420, bottom: 196 },
     containerRect: container,
   })
-  assert.equal(below.width, 294)
-  assert.equal(below.height, 208)
+  assert.equal(below.width, 248)
+  assert.equal(below.height, 116)
   assert.equal(below.placement, 'below')
   assert.equal(below.top, 196 - 80 + 8)
   assert.equal(below.left, 180 - 100)
 
   const flipped = computeCommentEditorPosition({
-    anchorRect: { left: 520, top: 620, right: 680, bottom: 660 },
+    anchorRect: { left: 520, top: 690, right: 680, bottom: 740 },
     containerRect: container,
   })
   assert.equal(flipped.placement, 'above')
-  assert.equal(flipped.top, 620 - 80 - 8 - 208)
-  assert.ok(flipped.left <= (720 - 100) - 294 - 12)
+  assert.equal(flipped.top, 690 - 80 - 8 - 116)
+  assert.ok(flipped.left <= (720 - 100) - 248 - 12)
+
+  // Narrow split pane (220px wide) shrinks popover cleanly so it never overflows.
+  const narrow = computeCommentEditorPosition({
+    anchorRect: { left: 150, top: 200, right: 210, bottom: 224 },
+    containerRect: { left: 10, top: 40, right: 230, bottom: 440 },
+  })
+  assert.equal(narrow.width, 196)
+  assert.ok(narrow.left >= 12)
+  assert.ok(narrow.left + narrow.width <= 220 - 12)
 })
 
 test('anchorViewportRectFromPt scales accurately across zoom factors', () => {

@@ -239,6 +239,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [compareContent, setCompareContent] = useState<PreviewContent | null>(null)
   const docxPrintHtmlRef = useRef('')
   const pagedViewportRef = useRef<HTMLDivElement>(null)
+  const docContentRef = useRef<HTMLDivElement>(null)
+  const docMouseDownInsideRef = useRef(false)
   const autoCheckLayoutPathRef = useRef<string | null>(null)
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null)
   const [docTextSelection, setDocTextSelection] = useState<{
@@ -477,7 +479,9 @@ export const PreviewPanel = memo(function PreviewPanel({
                   ? 'html'
                   : /\.(xlsx|xls|csv|tsv)$/i.test(activePath)
                     ? 'sheet'
-                    : 'document') as PreviewFile['kind'],
+                    : attachmentPreviewKind(activePath) === 'image'
+                      ? 'image'
+                      : 'document') as PreviewFile['kind'],
             size: 0,
           }
         : undefined
@@ -889,20 +893,41 @@ export const PreviewPanel = memo(function PreviewPanel({
   const isDocxDocument = Boolean(!visual && shown?.kind === 'docx')
   const hasDocWorkbenchBar = Boolean(!visual && (isTextDocument || isDocxDocument))
 
-  const comparePartner = useMemo(
-    () => findReferenceComparePartner(workbench.documentsFor(botId), effectiveDocId, (id) => workbench.documentRole(botId, id), selectedCompareId),
-    [botId, effectiveDocId, selectedCompareId, workbench],
-  )
-
   const openDocs = workbench.documentsFor(botId)
-  const activeDraftDoc = workbench.activeDraftDocument(botId)
+  const roleSignature = [...(workbench.roles.get(botId)?.entries() ?? [])]
+    .map(([docId, role]) => `${docId}=${role}`)
+    .sort()
+    .join('|')
+  const knownDocs = useMemo(() => {
+    const byId = new Map(openDocs.map((d) => [d.id, d]))
+    const prefix = `workspace:${botId}:`
+    for (const [docId] of workbench.roles.get(botId) ?? []) {
+      if (byId.has(docId) || !docId.startsWith(prefix)) continue
+      const path = docId.slice(prefix.length)
+      byId.set(docId, { id: docId, source: 'workspace', path })
+    }
+    for (const file of files) {
+      if (!isTemplateWorkspacePath(file.relativePath)) continue
+      const docId = workspaceDocumentId(botId, file.relativePath)
+      if (!byId.has(docId)) byId.set(docId, { id: docId, source: 'workspace', path: file.relativePath })
+    }
+    return [...byId.values()]
+  }, [botId, files, openDocs, roleSignature, workbench.roles])
+  const comparePartner = useMemo(
+    () => findReferenceComparePartner(knownDocs, effectiveDocId, (id) => workbench.documentRole(botId, id), selectedCompareId),
+    [botId, effectiveDocId, knownDocs, roleSignature, selectedCompareId, workbench],
+  )
+  const activeDraftDoc = useMemo(
+    () => knownDocs.find((d) => workbench.documentRole(botId, d.id) === 'draft') ?? workbench.activeDraftDocument(botId),
+    [botId, knownDocs, roleSignature, workbench],
+  )
   const referenceDocs = useMemo(
-    () => openDocs.filter((d) => d.id !== activeDraftDoc?.id && (d.source !== 'workspace' || workbench.documentRole(botId, d.id) === 'reference')),
-    [activeDraftDoc?.id, botId, openDocs, workbench],
+    () => knownDocs.filter((d) => d.id !== activeDraftDoc?.id && (d.source !== 'workspace' || workbench.documentRole(botId, d.id) === 'reference')),
+    [activeDraftDoc?.id, botId, knownDocs, roleSignature, workbench],
   )
   const templateDocs = useMemo(
-    () => openDocs.filter((d) => workbench.documentRole(botId, d.id) === 'template'),
-    [botId, openDocs, workbench],
+    () => knownDocs.filter((d) => workbench.documentRole(botId, d.id) === 'template'),
+    [botId, knownDocs, roleSignature, workbench],
   )
 
   const assignWorkspaceRole = useCallback((docId: string, relPath: string | null, role: DocumentRole | null) => {
@@ -1144,6 +1169,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [activePath, botId, docReadOnly, loadRevisions, shown?.kind, store, tr])
 
   const handleRunLayoutCheck = useCallback(async () => {
+    setDocMode('preview')
     setLayoutDrawerOpen(true)
     if (!activePath || shown?.kind !== 'docx') return
     setCheckingLayout(true)
@@ -1283,14 +1309,20 @@ export const PreviewPanel = memo(function PreviewPanel({
     const startEl = range.startContainer.nodeType === Node.ELEMENT_NODE
       ? (range.startContainer as HTMLElement)
       : range.startContainer.parentElement
-    if (!startEl || !containerEl.contains(startEl)) {
+    const endEl = range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.endContainer as HTMLElement)
+      : range.endContainer.parentElement
+    if (!startEl || !endEl || !containerEl.contains(startEl) || !containerEl.contains(endEl)) {
       setDocTextSelection(null)
       return
     }
     const lineRow = startEl.closest('[data-preview-line]') as HTMLElement | null
     const lineNumber = lineRow ? Number(lineRow.dataset.previewLine) : undefined
     const clientRects = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5)
-    if (!clientRects.length) return
+    if (!clientRects.length) {
+      setDocTextSelection(null)
+      return
+    }
     const first = clientRects[0]!
     const minLeft = Math.min(...clientRects.map((r) => r.left))
     const minTop = Math.min(...clientRects.map((r) => r.top))
@@ -1305,6 +1337,55 @@ export const PreviewPanel = memo(function PreviewPanel({
       anchorRect: { left: minLeft, top: minTop, right: maxRight, bottom: maxBottom },
     })
   }, [])
+
+  // Handle mouse releases slightly outside the text container if selection drag started inside it.
+  useEffect(() => {
+    const onWindowMouseUp = () => {
+      if (!docMouseDownInsideRef.current) return
+      docMouseDownInsideRef.current = false
+      const target = docContentRef.current
+      if (!target) return
+      captureDocumentTextSelection(target)
+      requestAnimationFrame(() => captureDocumentTextSelection(docContentRef.current))
+    }
+    window.addEventListener('mouseup', onWindowMouseUp)
+    return () => window.removeEventListener('mouseup', onWindowMouseUp)
+  }, [captureDocumentTextSelection])
+
+  // Dismiss stale selection action popover immediately when selection collapses, focus leaves,
+  // user clicks outside the popover, or document/tab/mode switches.
+  useEffect(() => {
+    setDocTextSelection(null)
+    setPending(null)
+  }, [activePath, attachmentKey, docMode, tabId])
+
+  useEffect(() => {
+    if (!docTextSelection) return
+    const clear = () => setDocTextSelection(null)
+    const onSelectionChange = () => {
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !sel.toString().trim()) {
+        clear()
+        return
+      }
+      const anchorNode = sel.anchorNode
+      const host = panelRef.current
+      if (!anchorNode || !host || !host.contains(anchorNode)) clear()
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.preview-selection-popover')) return
+      clear()
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('blur', clear)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('blur', clear)
+    }
+  }, [docTextSelection])
 
   const renderDocument = () => {
     if (shown?.kind !== 'document') return null
@@ -1384,7 +1465,10 @@ export const PreviewPanel = memo(function PreviewPanel({
       return (
         <div className="preview-stage-shell">
           <div
-            ref={pagedViewportRef}
+            ref={(el) => {
+              pagedViewportRef.current = el
+              docContentRef.current = el
+            }}
             className="preview-stage-viewport"
             onScroll={() => {
               const vp = pagedViewportRef.current
@@ -1403,7 +1487,11 @@ export const PreviewPanel = memo(function PreviewPanel({
               })
               setCurrentPage(best)
             }}
-            onMouseUp={(e) => captureDocumentTextSelection(e.currentTarget)}
+            onMouseDown={() => { docMouseDownInsideRef.current = true }}
+            onMouseUp={(e) => {
+              docMouseDownInsideRef.current = false
+              captureDocumentTextSelection(e.currentTarget)
+            }}
           >
             <div className="docx-stage-content" style={{ zoom: pagedScale }}>
               {pagedDocPages.map((page) => (
@@ -1424,14 +1512,21 @@ export const PreviewPanel = memo(function PreviewPanel({
       )
     }
 
-    const excerpt = shown.content.slice(0, 80)
     const rows = shown.content.split('\n')
     return (
       <div className="preview-card">
         <div className="preview-stage-meta-bar">
           <span>{tr('{count} lines · {bytes} bytes').replace('{count}', String(rows.length)).replace('{bytes}', String(shown.content.length))}</span>
         </div>
-        <div className="preview-document" onMouseUp={(e) => captureDocumentTextSelection(e.currentTarget)}>
+        <div
+          ref={docContentRef}
+          className="preview-document"
+          onMouseDown={() => { docMouseDownInsideRef.current = true }}
+          onMouseUp={(e) => {
+            docMouseDownInsideRef.current = false
+            captureDocumentTextSelection(e.currentTarget)
+          }}
+        >
           {rows.map((line, index) => {
             const lineNumber = index + 1
             const notes = fileAnnotations.filter((note) => 'line' in note.anchor && note.anchor.line === lineNumber)
@@ -1439,29 +1534,8 @@ export const PreviewPanel = memo(function PreviewPanel({
             return (
               <div key={lineNumber} className={`preview-line-row ${notes.length ? 'annotated' : ''} ${isHighlighted ? 'anchor-highlighted' : ''}`}>
                 <div
-                  role="button"
-                  tabIndex={0}
                   data-preview-line={lineNumber}
                   className={`preview-line ${notes.length ? 'annotated' : ''}`}
-                  onClick={() => {
-                    const selText = window.getSelection()?.toString().trim()
-                    if (selText) return
-                    setPending({
-                      file: shownFile!,
-                      body: '',
-                      anchor: { line: lineNumber, excerpt: line.slice(0, 80) || excerpt },
-                    })
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setPending({
-                        file: shownFile!,
-                        body: '',
-                        anchor: { line: lineNumber, excerpt: line.slice(0, 80) || excerpt },
-                      })
-                    }
-                  }}
                 >
                   <span className="preview-line-number">{lineNumber}</span>
                   <span className="preview-line-text">{line || '\u00a0'}</span>
@@ -2401,7 +2475,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           role="dialog"
           aria-label={tr('Annotation')}
           data-placement={editorPos.placement}
-          style={{ left: `${editorPos.left}px`, top: `${editorPos.top}px` }}
+          style={{ left: `${editorPos.left}px`, top: `${editorPos.top}px`, width: `${editorPos.width}px` }}
         >
           <div className="preview-popover-head">
             <strong>{tr('Annotation')}</strong>
@@ -2418,6 +2492,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           ) : null}
           <textarea
             autoFocus
+            rows={2}
             value={pending.body}
             placeholder={tr('Type a review note…')}
             onChange={(event) => setPending({ ...pending, body: event.target.value })}

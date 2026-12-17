@@ -4,6 +4,7 @@ import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@share
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import { closeView, conversationTab, isConversationTab, isPlanTab, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, planTab, showView, threadTab, toggleSplit, type ConversationTab, type MultiView, type PanelView, type ThreadTab } from '@shared/panel-layout'
 import { isGroup, isWorking, type Bot } from '@shared/models'
+import { groupChatLine, outsideStatus, workCounts } from '@shared/work'
 import type { WorkTask } from '@shared/work'
 import { createContext, type ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
@@ -531,6 +532,18 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
       ) : null}
       {members.map((bot) => {
         const remote = store.remoteMember(bot.id)
+        const groupChat = bot.groupChats.find((chat) => chat.group === group.id)
+        const out = outsideStatus(bot)
+        const activeCounts = workCounts(bot.work, tr)
+        const memberBusyText = groupChat
+          ? groupChatLine(groupChat, tr)
+          : isWorking(bot)
+            ? tr(bot.activity || 'Working…')
+            : out === 'needsYou'
+              ? tr('Needs you')
+              : out === 'working'
+                ? (activeCounts || tr('Working…'))
+                : null
         const content = (
           <>
             <BotAvatar bot={bot} size={32} animated={!remote} />
@@ -540,8 +553,14 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
                 <Text size="compactSecondary" tone="secondary" className="member-name">
                   {remote.online ? `@ ${remote.computer}` : `@ ${remote.computer} · ${tr('Offline')}`}
                 </Text>
-              ) : isWorking(bot) ? (
-                <Text size="compactSecondary" tone="secondary" className="member-name">{tr(bot.activity || 'Working…')}</Text>
+              ) : memberBusyText ? (
+                <Text
+                  size="compactSecondary"
+                  tone={groupChat?.status === 'needsYou' || bot.status === 'needsYou' || out === 'needsYou' ? 'attention' : 'secondary'}
+                  className="member-name"
+                >
+                  {memberBusyText}
+                </Text>
               ) : null}
             </VStack>
           </>

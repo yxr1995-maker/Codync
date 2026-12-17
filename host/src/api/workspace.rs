@@ -88,6 +88,21 @@ pub(super) fn is_html(name: &str) -> bool {
         .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "html" | "htm"))
 }
 
+pub(crate) fn image_mime(name: &str) -> Option<&'static str> {
+    let extension = Path::new(name).extension().and_then(|value| value.to_str())?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "heic" => Some("image/heic"),
+        "tif" | "tiff" => Some("image/tiff"),
+        _ => None,
+    }
+}
+
 pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
     let extension =
         Path::new(name).extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -97,6 +112,8 @@ pub(super) fn preview_kind(name: &str) -> Option<&'static str> {
         Some("pdf")
     } else if extension == "docx" {
         Some("docx")
+    } else if image_mime(name).is_some() {
+        Some("image")
     } else {
         text_kind(name)
     }
@@ -406,6 +423,18 @@ fn read_preview(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeErr
             "kind": "document",
             "sha256": sha256,
             "content": content,
+        }));
+    }
+    if let Some(mime) = image_mime(&name) {
+        let bytes = guarded_read(&path, MAX_PREVIEW_PDF_BYTES, "image file")?;
+        let sha256 = doc_revisions::sha256_hex(&bytes);
+        return Ok(json!({
+            "relativePath": relative_path,
+            "kind": "image",
+            "encoding": "base64",
+            "sha256": sha256,
+            "mimeType": mime,
+            "data": STANDARD.encode(&bytes),
         }));
     }
     Err(BridgeError::BadRequest("unsupported preview file type".into()))
@@ -1494,11 +1523,11 @@ mod tests {
             std::os::unix::fs::symlink(fixture.dir.join("outside"), fixture.workspace.join("escape_dir")).unwrap();
         }
 
-        // Default previewFiles keeps preview-only filter intact.
+        // Default previewFiles keeps preview-only filter intact (documents + images, excluding code/config files).
         let preview_only = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
         let preview_paths: Vec<&str> =
             preview_only["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
-        assert_eq!(preview_paths, ["README.md"]);
+        assert_eq!(preview_paths, ["README.md", "assets/logo.png"]);
 
         // includeAll: true returns regular workspace files including images/configs/code, skipping ignored & symlinks.
         let all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
@@ -1870,5 +1899,25 @@ mod tests {
             }),
         );
         assert!(matches!(locked_patch_err, Err(BridgeError::Forbidden(_))));
+    }
+
+    #[test]
+    fn workspace_preview_supports_images_for_listing_and_reading() {
+        let fixture = Fixture::new("workspace-image");
+        let png = [0x89_u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let shots = fixture.workspace.join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::write(shots.join("preview.png"), png).unwrap();
+
+        assert_eq!(preview_kind("shots/preview.png"), Some("image"));
+        let listed = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        let files = listed["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f["relativePath"] == "shots/preview.png" && f["kind"] == "image"));
+
+        let read = fixture.read("shots/preview.png").unwrap();
+        assert_eq!(read["kind"], "image");
+        assert_eq!(read["mimeType"], "image/png");
+        assert_eq!(read["encoding"], "base64");
+        assert_eq!(read["data"], STANDARD.encode(png));
     }
 }

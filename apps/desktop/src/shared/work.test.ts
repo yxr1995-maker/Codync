@@ -332,6 +332,28 @@ test('Group by status puts a bot under needs you, unread, working or the rest: t
   assert.deepEqual([bot('needsYou'), bot('working', { dot: 'needsYou' }), bot('idle', { work: [task('t', 'needsYou')] }), bot('idle', { outside: { status: 'needsYou', startedAt: 1 } })], ['needsYou', 'needsYou', 'needsYou', 'needsYou'])
   assert.deepEqual([bot('working', { dot: 'unread' }), bot('failed', { dot: 'failed' })], ['unread', 'unread'], 'something unseen comes before working')
   assert.deepEqual([bot('working'), bot('idle', { work: [task('t', 'working')] }), bot('idle'), bot('failed')], ['working', 'working', 'rest', 'rest'])
+  assert.deepEqual([
+    bot('idle', { groupChats: [{ group: 'g1', status: 'working', activity: 'Writing', startedAt: 1 }] }),
+    bot('idle', { groupChats: [{ group: 'g1', status: 'needsYou', activity: 'Asking', startedAt: 1 }] }),
+  ], ['working', 'needsYou'], 'a bot replying in a group chat is never categorized as Idle')
+  assert.deepEqual(rosterLine({
+    status: 'idle',
+    activity: '',
+    work: [],
+    groupChats: [{ group: 'g1', status: 'working', activity: 'Drafting response', startedAt: 1 }],
+  }, same), { kind: 'working', text: 'Drafting response' })
+  assert.deepEqual(rosterLine({
+    status: 'idle',
+    activity: '',
+    work: [],
+    groupChats: [{ group: 'g1', status: 'working', activity: '', startedAt: 1 }],
+  }, same), { kind: 'working', text: 'Replying in the group' })
+  assert.deepEqual(rosterLine({
+    status: 'idle',
+    activity: '',
+    work: [],
+    outside: { status: 'working', startedAt: 2 },
+  }, same), { kind: 'working', text: 'Working…' })
 })
 
 test("a bot-started thread's status shows only where its computer says so: not under Needs you, nor grouped by it", () => {

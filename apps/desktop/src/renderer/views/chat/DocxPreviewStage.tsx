@@ -515,6 +515,33 @@ export function DocxPreviewStage({
     setPendingSelection(captured)
   }, [captureCurrentSelection])
 
+  useEffect(() => {
+    if (!pendingSelection) return
+    const clear = () => setPendingSelection(null)
+    const onSelectionChange = () => {
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !sel.toString().trim()) {
+        clear()
+        return
+      }
+      const host = bodyRef.current
+      if (!sel.anchorNode || !host || !host.contains(sel.anchorNode)) clear()
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.preview-selection-popover')) return
+      clear()
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('blur', clear)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('blur', clear)
+    }
+  }, [pendingSelection])
+
   const handleContextMenu = useCallback((event: React.MouseEvent) => {
     const targetEl = event.target as HTMLElement | null
     const section = targetEl?.closest('section.codync-docx') as HTMLElement | null

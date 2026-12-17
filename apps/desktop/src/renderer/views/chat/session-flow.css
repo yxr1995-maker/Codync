@@ -196,9 +196,12 @@ button.session-flow-node:hover {
   flex-direction: column;
   gap: 8px;
   padding: 12px;
-  border-radius: var(--radius-s);
+  border-radius: var(--radius-m);
   background: var(--background);
-  border: 1px solid var(--border);
+}
+
+.session-flow-turn-card.has-bot-accent {
+  background: var(--bot-surface-tint, var(--background));
 }
 
 .session-flow-turn-head {
@@ -207,6 +210,38 @@ button.session-flow-node:hover {
   gap: 8px;
   width: 100%;
   text-align: left;
+}
+
+.session-flow-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.session-flow-status-pill.status-needsYou {
+  color: var(--attention);
+}
+
+.session-flow-status-pill.status-failed {
+  color: var(--dot-failed);
+}
+
+.session-flow-bot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bot-pill-bg, var(--surface));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .session-flow-plan-list {
@@ -230,19 +265,69 @@ button.session-flow-node:hover {
   gap: 4px;
 }
 
+.session-flow-step-wrap {
+  margin-left: calc(var(--flow-depth, 0) * 16px);
+  border-left: 2px solid var(--border);
+  border-radius: var(--radius-xs);
+}
+
 .session-flow-step-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  width: 100%;
   padding: 4px 8px;
-  margin-left: calc(var(--flow-depth, 0) * 16px);
-  border-left: 2px solid var(--border);
   border-radius: var(--radius-xs);
   text-align: left;
 }
 
+.session-flow-step-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
 button.session-flow-step-row:hover {
   background: var(--surface);
+}
+
+.session-flow-step-inspector {
+  margin: 2px 8px 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-flow-step-detail {
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-flow-handoffs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.session-flow-handoff {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bot-pill-bg, var(--surface));
+}
+
+.session-flow-reply-preview {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--bot-bubble-bg, var(--chat-agent));
 }
 
 .session-flow-empty {

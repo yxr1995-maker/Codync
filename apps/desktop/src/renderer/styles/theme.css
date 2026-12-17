@@ -195,6 +195,27 @@
   }
 }
 
+/* Per-bot theme accents derived dynamically from avatar colors, keeping light/dark readability intact. */
+.has-bot-accent {
+  --bot-accent: var(--bot-accent-light);
+  --bot-accent-ink: color-mix(in srgb, var(--bot-accent) 82%, var(--text));
+  --bot-bubble-bg: color-mix(in srgb, var(--bot-accent) 11%, var(--chat-agent));
+  --bot-surface-tint: color-mix(in srgb, var(--bot-accent) 9%, var(--surface));
+  --bot-pill-bg: color-mix(in srgb, var(--bot-accent) 14%, transparent);
+}
+@media (prefers-color-scheme: dark) {
+  .has-bot-accent {
+    --bot-accent: var(--bot-accent-dark);
+    --bot-accent-ink: color-mix(in srgb, var(--bot-accent) 78%, var(--text));
+    --bot-bubble-bg: color-mix(in srgb, var(--bot-accent) 15%, var(--chat-agent));
+    --bot-surface-tint: color-mix(in srgb, var(--bot-accent) 13%, var(--surface));
+    --bot-pill-bg: color-mix(in srgb, var(--bot-accent) 20%, transparent);
+  }
+}
+.bot-accent-ink {
+  color: var(--bot-accent-ink);
+}
+
 *,
 *::before,
 *::after {

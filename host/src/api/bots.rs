@@ -686,6 +686,14 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             } else if is_xlsx(&name) || is_xls(&name) {
                 let sheets = if is_xlsx(&name) { parse_xlsx(&bytes)? } else { parse_xls(&bytes)? };
                 json!({"relativePath": name, "kind": "sheet", "sheets": sheets})
+            } else if let Some(mime) = crate::api::workspace::image_mime(&name) {
+                json!({
+                    "relativePath": name,
+                    "kind": "image",
+                    "encoding": "base64",
+                    "mimeType": mime,
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
             } else {
                 bail!("unsupported preview file type")
             }
