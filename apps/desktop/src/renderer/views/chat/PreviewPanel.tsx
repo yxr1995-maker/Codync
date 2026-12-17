@@ -24,12 +24,12 @@ import {
 } from '@shared/preview-annotations'
 import { type SharedFile } from '@shared/models'
 import { canOpenAttachmentPreview } from '@shared/plugin-slots'
-import { Button, DropdownMenu } from '../../components/Controls'
+import { Button, DropdownMenu, TabChoice } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { Dialog, DialogField } from '../../components/Overlay'
 import { Text } from '../../components/Text'
 import { useCopied } from '../../lib/use-copied'
-import { useTr } from '../../lib/use-language'
+import { useAppLanguage, useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { addPendingReviewNotes } from './review-note-drafts'
 import { DocxPreviewStage } from './DocxPreviewStage'
@@ -157,6 +157,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   onClose,
 }: PreviewPanelProps) {
   const tr = useTr()
+  const language = useAppLanguage()
   const [copiedVisual, copyVisualPlain] = useCopied()
   const store = useStore()
   const workbench = usePreviewWorkbench()
@@ -2028,7 +2029,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     fileName: pending.file.name,
     relativePath: pending.file.relativePath,
     anchor: pending.anchor,
-  }) : ''
+  }, language) : ''
 
   const editorPos = computeCommentEditorPosition({
     anchorRect: pending?.anchorRect,
@@ -2164,53 +2165,24 @@ export const PreviewPanel = memo(function PreviewPanel({
 
       {hasDocWorkbenchBar && !pickingFile ? (
         <div className="doc-workbench-bar">
-          <div className="doc-workbench-modes" role="tablist" aria-label={tr('Document mode')}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={docMode === 'preview'}
-              className={`doc-wb-tab ${docMode === 'preview' ? 'active' : ''}`}
-              onClick={() => setDocMode('preview')}
-            >
-              {isDocxDocument ? tr('Pages') : tr('Preview')}
-            </button>
-            {isTextDocument ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={docMode === 'paged'}
-                className={`doc-wb-tab ${docMode === 'paged' ? 'active' : ''}`}
-                onClick={() => setDocMode('paged')}
-              >
-                {tr('Paged')}
-              </button>
-            ) : null}
-            {canEditWorkspaceDoc ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={docMode === 'edit'}
-                className={`doc-wb-tab ${docMode === 'edit' ? 'active' : ''}`}
-                onClick={() => {
-                  if (shown?.kind === 'document' && !editorDirty) setEditorText(shown.content)
-                  setDocMode('edit')
-                }}
-              >
-                {isDocxDocument ? tr('Edit paragraphs') : tr('Edit')}
-              </button>
-            ) : null}
-            {canEditWorkspaceDoc ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={docMode === 'diff'}
-                className={`doc-wb-tab ${docMode === 'diff' ? 'active' : ''}`}
-                onClick={() => setDocMode('diff')}
-              >
-                {tr('Diff')}
-              </button>
-            ) : null}
-          </div>
+          <TabChoice
+            label="Document mode"
+            selection={docMode}
+            options={[
+              { id: 'preview', label: isDocxDocument ? 'Pages' : 'Preview' },
+              ...(isTextDocument ? [{ id: 'paged' as const, label: 'Paged' }] : []),
+              ...(canEditWorkspaceDoc ? [
+                { id: 'edit' as const, label: isDocxDocument ? 'Edit paragraphs' : 'Edit' },
+                { id: 'diff' as const, label: 'Diff' },
+              ] : []),
+            ]}
+            onChange={(nextMode) => {
+              if (nextMode === 'edit' && shown?.kind === 'document' && !editorDirty) {
+                setEditorText(shown.content)
+              }
+              setDocMode(nextMode)
+            }}
+          />
 
           <div className="doc-workbench-actions">
             {isDocxDocument && docMode === 'preview' ? (
@@ -2549,7 +2521,7 @@ export const PreviewPanel = memo(function PreviewPanel({
                   openEditAnnotation(note)
                 }}
               >
-                {tr('Annotation')} {index + 1} · {note.fileName} · {annotationLocation(note)}
+                {tr('Annotation')} {index + 1} · {note.fileName} · {annotationLocation(note, language)}
               </button>
               <span>{note.body}</span>
               <button type="button" className="preview-summary-delete" onClick={() => deleteAnnotation(note)}>

@@ -2,7 +2,7 @@
 
 - **工作分支**：`feat/doc-workbench-visual-session`
 - **基线提交**：`5648b220d3253f04452781857a44a83a41fa8fa1`（`origin/main`）
-- **日志与截图目录**：`/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/doc-workbench-visual-20261217/`
+- **日志与截图目录**：通过 `CODYNC_E2E_SHOTS_DIR` 环境变量指定（未设时回退到 Playwright `testInfo.outputPath('shots')`），仓库内不保留任何本地用户路径或 bot UUID。
 
 ---
 
@@ -17,11 +17,11 @@
 
 | 参考图路径 | 借鉴亮点 | 本次舍弃与收敛方案（保持 Codync 设计体系） |
 |---|---|---|
-| `/Users/earan/.codync/bots/11739db4-51e4-4eba-a14d-82073b97692d/workspace/uploads/34857c8c-ee30-4779-aeb2-72b797e36003/pasted-1797463039.png` | Bot 提及使用 `[头像] @名称` 自然内嵌句流并按 Bot 区分强调色；发送/状态放在气泡外并弱化；圆角卡片舒适留白 | 放弃外置固定调色，全部复用 `shared/avatar-colors.ts` 的 `avatarColor` 与 `CSS color-mix()`（`11%` 浅色 / `15%` 深色），填色气泡严格不加 `border` |
-| `/Users/earan/.codync/bots/11739db4-51e4-4eba-a14d-82073b97692d/workspace/uploads/d611ac2d-a575-48e0-a263-316334d7076f/pasted-1797463319.png` | 纵向时间流表达轮次顺序、角色区分、折叠步骤明细与独立引用/文书卡片 | 不新造独立画布页面，直接落在既有 `DetailsPanel` 的 `Session map` 页签，支持 `All / Active / Attention / Done` 筛选与 `Show more turns` 折叠 |
-| `/Users/earan/.codync/bots/11739db4-51e4-4eba-a14d-82073b97692d/workspace/uploads/c8eb672a-ea57-4008-9891-91978141d55e/pasted-1797463457.png` | 区分发言者的柔和对话气泡、轻量跨 Bot 协作状态条、紧凑操作按钮 | 通过 `resolveEntrySpeakerBot` + `botAccentStyle` 自动给每个 Bot 回复、Session Map 轮次卡及协作手递手徽章着色 |
-| `/Users/earan/.codync/bots/11739db4-51e4-4eba-a14d-82073b97692d/workspace/uploads/2e520d71-e8aa-4624-949b-3b5c0be3c126/pasted-1797462597.png` | 选区上方/下方轻量紧凑操作条、高内聚不遮正文 | 放弃原 `294x208` 固定大批注框；改为仅在非空文本划词后出现紧凑 `PreviewSelectionPopover` + 默认 `248x116` 自适应 `.preview-comment-editor`（容器内夹紧且近底边自动 `data-placement="above"` 上翻） |
-| `/Users/earan/.codync/bots/11739db4-51e4-4eba-a14d-82073b97692d/workspace/uploads/46f425b8-ed0f-4149-8dc8-a319ff6351ae/pasted-1797463398.png` | 外部 X 链接卡片空白摘要 + 右侧强裁切截图现象核查 | 经全库核查，该图实为 Grok Bot 截图；Codync 当前仓库不存在 URL 元数据抓取或外链卡片组件，且自有图片展示已用 `object-fit: contain` |
+| `pasted-1797463039.png` | Bot 提及使用 `[头像] @名称` 自然内嵌句流并按 Bot 区分强调色；发送/状态放在气泡外并弱化；圆角卡片舒适留白 | 放弃外置固定调色，全部复用 `shared/avatar-colors.ts` 的 `avatarColor` 与 `CSS color-mix()`（`11%` 浅色 / `15%` 深色），填色气泡严格不加 `border` |
+| `pasted-1797463319.png` | 纵向时间流表达轮次顺序、角色区分、折叠步骤明细与独立引用/文书卡片 | 不新造独立画布页面，直接落在既有 `DetailsPanel` 的 `Session map` 页签，支持 `All / Active / Attention / Done` 筛选与 `Show more turns` 折叠 |
+| `pasted-1797463457.png` | 区分发言者的柔和对话气泡、轻量跨 Bot 协作状态条、紧凑操作按钮 | 通过 `resolveEntrySpeakerBot` + `botAccentStyle` 自动给每个 Bot 回复、Session Map 轮次卡及协作手递手徽章着色 |
+| `pasted-1797462597.png` | 选区上方/下方轻量紧凑操作条、高内聚不遮正文 | 放弃原 `294x208` 固定大批注框；改为仅在非空文本划词后出现紧凑 `PreviewSelectionPopover` + 默认 `248x116` 自适应 `.preview-comment-editor`（容器内夹紧且近底边自动 `data-placement="above"` 上翻） |
+| `pasted-1797463398.png` | 外部 X 链接卡片空白摘要 + 右侧强裁切截图现象核查 | 经全库核查，该图实为 Grok Bot 截图；Codync 当前仓库不存在 URL 元数据抓取或外链卡片组件，且自有图片展示已用 `object-fit: contain` |
 
 ---
 
@@ -62,4 +62,13 @@
   - 会话视图与多 Bot 气泡：`apps/desktop/src/renderer/views/chat/{Markdown.tsx,ChatRows.tsx,ConversationLinkRow.tsx,ThreadChat.tsx,bot-mentions.ts,markdown.css,chat.css,DetailsPanel.tsx}`
   - 可视化会话：`apps/desktop/src/renderer/views/chat/{session-flow.ts,SessionFlowView.tsx,session-flow.css}`
   - 图片预览、滚动恢复与批注/文书收口：`apps/desktop/src/renderer/views/chat/{Attachments.tsx,FileDownloadCard.tsx,ChatView.tsx,ChatLog.tsx,scroll-restore.ts,PreviewPanel.tsx,PreviewToolbar.tsx,DocxPreviewStage.tsx,PdfPreviewCanvas.tsx,preview-doc-utils.ts,preview-panel.css,preview-stage.css}`
-  - 单元测试与 E2E：`apps/desktop/src/shared/work.test.ts`、`apps/desktop/src/renderer/lib/bot-theme.test.ts`、`apps/desktop/src/renderer/views/chat/{bot-mentions.test.ts,scroll-restore.test.ts,session-flow.test.ts,preview-doc-utils.test.ts}`、`apps/desktop/e2e/doc-workbench-visual-session.spec.ts`、`apps/desktop/e2e/preview-workbench-ui3.spec.ts`
+  - 单元测试与 E2E：`apps/desktop/src/shared/{work.test.ts,preview-annotations.test.ts}`、`apps/desktop/src/renderer/lib/bot-theme.test.ts`、`apps/desktop/src/renderer/views/chat/{b12-b13-css.test.ts,bot-mentions.test.ts,scroll-restore.test.ts,session-flow.test.ts,preview-doc-utils.test.ts}`、`apps/desktop/e2e/doc-workbench-visual-session.spec.ts`、`apps/desktop/e2e/preview-workbench-ui3.spec.ts`
+
+---
+
+## 五、UI 设计语言门禁与 E2E 返工修正
+1. **`SessionFlowView` 与 `session-flow.css`**：移除所有容器/徽章上的「背景填充 + 1px 描边」混用，改用 `--surface` / `--field` 纯色阶分层与原生 `CardSection` / `ProgressBar` / `ValueRow` 控件；移除进度条绿色（`--chart-2`）及角色徽章蓝/绿/紫 chrome 彩色，收敛零散间距至 4px 网格。
+2. **`preview-panel.css` 与工作台组件**：`PreviewPanel.tsx` 文档模式切换改用原生 `TabChoice`；`DocTemplateFillSheet` 表单输入对齐 `field-box`（去边框纯色阶 + focus ring）；移除 `.docx-para-row` / `.doc-template-input` / `.doc-context-ref-group` / `.doc-context-chip` 的填色+描边混用与 hover 边框切换；`.doc-context-slot-label` 去掉全大写与 tracking；`.doc-anchor-flash-hit` 移除硬编码蓝色改用 `--selection-highlight`；Doc Workbench 全段间距收口至 4px 网格；`.doc-layout-drawer` 扩展为全宽底栏避免窄屏文字截断。
+3. **CSS 门禁回归单测**：扩展 `b12-b13-css.test.ts`，将 `session-flow.css`、`preview-panel.css` Doc Workbench 区域及组件原生控件复用纳入自动化校验。
+4. **`annotationLocation` 本地化**：`apps/desktop/src/shared/preview-annotations.ts` 接入 `l10n`（`useAppLanguage`），英文界面下输出 `Line 3` / `Page 1` 等，消除英文 UI 批注浮窗中英混排，同时保持 `Languages/*.json` 零重排改动。
+5. **E2E 路径隔离与动画等待**：`apps/desktop/e2e/doc-workbench-visual-session.spec.ts` 改用 `CODYNC_E2E_SHOTS_DIR` / `CORDYNC_E2E_SHOTS_DIR`（默认回退 `test.info().outputPath('shots')`），消除个人路径与 bot UUID 泄露；`e2e-06` 截图前等待 `.side-panel` 滑入过渡完全结束（`right === '0px'` 且完整落入视口）。

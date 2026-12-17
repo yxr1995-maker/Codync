@@ -3,7 +3,7 @@
 - **分支**：`feat/doc-workbench-visual-session`
 - **隔离 Worktree**：`/private/tmp/codync-wt-doc-visual-20261217`
 - **基线提交**：`origin/main` = `5648b220d3253f04452781857a44a83a41fa8fa1`
-- **当前状态**：代码与文档收口完成，等待用户审阅确认及独立 Auditor 复核后合并。
+- **当前状态**：已完成独立验收返工修复（UI 设计语言门禁、CSS 门禁回归单测、`annotationLocation` 本地化、E2E 路径隔离与动画等待、发布口径对齐），并已复跑通过全部 Desktop/Host/E2E 验收检查（详见 `test-evidence.md`）。
 
 ---
 

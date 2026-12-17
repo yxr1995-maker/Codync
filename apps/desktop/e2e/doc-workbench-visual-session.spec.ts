@@ -6,7 +6,13 @@ import { fixtureCommand } from './fixture-command.ts'
 import { api, attach, echoBot, frames, openDetails, setViewport, sidePanel, useEnglish, withPrefs, workBot } from './sandbox.ts'
 
 const subagentAgent = resolve(__dirname, '../../../host/tests/fixtures/subagent_agent.py')
-const SHOTS = '/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/doc-workbench-visual-20261217'
+
+function resolveShotsDir(): string {
+  const envDir = process.env.CODYNC_E2E_SHOTS_DIR?.trim() || process.env.CORDYNC_E2E_SHOTS_DIR?.trim()
+  const dir = envDir || test.info().outputPath('shots')
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
 
 useEnglish()
 
@@ -161,7 +167,7 @@ function buildTemplateDocxBase64(): string {
 
 test('Doc Workbench: edit, diff restore, paged preview, draft/reference isolation with anchors, template fill, layout check & export', async () => {
   test.setTimeout(150_000)
-  mkdirSync(SHOTS, { recursive: true })
+  const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
   const restore = await withPrefs(page, {
     listHidden: false,
@@ -258,7 +264,9 @@ test('Doc Workbench: edit, diff restore, paged preview, draft/reference isolatio
 
     await preview.locator('.doc-workbench-actions').getByRole('button', { name: 'Layout' }).click()
     await expect(preview.locator('.doc-layout-drawer')).toBeVisible({ timeout: 15_000 })
-    await page.screenshot({ path: `${SHOTS}/e2e-01-doc-workbench.png` })
+    await expect(preview.locator('section.codync-docx').first()).toBeVisible({ timeout: 15_000 })
+    await expect(preview.locator('.doc-layout-drawer .doc-layout-summary')).toBeVisible({ timeout: 15_000 })
+    await page.screenshot({ path: `${shotsDir}/e2e-01-doc-workbench.png` })
 
     // Verify Export menu items render and host DOCX export returns valid PK zip payload (avoiding native OS Save dialog block)
     await preview.locator('.doc-workbench-actions').getByRole('button', { name: 'Export' }).click()
@@ -282,7 +290,7 @@ test('Doc Workbench: edit, diff restore, paged preview, draft/reference isolatio
 
 test('Visual Session MVP (1:1 bot): aggregates subagent trace steps, bot color turn card & workspace image context preview', async () => {
   test.setTimeout(120_000)
-  mkdirSync(SHOTS, { recursive: true })
+  const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
   const restore = await withPrefs(page, {
     listHidden: false,
@@ -331,7 +339,7 @@ test('Visual Session MVP (1:1 bot): aggregates subagent trace steps, bot color t
     await expect(ctx).toContainText('Active Draft')
     await expect(ctx).toContainText('ref-checklist.md')
     await expect(ctx).toContainText('Read-only')
-    await page.screenshot({ path: `${SHOTS}/e2e-02-session-map-1on1.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-02-session-map-1on1.png` })
 
     await ctx.getByRole('button', { name: /draft-plan\.md/ }).click()
     await expect(sidePanel(page).locator('.preview-panel .preview-toolbar-filename')).toHaveText('draft-plan.md', { timeout: 10_000 })
@@ -345,7 +353,7 @@ test('Visual Session MVP (1:1 bot): aggregates subagent trace steps, bot color t
 
 test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), non-idle active member status & inline @mentions', async () => {
   test.setTimeout(120_000)
-  mkdirSync(SHOTS, { recursive: true })
+  const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
   const restore = await withPrefs(page, {
     listHidden: false,
@@ -398,14 +406,14 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     const crewBubbleBg = await crewBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     const scoutBubbleBg = await scoutBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     expect(crewBubbleBg).not.toBe(scoutBubbleBg)
-    await page.screenshot({ path: `${SHOTS}/e2e-03-group-bot-colors-light.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-03-group-bot-colors-light.png` })
 
     await page.emulateMedia({ colorScheme: 'dark' })
     await frames(page, 2)
     const crewBubbleDarkBg = await crewBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     const scoutBubbleDarkBg = await scoutBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     expect(crewBubbleDarkBg).not.toBe(scoutBubbleDarkBg)
-    await page.screenshot({ path: `${SHOTS}/e2e-04-group-bot-colors-dark.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-04-group-bot-colors-dark.png` })
     await page.emulateMedia({ colorScheme: 'light' })
     await frames(page, 2)
 
@@ -428,7 +436,7 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     await expect(crewPeer).not.toContainText('Idle')
     await expect(flow.locator('[data-testid="session-flow-tasks"]')).toContainText('Draft contract body')
     await expect(flow.locator('[data-testid="session-flow-tasks"]')).toContainText(`Review_${stamp}`)
-    await page.screenshot({ path: `${SHOTS}/e2e-05-group-session-map.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-05-group-session-map.png` })
 
     // Switch back to Overview and confirm group overview & limits container remain intact
     await details.getByRole('tab', { name: 'Overview', exact: true }).click()
@@ -445,7 +453,7 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
 
 test('Image click opens in-app PreviewPanel without annotation mis-trigger and closing restores chat scroll position', async () => {
   test.setTimeout(120_000)
-  mkdirSync(SHOTS, { recursive: true })
+  const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
   const cdp = await page.context().newCDPSession(page)
   const restore = await withPrefs(page, {
@@ -490,6 +498,19 @@ test('Image click opens in-app PreviewPanel without annotation mis-trigger and c
     await imgBtn.click()
     const panel = sidePanel(page)
     await expect(panel.locator('.preview-panel')).toBeVisible({ timeout: 15_000 })
+    await expect.poll(async () => panel.evaluate((el) => {
+      const style = getComputedStyle(el)
+      const rect = el.getBoundingClientRect()
+      const parentRect = el.parentElement?.getBoundingClientRect()
+      const maxRight = parentRect ? parentRect.right : window.innerWidth
+      const sliding = el.getAnimations().some((a) => a.playState !== 'finished')
+      return {
+        right: style.right,
+        inViewport: rect.left >= 0 && rect.right <= maxRight + 1 && Math.abs(rect.right - maxRight) <= 1,
+        sliding,
+      }
+    }), { timeout: 10_000 }).toEqual({ right: '0px', inViewport: true, sliding: false })
+    await frames(page, 2)
     const previewImg = panel.locator('.preview-image-stage img')
     await expect(previewImg).toBeVisible({ timeout: 15_000 })
     expect(await previewImg.getAttribute('src')).toMatch(/^data:image\/png;base64,/)
@@ -502,7 +523,7 @@ test('Image click opens in-app PreviewPanel without annotation mis-trigger and c
     await page.mouse.click(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2)
     await frames(page, 2)
     await expect(panel.locator('.preview-comment-editor')).toHaveCount(0)
-    await page.screenshot({ path: `${SHOTS}/e2e-06-image-in-app-preview.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-06-image-in-app-preview.png` })
 
     // Close preview panel / return to chat -> exact reading scroll position is restored (not reset to 0 or bottom).
     await page.getByRole('button', { name: 'Conversation details' }).click()
@@ -521,7 +542,7 @@ test('Image click opens in-app PreviewPanel without annotation mis-trigger and c
 
 test('Selection-only compact annotation popover: plain clicks do not trigger, selection shows clamped/flipped bar, clear & tab switch dismiss', async () => {
   test.setTimeout(120_000)
-  mkdirSync(SHOTS, { recursive: true })
+  const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
   const cdp = await page.context().newCDPSession(page)
   const restore = await withPrefs(page, {
@@ -572,12 +593,13 @@ test('Selection-only compact annotation popover: plain clicks do not trigger, se
     await selPopover.getByRole('button', { name: 'Annotation', exact: true }).click()
     const editor = preview.locator('.preview-comment-editor')
     await expect(editor).toBeVisible()
+    await expect(editor.locator('.preview-popover-head')).toContainText('Line 3')
     const editorBox = (await editor.boundingBox())!
     expect(editorBox.width).toBeLessThanOrEqual(260)
     expect(editorBox.height).toBeLessThanOrEqual(165)
     expect(editorBox.x).toBeGreaterThanOrEqual(panelBox.x)
     expect(editorBox.x + editorBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width + 1)
-    await page.screenshot({ path: `${SHOTS}/e2e-07-compact-annotation-light.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-07-compact-annotation-light.png` })
 
     // Close and re-select -> clearing selection by clicking empty area immediately dismisses popover.
     await page.keyboard.press('Escape')
@@ -603,11 +625,12 @@ test('Selection-only compact annotation popover: plain clicks do not trigger, se
     await expect(selPopover).toBeVisible()
     await selPopover.getByRole('button', { name: 'Annotation', exact: true }).click()
     await expect(editor).toBeVisible()
+    await expect(editor.locator('.preview-popover-head')).toContainText('Line 22')
     const flippedBox = (await editor.boundingBox())!
     const winPanelBox = (await preview.boundingBox())!
     expect(flippedBox.y + flippedBox.height).toBeLessThanOrEqual(winPanelBox.y + winPanelBox.height + 2)
     expect(await editor.getAttribute('data-placement')).toBe('above')
-    await page.screenshot({ path: `${SHOTS}/e2e-08-annotation-narrow-flip.png` })
+    await page.screenshot({ path: `${shotsDir}/e2e-08-annotation-narrow-flip.png` })
 
     // Switching document mode (Edit) or tab clears any lingering editor/selection state cleanly.
     await preview.getByRole('tab', { name: 'Edit', exact: true }).click()

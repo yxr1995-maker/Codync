@@ -536,7 +536,7 @@ export function DocTemplateFillSheet({
                     <label key={field} className="doc-template-field">
                       <span className="doc-template-label">{field}</span>
                       <input
-                        className="doc-template-input"
+                        className="field-box doc-template-input"
                         value={values[field] ?? ''}
                         placeholder={field}
                         onChange={(e) => setValues((prev) => ({ ...prev, [field]: e.target.value }))}
@@ -552,7 +552,7 @@ export function DocTemplateFillSheet({
                   {lockedTemplate ? ` · ${tr('Template locked')}` : ''}
                 </span>
                 <input
-                  className="doc-template-input"
+                  className="field-box doc-template-input"
                   value={outputPath}
                   onChange={(e) => setOutputPath(e.target.value)}
                 />

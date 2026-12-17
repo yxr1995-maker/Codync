@@ -12,7 +12,7 @@ import { HStack, VStack } from '../../components/Stack'
 import { useModel } from '../../lib/observable'
 import { avatarColor } from '../../lib/theme'
 import type { OutgoingFile } from '../../store/outgoing-files'
-import { useTr } from '../../lib/use-language'
+import { useAppLanguage, useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { pluginsFor } from '../marketplace/plugins'
 import { analytics } from '../../store/analytics'
@@ -46,6 +46,7 @@ import { workspaceFilesCache, workspaceFilesScopeKey } from './workspace-files-c
 import { builtInCommand, capsules as capsulesOf, chatCommands, matching, offeredAt, pluginSlashCommandMatch, returnRuns, sideCommandQuestion, slashCommands, type SlashCommand } from './slash-commands'
 import { commandInsert, removedCapsule, slashTrigger, type Caret } from './command-capsules'
 import { clearPendingReviewNotes, removePendingReviewNote, usePendingReviewNotes, type PendingReviewNote } from './review-note-drafts'
+import { annotationLocation } from '../../../shared/preview-annotations'
 import { MAX_DRAFT_ATTACHMENTS, validateAndDecodeDraftAttachments } from './draft-attachments'
 import { useSubmitAfterRender, useVoiceShortcut } from './voice-shortcut-keys'
 
@@ -568,6 +569,7 @@ function ComposerGroupMentions({ chips, onRemove }: { chips: readonly GroupMenti
 /** Review notes waiting above the field as small removable chips, never as raw preview URLs in the draft. */
 function ComposerReviewNotes({ botId, notes }: { botId: string; notes: readonly PendingReviewNote[] }) {
   const tr = useTr()
+  const language = useAppLanguage()
   return (
     <ComposerReveal open={notes.length > 0}>
       <div className="review-note-chips" aria-label={tr('Annotation')}>
@@ -575,7 +577,7 @@ function ComposerReviewNotes({ botId, notes }: { botId: string; notes: readonly 
           <span key={pending.id} className="review-note-chip" title={`${pending.note.fileName} · ${pending.note.body}`}>
             <Icon name="doc.text" size={12} color="var(--secondary)" />
             <span className="review-note-chip-label">{pending.note.fileName}</span>
-            <span className="review-note-chip-location">{pending.location}</span>
+            <span className="review-note-chip-location">{annotationLocation(pending.note, language)}</span>
             <IconButton title={tr('Clear')} icon="xmark" size={18} onClick={() => removePendingReviewNote(botId, pending.id)} />
           </span>
         ))}
