@@ -37,7 +37,7 @@
 - **`git commit` 内置 `.githooks/pre-commit`**（含 `node tools/repo-lint.mjs --staged` 与 `(cd host && cargo fmt --all --check)`）：退出码 `0`
 - **`git diff --numstat 5648b220d..HEAD -- apps/ios/Kit/Sources/CodyncKit/Resources/Languages/`**：10 门语言每份均为精确 `+125 / -1`，零整文件重排噪音。
 - **个人路径 / UUID 扫描**（全分支跟踪与未跟踪文件排除既有记录目录）：0 命中。
-- **版本一致性检查**：`python3 tools/bump-version.py check` 退出码 `0`（当前 6 处配置均为 `2.64.0`，与 tag `v2.64.0` 一致；按 `AGENTS.md` 于合入 `main` 前最后一步再执行 `minor` 递增至 `2.65.0`）。
+- **版本一致性检查**：`python3 tools/bump-version.py check` 退出码 `0`（当前 6 处配置均为 `2.64.0`，与 tag `v2.64.0` 一致；按用户明确决策，本次版本号保持 `2.64.0` 不变，不执行 bump 到 `2.65.0`）。
 
 ---
 
