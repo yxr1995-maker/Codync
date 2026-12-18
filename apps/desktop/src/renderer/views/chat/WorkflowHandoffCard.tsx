@@ -1,13 +1,12 @@
 import { useContext } from 'react'
 import type { Entry } from '@shared/models'
-import { Button } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
-import { HStack, Spacer, VStack } from '../../components/Stack'
+import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { useStore as useLiveStore } from '../../store/context'
 import { OpenWorkflow } from '../NavRail'
-import { runClock } from '../workflows/workflow'
+import { handoffDurationMs, runClock } from '../workflows/workflow'
 import './permission-card.css'
 
 /**
@@ -26,11 +25,6 @@ export function WorkflowHandoffCard({ entry }: { entry: Entry }) {
     : handoff.status === 'failed'
       ? 'exclamationmark.triangle.fill'
       : 'clock'
-  const iconColor = handoff.status === 'done'
-    ? 'var(--added)'
-    : handoff.status === 'failed'
-      ? 'var(--danger)'
-      : 'var(--secondary)'
   const statusLabel = handoff.status === 'done'
     ? tr('Done')
     : handoff.status === 'failed'
@@ -39,32 +33,44 @@ export function WorkflowHandoffCard({ entry }: { entry: Entry }) {
   const runLabel = handoff.runNumber > 0
     ? tr('Run {number}').replaceAll('{number}', String(handoff.runNumber))
     : null
+  const durationMs = handoffDurationMs(handoff)
   const bodyLabel = handoff.error ? tr('Error') : handoff.output ? tr('Output') : null
   const bodyText = handoff.error || handoff.output || ''
 
   return (
     <div className="agent-inset">
-      <VStack gap={8} className="permission-card workflow-handoff-card" data-run-id={handoff.runId} data-status={handoff.status}>
-        <HStack gap={8} align="center" className="workflow-card-header">
-          <Icon name={iconName} size={13} color={iconColor} />
-          <Text size="caption" weight="semibold" tone="text" truncate>
-            {tr('Workflow')} · {handoff.workflowTitle || tr('Workflow')}
-          </Text>
-          <Spacer />
-          <Text size="caption" weight="medium" tone={handoff.status === 'failed' ? 'danger' : handoff.status === 'done' ? 'added' : 'secondary'}>
-            {statusLabel}
-          </Text>
-        </HStack>
+      <VStack gap={12} className="permission-card workflow-handoff-card" data-run-id={handoff.runId} data-status={handoff.status}>
+        <VStack gap={4}>
+          <HStack gap={8} align="center" className="workflow-card-header">
+            <Icon name={iconName} size={13} color="var(--secondary)" />
+            <Text size="caption" weight="semibold" tone="text" truncate grow>
+              {tr('Workflow')} · {handoff.workflowTitle || tr('Workflow')}
+            </Text>
+            {openWorkflow ? (
+              <button
+                type="button"
+                className="approval-card-details"
+                onClick={() => openWorkflow(store.computer.id, handoff.workflowId, handoff.runId, 'handoff_card')}
+              >
+                <Text size="caption" weight="medium" tone="secondary">{tr('Open workflow')}</Text>
+                <span className="disclosure-chevron"><Icon name="chevron.right" size={8} weight="semibold" /></span>
+              </button>
+            ) : null}
+          </HStack>
 
-        <HStack gap={8} align="center">
-          {runLabel ? <Text size="caption" tone="secondary">{runLabel}</Text> : null}
-          {typeof handoff.durationMs === 'number' && handoff.durationMs >= 0 ? (
-            <Text size="caption" tone="tertiary" tabular>{runClock(0, handoff.durationMs)}</Text>
-          ) : null}
-          {handoff.failedStepTitle ? (
-            <Text size="caption" tone="danger" truncate>{handoff.failedStepTitle}</Text>
-          ) : null}
-        </HStack>
+          <HStack gap={8} align="center" className="approval-card-meta">
+            <Text size="caption" weight="medium" tone={handoff.status === 'failed' ? 'danger' : 'secondary'}>
+              {statusLabel}
+            </Text>
+            {runLabel ? <Text size="caption" tone="secondary">{runLabel}</Text> : null}
+            {durationMs !== null ? (
+              <Text size="caption" tone="tertiary" tabular>{runClock(0, durationMs)}</Text>
+            ) : null}
+            {handoff.failedStepTitle ? (
+              <Text size="caption" tone="danger" truncate>{handoff.failedStepTitle}</Text>
+            ) : null}
+          </HStack>
+        </VStack>
 
         {bodyText ? (
           <VStack gap={2} className="workflow-handoff-body-wrap">
@@ -73,14 +79,6 @@ export function WorkflowHandoffCard({ entry }: { entry: Entry }) {
               {bodyText}
             </Text>
           </VStack>
-        ) : null}
-
-        {openWorkflow ? (
-          <HStack gap={8}>
-            <Button kind="secondary" onClick={() => openWorkflow(store.computer.id, handoff.workflowId, handoff.runId)}>
-              Open workflow
-            </Button>
-          </HStack>
         ) : null}
       </VStack>
     </div>

@@ -205,21 +205,9 @@ button.decision-option:hover:not(:disabled),
 .workflow-card-header {
   min-width: 0;
 }
-.workflow-card-link {
-  flex: none;
-  padding: 2px 6px;
-  border-radius: var(--radius-xs);
-  transition: background var(--hover);
-}
-.workflow-card-link:hover {
-  background: var(--field);
-}
 .workflow-card-context {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.workflow-approval-actions {
-  flex-wrap: wrap;
 }
 .workflow-handoff-body-wrap {
   min-width: 0;

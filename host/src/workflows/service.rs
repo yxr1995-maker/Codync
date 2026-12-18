@@ -356,7 +356,9 @@ fn decide_locked(hub: &Hub, step_id: &str, approved: bool) -> Result<Option<Stri
         }
         Ok(Some((run_id, workflow, status)))
     })?;
-    let Some((run_id, workflow, status)) = placed else { bail!("This step was deleted") };
+    let Some((run_id, workflow, status)) = placed else {
+        return Err(crate::analytics::Refused::error("not_found", "This step was deleted"));
+    };
     // Only a step still waiting takes an answer: a late one (a second device, a stale card) changes nothing, except
     // that approving an approved step moves its run on again, so an approval whose follow-up failed can be resent.
     let waiting = status == Some(StepStatus::Approval);

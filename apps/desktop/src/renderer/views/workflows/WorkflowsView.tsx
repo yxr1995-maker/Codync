@@ -9,7 +9,7 @@ import { useModel } from '../../lib/observable'
 import { prefs, usePref } from '../../lib/prefs'
 import { WindowBarSlots } from '../WindowBar'
 import { useTr } from '../../lib/use-language'
-import { useScreenViewed } from '../../store/analytics'
+import { analytics, useScreenViewed } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { createWorkflow, deleteWorkflow, fetchWorkflow, fetchWorkflowRun, renameWorkflow, restoreWorkflowVersion, retryWorkflowStep, runWorkflowStep, saveWorkflowGraph, saveWorkflowScript, setWorkflowEnabled, startWorkflowRun, stopWorkflowRun, stopWorkflowStep, decideWorkflowStep, workflowRuns, workflowVersion, workflowVersions } from './api'
 import { UndoStack } from './history'
@@ -382,7 +382,10 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
         onRun={() => void run()}
         onStop={() => void stop()}
         onLatest={() => { followRef.current = true; runIdRef.current = null; setViewed(null); sync(selected, dirtyRef.current) }}
-        onRunOpen={(id) => void showRun(id)}
+        onRunOpen={(id) => {
+          analytics.track({ event: 'workflow_run_opened', from: 'history' })
+          void showRun(id)
+        }}
         onOlder={() => void older()}
         onLoadVersions={() => void loadVersions()}
         onPreview={(version) => void preview(version)}

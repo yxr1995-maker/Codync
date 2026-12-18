@@ -394,6 +394,26 @@ export function runClock(startedAt: number, endedAt: number | null | undefined, 
   return `${hours}h ${minutes % 60}m`
 }
 
+/**
+ * Resolves a workflow handoff card's elapsed duration in milliseconds, preferring an explicit
+ * non-negative `durationMs` and falling back to `endedAt - startedAt` when both are positive.
+ */
+export function handoffDurationMs(
+  handoff: { durationMs?: number; startedAt?: number; endedAt?: number },
+): number | null {
+  if (typeof handoff.durationMs === 'number' && Number.isFinite(handoff.durationMs) && handoff.durationMs >= 0) {
+    return handoff.durationMs
+  }
+  const { startedAt, endedAt } = handoff
+  if (
+    typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0
+    && typeof endedAt === 'number' && Number.isFinite(endedAt) && endedAt > 0
+  ) {
+    return Math.max(0, endedAt - startedAt)
+  }
+  return null
+}
+
 /** A time today, otherwise a short date. */
 export function runWhen(startedAt: number, now = Date.now()) {
   const date = new Date(startedAt)

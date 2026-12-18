@@ -890,12 +890,16 @@ fn handoff_status_label(status: &str) -> &'static str {
     }
 }
 
-fn post_handoff_notice(hub: &Hub, chat: &str, entry_id: &str, data: &Value) {
+fn handoff_duration_ms(started_at: i64, ended_at: i64) -> Option<i64> {
+    (started_at > 0 && ended_at > 0).then(|| ended_at.saturating_sub(started_at).max(0))
+}
+
+fn post_handoff_notice(hub: &Hub, chat: &str, entry_id: &str, data: &Value) -> bool {
     if hub.store.entry(entry_id).is_some() {
-        let _ = hub.set_entry(entry_id, data);
+        hub.set_entry(entry_id, data).is_some()
     } else {
         let turn = hub.store.max_turn(chat) + 1;
-        let _ = hub.add_entry_once(entry_id, &Lane::main(chat), EntryKind::Notice, turn, data);
+        hub.add_entry_once(entry_id, &Lane::main(chat), EntryKind::Notice, turn, data).is_ok()
     }
 }
 
@@ -943,6 +947,7 @@ pub(super) fn finalize_run_handoff(hub: &Hub, info: &HandoffInfo<'_>, effects: &
     };
     let summary = clip_chars(summary_raw, 1200);
     let fallback_text = format!("Workflow · {title} · {status_label}\n{summary}");
+    let duration_ms = handoff_duration_ms(info.started_at, info.ended_at);
     let mut handoff_card = json!({
         "workflowId": info.workflow_id,
         "workflowTitle": title,
@@ -953,6 +958,9 @@ pub(super) fn finalize_run_handoff(hub: &Hub, info: &HandoffInfo<'_>, effects: &
         "startedAt": info.started_at,
         "endedAt": info.ended_at,
     });
+    if let Some(ms) = duration_ms {
+        handoff_card["durationMs"] = json!(ms);
+    }
     if let Some(out) = output_text {
         handoff_card["output"] = json!(clip(out));
     }
@@ -973,14 +981,15 @@ pub(super) fn finalize_run_handoff(hub: &Hub, info: &HandoffInfo<'_>, effects: &
         "notice": "workflow-handoff",
         "workflowHandoff": handoff_card,
     });
+    let mut posted = false;
     if let Some(bot) = chat_bot.as_deref() {
-        post_handoff_notice(hub, bot, &format!("workflow-handoff-{}", info.run_id), &notice_data);
+        posted |= post_handoff_notice(hub, bot, &format!("workflow-handoff-{}", info.run_id), &notice_data);
     }
     if let Some(thread) = ctx.as_ref().and_then(|c| c.wake_thread.as_deref())
         && chat_bot.as_deref() != Some(thread)
         && hub.store.bot(thread).ok().flatten().is_some_and(|row| !row.deleted)
     {
-        post_handoff_notice(hub, thread, &format!("workflow-handoff-{}-thread", info.run_id), &notice_data);
+        posted |= post_handoff_notice(hub, thread, &format!("workflow-handoff-{}-thread", info.run_id), &notice_data);
     }
     if let Some(bot) = chat_bot {
         if info.status == "failed" {
@@ -1005,6 +1014,7 @@ pub(super) fn finalize_run_handoff(hub: &Hub, info: &HandoffInfo<'_>, effects: &
             });
         }
     }
+    let mut woke = false;
     if let Some(ctx) = &ctx
         && ctx.from_bot_tool
         && ctx.allow_async_wake
@@ -1019,8 +1029,20 @@ pub(super) fn finalize_run_handoff(hub: &Hub, info: &HandoffInfo<'_>, effects: &
                 error = format!("{error:#}"),
                 "couldn't deliver workflow handoff to initiating bot"
             );
+        } else {
+            woke = true;
         }
     }
+    let analytics_status = match info.status {
+        "done" | "failed" | "stopped" => info.status,
+        _ => "other",
+    };
+    let mut analytics_props = serde_json::Map::new();
+    analytics_props.insert("status".into(), analytics_status.into());
+    analytics_props.insert("posted".into(), posted.into());
+    analytics_props.insert("woke".into(), woke.into());
+    analytics_props.insert("has_duration".into(), duration_ms.is_some().into());
+    crate::analytics::capture(hub, crate::analytics::Event::WorkflowRunHandoff, analytics_props);
     clear_run_context(&hub.store, info.run_id);
 }
 
@@ -2184,6 +2206,28 @@ mod tests {
         assert_eq!(handoff.kind, "notice");
         assert_eq!(handoff.data["workflowHandoff"]["status"], "done");
         assert_eq!(handoff.data["workflowHandoff"]["output"], "Audit complete: all green");
+        let started_at = handoff.data["workflowHandoff"]["startedAt"].as_i64().expect("startedAt present");
+        let ended_at = handoff.data["workflowHandoff"]["endedAt"].as_i64().expect("endedAt present");
+        assert!(started_at > 0 && ended_at >= started_at);
+        assert_eq!(handoff.data["workflowHandoff"]["durationMs"].as_i64(), Some(ended_at - started_at));
+        let events = hub.analytics.take_events();
+        assert!(
+            events.iter().any(|e| {
+                e["event"] == "workflow_run_handoff"
+                    && e["properties"]["status"] == "done"
+                    && e["properties"]["posted"] == true
+                    && e["properties"]["has_duration"] == true
+            }),
+            "expected workflow_run_handoff analytics event, got {events:?}"
+        );
         assert!(load_run_context(&hub.store, &run_id).is_none(), "RunContext is cleaned up at terminal settle");
+    }
+
+    #[test]
+    fn handoff_duration_ms_derives_clamped_elapsed_only_when_both_timestamps_exist() {
+        assert_eq!(handoff_duration_ms(1_000, 42_500), Some(41_500));
+        assert_eq!(handoff_duration_ms(1_000, 900), Some(0));
+        assert_eq!(handoff_duration_ms(0, 42_500), None);
+        assert_eq!(handoff_duration_ms(1_000, 0), None);
     }
 }

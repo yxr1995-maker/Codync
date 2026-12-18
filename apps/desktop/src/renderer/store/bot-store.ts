@@ -25,6 +25,8 @@ import { OLD_MAX_THREADS, type ThreadModel, type ThreadOptions, type ThreadSetup
 import { normalizePlanText, type PlanText } from '@shared/plans'
 import type { Login } from '@shared/fallbacks'
 import { isUnknownMethodError, type HostClient } from '../client/host-client'
+import { workflowApprovalFailure } from '@shared/analytics'
+import { analytics } from './analytics'
 import type { NetworkView } from '@shared/network'
 import type { ConcurrencyStatus } from '@shared/concurrency'
 import type { SkillProposal, WorkflowDraft } from '@shared/distill'
@@ -638,7 +640,18 @@ export class BotStore extends BotSync {
     const stepId = entry.data.workflowApproval?.stepId ?? entry.data.stepId
     if (!stepId) return
     this.answer(entry, approved ? 'approve' : 'reject', async (c) => {
-      await decideWorkflowStep(c, stepId, approved)
+      try {
+        await decideWorkflowStep(c, stepId, approved)
+      } catch (error) {
+        analytics.track({
+          event: 'workflow_approval_answered',
+          approved,
+          outcome: 'failed',
+          error: workflowApprovalFailure(error),
+        })
+        throw error
+      }
+      analytics.track({ event: 'workflow_approval_answered', approved, outcome: 'answered' })
       // The host settles the notice entry and run state via events; keep spinner briefly until it arrives.
       await sleep(2000)
     })

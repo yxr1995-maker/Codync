@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useListFlip } from '../lib/slide'
 import { alertAnalyticsKind } from '@shared/alerts'
+import type { WorkflowOpenSource } from '@shared/analytics'
 import type { WindowCommand } from '@shared/ipc'
 import { isSSHConnecting, showsChat as shouldShowChat } from '@shared/ssh-startup'
 import { detailMinWidth, frameInset, railWidth, sidebarMinWidth } from '@shared/chat-layout'
@@ -372,7 +373,8 @@ function ChatSplitView() {
     setWorkflowsOf(computerId)
     setWorkflowFocus({ create: true })
   }
-  const openWorkflows = (computerId: string, workflowId?: string, runId?: string) => {
+  const openWorkflows = (computerId: string, workflowId?: string, runId?: string, from?: WorkflowOpenSource) => {
+    if (workflowId && from) analytics.track({ event: 'workflow_run_opened', from })
     unfoldWorkflows(computerId)
     setWorkflowsOf(computerId)
     setWorkflowFocus(workflowId ? { id: workflowId, ...(runId ? { runId } : {}) } : null)
@@ -418,7 +420,7 @@ function ChatSplitView() {
         if (c.kind === 'openBot') setPage('bots')
         if (c.kind === 'openAlert') {
           const workflow = alertWorkflow(c)
-          if (workflow) openWorkflows(workflow.computerId, workflow.workflowId, workflow.runId)
+          if (workflow) openWorkflows(workflow.computerId, workflow.workflowId, workflow.runId, 'notification')
           else if (c.threadId) openThread(c.ref, c.threadId)
           else setPage('bots')
         }

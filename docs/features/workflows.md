@@ -14,7 +14,7 @@ A manual run is allowed while the workflow is paused. A schedule or webhook does
 
 An agent step is a turn on that bot, in its own session slot `workflow-{stepId}`, with a notice in the bot's chat. The bot's reply is the step's output. Incoming trigger text is labeled as untrusted event content, not a new instruction. When the workflow was created by a different bot, the prompt says so. A step that repeats more than 20 times fails with `This step repeated too many times`.
 
-An approval step waits until someone accepts or rejects it. Rejecting stops the run. An output step either posts a notice into a bot's chat or sends a done notification. The notification's `userInfo` carries the workflow, run and step ids.
+An approval step waits until someone accepts or rejects it. Rejecting stops the run. When an approval belongs to a run with an owning or initiating chat, the host also posts an inline approval card there (and keeps the Workflows rail dot synced bidirectionally across chat, canvas, phone, and TUI). When the run ends (`done`, `failed`, or `stopped`), the host posts a terminal handoff card back into that chat (`startedAt`, `endedAt`, and computed `durationMs`) and optionally wakes a bot initiator. An output step either posts a notice into a bot's chat or sends a done notification. The notification's `userInfo` carries the workflow, run and step ids.
 
 A script replay runs in `codync-host workflow-script`. The parent kills it after two seconds. The child caps its address space, and boa stops a loop, a deep call, or a deep stack. `RegExp` and the string methods that take one are not available. The host's `match()` is the linear matcher. The replay does not hold the workflow gate.
 

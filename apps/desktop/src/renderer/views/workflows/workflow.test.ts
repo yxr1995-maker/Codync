@@ -6,6 +6,7 @@ import {
   copyTitle,
   editMode,
   graphFromOutline,
+  handoffDurationMs,
   loopEdges,
   makeNode,
   fixedHeight,
@@ -13,6 +14,7 @@ import {
   nodeTitle,
   progressLabel,
   progressOf,
+  runClock,
   splitJoinedInputs,
   outlineOf,
   ports,
@@ -140,4 +142,15 @@ test('progress avoids 0/0, formats script runs, and validates custom agent label
 
   const labeled = graph([node('t', 'trigger', { trigger: 'manual' }), node('a', 'agent', { botId: 'b', task: 'Hi', label: 'Reviewer' })], [edge('t', 'a')])
   assert.equal(validate(labeled), null)
+})
+
+test('handoffDurationMs uses durationMs or falls back to endedAt minus startedAt', () => {
+  assert.equal(handoffDurationMs({ durationMs: 42_000, startedAt: 1_000, endedAt: 99_000 }), 42_000)
+  assert.equal(handoffDurationMs({ durationMs: 0, startedAt: 1_000, endedAt: 2_000 }), 0)
+  assert.equal(handoffDurationMs({ startedAt: 1_000, endedAt: 43_000 }), 42_000)
+  assert.equal(handoffDurationMs({ startedAt: 5_000, endedAt: 4_000 }), 0)
+  assert.equal(handoffDurationMs({ durationMs: -5, startedAt: 1_000, endedAt: 43_000 }), 42_000)
+  assert.equal(handoffDurationMs({ startedAt: 0, endedAt: 43_000 }), null)
+  assert.equal(handoffDurationMs({}), null)
+  assert.equal(runClock(0, handoffDurationMs({ startedAt: 1_000, endedAt: 43_000 })), '42s')
 })

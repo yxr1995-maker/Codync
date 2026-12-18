@@ -794,8 +794,11 @@ export interface WorkflowHandoffPayload {
   runId: string
   runNumber: number
   status: 'done' | 'failed' | 'stopped' | string
+  summary?: string
   output?: string
   error?: string
+  startedAt?: number
+  endedAt?: number
   durationMs?: number
   failedStepId?: string
   failedStepTitle?: string

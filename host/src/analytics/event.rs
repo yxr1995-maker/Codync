@@ -248,6 +248,10 @@ pub enum Event {
     /// `workflows::script_child::ChildEnd::code`; `signal` on a crash). `crashed` with `signal` 6 is the child
     /// aborting under its memory cap as the async runtime's threads started (fixed in #784).
     WorkflowScriptFailed,
+    /// A workflow approval step was decided (`decideWorkflowStep`: `approved`, `outcome`, `error` when refused).
+    WorkflowStepDecided,
+    /// A workflow run reached a terminal state and finalized its chat handoff (`status`, `posted`, `woke`, `has_duration`).
+    WorkflowRunHandoff,
     /// A bot chain without the user paused near its agent's usage limit and left the user a Continue notice (`via`:
     /// `chat::team::limit::Via`, `hops`: handoffs into the chain).
     ChainPaused,
@@ -619,6 +623,10 @@ pub enum Event {
     PluginLifecycle,
     /// A plugin L2 hook failed and failed open (`event`, `reason`); never carries paths, prompts, or secrets.
     PluginHookFailed,
+    /// A desktop user answered a workflow approval card in chat (`approved`, `outcome`, `error`).
+    WorkflowApprovalAnswered,
+    /// A user opened a workflow or run from a chat card, desktop alert, or run history (`from`).
+    WorkflowRunOpened,
     /// Error tracking (`errors`): a panic or an uncaught error.
     Exception,
 }
@@ -752,6 +760,8 @@ impl Event {
             Self::RoutineRetried => "routine_retried",
             Self::RoutineWebhookRefused => "routine_webhook_refused",
             Self::WorkflowScriptFailed => "workflow_script_failed",
+            Self::WorkflowStepDecided => "workflow_step_decided",
+            Self::WorkflowRunHandoff => "workflow_run_handoff",
             Self::ChainPaused => "chain_paused",
             Self::ChainContinued => "chain_continued",
             Self::BotMessageSent => "bot_message_sent",
@@ -928,6 +938,8 @@ impl Event {
             Self::NetworkSetup => "network_setup",
             Self::PluginLifecycle => "plugin_lifecycle",
             Self::PluginHookFailed => "plugin_hook_failed",
+            Self::WorkflowApprovalAnswered => "workflow_approval_answered",
+            Self::WorkflowRunOpened => "workflow_run_opened",
             Self::Exception => "$exception",
         }
     }

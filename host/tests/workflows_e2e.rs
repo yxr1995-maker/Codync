@@ -289,6 +289,10 @@ async fn chat_approval_handoff_and_paths_work_across_graph_and_script_runs() {
         .expect("handoff card posted to initiator chat");
     assert_eq!(handoff["data"]["workflowHandoff"]["status"], "done");
     assert!(handoff["data"]["workflowHandoff"]["output"].as_str().unwrap_or("").contains("Finalize patch"));
+    let g_start = handoff["data"]["workflowHandoff"]["startedAt"].as_i64().expect("graph startedAt");
+    let g_end = handoff["data"]["workflowHandoff"]["endedAt"].as_i64().expect("graph endedAt");
+    assert!(g_start > 0 && g_end >= g_start);
+    assert_eq!(handoff["data"]["workflowHandoff"]["durationMs"].as_i64(), Some(g_end - g_start));
 
     // 2. Script workflow owned by worker with object input + path, plus approval gate.
     let script = format!(
@@ -330,6 +334,10 @@ async fn chat_approval_handoff_and_paths_work_across_graph_and_script_runs() {
         .find(|e| e["id"] == format!("workflow-handoff-{srun_id}"))
         .expect("script handoff card in initiator chat");
     assert_eq!(shandoff["data"]["workflowHandoff"]["status"], "done");
+    let s_start = shandoff["data"]["workflowHandoff"]["startedAt"].as_i64().expect("script startedAt");
+    let s_end = shandoff["data"]["workflowHandoff"]["endedAt"].as_i64().expect("script endedAt");
+    assert!(s_start > 0 && s_end >= s_start);
+    assert_eq!(shandoff["data"]["workflowHandoff"]["durationMs"].as_i64(), Some(s_end - s_start));
 }
 
 async fn wait_status_within(host: &common::host::Host, run_id: &str, status: &str, timeout: Duration) -> Value {
