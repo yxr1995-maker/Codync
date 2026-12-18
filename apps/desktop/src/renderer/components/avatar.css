@@ -78,3 +78,6 @@
   display: grid;
   place-items: center;
 }
+.custom-icon-rounded {
+  border-radius: 50%;
+}

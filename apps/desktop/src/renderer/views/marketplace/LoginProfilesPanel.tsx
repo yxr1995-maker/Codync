@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Backend } from '@shared/models'
+import { shouldShowProfileSyncUi, type LoginProfileSyncStatus, type ProfileSyncItem, type ProfileSyncPeer } from '@shared/profile-sync'
+import { isUnknownMethodError } from '../../client/host-client'
 import { HStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
@@ -7,6 +9,7 @@ import { useTr } from '../../lib/use-language'
 import { AgentBrings } from './AgentBrings'
 import { AgentTile } from './AgentSheet'
 import { LoginProfileKeys } from './LoginProfileKeys'
+import { ApiKeySyncCard } from './LoginProfileSyncControls'
 import { LoginProfiles } from './LoginProfiles'
 import { errorText, market } from './market-models'
 import { ErrorText, FormSheet, OptionRow } from './pieces'
@@ -32,9 +35,38 @@ export function LoginProfilesPanel({ agents, query, focus, focusLogin, onAgent }
   const tr = useTr()
   const list = useRef<HTMLDivElement>(null)
   const shown = agents.filter((b) => b.loginProfiles !== undefined && (b.installed === true || b.available))
+  const [syncStatus, setSyncStatus] = useState<LoginProfileSyncStatus | null>(null)
+  const [syncUnsupported, setSyncUnsupported] = useState(false)
+
+  const refreshSyncStatus = useCallback(async () => {
+    if (syncUnsupported || store.connection.kind !== 'online') return
+    try {
+      const next = await store.loginProfileSyncStatus()
+      setSyncStatus(next)
+      setSyncUnsupported(false)
+    } catch (e) {
+      if (isUnknownMethodError(e)) {
+        setSyncUnsupported(true)
+        setSyncStatus(null)
+      }
+    }
+  }, [store, store.connection.kind, syncUnsupported])
+
+  useEffect(() => {
+    void refreshSyncStatus()
+  }, [refreshSyncStatus, store.network, store.hello?.backends])
+
   useEffect(() => {
     if (focus) list.current?.querySelector(`[data-agent="${CSS.escape(focus)}"]`)?.scrollIntoView({ block: 'start' })
   }, [focus])
+
+  const showSync = !syncUnsupported && shouldShowProfileSyncUi(syncStatus) && syncStatus !== null
+  const syncItemsById = useMemo(() => {
+    const map = new Map<string, ProfileSyncItem>()
+    for (const item of syncStatus?.profiles ?? []) map.set(item.id, item)
+    return map
+  }, [syncStatus])
+
   return (
     <div ref={list} className="market-panel-scroll scroll-edges fade-in">
       {shown.length === 0 ? (
@@ -42,7 +74,18 @@ export function LoginProfilesPanel({ agents, query, focus, focusLogin, onAgent }
       ) : (
         <div className="login-profiles-panel">
           <Text size="footnote" tone="secondary">{tr('A bot picks its login profile under Agent in its settings. Bots that pick none use the default one.')}</Text>
-          {shown.map((b) => <AgentLogins key={`${store.computer.id}:${b.id}`} backend={b} startLogin={focus === b.id ? focusLogin : undefined} onAgent={() => onAgent(b)} />)}
+          {showSync ? <ApiKeySyncCard status={syncStatus} onRefresh={refreshSyncStatus} /> : null}
+          {shown.map((b) => (
+            <AgentLogins
+              key={`${store.computer.id}:${b.id}`}
+              backend={b}
+              startLogin={focus === b.id ? focusLogin : undefined}
+              onAgent={() => onAgent(b)}
+              syncItems={showSync ? syncItemsById : undefined}
+              syncPeers={showSync ? syncStatus.peers : undefined}
+              onSyncChanged={showSync ? refreshSyncStatus : undefined}
+            />
+          ))}
         </div>
       )}
     </div>
@@ -50,7 +93,14 @@ export function LoginProfilesPanel({ agents, query, focus, focusLogin, onAgent }
 }
 
 /** One agent's login profiles, with the sheets they open. */
-function AgentLogins({ backend, startLogin, onAgent }: { backend: Backend; startLogin?: string; onAgent: () => void }) {
+function AgentLogins({ backend, startLogin, onAgent, syncItems, syncPeers, onSyncChanged }: {
+  backend: Backend
+  startLogin?: string
+  onAgent: () => void
+  syncItems?: ReadonlyMap<string, ProfileSyncItem>
+  syncPeers?: readonly ProfileSyncPeer[]
+  onSyncChanged?: () => Promise<void>
+}) {
   const store = useStore()
   const tr = useTr()
   const [route, setRoute] = useState<ProfileRoute | null>(null)
@@ -77,6 +127,9 @@ function AgentLogins({ backend, startLogin, onAgent }: { backend: Backend; start
     if (route?.kind === 'signIn') {
       void store.checkLoginProfile(backend.id, route.loginProfile).catch((e: unknown) => setError(errorText(e)))
     }
+    if (route?.kind === 'keys') {
+      void onSyncChanged?.()
+    }
     setRoute(null)
   }
 
@@ -94,6 +147,9 @@ function AgentLogins({ backend, startLogin, onAgent }: { backend: Backend; start
         own={{ status, checking, check: () => void check() }}
         signIn={(loginProfile) => setRoute({ kind: 'signIn', loginProfile })}
         editKeys={(loginProfile) => setRoute({ kind: 'keys', loginProfile })}
+        syncItems={syncItems}
+        syncPeers={syncPeers}
+        onSyncChanged={onSyncChanged}
       >
         {/* The default login signs in where the agent is set up. */}
         {signedIn === true || checking ? null : (

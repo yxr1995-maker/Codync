@@ -3,31 +3,50 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
-pub(super) const MAX_INPUT: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_INPUT: usize = 5 * 1024 * 1024;
 pub(super) const MAX_PNG: usize = 48 * 1024;
 const MAX_SIDE: u32 = 4096;
 const ICON_SIDE: u32 = 256;
+#[cfg(test)]
 const MAX_SVG: usize = 256 * 1024;
 
-pub(super) fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn normalize_raster(bytes: &[u8]) -> Result<Vec<u8>> {
+    normalize_raster_with_expected_mime(bytes, None)
+}
+
+pub(crate) fn normalize_raster_with_expected_mime(bytes: &[u8], expected_mime: Option<&str>) -> Result<Vec<u8>> {
     ensure!(!bytes.is_empty() && bytes.len() <= MAX_INPUT, "Choose an image up to 5 MiB");
-    let image = match image::guess_format(bytes) {
-        Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) => {
-            let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-            let mut limits = Limits::default();
-            limits.max_image_width = Some(MAX_SIDE);
-            limits.max_image_height = Some(MAX_SIDE);
-            limits.max_alloc = Some(128 * 1024 * 1024);
-            reader.limits(limits);
-            let mut decoder = reader.into_decoder().context("Image is damaged or exceeds 4096 × 4096 pixels")?;
-            let orientation = decoder.orientation()?;
-            let mut image = DynamicImage::from_decoder(decoder).context("Cannot decode image")?;
-            image.apply_orientation(orientation);
-            image
-        }
-        Ok(_) => bail!("Choose PNG, JPEG, WebP or SVG"),
-        Err(_) => svg(bytes)?,
+    let Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) = image::guess_format(bytes) else {
+        bail!("Choose a PNG, JPEG or WebP image");
     };
+    if let Some(mime) = expected_mime {
+        let expected = match mime.trim().to_ascii_lowercase().as_str() {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+            "image/webp" => ImageFormat::WebP,
+            _ => bail!("Choose a PNG, JPEG or WebP image"),
+        };
+        ensure!(format == expected, "Image format does not match declared MIME type");
+    }
+    let image = decode_raster(bytes, format)?;
+    encode_bounded_png(&image)
+}
+
+fn decode_raster(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().context("Image is damaged or exceeds 4096 × 4096 pixels")?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder).context("Cannot decode image")?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+fn encode_bounded_png(image: &DynamicImage) -> Result<Vec<u8>> {
     let mut side = ICON_SIDE;
     loop {
         let resized = image.resize(side, side, image::imageops::FilterType::Lanczos3);
@@ -42,6 +61,18 @@ pub(super) fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!bytes.is_empty() && bytes.len() <= MAX_INPUT, "Choose an image up to 5 MiB");
+    let image = match image::guess_format(bytes) {
+        Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) => decode_raster(bytes, format)?,
+        Ok(_) => bail!("Choose PNG, JPEG, WebP or SVG"),
+        Err(_) => svg(bytes)?,
+    };
+    encode_bounded_png(&image)
+}
+
+#[cfg(test)]
 fn svg(bytes: &[u8]) -> Result<DynamicImage> {
     ensure!(bytes.len() <= MAX_SVG, "SVG images must be at most 256 KiB");
     // No filesystem resources, embedded images, fonts, scripts or network resources.
@@ -85,5 +116,44 @@ mod tests {
         let mut png = Cursor::new(Vec::new());
         huge.write_to(&mut png, ImageFormat::Png).unwrap();
         assert!(normalize(png.get_ref()).is_err());
+    }
+
+    #[test]
+    fn raster_only_normalization_accepts_png_jpeg_webp_and_rejects_svg_html_and_spoofed_mime() {
+        let encode = |img: &DynamicImage, fmt: ImageFormat| -> Vec<u8> {
+            let mut out = Cursor::new(Vec::new());
+            img.write_to(&mut out, fmt).unwrap();
+            out.into_inner()
+        };
+        let rgb = DynamicImage::new_rgb8(8, 8);
+        let png_bytes = encode(&rgb, ImageFormat::Png);
+        let jpg_bytes = encode(&rgb, ImageFormat::Jpeg);
+        let webp_bytes = encode(&rgb, ImageFormat::WebP);
+
+        for (bytes, mime) in [
+            (&png_bytes, "image/png"),
+            (&jpg_bytes, "image/jpeg"),
+            (&jpg_bytes, "image/jpg"),
+            (&webp_bytes, "image/webp"),
+        ] {
+            let normalized = normalize_raster_with_expected_mime(bytes, Some(mime)).unwrap();
+            assert!(normalized.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(normalized.len() <= MAX_PNG);
+        }
+
+        // Strict rejections: SVG, HTML, empty, >MAX_INPUT, >4096x4096, and MIME spoofing.
+        assert!(
+            normalize_raster(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#).is_err()
+        );
+        assert!(normalize_raster(b"<!DOCTYPE html><script>alert(1)</script>").is_err());
+        assert!(normalize_raster(&[]).is_err());
+        assert!(normalize_raster(&vec![0; MAX_INPUT + 1]).is_err());
+        let huge = DynamicImage::new_rgba8(4097, 1);
+        let huge_png = encode(&huge, ImageFormat::Png);
+        assert!(normalize_raster(&huge_png).is_err());
+
+        assert!(normalize_raster_with_expected_mime(&jpg_bytes, Some("image/png")).is_err());
+        assert!(normalize_raster_with_expected_mime(&png_bytes, Some("image/svg+xml")).is_err());
+        assert!(normalize_raster_with_expected_mime(&png_bytes, Some("text/html")).is_err());
     }
 }

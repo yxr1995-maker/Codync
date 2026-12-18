@@ -150,6 +150,27 @@ impl Store {
         self.update_entry_turn(id, None, data)
     }
 
+    /// Atomically settles a durable decision only while it is still pending. A stale or concurrent press returns
+    /// `None` and cannot overwrite the first answer.
+    pub fn answer_pending_decision(&self, id: &str, data: &Value) -> Result<Option<Entry>> {
+        let mut c = self.db.locked();
+        let tx = c.transaction()?;
+        let rev = next_rev(&tx)?;
+        let changed = tx.execute(
+            "UPDATE entries SET rev = ?2, data = ?3, updated_at = ?4
+             WHERE id = ?1 AND kind = 'notice' AND json_extract(data, '$.decision') = 1
+               AND json_extract(data, '$.durable') = 1 AND json_extract(data, '$.status') = 'pending'",
+            params![id, rev, data.to_string(), now_ms()],
+        )?;
+        let entry = if changed == 1 {
+            tx.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"), [id], row_entry).optional()?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(entry)
+    }
+
     /// [`Self::update_entry`] that also moves the entry into `turn` when given (a queued message on its way out).
     pub fn update_entry_turn(&self, id: &str, turn: Option<i64>, data: &Value) -> Result<Option<Entry>> {
         let c = self.db.locked();
@@ -386,6 +407,24 @@ impl Store {
         let mut rows: Vec<Entry> = st.query_map(params![bot_id, limit], row_entry)?.collect::<rusqlite::Result<_>>()?;
         rows.reverse();
         Ok(rows)
+    }
+
+    /// Case-insensitive substring search over a single conversation's visible user/agent messages, newest first.
+    /// Excludes removed messages, `/side` asides, tool/permission entries, and non-matching bots.
+    pub fn search_bot_entries(&self, bot_id: &str, query: &str, limit: i64) -> Result<Vec<Entry>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 50);
+        let c = self.db.locked();
+        let mut st = c.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE bot_id = ?1 AND kind IN ('user', 'agent')
+               AND {NOT_REMOVED} AND {NOT_SIDE}
+               AND instr(lower(COALESCE(json_extract(data, '$.text'), '')), lower(?2)) > 0
+             ORDER BY seq DESC LIMIT ?3"
+        ))?;
+        Ok(st.query_map(params![bot_id, trimmed, limit], row_entry)?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// A chat's messages with files (shared by a bot, attached by the user), newest first: its Library.
@@ -650,7 +689,9 @@ impl Store {
         let ids: Vec<String> = {
             let c = self.db.locked();
             let mut st = c.prepare(&format!(
-                "SELECT id FROM entries WHERE {OPEN_CARD}
+                "SELECT id FROM entries WHERE (({OPEN_CARD})
+                   AND NOT (kind = 'notice' AND json_extract(data, '$.decision') = 1
+                            AND COALESCE(json_extract(data, '$.durable'), 0) = 1))
                   OR (kind = 'notice' AND json_extract(data, '$.delegationId') IS NOT NULL
                       AND json_extract(data, '$.status') IN ('queued', 'sent'))"
             ))?;
@@ -671,6 +712,19 @@ impl Store {
                     decisions += 1;
                     continue;
                 } else if e.kind == EntryKind::Notice.as_str() {
+                    if let Some(request_id) = e.data["delegationId"].as_str()
+                        && let Some(raw) = self.kv_get(&format!("waiting.remote.{request_id}"))
+                        && serde_json::from_str::<Value>(&raw).is_ok_and(|saved| {
+                            let now = now_ms();
+                            let created = saved["createdAt"].as_i64().unwrap_or(0);
+                            let until = saved["until"].as_i64();
+                            created > 0
+                                && now.saturating_sub(created) <= crate::chat::team::SESSION_WAIT_MS
+                                && until.is_none_or(|until| until > now)
+                        })
+                    {
+                        continue;
+                    }
                     let heading = e.data["heading"].as_str().unwrap_or("Bot request");
                     e.data["text"] = format!("{heading}\n{INTERRUPTED}").into();
                     e.data["style"] = "error".into();
@@ -899,16 +953,30 @@ mod tests {
     #[test]
     fn restart_expires_choice_notices_but_keeps_answered_choices() {
         let s = temp_store();
-        let card = |status| serde_json::json!({"decision":true,"text":"Choose?\n1. A\n2. B","choices":["A","B"],"status":status});
-        let pending = s.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &card("pending")).unwrap();
-        let answered = s.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &card("answered")).unwrap();
+        let card = |status, durable| {
+            serde_json::json!({"decision":true,"durable":durable,
+            "text":"Choose?\n1. A\n2. B","choices":["A","B"],"status":status})
+        };
+        let legacy_pending = s
+            .insert_entry(
+                &Lane::main("b"),
+                EntryKind::Notice,
+                1,
+                &serde_json::json!({"decision":true,"text":"Choose?\n1. A\n2. B","choices":["A","B"],"status":"pending"}),
+            )
+            .unwrap();
+        let pending = s.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &card("pending", false)).unwrap();
+        let durable = s.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &card("pending", true)).unwrap();
+        let answered = s.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &card("answered", false)).unwrap();
         assert_eq!(
             s.expire_pending().unwrap(),
-            Expired { closed: 1, decisions: 1, plan_starts: 0 },
+            Expired { closed: 2, decisions: 2, plan_starts: 0 },
             "counted for analytics"
         );
+        assert_eq!(s.entry(&legacy_pending.id).unwrap().data["status"], "expired");
         assert_eq!(s.entry(&pending.id).unwrap().data["status"], "expired");
         assert!(s.entry(&pending.id).unwrap().data["text"].as_str().unwrap().contains("host restarted"));
+        assert_eq!(s.entry(&durable.id).unwrap().data["status"], "pending", "durable signoff survives restart");
         assert_eq!(s.entry(&answered.id).unwrap().data["status"], "answered");
         assert_eq!(s.expire_pending().unwrap().closed, 0);
     }

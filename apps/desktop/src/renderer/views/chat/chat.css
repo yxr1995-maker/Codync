@@ -18,6 +18,10 @@
   flex-direction: column;
   background: var(--background);
 }
+.conversation-underlay {
+  position: absolute;
+  inset: 0;
+}
 
 /* Grok's desktop chat: no title bar. The chat blurs and fades as it scrolls up, with the bot in
    a floating solid pill and the actions as frosted buttons on the right. */
@@ -227,7 +231,6 @@
 }
 .message.user {
   align-items: flex-end;
-  padding-left: 56px;
 }
 .message.agent {
   align-items: flex-start;
@@ -276,6 +279,15 @@
 .file-message-cards {
   display: grid;
   gap: 6px;
+}
+.message.agent .message-body:has(.artifact-card),
+.message.agent .message-body:has(.visual-card-stack) {
+  width: 100%;
+}
+.file-message:has(> .artifact-card),
+.file-message:has(> .visual-card-stack) {
+  width: 100%;
+  max-width: min(100%, var(--column));
 }
 .user-status-error {
   margin-right: 4px;
@@ -489,6 +501,14 @@
   .row-in, .row-in.mine {
     animation: fade-in 0.12s both;
   }
+}
+@keyframes chat-jump-pulse {
+  0% { background-color: color-mix(in srgb, var(--accent) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+.chat-jump-highlight {
+  border-radius: var(--radius-m);
+  animation: chat-jump-pulse 1.8s var(--ease-out) both;
 }
 /* A member's task line in a group (`GroupTaskMessage`): it opens the task's thread. */
 .group-task-line {

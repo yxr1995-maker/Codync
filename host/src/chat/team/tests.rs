@@ -537,6 +537,11 @@ async fn a_usage_pause_leaves_the_user_a_notice() {
     }
     let notices = continues();
     assert_eq!(notices.len(), 1, "one notice a turn, however often the bot tries");
+    assert!(
+        notices[0].data["text"].as_str().unwrap().contains("near its usage limit"),
+        "the notice explains why it paused: {}",
+        notices[0].data["text"]
+    );
     let press = |id: &str| {
         crate::api::dispatch(&f.hub, &crate::api::devices::Caller::Local, "continueChain", json!({"entryId": id}))
     };
@@ -877,7 +882,7 @@ fn restart_closes_the_notices_an_older_host_left_open() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let notice = |status: &str| {
         let data = json!({"delegationId": status, "status": status, "heading": "Message from a", "text": "x"});
-        store.insert_entry(&crate::store::Lane::main("b"), crate::store::EntryKind::Notice, 1, &data).unwrap()
+        store.insert_entry(&Lane::main("b"), EntryKind::Notice, 1, &data).unwrap()
     };
     let (open, done) = (notice("queued"), notice("completed"));
     store.expire_pending().unwrap();

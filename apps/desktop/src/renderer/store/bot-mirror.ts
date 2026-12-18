@@ -9,12 +9,15 @@ import {
   type Entry,
   type Hello,
   type PairingRequest,
+  type PluginSummary,
   type ScreenState,
   type Usage,
   normalizeBot,
   withoutRemoved,
 } from '@shared/models'
 import type { NetworkView, RecoveryCode } from '@shared/network'
+import type { ConcurrencyStatus } from '@shared/concurrency'
+import type { SkillProposal, WorkflowDraft } from '@shared/distill'
 import { changedToNotice, type AgentSetup } from '@shared/agent-setups'
 import { HostError, type HostClient, type HostRoute, type HostTransport } from '../client/host-client'
 import type { CloudPlacement } from '../lib/cloud-computer'
@@ -31,6 +34,7 @@ import { canLoadHistory } from '@shared/mirror-window'
 import { wireMaxThreads } from '@shared/work'
 import { loadIconCache, saveIconCache } from '../lib/icon-cache'
 import { trNow } from '../lib/tr-now.ts'
+import { resolveRemoteMember, type RemoteMemberInfo } from '../lib/remote-members.ts'
 import { ThreadTranscripts } from './thread-transcripts'
 import { OlderThreads, type OlderThread } from './older-threads'
 import type { AgentModels } from '@shared/agent-models'
@@ -136,6 +140,16 @@ export class BotMirror extends Observable {
   /** The host predates `workflowStep`: a solo step's event can't be read back, while every other workflow method works. */
   workflowStepMissing = false
   workflowDeleted: string | null = null
+  plugins: PluginSummary[] = []
+  pluginsRev = 0
+  pluginsLoaded = false
+  pluginError: string | null = null
+  concurrencyStatus: ConcurrencyStatus | null = null
+  concurrencyUnsupported = false
+  distillSkillProposals: SkillProposal[] = []
+  distillWorkflowDrafts: WorkflowDraft[] = []
+  distillUnsupported = false
+  distillLoaded = false
   /** A kit view selected a bot on this store (new bot or group, editor); the account picks it up. */
   selection: string | null = null
   /** Permission cards whose answer is on its way, with the chosen option. */
@@ -421,15 +435,26 @@ export class BotMirror extends Observable {
     return !this.refetched && canLoadHistory(this.allEntries(botId), this.historyComplete.has(botId))
   }
 
-  members(group: Bot) {
-    return group.members.map((id) => this.bots.get(id)).filter((b): b is Bot => !!b)
+  remoteMember(id: string | null | undefined): RemoteMemberInfo | null {
+    if (!id || this.bots.has(id)) return null
+    return resolveRemoteMember(id, this.network)
   }
 
-  /** A bot's name; `fallback` for one that isn't this computer's (a bot on another computer). */
+  members(group: Bot) {
+    return group.members
+      .map((id) => this.bots.get(id) ?? resolveRemoteMember(id, this.network)?.bot)
+      .filter((b): b is Bot => !!b)
+  }
+
+  /** A bot's name; resolves remote network addresses or uses `fallback` before falling back to deleted bot. */
   authorName(id: string | null | undefined, fallback?: string) {
     if (!id) return fallback || trNow('A deleted bot')
+    const local = this.bots.get(id)
+    if (local) return local.name
+    const remote = resolveRemoteMember(id, this.network)
+    if (remote) return `${remote.name} on ${remote.computer}`
     // A conversation's other side may be on another computer: the conversation carries its name.
-    return this.bots.get(id)?.name || fallback || this.conversations.find((c) => c.conversation!.peer?.id === id)?.conversation!.peer!.name || trNow('A deleted bot')
+    return fallback || this.conversations.find((c) => c.conversation!.peer?.id === id)?.conversation!.peer!.name || trNow('A deleted bot')
   }
 
   get connectionLabel() {
@@ -559,6 +584,25 @@ export class BotMirror extends Observable {
       this.quietError = false
       this.lastError = null
     }
+  }
+
+  protected resetPluginMirror() {
+    this.plugins = []
+    this.pluginsRev = 0
+    this.pluginsLoaded = false
+    this.pluginError = null
+  }
+
+  protected resetDistillMirror() {
+    this.distillSkillProposals = []
+    this.distillWorkflowDrafts = []
+    this.distillUnsupported = false
+    this.distillLoaded = false
+  }
+
+  protected resetConcurrencyMirror() {
+    this.concurrencyStatus = null
+    this.concurrencyUnsupported = false
   }
 
   /** Where the installs stand now; answers whether one of them just finished, so the agent list is read again. */

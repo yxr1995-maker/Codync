@@ -18,6 +18,7 @@ use codync_agent::acp::truncate;
 use codync_network::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// What a link row in a bot's chat shows of the request.
 const LINK_BYTES: usize = 200;
@@ -240,6 +241,9 @@ pub(super) struct Record {
     /// Why it failed or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Parent request id when this request is an authorized relay child (`W8-09`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_parent: Option<String>,
 }
 
 /// A request about to be shown.
@@ -254,6 +258,8 @@ pub(super) struct New<'a> {
     pub origin: Option<&'a str>,
     /// The thread that asked, where the answer goes (`data.fromThread`); none: the asker's chat.
     pub asker: Option<&'a Asker>,
+    pub relay: Option<&'a super::relay::RelayContext>,
+    pub relay_parent: Option<&'a str>,
 }
 
 /// Writes `request` into `conversation` and a row linking to it into the chat of each side that is a bot here.
@@ -270,33 +276,65 @@ pub(super) fn open(hub: &Hub, conversation: &str, request: &New<'_>) -> Result<S
         links: vec![],
         relaying: false,
         detail: None,
+        relay_parent: request.relay_parent.map(str::to_owned),
     };
-    let mut data = json!({"text": request.text, "final": true, "author": request.from.id(), "request": record});
+    let mut data = json!({
+        "text": request.text,
+        "final": true,
+        "author": request.from.id(),
+        "request": record,
+        "delegationId": request.id,
+        "status": RequestStatus::Queued,
+    });
     if let Some(asker) = request.asker {
         data[FROM] = serde_json::to_value(asker)?;
+    }
+    if let Some(ctx) = request.relay {
+        data["relayDepth"] = ctx.depth.into();
+        data["relayRootRequestId"] = ctx.root_request_id.clone().into();
+        if ctx.depth > 1 {
+            data["relayParentRequestId"] = ctx.parent_request_id.clone().into();
+        }
     }
     let lane = Lane::main(conversation);
     let message = hub.add_entry(&lane, EntryKind::Agent, hub.store.max_turn(conversation) + 1, &data);
     let entry = message.ok_or_else(|| anyhow!("couldn't save bot message"))?.id;
-    let mut rows: Vec<(String, &str, i64)> = [(request.from, request.to, 0), (request.to, request.from, 1)]
+    let mut rows: Vec<(String, Side<'_>, i64)> = [(request.from, request.to, 0), (request.to, request.from, 1)]
         .into_iter()
         .filter_map(|(side, other, new_turn)| match side {
-            Side::Bot(bot) => Some((bot.id.clone(), other.name(), new_turn)),
+            Side::Bot(bot) => Some((bot.id.clone(), other, new_turn)),
             Side::Peer { .. } => None,
         })
         .collect();
     // The thread that asked shows it too.
     let thread = request.asker.and_then(|a| work::thread_of_task(&hub.store, &a.bot_id, &a.task_id));
-    rows.extend(thread.clone().map(|thread| (thread, request.to.name(), 0)));
+    rows.extend(thread.clone().map(|thread| (thread, request.to, 0)));
     for (chat, other, new_turn) in rows {
+        let mut bot_message = json!({
+            "sourceBotId": request.from.id(),
+            "targetBotId": request.to.id(),
+            "text": request.text,
+        });
+        if let Side::Peer { name, .. } = other {
+            bot_message["peerName"] = name.into();
+        }
         let mut data = json!({
             "text": truncate(request.text, LINK_BYTES), "style": "info",
+            "delegationId": request.id, "status": RequestStatus::Queued,
+            "sourceBotId": request.from.id(), "targetBotId": request.to.id(), "botMessage": bot_message,
             "conversation": {
-                "id": conversation, "name": other, "status": RequestStatus::Queued, "incoming": new_turn == 1,
+                "id": conversation, "name": other.name(), "status": RequestStatus::Queued, "incoming": new_turn == 1,
             },
         });
         if let Some(asker) = request.asker.filter(|_| thread.as_ref() != Some(&chat)) {
             data[FROM] = serde_json::to_value(asker)?;
+        }
+        if let Some(ctx) = request.relay {
+            data["relayDepth"] = ctx.depth.into();
+            data["relayRootRequestId"] = ctx.root_request_id.clone().into();
+            if ctx.depth > 1 {
+                data["relayParentRequestId"] = ctx.parent_request_id.clone().into();
+            }
         }
         // The recipient's opens its next turn.
         let turn = hub.store.max_turn(&chat) + new_turn;
@@ -353,6 +391,7 @@ fn change(hub: &Hub, entry: &str, change: impl FnOnce(&mut Record)) -> Option<Re
             return Ok(false);
         };
         change(&mut record);
+        e.data["status"] = serde_json::to_value(record.status)?;
         e.data["request"] = serde_json::to_value(&record)?;
         changed = Some(record);
         Ok(true)
@@ -375,9 +414,10 @@ pub(super) fn show_status(hub: &Hub, entry: &str, links: &[String]) {
             else {
                 return Ok(false);
             };
-            if e.data["conversation"]["status"] == status {
+            if e.data["conversation"]["status"] == status && e.data["status"] == status {
                 return Ok(false);
             }
+            e.data["status"] = status.clone();
             e.data["conversation"]["status"] = status;
             Ok(true)
         });
@@ -391,6 +431,63 @@ pub(super) fn started(hub: &Hub, entry: &str) {
             r.status = RequestStatus::Sent;
         }
     });
+}
+
+/// Records a remote stage heartbeat on `entry` and its link notices, unless already terminal.
+pub(super) fn apply_heartbeat(hub: &Hub, entry: &str, _peer: &str, hb: &super::remote::StageHeartbeat) {
+    let stage_label = match hb.stage {
+        Some(s) => s.as_str(),
+        None => hb.raw_stage.as_str(),
+    };
+    let mut updated = None;
+    let _ = hub.edit_entry(entry, |e| {
+        let Some(mut rec) = e.data.get("request").and_then(|r| serde_json::from_value::<Record>(r.clone()).ok()) else {
+            return Ok(false);
+        };
+        if matches!(rec.status, RequestStatus::Completed | RequestStatus::Failed | RequestStatus::Cancelled) {
+            return Ok(false);
+        }
+        let next_status = match hb.stage {
+            Some(super::remote::HeartbeatStage::Received | super::remote::HeartbeatStage::Queued)
+                if rec.status != RequestStatus::Sent =>
+            {
+                RequestStatus::Queued
+            }
+            _ => RequestStatus::Sent,
+        };
+        rec.status = next_status;
+        e.data["status"] = json!(next_status);
+        e.data["stage"] = json!(stage_label);
+        if hb.seq > 0 {
+            e.data["stageSeq"] = json!(hb.seq);
+        }
+        if let Some(at_ms) = hb.at_ms {
+            e.data["heartbeatAtMs"] = json!(at_ms);
+        }
+        e.data["request"] = serde_json::to_value(&rec)?;
+        updated = Some(rec);
+        Ok(true)
+    });
+    let Some(rec) = updated else { return };
+    for link in &rec.links {
+        let _ = hub.edit_entry(link, |e| {
+            if super::is_terminal_status(&e.data["status"]) {
+                return Ok(false);
+            }
+            e.data["status"] = json!(rec.status);
+            e.data["conversation"]["status"] = json!(rec.status);
+            if let Some(bm) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {
+                bm.insert("stage".into(), json!(stage_label));
+                if hb.seq > 0 {
+                    bm.insert("stageSeq".into(), json!(hb.seq));
+                }
+                if let Some(at_ms) = hb.at_ms {
+                    bm.insert("heartbeatAtMs".into(), json!(at_ms));
+                }
+            }
+            Ok(true)
+        });
+    }
 }
 
 /// How a request ended, as the conversation shows it.
@@ -425,6 +522,26 @@ pub(super) fn finish(hub: &Hub, entry: &str, end: &End<'_>, relaying: bool) {
     }) else {
         return;
     };
+    let reply_preview = match end {
+        End::Replied { text, .. } => Some(truncate(text, LINK_BYTES)),
+        End::Failed(_) | End::Cancelled(_) => None,
+    };
+    for link in &record.links {
+        let _ = hub.edit_entry(link, |e| {
+            if let Some(bm) = e.data.get_mut("botMessage").and_then(Value::as_object_mut) {
+                if let Some(reply) = &reply_preview {
+                    bm.insert("reply".into(), reply.clone().into());
+                }
+                if let Some(why) = &detail {
+                    bm.insert("detail".into(), why.clone().into());
+                }
+            }
+            if !matches!(status, RequestStatus::Completed) {
+                e.data["style"] = "error".into();
+            }
+            Ok(true)
+        });
+    }
     let Some(asked) = hub.store.entry(entry) else { return };
     let request = asked.data["text"].as_str().unwrap_or_default();
     // Only a bot here has a chat of its own to tell.
@@ -465,6 +582,9 @@ pub(super) fn answers(hub: &Hub, bot: &str, turn: &str, to: &str, reply_to: Opti
             .map(|r| Some(r.id))
             .ok_or_else(|| anyhow!("no open request {id} was sent to you: it was answered, cancelled or never yours"));
     }
+    if hub.team.active_relay(turn).is_some() {
+        return Ok(None);
+    }
     let Some(conversation) = at(hub, turn) else { return Ok(None) };
     let named = match hub.network.recipient(to) {
         Ok(crate::network::Recipient::Here(id)) => id,
@@ -504,7 +624,7 @@ pub(super) fn busy(hub: &Hub, bot: &str, conversation: &str) -> bool {
 /// card there waits for the user, the requests it took up are answered with what it said (a report's turn that said
 /// nothing, or failed, with the report). `waiting`: the requests whose own turn hasn't begun, which answers them.
 pub fn turn_ended(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     bot: &str,
     turn: &GroupTurn,
     result: &Result<Option<String>>,
@@ -512,6 +632,7 @@ pub fn turn_ended(
     waiting: &[&str],
 ) {
     let conversation = &turn.lane.chat;
+    let actor_id = chats::id(conversation, bot);
     let started: Vec<String> = hub
         .team
         .open_for(bot)
@@ -520,6 +641,7 @@ pub fn turn_ended(
         .map(|r| r.id)
         .collect();
     if started.is_empty() {
+        work::request_wait::clear_actor(hub, &actor_id);
         return;
     }
     // A host going down cuts the turn off: the next start settles the request (`restart`).
@@ -527,11 +649,44 @@ pub fn turn_ended(
         return;
     }
     let report = (turn.asked.kind == TurnKind::Report).then_some(turn.asked.fallback.as_deref()).flatten();
+    let said = result.as_ref().ok().and_then(Option::as_deref);
+    let level = hub.ceilings.access(&chats::id(conversation, bot));
+    if work::request_wait::has_children_for_actor(hub, &actor_id) {
+        let primary_id = turn
+            .asked
+            .request
+            .as_deref()
+            .filter(|id| started.iter().any(|s| s == id))
+            .map_or_else(|| started[0].clone(), str::to_owned);
+        let reply: Result<String> = match (said, report, result) {
+            (Some(text), ..) => Ok(text.to_owned()),
+            (None, Some(report), _) => Ok(report.to_owned()),
+            (None, None, Err(error)) => Err(no_reply::did_not_finish(&format!("{error:#}"))),
+            (None, None, Ok(_)) => Err(no_reply::no_text()),
+        };
+        if let Some(primary) = hub.team.take(&primary_id) {
+            work::request_wait::finish_or_park(hub, &actor_id, Some(actor_id.clone()), primary, reply, false);
+        } else {
+            work::request_wait::clear_actor(hub, &actor_id);
+        }
+        for id in started {
+            if id == primary_id {
+                continue;
+            }
+            let Some(request) = hub.team.take(&id) else { continue };
+            match (said, report, result) {
+                (Some(text), ..) => request.complete(text, true, level),
+                (None, Some(report), _) => request.complete(report, false, level),
+                (None, None, Err(error)) => request.fail(&no_reply::did_not_finish(&format!("{error:#}"))),
+                (None, None, Ok(_)) => request.fail(&no_reply::no_text()),
+            }
+        }
+        return;
+    }
+    work::request_wait::clear_actor(hub, &actor_id);
     if (result.is_ok() || report.is_some()) && (card_open || busy(hub, bot, conversation)) {
         return;
     }
-    let said = result.as_ref().ok().and_then(Option::as_deref);
-    let level = hub.ceilings.access(&chats::id(conversation, bot));
     for id in started {
         let Some(request) = hub.team.take(&id) else { continue };
         match (said, report, result) {
@@ -599,7 +754,7 @@ mod tests {
         assert_eq!((first.id.as_str(), first.name.as_str()), (again.id.as_str(), "Ada ⇄ Bo"));
         // The user's group of the same two is another chat, and neither finds the other.
         let members = vec!["a".to_owned(), "b".to_owned()];
-        assert_eq!(crate::chat::group::with_members(&hub.store, &members).expect("read"), None);
+        assert_eq!(crate::chat::group::with_members(&hub.store, &members, &[]).expect("read"), None);
         let group = hub.create_bot(
             serde_json::from_value(json!({"id": "", "name": "Both", "kind": "group", "members": ["a", "b"]}))
                 .expect("a group"),
@@ -660,6 +815,8 @@ mod tests {
             origin: None,
             level: Access::Allow,
             asker: None,
+            relay: None,
+            relay_parent: None,
         };
         let entry = open(&hub, &ab.id, &new).expect("asked");
         assert!(asker(&hub, &entry).is_none());
@@ -700,6 +857,8 @@ mod tests {
             origin: Some(&ac.id),
             level: Access::Allow,
             asker: None,
+            relay: None,
+            relay_parent: None,
         };
         let entry = open(&hub, &ab.id, &new).expect("asked");
         assert_eq!(carry(&hub, &entry, Some(&ac.id)), Access::Allow);

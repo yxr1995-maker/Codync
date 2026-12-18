@@ -32,6 +32,11 @@ export function boldMarkerBesideCode(pieces: Inline[]): boolean {
   })
 }
 
+/** The text of `pieces` as plain text, the way a reader would copy it. */
+export function plain(pieces: Inline[]): string {
+  return pieces.map((p) => (typeof p === 'string' ? p : p.kind === 'code' ? p.text : plain(p.children))).join('')
+}
+
 /** Plain text with its code spans put back. */
 function withCode(text: string, codes: string[]): Inline[] {
   return text
@@ -40,9 +45,10 @@ function withCode(text: string, codes: string[]): Inline[] {
     .filter((part) => part !== '')
 }
 
-/** Links (a code span in the address leaves the link text), **bold** / __bold__, ~~strike~~, *italic* (no space just
+/** Links (a code span in the address leaves the link text), **bold** / __bold__ (a bold run may hold a single `*`
+ * or nested italic, and its closing `**` must not be the first two of a `***`), ~~strike~~, *italic* (no space just
  * inside its stars, so `*.js and *.ts` stay as they are), _italic_ between words. */
-const pattern = /\[([^\]]+)\]\(([^)\s\uE000\uE001]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*(?!\s)([^*\n]+)(?<!\s)\*|(?<![\w])_([^_\n]+)_(?![\w])/
+const pattern = /\[([^\]]+)\]\(([^)\s\uE000\uE001]+)\)|\*\*(.+?)\*\*(?!\*)|__(.+?)__(?!_)|~~(.+?)~~|\*(?!\s)([^*\n]+)(?<!\s)\*|(?<![\w])_([^_\n]+)_(?![\w])/s
 function emphasis(text: string, codes: string[]): Inline[] {
   const out: Inline[] = []
   let rest = text

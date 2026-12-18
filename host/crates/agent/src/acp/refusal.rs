@@ -9,8 +9,10 @@ use serde_json::Value;
 
 /// The words an adapter opens its streamed text with when it stops on a limit, and the error kind each one is: an
 /// exhausted quota rests the agent until it resets, a rate limit only briefly.
-const LIMIT_TEXT: [(&str, &str); 7] = [
+const LIMIT_TEXT: [(&str, &str); 9] = [
     ("usage limit reached", "usage_limit_exceeded"),
+    ("individual quota reached", "usage_limit_exceeded"),
+    ("third-party quota reached", "usage_limit_exceeded"),
     ("you have reached your current quota", "usage_limit_exceeded"),
     ("quota exhausted", "usage_limit_exceeded"),
     ("quota exceeded", "usage_limit_exceeded"),
@@ -19,10 +21,21 @@ const LIMIT_TEXT: [(&str, &str); 7] = [
     ("too many requests", "rate_limit_exceeded"),
 ];
 
+/// Strips leading whitespace, an optional leading warning symbol `⚠` (`U+26A0`) with optional
+/// variation selector `U+FE0F`, and any whitespace immediately following it.
+fn strip_leading_warning(text: &str) -> &str {
+    let text = text.trim_start();
+    let Some(rest) = text.strip_prefix('\u{26A0}') else {
+        return text;
+    };
+    let rest = rest.strip_prefix('\u{FE0F}').unwrap_or(rest);
+    rest.trim_start()
+}
+
 /// The error kind of the limit notice `text`, what the adapter streamed this turn, opens with. A later mention inside
 /// a content-policy refusal is not that notice.
-fn limit_kind(text: &str) -> Option<&'static str> {
-    let text = text.trim_start();
+pub fn limit_kind(text: &str) -> Option<&'static str> {
+    let text = strip_leading_warning(text);
     LIMIT_TEXT
         .iter()
         .find(|(words, _)| text.get(..words.len()).is_some_and(|start| start.eq_ignore_ascii_case(words)))
@@ -101,5 +114,28 @@ mod tests {
         let done = json!({"stopReason": "end_turn"});
         assert!(prompt_result(done, "Usage Limit Reached").is_ok(), "a normal answer is not failed");
         assert!(prompt_result(refusal(), "é").is_ok(), "a text shorter than every notice is none");
+    }
+
+    #[test]
+    fn antigravity_warning_symbol_quota_notices_in_refusal_are_usage_limits() {
+        let individual = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m52s.\n";
+        let third_party = "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 7h30m50s.\n";
+        for text in [individual, third_party] {
+            let error = prompt_result(refusal(), text).expect_err("antigravity warning in refusal");
+            let rpc = error.downcast_ref::<RpcError>().expect("an RpcError");
+            assert_eq!((rpc.code, rpc.kind.as_deref()), (INTERNAL_ERROR, Some("usage_limit_exceeded")));
+            assert_eq!(rpc.message, text.trim());
+            assert!(mentions_limit(text));
+        }
+        let with_vs = "\n\u{26A0}\u{FE0F}  Individual quota reached. Resets in 1h.\n";
+        assert_eq!(limit_kind(with_vs), Some("usage_limit_exceeded"));
+        assert_eq!(kind_of(with_vs).as_deref(), Some("usage_limit_exceeded"));
+
+        let quoted = "I can't discuss '⚠ Third-party quota reached...' or '⚠ Individual quota reached...'.";
+        assert!(prompt_result(refusal(), quoted).is_ok());
+        assert!(mentions_limit(quoted));
+
+        let end_turn = json!({"stopReason": "end_turn"});
+        assert!(prompt_result(end_turn, third_party).is_ok(), "refusal.rs stays conservative on end_turn");
     }
 }

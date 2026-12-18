@@ -13,6 +13,8 @@ export interface InstalledConnector {
   kind: string
   command?: string | null
   url?: string | null
+  /** Remote servers: `none`, `signedOut` or `signedIn`; older hosts omit it. */
+  auth?: string | null
 }
 
 /** An installed skill (host `skills`). */

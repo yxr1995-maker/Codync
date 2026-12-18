@@ -1,5 +1,5 @@
 //! The running host's local API, as the `codync-host` commands call it (`~/.codync/token` over loopback).
-use crate::{http, service};
+use crate::{local_http, service};
 use anyhow::{Context, Result};
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ pub(crate) async fn local_call_for(
 ) -> Result<serde_json::Value> {
     let not_running = || anyhow::Error::new(NotRunning);
     let token = std::fs::read_to_string(service::data_dir().join("token")).map_err(|_| not_running())?;
-    let res = http()
+    let res = local_http()
         .post(format!("http://127.0.0.1:{port}/api/{method}"))
         .bearer_auth(token.trim())
         .json(&body)

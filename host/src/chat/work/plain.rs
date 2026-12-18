@@ -9,7 +9,7 @@ use crate::hub::Hub;
 use crate::store::Store;
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// What an app from before this box shows where it lists hidden bots.
@@ -32,7 +32,7 @@ pub(super) fn own_folder(task: &str) -> Result<PathBuf> {
 
 /// Whether `folder` is the own folder of a thread without a bot.
 pub fn is_own_folder(folder: &str) -> bool {
-    Path::new(folder).parent() == Some(folders().as_path())
+    crate::agent::workspace::is_direct_child_folder(&folders(), folder)
 }
 
 /// `tasks` leave the box for good: the own folders of the threads without a bot among them go, with what is in them.

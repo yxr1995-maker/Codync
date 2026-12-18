@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { normalizeBot } from '../../../shared/models.ts'
-import { agentMark, builtInCommand, capsules, isChatCommand, markedAgent, offeredAt, PLAN_UNAVAILABLE_DETAIL, returnRuns, slashCommands } from './slash-commands.ts'
+import { normalizeBot, type PluginSummary } from '../../../shared/models.ts'
+import { agentMark, builtInCommand, capsules, isChatCommand, markedAgent, offeredAt, PLAN_UNAVAILABLE_DETAIL, pluginSlashCommandMatch, pluginSlashCommands, returnRuns, sideCommandQuestion, slashCommands } from './slash-commands.ts'
+
+function pluginWithCommand(command: string, overrides: Partial<PluginSummary> = {}): PluginSummary {
+  return {
+    id: 'demo.plugin',
+    name: 'Demo',
+    version: '1.0.0',
+    apiVersion: 'codync/plugin/v2',
+    state: 'running',
+    enabled: true,
+    crashCount: 0,
+    ui: { bundleHash: 'hash', entry: 'index.html', slots: ['chat-right-panel'] },
+    contributes: {
+      commands: [{ command, title: 'Demo command', detail: 'from plugin', slotTarget: 'chat-right-panel' }],
+    },
+    ...overrides,
+  }
+}
 
 const installed = [
   { id: 'pdf', name: 'PDF', description: 'PDFs' },
@@ -78,14 +95,15 @@ test('a bot\'s agent commands follow its skills, matched by name, and fill in li
   assert.equal(returnRuns(listed[3], 'rev'), true)
   assert.equal(returnRuns(listed[3], 'review'), false, 'typed out, Return sends it')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'], agentCommands })
-  assert.deepEqual(slashCommands(group, '', installed, [bot]).map((c) => c.name), ['pdf'], 'a group has no agent of its own')
+  assert.deepEqual(slashCommands(group, '', installed, [bot]).map((c) => c.name), ['side', 'pdf'], 'a group has no agent of its own')
 })
 
 test('a group lists every skill one of its bots has, and no Fast mode', () => {
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['a', 'b'] })
   const a = normalizeBot({ id: 'a', name: 'Ada', skills: ['pdf'], fastModeSupport: 'offered' })
   const b = normalizeBot({ id: 'b', name: 'Bo', skills: ['pdf', 'xlsx'], fastModeSupport: 'unsupported' })
-  assert.deepEqual(slashCommands(group, '', installed, [a, b]).map((c) => c.name), ['pdf', 'xlsx'])
+  assert.deepEqual(slashCommands(group, '', installed, [a, b]).map((c) => c.name), ['side', 'pdf', 'xlsx'])
+
   assert.equal(builtInCommand(group, '/fast'), null)
 })
 
@@ -107,23 +125,116 @@ test('Return runs the highlighted command, but sends a skill already typed out',
   assert.equal(returnRuns(pdf, 'pdf'), false)
 })
 
-test('side question is listed in a bot chat, not in a group, and fills the draft', () => {
+test('side question is offered in every chat the app opens, old hosts included', () => {
   const bot = normalizeBot({ id: 'b', fastModeSupport: 'offered' })
   const own = slashCommands(bot, 'side', installed)
-  assert.equal(own.find((c) => c.name === 'side')?.action.kind, 'side')
-  assert.equal(returnRuns(own.find((c) => c.name === 'side')!, 'side'), true, 'a bare /side fills in the question')
+  const side = own.find((c) => c.name === 'side')
+  assert.equal(side?.action.kind, 'side')
+  assert.equal(side?.detail, 'Ask one question about the chat so far, without tools or a new turn')
+  assert.equal(returnRuns(side!, 'side'), true, 'a bare /side opens the window')
   const group = normalizeBot({ id: 'g', kind: 'group', members: ['b'] })
-  assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side'), undefined)
+  assert.equal(slashCommands(group, 'side', installed).find((c) => c.name === 'side')?.action.kind, 'side')
   assert.equal(builtInCommand(bot, '/side')?.action.kind, 'side')
 })
 
-test('side question says why where no OS sandbox holds the bot, still filling the draft', () => {
-  const why = "Side questions run in the OS sandbox, which can't hold this bot's agent here: no sandbox."
-  const open = slashCommands(normalizeBot({ id: 'b' }), 'side', installed).find((c) => c.name === 'side')
-  assert.equal(open?.detail, 'Ask one question about the chat so far, read only, without a new turn')
-  const held = slashCommands(normalizeBot({ id: 'b', sideUnavailable: why }), 'side', installed).find((c) => c.name === 'side')
-  assert.equal(held?.detail, why, "the host's words, as on every client")
-  assert.equal(held?.action.kind, 'side', 'sent, the host answers with the same reason')
+test('a typed /side command carries its question, and nothing else counts as one', () => {
+  assert.deepEqual(sideCommandQuestion('/side'), { question: '' })
+  assert.deepEqual(sideCommandQuestion('  /side  '), { question: '' })
+  assert.deepEqual(sideCommandQuestion('/side 测试'), { question: '测试' })
+  assert.deepEqual(sideCommandQuestion('/side why did this fail?'), { question: 'why did this fail?' })
+  assert.deepEqual(sideCommandQuestion('/side\n第二行'), { question: '第二行' })
+  assert.equal(sideCommandQuestion('/sidebar'), null)
+  assert.equal(sideCommandQuestion('/sidecar x'), null)
+  assert.equal(sideCommandQuestion('hello /side x'), null)
+  assert.equal(sideCommandQuestion(''), null)
+})
+
+test('plugin slash commands inject after built-ins and never collide with reserved names', () => {
+  const bot = normalizeBot({ id: 'b', skills: ['pdf'], fastModeSupport: 'offered' })
+  const plugins = [
+    pluginWithCommand('sheet'),
+    pluginWithCommand('side', { id: 'collide.side', name: 'Collide' }),
+    pluginWithCommand('pdf', { id: 'collide.pdf', name: 'Collide PDF' }),
+  ]
+  const listed = slashCommands(bot, '', installed, [], false, plugins)
+  assert.ok(listed.some((command) => command.name === 'sheet' && command.action.kind === 'plugin'))
+  assert.equal(listed.filter((command) => command.name === 'side').length, 1)
+  assert.equal(listed.filter((command) => command.name === 'pdf').length, 1)
+  assert.equal(listed.find((command) => command.name === 'side')?.action.kind, 'side')
+  assert.equal(listed.find((command) => command.name === 'pdf')?.action.kind, 'skill')
+  const alone = pluginSlashCommands(plugins, 'sheet')
+  assert.equal(alone[0]?.action.kind, 'plugin')
+  assert.equal(returnRuns(alone[0]!, '/sheet'), true)
+})
+
+test('v2 plugin commands support name/description/panel/when aliases, plugin source metadata, and typed invocation', () => {
+  const bot = normalizeBot({ id: 'b1', skills: [], fastModeSupport: 'unsupported' })
+  const group = normalizeBot({ id: 'g1', kind: 'group', members: ['b1'], skills: [] })
+  const plugins: PluginSummary[] = [
+    {
+      id: 'v1.cmd',
+      name: 'Legacy',
+      version: '1.0.0',
+      apiVersion: 'codync/plugin/v1',
+      state: 'running',
+      enabled: true,
+      scopes: [],
+      crashCount: 0,
+      lastError: null,
+      contributes: {
+        commands: [{ name: 'legacy', description: 'Should not mount' }],
+      },
+    },
+    {
+      id: 'org.charts',
+      name: 'Charts',
+      version: '2.0.0',
+      apiVersion: 'codync/plugin/v2',
+      state: 'running',
+      enabled: true,
+      scopes: ['chat:draft:write'],
+      slots: [{ slot: 'chat-right-panel', title: 'Charts', entry: 'panel.html' }],
+      ui: { entry: 'index.html', bundleHash: 'h1', slots: ['chat-right-panel'] },
+      crashCount: 0,
+      lastError: null,
+      contributes: {
+        commands: [
+          {
+            name: 'charts',
+            description: 'Open chart panel',
+            panel: 'chat-right-panel',
+            when: "chatKind == 'single'",
+          },
+          {
+            name: 'draftnote',
+            description: 'Prepare summary draft',
+          },
+        ],
+      },
+    },
+  ]
+
+  const singleListed = slashCommands(bot, '', installed, [], false, plugins)
+  assert.equal(singleListed.some((c) => c.name === 'legacy'), false)
+  const chartsCmd = singleListed.find((c) => c.name === 'charts')
+  assert.equal(chartsCmd?.title, '/charts')
+  assert.equal(chartsCmd?.detail, 'Open chart panel · Charts')
+  assert.deepEqual(chartsCmd?.action, {
+    kind: 'plugin',
+    pluginId: 'org.charts',
+    pluginName: 'Charts',
+    command: 'charts',
+    slotTarget: 'chat-right-panel',
+  })
+
+  const groupListed = slashCommands(group, '', installed, [bot], false, plugins)
+  assert.equal(groupListed.some((c) => c.name === 'charts'), false)
+  assert.equal(groupListed.some((c) => c.name === 'draftnote'), true)
+
+  const matched = pluginSlashCommandMatch(bot, '/charts Q4 revenue', installed, [], false, plugins)
+  assert.equal(matched?.command.name, 'charts')
+  assert.equal(matched?.args, 'Q4 revenue')
+  assert.equal(pluginSlashCommandMatch(bot, '/side why', installed, [], false, plugins), null)
 })
 
 test('plan is listed beside side only on a host with plan threads, in a bot chat, and fills the draft', () => {

@@ -55,7 +55,9 @@ pub use commands::{
     remark_saved as remark_agent_skills,
 };
 pub use compaction::{agents_own_size, offers_threshold};
-pub(crate) use fallback::{context_window, kept_step, leave_fallback, on_fallback, owe_move, owe_switch};
+pub(crate) use fallback::{
+    carries_session, context_window, kept_step, kept_step_exact, leave_fallback, on_fallback, owe_move, owe_switch,
+};
 use inflight::Inflight;
 pub(crate) use inflight::{forget_running_turn, resumable};
 pub(crate) use launch::{
@@ -72,9 +74,9 @@ use crate::chat::context::{Identity, Snapshot};
 use crate::chat::group::GroupTurn;
 use crate::chat::memory;
 use crate::hub::{BotStatus, Hub};
-use crate::store::{BotConfig, Entry, EntryKind, Lane};
+use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
 use anyhow::{Result, anyhow};
-use codync_agent::acp::{self, Acp, Capabilities, Incoming};
+use codync_agent::acp::{self, Acp, Capabilities, Incoming, RpcError};
 use codync_agent::config::FastModeSupport;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -82,6 +84,131 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
+
+/// Hard upper bound for a single agent turn when no activity/liveness stop already recovered it.
+const TURN_TIMEOUT: Duration = Duration::from_hours(2);
+const TURN_SILENT_TIMEOUT: Duration = Duration::from_secs(300);
+const TOOL_SILENT_TIMEOUT: Duration = Duration::from_secs(1200);
+const MAX_TRANSIENT_START_RETRIES: u8 = 1;
+const TRANSIENT_START_RETRY_DELAY: Duration = Duration::from_millis(1500);
+
+fn no_text_fallback_enabled(store: &Store) -> bool {
+    store.kv_get("fallback.no_text").as_deref() == Some("on")
+}
+
+fn is_transient_start_error(error: &anyhow::Error) -> bool {
+    use codync_agent::acp::{Failure, FailureKind};
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<Failure>()
+            .is_some_and(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Exited | FailureKind::StartRace))
+            || cause.downcast_ref::<RpcError>().is_some_and(|rpc| {
+                crate::agent::fallback::reason::of_rpc(rpc) == Some(crate::agent::fallback::Reason::Overloaded)
+            })
+    })
+}
+
+fn synthetic_cursor_end(
+    done: &Result<Value>,
+    stop_requested: bool,
+    backend: &str,
+    has_tools: bool,
+    text: Option<&str>,
+) -> Option<anyhow::Error> {
+    if stop_requested || backend != "cursor" || has_tools {
+        return None;
+    }
+    let Ok(value) = done else { return None };
+    if acp::StopReason::of(value) != acp::StopReason::EndTurn {
+        return None;
+    }
+    let text = text?.trim();
+    if text.is_empty()
+        || text.len() > 600
+        || text.contains("```")
+        || !text.starts_with("Error: RetriableError:")
+        || !(text.contains("http/2 stream closed with error code CANCEL")
+            || text.contains("stream closed with error code CANCEL")
+            || text.contains("[canceled]"))
+    {
+        return None;
+    }
+    Some(RpcError { code: acp::INTERNAL_ERROR, message: text.to_owned(), kind: Some("overloaded".into()) }.into())
+}
+
+fn synthetic_antigravity_quota_end(
+    done: &Result<Value>,
+    stop_requested: bool,
+    backend: &str,
+    has_tools: bool,
+    text: Option<&str>,
+) -> Option<anyhow::Error> {
+    if stop_requested || backend != "antigravity" || has_tools {
+        return None;
+    }
+    let Ok(value) = done else { return None };
+    if acp::StopReason::of(value) != acp::StopReason::EndTurn {
+        return None;
+    }
+    let text = text?.trim();
+    if text.is_empty() || text.len() > 600 || text.contains("```") {
+        return None;
+    }
+    let starts_with_warning = text.starts_with('\u{26A0}');
+    let opens_with_quota = acp::refusal::limit_kind(text) == Some("usage_limit_exceeded");
+    let lower = text.to_ascii_lowercase();
+    let has_quota_reset_signature = lower.contains("quota reached")
+        && lower.contains("resets in ")
+        && crate::agent::fallback::reason::parse_resets_at(text, 0).is_some();
+    if !((starts_with_warning && (opens_with_quota || has_quota_reset_signature))
+        || (opens_with_quota && has_quota_reset_signature))
+    {
+        return None;
+    }
+    Some(
+        RpcError { code: acp::INTERNAL_ERROR, message: text.to_owned(), kind: Some("usage_limit_exceeded".into()) }
+            .into(),
+    )
+}
+
+fn final_text(actor: &Actor) -> Option<String> {
+    let id = actor.last_text.as_ref()?;
+    if let Seg::Open { kind: SegKind::Text, entry_id, buf, .. } = &actor.seg
+        && entry_id == id
+    {
+        return (!buf.trim().is_empty()).then(|| buf.clone());
+    }
+    actor
+        .hub
+        .store
+        .entry(id)
+        .and_then(|entry| entry.data["text"].as_str().map(str::to_owned))
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn turn_timeout() -> Duration {
+    std::env::var("CODYNC_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TURN_TIMEOUT, Duration::from_secs)
+}
+
+fn turn_silent_timeout() -> Duration {
+    std::env::var("CODYNC_TURN_SILENT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TURN_SILENT_TIMEOUT, Duration::from_secs)
+}
+
+fn tool_silent_timeout() -> Duration {
+    std::env::var("CODYNC_TOOL_SILENT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(TOOL_SILENT_TIMEOUT, Duration::from_secs)
+}
 
 /// How a notice renders in the chat (wire values: `info` / `error`).
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -129,9 +256,16 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         lane,
         turn_session: None,
         active_group: None,
+        active_request: None,
         active_workflow: None,
         routine_deadline: None,
         routine_timed_out: false,
+        turn_deadline: None,
+        turn_timed_out: false,
+        last_progress: None,
+        turn_silent_timed_out: false,
+        no_text_retried: false,
+        transient_start_retries: 0,
         session_fresh: false,
         model_moved: false,
         fork_failed: false,
@@ -192,6 +326,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         restart_before_turn: false,
         restart_when_free: false,
         restart_after_turn: false,
+        launched_remote_workspace: None,
         fast_support,
         idle_checked: Instant::now(),
         own_turn_due: None,
@@ -199,6 +334,14 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         relay: fallback::Relay::default(),
         prompt_id: None,
         prompt_sent: None,
+        turn_permit: None,
+        cmd_rx: None,
+        pending_cmds: VecDeque::new(),
+        shutting_down: false,
+        defer_queue_start: false,
+        permit_wait_cancelled: false,
+        #[cfg(test)]
+        switch_timeout_override: None,
         turn_turbo: false,
         rewinding: None,
     };
@@ -343,7 +486,7 @@ enum Seg {
     Open { kind: SegKind, entry_id: String, buf: String, flushed: Instant, dirty: bool },
 }
 
-struct Actor {
+pub(in crate::agent::bot) struct Actor {
     hub: Arc<Hub>,
     /// The bot as the user set it up.
     base: BotConfig,
@@ -359,11 +502,18 @@ struct Actor {
     /// The session the current turn prompts.
     turn_session: Option<String>,
     active_group: Option<GroupTurn>,
+    active_request: Option<crate::chat::team::BotRequest>,
     active_workflow: Option<String>,
     /// The running workflow step's time limit; a thread's routine run's, for its session's setup.
     routine_deadline: Option<Instant>,
     /// The workflow step hit its time limit, and its agent was stopped.
     routine_timed_out: bool,
+    turn_deadline: Option<Instant>,
+    turn_timed_out: bool,
+    last_progress: Option<Instant>,
+    turn_silent_timed_out: bool,
+    no_text_retried: bool,
+    transient_start_retries: u8,
     /// True until the first prompt of a new ACP session has been sent.
     session_fresh: bool,
     /// The chain moved the bot to another model on its login (`settle_model`): the session it reopens next is set to
@@ -491,6 +641,8 @@ struct Actor {
     restart_when_free: bool,
     /// A change that restarts the agent (`restart_agent`) came during a turn: it restarts once the turn ends.
     restart_after_turn: bool,
+    /// The remote group workspace configuration that was active when the current agent process started.
+    launched_remote_workspace: Option<crate::store::RemoteGroupWorkspace>,
     /// What the agent says about Fast mode; clients see it in the bot's runtime.
     fast_support: FastModeSupport,
     /// When idle sessions and agents were last looked for.
@@ -506,6 +658,17 @@ struct Actor {
     prompt_id: Option<i64>,
     /// When this host sent that prompt (`None` for one it took over).
     prompt_sent: Option<SystemTime>,
+    /// Global concurrency slot and optional same-folder lease held across this turn.
+    turn_permit: Option<crate::concurrency::GovernorPermit>,
+    /// Actor command receiver held inside `Actor` so permit waits remain interruptible by `Stop`/`Shutdown`.
+    cmd_rx: Option<mpsc::UnboundedReceiver<Cmd>>,
+    /// Non-aborting commands received while awaiting a concurrency permit, drained in order on the next loop turn.
+    pending_cmds: VecDeque<Cmd>,
+    shutting_down: bool,
+    defer_queue_start: bool,
+    permit_wait_cancelled: bool,
+    #[cfg(test)]
+    switch_timeout_override: Option<Duration>,
     /// Whether the running turn's chosen process carried Antigravity's Turbo launch flag, kept even if that process
     /// exits or is force-stopped before `report_turn`.
     turn_turbo: bool,
@@ -513,9 +676,68 @@ struct Actor {
     rewinding: Option<rewind::Pending>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PermitCancelKind {
+    StopAll,
+    CurrentTurn,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PermitWaitCancelled(pub(super) PermitCancelKind);
+
+impl PermitWaitCancelled {
+    pub(super) const fn is_shutdown(self) -> bool {
+        matches!(self.0, PermitCancelKind::Shutdown)
+    }
+
+    pub(super) const fn is_stop_all(self) -> bool {
+        matches!(self.0, PermitCancelKind::StopAll)
+    }
+}
+
+impl std::fmt::Display for PermitWaitCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            PermitCancelKind::StopAll => f.write_str("stopped while waiting for concurrency slot"),
+            PermitCancelKind::CurrentTurn => f.write_str("cancelled while waiting for concurrency slot"),
+            PermitCancelKind::Shutdown => f.write_str("shut down while waiting for concurrency slot"),
+        }
+    }
+}
+
+impl std::error::Error for PermitWaitCancelled {}
+
 type Done = Result<Value>;
 
 impl Actor {
+    fn touch_progress(&mut self) {
+        if self.turn.is_some() {
+            self.last_progress = Some(Instant::now());
+        }
+    }
+
+    fn has_active_tool(&self) -> bool {
+        self.tools.values().any(|id| {
+            self.hub
+                .store
+                .entry(id)
+                .is_some_and(|e| matches!(e.data["status"].as_str(), Some("pending" | "in_progress")))
+        })
+    }
+
+    fn synthetic_end_error(&self, done: &Result<Value>) -> Option<anyhow::Error> {
+        let text = final_text(self);
+        let has_tools = !self.tools.is_empty();
+        if self.hub.store.kv_get("fallback.cursor_end_error").as_deref() != Some("off")
+            && let Some(error) =
+                synthetic_cursor_end(done, self.stop_requested, &self.cfg.backend, has_tools, text.as_deref())
+        {
+            return Some(error);
+        }
+        synthetic_antigravity_quota_end(done, self.stop_requested, &self.cfg.backend, has_tools, text.as_deref())
+    }
+
     /// The connected adapter's `agentInfo.name`, as analytics events name it.
     fn adapter_name(&self) -> Option<&str> {
         self.conn.as_ref().and_then(|c| c.sessions.name.as_deref())
@@ -543,9 +765,40 @@ impl Actor {
         let done = done.and_then(|result| acp::refusal::prompt_result(result, &text));
         self.refusal_mentions_limit =
             done.as_ref().is_ok_and(|r| r["stopReason"] == "refusal") && acp::refusal::mentions_limit(&text);
-        let done = background_tasks::joined_end(done, self.joined_failure.take());
-        let done = codync_agent::pi::turn_result(done, self.agent_error.take());
-        if let Err(error) = &done
+        let mut done = background_tasks::joined_end(done, self.joined_failure.take());
+        done = codync_agent::pi::turn_result(done, self.agent_error.take());
+        if (self.turn_silent_timed_out || self.turn_timed_out) && !self.stop_requested && done.is_err() {
+            done =
+                Err(acp::Failure::error(acp::FailureKind::Timeout, "agent turn timed out while waiting for progress"));
+        }
+        let synthetic_end = self.synthetic_end_error(&done);
+        let synthetic_end_matched = synthetic_end.is_some();
+        if let Some(error) = synthetic_end {
+            if self.fall_back(&error, done_tx).await {
+                return;
+            }
+            self.last_text = None;
+            done = Err(error);
+        }
+        let empty_reply = match &done {
+            Ok(value) => {
+                acp::StopReason::of(value) == acp::StopReason::EndTurn
+                    && self.sent.is_empty()
+                    && self.last_text.is_none()
+                    && self.files.summary.is_none()
+                    && (self.in_request() || (!self.in_routine() && self.active_group.is_some()))
+                    && !crate::chat::work::request_wait::has_children_for_actor(&self.hub, &self.cfg.id)
+            }
+            Err(_) => false,
+        };
+        if empty_reply && !self.no_text_retried && no_text_fallback_enabled(&self.hub.store) {
+            self.no_text_retried = true;
+            if self.fall_back_empty(done_tx).await {
+                return;
+            }
+        }
+        if !synthetic_end_matched
+            && let Err(error) = &done
             && self.fall_back(error, done_tx).await
         {
             return;
@@ -570,7 +823,8 @@ impl Actor {
 
     /// `interrupted`: the previous host process stopped a turn in the bot's chat; resume it first. `kept`: it left
     /// that turn running in the agent's shim, to take over instead.
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>, kept: Option<Kept>) {
+    async fn run(mut self, rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>, kept: Option<Kept>) {
+        self.cmd_rx = Some(rx);
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
         self.done_tx = Some(done_tx.clone());
         let mut flush_tick = tokio::time::interval(Duration::from_millis(300));
@@ -582,10 +836,34 @@ impl Actor {
             self.drop_kept(kept, Unkept::NotResumed).await;
         }
         loop {
+            if self.shutting_down {
+                break;
+            }
+            if !self.pending_cmds.is_empty() {
+                self.defer_queue_start = true;
+                while let Some(cmd) = self.pending_cmds.pop_front() {
+                    if !self.on_cmd(cmd, &done_tx).await || self.shutting_down {
+                        self.shutting_down = true;
+                        break;
+                    }
+                }
+                self.defer_queue_start = false;
+                if self.shutting_down {
+                    break;
+                }
+                if self.turn.is_none()
+                    && (!self.queue.is_empty() || self.rewinding.is_some() || self.restart_after_turn)
+                {
+                    self.next_in_queue(&done_tx).await;
+                }
+                if !self.shutting_down && !self.pending_cmds.is_empty() {
+                    continue;
+                }
+            }
             tokio::select! {
-                cmd = rx.recv() => {
+                cmd = recv_cmd(&mut self.cmd_rx) => {
                     let Some(cmd) = cmd else { break };
-                    if !self.on_cmd(cmd, &done_tx).await { break }
+                    if !self.on_cmd(cmd, &done_tx).await || self.shutting_down { break }
                 }
                 Some(file) = self.files.rx.recv() => self.finish_file(file),
                 inc = recv_incoming(&mut self.conn) => self.on_incoming(inc).await,
@@ -600,6 +878,39 @@ impl Actor {
                     if self.active_workflow.is_some() && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
                         self.routine_timed_out = true;
                         self.stop_requested = true;
+                        self.kill_agent().await;
+                    }
+                    if self.turn.is_some()
+                        && !self.turn_silent_timed_out
+                        && !self.turn_timed_out
+                        && !self.stop_requested
+                        && self.perms.is_empty()
+                        && self.asked.is_empty()
+                    {
+                        let has_active_tool = self.has_active_tool();
+                        let limit = if has_active_tool {
+                            tool_silent_timeout()
+                        } else {
+                            turn_silent_timeout()
+                        };
+                        if self.last_progress.is_some_and(|progress| progress.elapsed() >= limit) {
+                            tracing::warn!(
+                                bot = %self.cfg.id,
+                                turn = ?self.turn,
+                                has_active_tool,
+                                limit_secs = limit.as_secs(),
+                                "turn exceeded silent progress deadline; stopping agent",
+                            );
+                            self.turn_silent_timed_out = true;
+                            self.kill_agent().await;
+                        }
+                    }
+                    if self.turn.is_some()
+                        && self.turn_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                        && !self.turn_timed_out
+                    {
+                        tracing::warn!(bot = %self.cfg.id, turn = ?self.turn, "turn exceeded max deadline; stopping agent");
+                        self.turn_timed_out = true;
                         self.kill_agent().await;
                     }
                     // The agent ignored the cancel: stop its process so the bot is free again.
@@ -621,7 +932,25 @@ impl Actor {
         // First: what is let go below (its cards' requests) mustn't reach an agent that stays.
         self.leave_running().await;
         self.files.cancel();
+        if let Some(step) = self.active_workflow.take() {
+            self.routine_deadline = None;
+            self.routine_timed_out = false;
+            let keep = self.hub.workflows.finish(&self.hub, &step, None, None, true);
+            if !keep {
+                let slot = crate::workflows::session_slot(&step);
+                self.set_session(Some(&slot), None);
+            }
+        }
+        self.turn_permit = None;
+        crate::chat::work::wake_waiting_bots(&self.hub);
         self.hub.end_turn(&self.cfg.id);
+        if self.hub.routines.stopping() {
+            drop(self.active_request.take());
+        } else {
+            crate::chat::work::request_wait::abandon_turn_and_stop_children(&self.hub, &self.cfg.id);
+            self.complete_request(Err(anyhow!("recipient shut down")), true);
+        }
+        crate::chat::work::request_wait::on_actor_shutdown(&self.hub, &self.cfg);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
         self.expire_perms();
@@ -693,6 +1022,13 @@ const CANCEL_GRACE: Duration = Duration::from_secs(15);
 async fn recv_incoming(conn: &mut Option<Conn>) -> Option<Incoming> {
     match conn {
         Some(c) => c.rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn recv_cmd(rx: &mut Option<mpsc::UnboundedReceiver<Cmd>>) -> Option<Cmd> {
+    match rx {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -861,9 +1197,16 @@ for line in sys.stdin:
             lane,
             turn_session: session,
             active_group: None,
+            active_request: None,
             active_workflow: None,
             routine_deadline: None,
             routine_timed_out: false,
+            turn_deadline: None,
+            turn_timed_out: false,
+            last_progress: None,
+            turn_silent_timed_out: false,
+            no_text_retried: false,
+            transient_start_retries: 0,
             session_fresh: false,
             model_moved: false,
             fork_failed: false,
@@ -924,6 +1267,7 @@ for line in sys.stdin:
             restart_before_turn: false,
             restart_when_free: false,
             restart_after_turn: false,
+            launched_remote_workspace: None,
             fast_support: codync_agent::config::FastModeSupport::default(),
             idle_checked: std::time::Instant::now(),
             own_turn_due: None,
@@ -931,6 +1275,13 @@ for line in sys.stdin:
             relay: super::fallback::Relay::default(),
             prompt_id: None,
             prompt_sent: None,
+            turn_permit: None,
+            cmd_rx: None,
+            pending_cmds: std::collections::VecDeque::new(),
+            shutting_down: false,
+            defer_queue_start: false,
+            permit_wait_cancelled: false,
+            switch_timeout_override: None,
             turn_turbo: false,
             rewinding: None,
         };

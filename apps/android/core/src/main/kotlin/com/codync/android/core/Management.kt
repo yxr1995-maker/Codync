@@ -2,12 +2,13 @@ package com.codync.android.core
 
 import kotlinx.serialization.json.*
 
-/** A group uses the existing bot endpoints; it never owns an agent or workspace. */
+/** A group uses the existing bot endpoints; it never owns an agent or managed workspace, and optionally shares one project workspace in [projects]. */
 data class GroupDraft(
     val id: String? = null,
     val name: String = "",
     val description: String = "",
     val members: List<String> = emptyList(),
+    val projects: List<String>? = null,
     val pinned: Boolean = false,
     /** Its limits on room turns ([GROUP_LIMITS]); null from a host without them, so they aren't sent. */
     val limits: Map<String, Limit>? = null,
@@ -25,6 +26,7 @@ data class GroupDraft(
             put("name", name.trim().ifEmpty { picked.joinToString(", ") { it.name } })
             put("description", description.trim())
             put("members", JsonArray(picked.map { JsonPrimitive(it.id) }))
+            projects?.let { put("projects", JsonArray(it.map(::JsonPrimitive))) }
             put("pinned", pinned)
             limits?.let { put("limits", WireJson.encodeToJsonElement(it)) }
         }
@@ -33,7 +35,7 @@ data class GroupDraft(
     companion object {
         fun from(bot: Bot): GroupDraft {
             require(bot.kind == "group")
-            return GroupDraft(bot.id, bot.name, bot.description, bot.members, bot.pinned, bot.limits)
+            return GroupDraft(bot.id, bot.name, bot.description, bot.members, bot.projects, bot.pinned, bot.limits)
         }
     }
 }

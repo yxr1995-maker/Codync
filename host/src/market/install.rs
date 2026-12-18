@@ -398,10 +398,13 @@ async fn install_server(
         }
         _ => bail!("unknown install option"),
     }
-    if let Some(url) = &c.url
-        && oauth::required(url, &c.headers).await
-    {
-        c.oauth = Some(oauth::OAuth::default());
+    if let Some(url) = &c.url {
+        if super::has_credential_header(&c.headers) {
+            // A registry install that brings an API-key/Authorization header is header auth.
+            c.new_auth_revision();
+        } else if oauth::required(url, &c.headers).await {
+            c.oauth = Some(oauth::OAuth::default());
+        }
     }
     let mut out = add_connector(store, c)?;
     if rebuilt {
@@ -462,7 +465,8 @@ pub fn list_connectors(store: &crate::store::Store) -> Result<Value> {
             public
         })
         .collect();
-    items.extend(composio::connections(store)?.iter().filter(|c| c.active()).map(|c| {
+    items.extend(composio::listed_connections(store)?.iter().map(|c| {
+        let active = c.active();
         json!({
             "id": format!("{}{}", composio::PREFIX, c.toolkit),
             "name": c.name,
@@ -472,7 +476,8 @@ pub fn list_connectors(store: &crate::store::Store) -> Result<Value> {
             "command": null,
             "url": null,
             "keys": [],
-            "needsReconnect": false,
+            "auth": if active { "signedIn" } else { "signedOut" },
+            "needsReconnect": !active,
             "logo": c.logo,
         })
     }));
@@ -738,5 +743,28 @@ mod tests {
         assert_eq!(fill(Some("Bearer {api_key}"), "abc"), "Bearer abc");
         assert_eq!(fill(Some("token"), "abc"), "abc");
         assert_eq!(fill(None, "abc"), "abc");
+    }
+
+    #[test]
+    fn list_connectors_retains_inactive_composio_with_reconnect() {
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("store");
+        let saved = json!({
+            "key": "k",
+            "userId": "u",
+            "connections": [
+                {"id": "ca-1", "toolkit": "gmail", "name": "Gmail", "status": "expired", "logo": "https://gmail.png"},
+                {"id": "ca-2", "toolkit": "slack", "name": "Slack", "status": "active", "logo": "https://slack.png"}
+            ]
+        });
+        super::super::vault::write(&store, composio::SLOT, &saved.to_string()).expect("save composio");
+        let items = list_connectors(&store).expect("list")["items"].as_array().cloned().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "composio-gmail");
+        assert_eq!(items[0]["kind"], "composio");
+        assert_eq!(items[0]["auth"], "signedOut");
+        assert_eq!(items[0]["needsReconnect"], true);
+        assert_eq!(items[1]["id"], "composio-slack");
+        assert_eq!(items[1]["auth"], "signedIn");
+        assert_eq!(items[1]["needsReconnect"], false);
     }
 }

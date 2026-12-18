@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { test, type TestContext } from 'node:test'
 import type { HostAlert } from '@shared/alerts'
+import type { Bot } from '@shared/models'
 import type { HostEvent, HostTransport } from '../client/host-client'
 import { waitingTasks } from '../../shared/test-support/waiting-tasks.ts'
 
@@ -230,4 +231,132 @@ test("a conversation's side panel and open artifact are kept as they were left, 
   receive({ type: 'botDeleted', id: 'a', rev: 2 })
   assert.deepEqual(['a', 'a/thread/t', 'ab'].map((id) => panels.get(id).open), [false, false, true])
   assert.equal(panels.get('a').artifact, null)
+})
+
+test('groups resolve remote network members and author names without dropping them', () => {
+  const { store, receive } = storeWithAlerts()
+  receive({
+    type: 'network',
+    network: {
+      joined: true,
+      assistants: false,
+      assistantsAvailable: false,
+      networks: [
+        {
+          id: 'home',
+          name: 'home',
+          computer: 'macbook-pro',
+          role: 'owner',
+          canInvite: true,
+          canRecover: false,
+          connector: 'private',
+          rules: [],
+          computers: [
+            {
+              name: 'oracle-sj-node',
+              role: 'member',
+              me: false,
+              online: true,
+              agents: [{ id: 'chief', name: 'Chief', kind: 'codync' }],
+              canRemove: true,
+              canPromote: false,
+            },
+          ],
+        },
+      ],
+    },
+  })
+  const group: Bot = {
+    id: 'grp-1',
+    kind: 'group',
+    remoteWorkspaceAccess: 'off',
+    members: ['local-a', 'chief@oracle-sj-node', 'worker@offline-box'],
+    conversation: null,
+    name: 'Squad',
+    description: '',
+    avatarColor: 'blue',
+    avatarShape: 'blob',
+    backend: 'custom',
+    cwd: '',
+    managedWorkspace: false,
+    mode: null,
+    modelOptions: {},
+    fastMode: false,
+    fastModeSupport: 'unknown',
+    fastModeIssue: null,
+    fallbacks: [],
+    selfFallbacks: null,
+    threadAgent: null,
+    threadFallbacks: null,
+    threadMode: null,
+    threadFastMode: null,
+    threadCompaction: null,
+    agentStep: null,
+    agentCommands: [],
+    resting: [],
+    devServers: [],
+    pinned: false,
+    lead: false,
+    position: 0,
+    hidden: false,
+    plain: false,
+    connectors: [],
+    skills: [],
+    computer: false,
+    manageTeam: null,
+    offeredToNetwork: null,
+    reachableByAssistants: null,
+    agentCompactSize: null,
+    projectSettings: null,
+    createdBy: null,
+    sharedMemory: false,
+    harnessMemory: null,
+    harnessMemoryShared: false,
+    codyncMemory: true,
+    rememberPerson: true,
+    rememberingPerson: true,
+    dreamAgent: null,
+    dreamModelRule: 'same',
+    dreamModels: {},
+    dreamIdleMinutes: null,
+    dreamBatch: null,
+    compaction: null,
+    compactionTokens: null,
+    memoryRev: 0,
+    autoName: true,
+    createdAt: 0,
+    rev: 1,
+    status: 'idle',
+    activity: '',
+    work: [],
+    maxThreads: null,
+    groupChats: [],
+    threadWorktrees: null,
+    slowNearLimit: null,
+    slowNearLimitPercent: null,
+    pauseNearLimit: null,
+    pauseNearLimitPercent: null,
+    limits: null,
+    gitRepo: false,
+    projects: [],
+    projectGitRepos: [],
+    worktreeMode: null,
+    sharedFolders: null,
+    gitInstalled: true,
+    sideUnavailable: null,
+    planUnavailable: null,
+    outside: null,
+    unread: 0,
+    waiting: 0,
+    dot: null,
+    lastAt: 0,
+  }
+  receive({ type: 'bot', bot: { ...group, id: 'local-a', kind: 'agent', members: [], name: 'Alpha' } })
+  receive({ type: 'bot', bot: group })
+  const resolved = store.members(group)
+  assert.deepEqual(resolved.map((m) => m.name), ['Alpha', 'Chief', 'worker'])
+  assert.equal(store.authorName('chief@oracle-sj-node'), 'Chief on oracle-sj-node')
+  assert.equal(store.authorName('worker@offline-box'), 'worker on offline-box')
+  assert.equal(store.remoteMember('local-a'), null)
+  assert.equal(store.remoteMember('chief@oracle-sj-node')?.computer, 'oracle-sj-node')
 })

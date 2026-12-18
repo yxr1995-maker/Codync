@@ -39,6 +39,20 @@
   background: var(--bubble-user);
   border-radius: var(--radius-l);
 }
+
+.attachment-file-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  border-radius: var(--radius-l);
+  padding: 8px 12px;
+  text-align: left;
+}
+
+.attachment-file-preview:hover {
+  background: var(--surface-container-high, var(--chat-agent));
+}
 .attachment-file-name {
   max-width: 200px;
 }
@@ -73,7 +87,7 @@
 }
 
 .file-card {
-  padding: 14px;
+  padding: 16px;
   background: var(--bubble-agent);
   border-radius: var(--radius-l);
   max-width: 380px;
@@ -94,11 +108,11 @@
   outline-offset: 2px;
 }
 .voice-note .file-card-play {
-  width: 21px;
+  width: 20px;
   height: 24px;
 }
 .voice-note .file-card-play > button {
-  margin: -6px -7.5px;
+  padding: 0;
 }
 .voice-note .file-card-progress {
   flex: 1;
@@ -134,7 +148,7 @@
 .file-card-progress {
   appearance: none;
   height: 12px;
-  margin: 2px 0 -4px;
+  margin: 4px 0 0;
   background: transparent;
   cursor: pointer;
   transition: --played 0.2s linear;
@@ -151,7 +165,7 @@
   appearance: none;
   width: 12px;
   height: 12px;
-  margin-top: -4px;
+  margin-top: 0;
   border-radius: 50%;
   background: var(--text);
   opacity: 0;
@@ -174,7 +188,7 @@
   place-items: center;
 }
 .file-card-play > button {
-  margin: 0 -6px;
+  margin: 0;
 }
 .attachment-viewer-note {
   padding: 0 16px;
@@ -210,4 +224,263 @@
   margin: auto;
   padding: 24px;
   text-align: center;
+}
+
+/* A small video from a bot: its native controls stay inside the chat column at narrow widths. */
+.video-file-card {
+  padding: 12px;
+  background: var(--bubble-agent);
+  border-radius: var(--radius-l);
+  max-width: 380px;
+}
+.video-file-placeholder {
+  width: 100%;
+  max-width: 340px;
+  height: 160px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 8px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
+.video-file-preview {
+  display: block;
+  width: 100%;
+  max-width: 340px;
+  max-height: 240px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
+
+
+/* Chat bubble previewable file cards aligned with native library/ArtifactCard skeleton. */
+.file-preview-card {
+  --preview-surface: #ffffff;
+  --grid-header-bg: #f1f1f1;
+  --grid-line: rgba(26, 28, 31, 0.09);
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-width: 100%;
+  padding: 0;
+  border-radius: var(--radius-l);
+  background: var(--panel);
+  overflow: hidden;
+  text-align: left;
+  cursor: pointer;
+  transition: transform var(--press), background var(--hover);
+}
+
+@media (prefers-color-scheme: dark) {
+  .file-preview-card {
+    --preview-surface: #1e1e1e;
+    --grid-header-bg: #2b2b2b;
+    --grid-line: rgba(255, 255, 255, 0.1);
+  }
+}
+
+.file-preview-card:hover {
+  background: var(--surface);
+}
+
+.file-preview-card:active {
+  transform: scale(0.99);
+}
+
+.file-preview-card:focus-visible {
+  outline: 2px solid var(--secondary);
+  outline-offset: 2px;
+}
+
+.file-preview-card-stage {
+  position: relative;
+  width: 100%;
+  height: 152px;
+  overflow: hidden;
+  background: var(--preview-surface);
+  clip-path: inset(0 round calc(var(--radius-l) - 1px) calc(var(--radius-l) - 1px) 0 0);
+}
+
+.file-preview-card-footer {
+  width: 100%;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.file-preview-card-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+}
+
+.file-preview-snippet-doc {
+  height: 100%;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.file-preview-snippet-doc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.file-preview-snippet-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.file-preview-snippet-pages {
+  color: var(--tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.file-preview-snippet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-preview-snippet-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.file-preview-snippet-line {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-preview-snippet-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.file-preview-snippet-skeleton i {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tertiary) 18%, transparent);
+}
+
+.file-preview-snippet-skeleton i.w-85 { width: 85%; }
+.file-preview-snippet-skeleton i.w-70 { width: 70%; }
+.file-preview-snippet-skeleton i.w-55 { width: 55%; }
+
+.file-preview-snippet-sheet {
+  height: 100%;
+  padding: 12px 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file-preview-mini-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.file-preview-mini-tab {
+  flex: none;
+  max-width: 112px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-preview-mini-tab.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: inset 0 -4px var(--accent-fill);
+  font-weight: 600;
+}
+
+.file-preview-mini-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 28px repeat(4, minmax(0, 1fr));
+  grid-auto-rows: 28px;
+  border-top: 1px solid var(--grid-line);
+  border-left: 1px solid var(--grid-line);
+  font-size: 11px;
+  line-height: 28px;
+  background: var(--preview-surface);
+}
+
+.file-preview-mini-row {
+  display: contents;
+}
+
+.file-preview-mini-grid span {
+  padding: 0 8px;
+  border-right: 1px solid var(--grid-line);
+  border-bottom: 1px solid var(--grid-line);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.file-preview-mini-grid .mini-head {
+  background: var(--grid-header-bg);
+  color: var(--secondary);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: center;
+}
+
+.file-preview-mini-grid .mini-first-row {
+  font-weight: 600;
+}
+
+.file-preview-mini-grid .mini-cell.num {
+  text-align: right;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-preview-skeleton-bar {
+  display: inline-block;
+  width: 64%;
+  height: 8px;
+  border-radius: 4px;
+  vertical-align: middle;
+  background: color-mix(in srgb, var(--tertiary) 20%, transparent);
 }

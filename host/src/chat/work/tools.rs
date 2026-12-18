@@ -101,6 +101,7 @@ pub fn thread_may(chat: ChatOf, name: &str) -> bool {
         // The bot's chats with the user (only the lead bot's call to open a plan goes through).
         ChatOf::Bot | ChatOf::Group => true,
         _ if name == OPEN => false,
+        ChatOf::RequestThread => name == ADD || !chat_only(name),
         ChatOf::Thread => !chat_only(name),
     }
 }
@@ -118,6 +119,9 @@ pub fn refuse_chat_only(hub: &Hub, bot: &str, name: &str) -> Result<()> {
     }
     if super::plan::tools::PLAN_ONLY.contains(&name) {
         bail!("{name} works only in a plan thread");
+    }
+    if chat == ChatOf::Thread && name == ADD && super::request_wait::active_for_actor(hub, bot).is_some() {
+        return Ok(());
     }
     refuse_in_thread(hub, bot, name)
 }
@@ -221,24 +225,31 @@ fn add(hub: &Arc<Hub>, chat: &str, args: &Value) -> Result<Value> {
     let outcome = added.as_ref().map_or_else(|(reason, _)| *reason, |_| Admission::Added);
     let folder = added.as_ref().ok().map(|i| i.folder);
     let place = added.as_ref().ok().and_then(|i| i.place);
-    let source = if crate::store::is_group_chat_id(chat) { "group" } else { "bot" };
+    let source = if added.as_ref().is_ok_and(|i| i.from_request) {
+        "request"
+    } else if crate::store::is_group_chat_id(chat) {
+        "group"
+    } else {
+        "bot"
+    };
     let properties = json!({"outcome": outcome, "after": args["after"].is_string(), "source": source, "folder": folder,
         "place": place});
     analytics::capture(hub, Event::WorkAdded, properties.as_object().cloned().unwrap_or_default());
-    let Admitted { id, owner, group, title, place_note, .. } = added.map_err(|(_, error)| error)?;
+    let Admitted { id, owner, group, title, place_note, from_request, .. } = added.map_err(|(_, error)| error)?;
     // The group's Started line comes first: a dispatch that fails at once ends the task, and the room hears that too.
     // A group's task starts at once: no turn of the bot's own chat ends to start it (`work::turn_over`).
     if let Some(group) = &group {
         crate::chat::group::work::started(hub, &owner, group, &id, &title);
         dispatch(hub, &owner);
+    } else if from_request {
+        dispatch(hub, &owner);
     }
-    let note = match group {
-        Some(_) => {
-            "It starts as soon as one of your threads is free. The room sees that you started it; its report comes back to you here, in this group chat, as a message by itself: no follow-up needed."
-        }
-        None => {
-            "It starts when this turn ends and a thread is free. Its report comes back to you later as a message by itself: no follow-up needed."
-        }
+    let note = if from_request {
+        "Subtask queued in this bot's event box. The final reply to the requesting bot will automatically wait for all derived subtasks to finish and aggregate their results."
+    } else if group.is_some() {
+        "It starts as soon as one of your threads is free. The room sees that you started it; its report comes back to you here, in this group chat, as a message by itself: no follow-up needed."
+    } else {
+        "It starts when this turn ends and a thread is free. Its report comes back to you later as a message by itself: no follow-up needed."
     };
     let mut answer = json!({"taskId": id, "status": Status::Waiting, "note": note});
     if let Some(note) = place_note {
@@ -263,6 +274,8 @@ struct Admitted {
     place: Option<PlaceChoice>,
     /// Why the place it asked for doesn't apply, for the bot.
     place_note: Option<&'static str>,
+    /// Added from a `BotRequest` turn (`request_wait` tracks completion).
+    from_request: bool,
 }
 
 /// The place `add_task` asks for in `folder` (`kind` to the bot), as it will apply: with why one doesn't. A worktree
@@ -327,12 +340,34 @@ struct Target {
     chat: tasks::TaskChat,
     words: Option<String>,
     hops: u8,
+    parent_request_id: Option<String>,
+    from_request: bool,
 }
 
 /// Where a call of `chat`'s puts its task, or why it can't: only from a chat of the bot's with the user, its own or
-/// one of its group chats while it answers there (the task reports back to that chat).
+/// one of its group chats while it answers there (the task reports back to that chat), or while answering another
+/// bot's `BotRequest` (`request_wait` aggregates derived subtasks into the reply).
 fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
     let failed = |error: anyhow::Error| (Admission::Failed, error);
+    if let Some((request_id, owner_id, _access)) = super::request_wait::active_for_actor(hub, chat) {
+        hub.ceilings.check_tool(chat, ADD).map_err(|why| (Admission::Elsewhere, why))?;
+        let owner = hub
+            .store
+            .bot(&owner_id)
+            .map_err(failed)?
+            .filter(|r| !r.deleted)
+            .ok_or_else(|| failed(anyhow!("unknown bot")))?
+            .config;
+        let hops = super::next_hop(hub, &owner, &owner.id, chat).map_err(|why| (Admission::Usage, anyhow!(why)))?;
+        return Ok(Target {
+            owner,
+            chat: tasks::TaskChat::Own,
+            words: None,
+            hops,
+            parent_request_id: Some(request_id),
+            from_request: true,
+        });
+    }
     let row = hub.store.bot(chat).map_err(failed)?.filter(|r| !r.deleted);
     let cfg = row.ok_or_else(|| failed(anyhow!("unknown bot")))?.config;
     if cfg.is_group_chat() {
@@ -345,7 +380,14 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
         // A pause near the usage limit tells the user in the group, where the chain runs.
         let hops = super::next_hop(hub, &owner, &group.id, chat).map_err(|why| (Admission::Usage, anyhow!(why)))?;
         let words = users_words(hub, chat);
-        return Ok(Target { owner, chat: tasks::TaskChat::Group(group), words, hops });
+        return Ok(Target {
+            owner,
+            chat: tasks::TaskChat::Group(group),
+            words,
+            hops,
+            parent_request_id: None,
+            from_request: false,
+        });
     }
     // A routine run (a thread's): its reply goes elsewhere, and so would the report's.
     let own_chat = hub.runtime(chat).lane.is_some_and(|lane| lane.chat == chat);
@@ -354,14 +396,21 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
         return Err((Admission::Elsewhere, why));
     }
     let hops = super::next_hop(hub, &cfg, chat, chat).map_err(|why| (Admission::Usage, anyhow!(why)))?;
-    Ok(Target { words: users_words(hub, chat), owner: cfg, chat: tasks::TaskChat::Own, hops })
+    Ok(Target {
+        words: users_words(hub, chat),
+        owner: cfg,
+        chat: tasks::TaskChat::Own,
+        hops,
+        parent_request_id: None,
+        from_request: false,
+    })
 }
 
 /// Puts a task in the box of the bot `chat` is a chat of, or says why not: the refusal's `work_added` outcome and its
 /// words for the bot.
 fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty());
-    let Target { owner: cfg, chat: from, words, hops } = target(hub, chat)?;
+    let Target { owner: cfg, chat: from, words, hops, parent_request_id, from_request } = target(hub, chat)?;
     let (title, brief) = checked(text("title"), text("brief"))?;
     let folder = text("folder").map(checked_folder).transpose()?;
     let asked = match &args["place"] {
@@ -375,6 +424,7 @@ fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     task.setup.cwd = folder;
     let group = from.group().cloned();
     task.chat = from;
+    task.parent_request_id.clone_from(&parent_request_id);
     let folder = task.existing_folder(&cfg).map_err(|error| (Admission::Invalid, error))?;
     let kind = FolderKind::of(&cfg, &folder);
     let (place, place_note) = placed(asked, kind, &folder, task.after.is_some());
@@ -383,11 +433,42 @@ fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     let owner = cfg.id;
     let id = tasks::change(hub, &owner, |tasks| Ok(place_task(tasks, task, cap)))
         .map_err(|error| (Admission::Failed, error))??;
-    // Stopping the chat's turn that added it drops it; a group's task starts at once (its room turn takes no seat).
-    if group.is_none() {
+    if from_request {
+        record_or_rollback_request_child(hub, chat, &owner, parent_request_id.as_deref(), &id, &title)?;
+    } else if group.is_none() {
+        // Stopping the chat's turn that added it drops it; a group's task starts at once (its room turn takes no seat).
         hub.work.added.locked().entry(owner.clone()).or_default().push(id.clone());
     }
-    Ok(Admitted { id, owner, group, title, folder: kind, place, place_note })
+    Ok(Admitted { id, owner, group, title, folder: kind, place, place_note, from_request })
+}
+
+fn record_or_rollback_request_child(
+    hub: &Hub,
+    chat: &str,
+    owner: &str,
+    parent_request_id: Option<&str>,
+    id: &str,
+    title: &str,
+) -> Result<(), Refusal> {
+    if parent_request_id
+        .is_some_and(|req_id| super::request_wait::record_child_for_request(hub, chat, req_id, id, title))
+    {
+        return Ok(());
+    }
+    match tasks::change(hub, owner, |tasks| {
+        let started = tasks.iter().find(|t| t.id == id && t.status == Status::Working).and_then(|t| t.thread.clone());
+        tasks.retain(|t| t.id != id);
+        Ok(started)
+    }) {
+        Ok(Some(thread)) => {
+            let _ = hub.send_cmd(&thread, crate::agent::bot::Cmd::Stop);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(owner, task = id, error = format!("{error:#}"), "couldn't roll back orphan child task");
+        }
+    }
+    Err((Admission::Failed, anyhow!("parent bot request already ended or was cancelled")))
 }
 
 /// A folder `add_task` names: the full path of one that exists (any folder: the bot proposes its projects).
@@ -859,6 +940,95 @@ mod tests {
         hub.team.start_turn("bot", 1);
         let (outcome, _) = admit(&hub, "bot", &json!({"title": "Dig", "brief": "Look"})).expect_err("a reply's chain");
         assert_eq!(outcome, Admission::Usage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn add_task_rolls_back_and_rejects_when_parent_request_cancelled_or_ended() {
+        let dir = std::env::temp_dir().join(format!("codync-med1-rollback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let owner = crate::chat::calls::context::tests::bot("owner", "Owner", &dir.to_string_lossy());
+        let thread = BotConfig { thread_of: Some("owner".into()), ..owner.clone() };
+        let thread = BotConfig { id: "thread-req".into(), ..thread };
+        store.save_bot(&owner).unwrap();
+        store.save_bot(&thread).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test".into(), identity, "tok".into(), 0);
+
+        // 1. If the active BotRequest turn was already cancelled before admit(), admit refuses with no task left.
+        super::super::request_wait::begin_turn(&hub, "thread-req", "owner", "req-m1", codync_network::Access::Allow);
+        super::super::request_wait::cancel_request(&hub, "req-m1");
+        assert!(
+            admit(&hub, "thread-req", &json!({"title": "Late child", "brief": "Do work"})).is_err(),
+            "admit must reject cancelled parent request"
+        );
+        assert!(tasks::load(&hub.store, "owner").is_empty());
+
+        // 2. If the parent request ends/cancels or switches request_id between target()+insert and recording,
+        //    record_or_rollback_request_child removes the newly inserted box task and returns Admission::Failed.
+        super::super::request_wait::begin_turn(&hub, "thread-req", "owner", "req-m2", codync_network::Access::Allow);
+        let orphan: Task = serde_json::from_value(json!({
+            "id": "orphan-task-1",
+            "title": "Race child",
+            "brief": "Do work",
+            "status": "waiting",
+            "order": 1,
+            "createdAt": 0,
+            "parentRequestId": "req-m2",
+        }))
+        .unwrap();
+        tasks::change(&hub, "owner", |tasks| {
+            tasks.push(orphan);
+            Ok(())
+        })
+        .unwrap();
+        // Replace active turn with a newer request_id so req-m2 is no longer active.
+        super::super::request_wait::begin_turn(&hub, "thread-req", "owner", "req-other", codync_network::Access::Allow);
+
+        let (reason, err) = record_or_rollback_request_child(
+            &hub,
+            "thread-req",
+            "owner",
+            Some("req-m2"),
+            "orphan-task-1",
+            "Race child",
+        )
+        .expect_err("stale parent request must roll back child task");
+        assert_eq!(reason, Admission::Failed);
+        assert!(err.to_string().contains("parent bot request already ended or was cancelled"), "{err}");
+        assert!(tasks::load(&hub.store, "owner").is_empty(), "orphan child must be removed from box");
+
+        // Also verify rollback when cancelled in place while request_id still matches.
+        let orphan2: Task = serde_json::from_value(json!({
+            "id": "orphan-task-2",
+            "title": "Cancel race child",
+            "brief": "Do work",
+            "status": "waiting",
+            "order": 2,
+            "createdAt": 0,
+            "parentRequestId": "req-other",
+        }))
+        .unwrap();
+        tasks::change(&hub, "owner", |tasks| {
+            tasks.push(orphan2);
+            Ok(())
+        })
+        .unwrap();
+        super::super::request_wait::cancel_request(&hub, "req-other");
+        let (reason2, err2) = record_or_rollback_request_child(
+            &hub,
+            "thread-req",
+            "owner",
+            Some("req-other"),
+            "orphan-task-2",
+            "Cancel race child",
+        )
+        .expect_err("cancelled parent request must roll back child task");
+        assert_eq!(reason2, Admission::Failed);
+        assert!(err2.to_string().contains("parent bot request already ended or was cancelled"), "{err2}");
+        assert!(tasks::load(&hub.store, "owner").is_empty(), "orphan2 must be removed from box");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

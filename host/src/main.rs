@@ -7,10 +7,13 @@ mod analytics_cli;
 mod api;
 mod ask;
 mod background;
+mod browser;
 mod chat;
 mod cloud_cli;
 mod compat;
+mod concurrency;
 mod dev_servers;
+mod distill;
 mod environment;
 mod git;
 mod hub;
@@ -25,6 +28,7 @@ mod mcp;
 mod network;
 mod network_cli;
 mod pair_cli;
+mod plugins;
 mod prompt;
 mod remote;
 mod routines;
@@ -67,12 +71,22 @@ impl<T> LockExt<T> for Mutex<T> {
     }
 }
 
-/// One shared HTTP client (connection pool + TLS config) for the whole process.
+/// One shared HTTP client (connection pool + TLS config) for the whole process. It follows the system proxy,
+/// which is what public downloads and third-party providers need.
 pub fn http() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         // Only fails without system CA certificates (bare containers).
         reqwest::Client::builder().build().expect("TLS setup failed: install the ca-certificates package")
     });
+    &CLIENT
+}
+
+/// The host's own API is on loopback. reqwest's system proxy follows the environment and the OS proxy but not
+/// the OS exception list, so a CLI or TUI call to `127.0.0.1` would be sent to the proxy (and cut off) unless
+/// `NO_PROXY` happens to list it. This client never uses a proxy; use it for every request to the local host.
+pub fn local_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> =
+        LazyLock::new(|| reqwest::Client::builder().no_proxy().build().expect("TLS setup failed"));
     &CLIENT
 }
 
@@ -293,6 +307,9 @@ enum McpServer {
         /// For the lead bot: it may suggest a plan thread (`open_plan`).
         #[arg(long)]
         lead: bool,
+        /// For a boxed `BotRequest` thread: it may spawn derived subtasks (`add_task`).
+        #[arg(long)]
+        request_thread: bool,
     },
     /// Discover and ask the user's other bots for help.
     Team {
@@ -353,11 +370,35 @@ enum McpServer {
     Remote {
         #[arg(long)]
         connector: String,
+        /// The bot whose chat hears when the connector refuses credentials.
+        #[arg(long)]
+        bot: Option<String>,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
         port: u16,
     },
     /// See and operate this computer's desktop.
     Computer {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Scoped file access to a remote group workspace.
+    GroupWorkspace {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Tools exposed by running plugins.
+    Plugins {
+        #[arg(long)]
+        bot: String,
+        #[arg(long, default_value_t = service::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Read-only remote MCP tools and Skills shared across paired computers.
+    RemoteShare {
         #[arg(long)]
         bot: String,
         #[arg(long, default_value_t = service::DEFAULT_PORT)]
@@ -516,6 +557,7 @@ async fn host_main() -> Result<()> {
         }
         Sub::Stop => {
             tokio::task::spawn_blocking(service::stop).await??;
+            let _ = tokio::time::timeout(Duration::from_secs(5), agent::shim::stop_all()).await;
             println!("Codync host stopped.");
             Ok(())
         }
@@ -566,14 +608,25 @@ async fn host_main() -> Result<()> {
         Sub::Mcp { server: McpServer::Computer { bot, port } } => mcp::serve(bot, port, mcp::Server::Computer).await,
         Sub::Mcp { server: McpServer::Routines { bot, port } } => mcp::serve(bot, port, mcp::Server::Routines).await,
         Sub::Mcp { server: McpServer::Workflows { bot, port } } => mcp::serve(bot, port, mcp::Server::Workflows).await,
-        Sub::Mcp { server: McpServer::Chat { bot, port, plan, lead } } => mcp::serve_chat(bot, port, plan, lead).await,
+        Sub::Mcp { server: McpServer::Chat { bot, port, plan, lead, request_thread } } => {
+            mcp::serve_chat(bot, port, plan, lead, request_thread).await
+        }
         Sub::Mcp { server: McpServer::Team { bot, port } } => mcp::serve(bot, port, mcp::Server::Team).await,
         Sub::Mcp { server: McpServer::Manage { bot, port } } => mcp::serve(bot, port, mcp::Server::Manage).await,
         Sub::Mcp { server: McpServer::Memory { bot, port } } => mcp::serve(bot, port, mcp::Server::Memory).await,
         Sub::Mcp { server: McpServer::Composio { bot, port } } => mcp::serve(bot, port, mcp::Server::Composio).await,
+        Sub::Mcp { server: McpServer::GroupWorkspace { bot, port } } => {
+            mcp::serve(bot, port, mcp::Server::GroupWorkspace).await
+        }
+        Sub::Mcp { server: McpServer::Plugins { bot, port } } => mcp::serve(bot, port, mcp::Server::Plugins).await,
+        Sub::Mcp { server: McpServer::RemoteShare { bot, port } } => {
+            mcp::serve(bot, port, mcp::Server::RemoteShare).await
+        }
         Sub::Mcp { server: McpServer::Network { port, token } } => mcp::serve_network(port, token).await,
         Sub::Mcp { server: McpServer::Local { connector, bot, port } } => mcp::serve_local(connector, bot, port).await,
-        Sub::Mcp { server: McpServer::Remote { connector, port } } => mcp::serve_remote(connector, port).await,
+        Sub::Mcp { server: McpServer::Remote { connector, bot, port } } => {
+            mcp::serve_remote(connector, bot, port).await
+        }
         Sub::Mcp { server: McpServer::Project { bot, name, port, dir, command } } => {
             agent::project_settings::run::serve(agent::project_settings::run::Args { bot, name, port, dir, command })
                 .await
@@ -625,6 +678,7 @@ async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     agent::bypass_to_turbo::run(&hub).await;
     agent::auth::seed_used(&hub.store).await;
     hub.start()?;
+    hub.plugins.start_all(&hub).await;
     network::start(&hub).await;
     analytics::host_started(&hub, service::started_by_service(), bind.is_loopback());
     analytics::login_path_checked(&hub, login_path, analytics::PathStage::Startup);

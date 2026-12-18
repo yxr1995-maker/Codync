@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test'
-import { api, attach, echoBot, openPage, setPref, sidePanel, withPrefs } from './sandbox.ts'
+import { api, attach, echoBot, openPage, setPref, sidePanel, useEnglish, withPrefs } from './sandbox.ts'
+
+useEnglish()
 
 // Browser and Terminal open a new tab each time they are picked; each terminal is its own shell, ended with its tab.
 test('picking Browser or Terminal again opens another tab', async () => {

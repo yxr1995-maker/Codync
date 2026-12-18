@@ -39,6 +39,12 @@ pub async fn with_defaults(hub: &Arc<Hub>, mut b: Value) -> Result<BotConfig> {
         let agents = codync_agent::backends::list_async().await?;
         b["backend"] = default_backend(&agents).into();
     }
+    if b["kind"] == "group"
+        && b["projects"].is_null()
+        && let Some(dir) = b["projectDir"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        b["projects"] = json!([dir]);
+    }
     serde_json::from_value(b).context("invalid bot")
 }
 

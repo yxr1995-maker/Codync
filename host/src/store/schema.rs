@@ -27,7 +27,7 @@ pub const SCHEMA: i64 = 18;
 /// 14: a bot's `threadWorktrees` (a bool) becomes `worktreeMode` (see [`worktree_modes`]).
 /// 15: Slow down near usage limit goes off for every bot (see [`slow_near_limit_off`]).
 /// 16: a bot's Approvals (`permission`) give way to its agent's mode alone (see [`approvals_to_modes`]).
-/// 17: a bot saved without `maxThreads` keeps the 3 it had before no ceiling became the default (see [`pin_threads`]).
+/// 17: no-op in Fork (upstream pinned `maxThreads` to 3; Fork keeps unset `maxThreads` under global auto-concurrency Governor).
 /// 18: no rows change; shared files are read with a `preview` (`chat::files::stamp_previews`), so clients fetch again.
 fn migrate(c: &Connection) -> Result<()> {
     let version: i64 =
@@ -247,13 +247,11 @@ fn rename_threads(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A stored bot with no `maxThreads` at all read as 3 until no ceiling became the default; it is written down as 3 so
-/// its limit doesn't change. A stored `null` (Unlimited) and any number stay as they are.
-fn pin_threads(c: &Connection) -> Result<()> {
-    c.execute_batch(
-        "UPDATE bots SET config = json_set(config, '$.maxThreads', 3)
-           WHERE json_valid(config) AND json_type(config, '$.maxThreads') IS NULL;",
-    )?;
+/// No-op in Fork: historical bots without `maxThreads` must stay `None` so they remain managed by Host's global
+/// auto-concurrency Governor (`ac0fffd02`) instead of being locked to a fixed cap of 3. Version stepping (`SCHEMA = 18`)
+/// stays compatible with upstream 2.63.0.
+#[expect(clippy::unnecessary_wraps, reason = "no-op v17 hook preserves SCHEMA=18 compatibility")]
+fn pin_threads(_c: &Connection) -> Result<()> {
     Ok(())
 }
 
@@ -571,7 +569,7 @@ mod tests {
             .unwrap();
         drop(s);
         let s = Store::open(&db).unwrap();
-        assert_eq!(s.bot("bare").unwrap().expect("bot").config.max_threads, Some(3), "pinned");
+        assert_eq!(s.bot("bare").unwrap().expect("bot").config.max_threads, None, "v17 pin_threads is a no-op");
         assert_eq!(s.bot("free").unwrap().expect("bot").config.max_threads, None, "unlimited stays");
         let own = s.bot("b").unwrap().expect("the bot").config;
         assert_eq!((own.thread_of, own.max_threads, own.worktree_mode), (None, Some(2), WorktreeMode::SideBySide));

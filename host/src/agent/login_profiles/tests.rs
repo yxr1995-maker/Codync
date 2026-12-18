@@ -315,3 +315,25 @@ fn a_slot_that_cant_be_set_up_reports_its_agent_and_why() {
     assert_eq!(sent[0]["properties"]["agent"], "claude");
     assert_eq!(sent[0]["properties"]["reason"], "permission");
 }
+
+#[tokio::test]
+async fn delegated_oauth_profile_cannot_be_removed_until_reclaimed() {
+    let dir = std::env::temp_dir().join(format!("codync-login-profiles-del-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("folder");
+    let identity = crate::remote::identity::Identity::load_or_create(&dir).expect("identity");
+    let hub =
+        Hub::new(store_with(&[("deadbeef-99", "claude")]), "login-profiles-test".into(), identity, "test".into(), 0);
+
+    crate::agent::profile_sync::set_oauth_ownership(&hub, "deadbeef-99", "release", Some("oracle"), false, false)
+        .await
+        .expect("delegate profile");
+
+    let err = remove(&hub, "deadbeef-99").await.expect_err("delegated profile removal must be refused");
+    let sync_err = err.downcast_ref::<crate::agent::profile_sync::ProfileSyncError>().expect("ProfileSyncError");
+    assert_eq!(sync_err.code, "already_delegated");
+    assert!(sync_err.conflict);
+    assert!(find(&hub.store, "deadbeef-99").is_ok(), "profile row must remain intact");
+    assert!(REMOVING.locked().is_empty(), "removing guard must remain clean");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1540,12 +1540,12 @@ async fn a_task_added_while_answering_another_bot_reports_to_their_conversation_
     let bot = bot_with(&host, 1).await;
     host.reply(&bot, "hello").await;
 
-    // The asked bot answers in their conversation, and hands the longer work to a thread from there.
+    // Under Fork EX-15 (preserved across the v2.64.0 merge), `add_task` inside a BotRequest turn parks
+    // the request via `request_wait` and posts the aggregated `[Subtask results]` back to the two-bot conversation.
     host.reply(&asker, &format!("MESSAGE {bot}|Review the diff NEST")).await;
     let inner = task(&host, &bot, "Inner", "done").await;
-    let conversation = inner["group"]["id"].as_str().expect("added from the conversation").to_owned();
-    assert_eq!(inner["group"]["name"], "Ada ⇄ Mika");
-    // The report came back there, and what the bot said of it is the reply, as a turn of the asker's own.
+    assert_eq!(inner["origin"], "bot", "tracked via EX-15 own task box: {inner}");
+    assert!(inner["group"].is_null(), "detached from conversation task routing under EX-15: {inner}");
     let prompt = wait("the reply turn", async || {
         let prompts = host.log(&asker, "prompts.jsonl");
         let reply =
@@ -1553,13 +1553,24 @@ async fn a_task_added_while_answering_another_bot_reports_to_their_conversation_
         reply.map(|p| p["text"].as_str().unwrap().to_owned())
     })
     .await;
-    assert!(prompt.contains("Relayed:"), "{prompt}");
-    assert_eq!(said(&host, &conversation, "agent", "Relayed:").await.len(), 1);
-    // The asked bot's own chat holds one row linking there, and none of the work.
+    assert!(prompt.contains("[Subtask results]") && prompt.contains("Report Inner: briefed"), "{prompt}");
+    // The asked bot's own chat holds one row linking to their conversation, which carries the aggregated reply.
     let links = said(&host, &bot, "notice", "Review the diff").await;
     assert_eq!(links.len(), 1, "{links:?}");
-    assert_eq!(links[0]["data"]["conversation"]["id"], conversation.as_str());
+    let conversation = links[0]["data"]["conversation"]["id"].as_str().expect("linked to conversation").to_owned();
+    assert_eq!(links[0]["data"]["conversation"]["name"], "Ada");
+    assert_eq!(row(&host, &conversation).await["name"], "Ada ⇄ Mika");
     assert_eq!(links[0]["data"]["conversation"]["status"], "completed");
+    let conv_replies = said(&host, &conversation, "agent", "Request done: Nested:").await;
+    let aggregated: Vec<_> = conv_replies
+        .iter()
+        .filter(|e| {
+            e["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("[Subtask results]") && t.contains("Report Inner: briefed"))
+        })
+        .collect();
+    assert_eq!(aggregated.len(), 1, "{conv_replies:?}");
     assert_eq!(relayed(&host, &bot).await, [] as [String; 0]);
 }
 
@@ -1869,7 +1880,10 @@ async fn a_thread_beside_another_in_one_repository_works_in_a_worktree_of_its_ow
 
     // A thread that removed its worktree, as a project's rules may ask once its work is merged (Windows can't remove
     // a folder its process is in): the report says the folder is gone, and nothing points at it any more.
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        std::fs::write(dir.join("release-first"), "").unwrap();
+        task(&host, &bot, "First", "done").await;
+    } else {
         host.reply(&bot, "ADD Fourth|HOLD:fourth REMOVE").await;
         let fourth = in_worktree(&host, &bot, "Fourth").await;
         std::fs::write(folder(&fourth).join("release-fourth"), "").unwrap();
@@ -1885,6 +1899,11 @@ async fn a_thread_beside_another_in_one_repository_works_in_a_worktree_of_its_ow
         std::fs::write(folder(&fifth).join("release-fifth"), "").unwrap();
         let report = relayed_for(&host, &bot, "Fifth").await;
         assert!(report.contains("on branch codync/fifth, whose folder is gone now"), "{report}");
+        // Fork SharedFolder lock serializes non-worktree `Sixth` while `First` still holds `dir`; once `First`
+        // releases, `Sixth` resumes on `Fifth`'s thread directly in `dir`.
+        assert_eq!(task(&host, &bot, "Sixth", "waiting").await["status"], "waiting");
+        std::fs::write(dir.join("release-first"), "").unwrap();
+        task(&host, &bot, "First", "done").await;
         let report = relayed_for(&host, &bot, "Sixth").await;
         assert!(report.contains("Report Sixth: next"), "{report}");
         let sixth = task(&host, &bot, "Sixth", "done").await;
@@ -1895,30 +1914,41 @@ async fn a_thread_beside_another_in_one_repository_works_in_a_worktree_of_its_ow
         std::fs::remove_file(dir.join("made.txt")).unwrap();
     }
 
-    // With the switch off, a thread beside another works in the bot's folder as before.
+    // With the switch off, a thread beside another gets no worktree and serializes on SharedFolder(dir).
     host.call("updateBot", json!({"id": bot, "threadWorktrees": false})).await;
+    host.reply(&bot, "ADD Hold|HOLD:hold").await;
+    task(&host, &bot, "Hold", "working").await;
     host.reply(&bot, "ADD Plain|HOLD:plain").await;
-    let plain = task(&host, &bot, "Plain", "working").await;
+    let plain = task(&host, &bot, "Plain", "waiting").await;
+    assert!(plain["worktree"].is_null(), "{plain}");
+    std::fs::write(dir.join("release-hold"), "").unwrap();
+    task(&host, &bot, "Hold", "done").await;
     wait("its prompt in the bot's folder", async || task_prompts_in(&dir, "Plain").pop()).await;
-    assert!(task(&host, &bot, "Plain", "working").await["worktree"].is_null(), "{plain}");
-    for name in ["plain", "first"] {
-        std::fs::write(dir.join(format!("release-{name}")), "").unwrap();
-    }
-    task(&host, &bot, "First", "done").await;
+    assert!(task(&host, &bot, "Plain", "working").await["worktree"].is_null());
+    std::fs::write(dir.join("release-plain"), "").unwrap();
+    task(&host, &bot, "Plain", "done").await;
 
-    // A project folder that is no repository never gets one, and neither does a bot's own folder, a repository
-    // Codync keeps versions in: all the bot's work stays there.
+    // A project folder that is no repository never gets a worktree (and serializes on SharedFolder), while a bot's
+    // own folder keeps all work in place and runs concurrently without SharedFolder lock.
     let (plain, plain_dir) = project_bot(&host, 3).await;
+    host.reply(&plain, "ADD One|HOLD:one").await;
+    task(&host, &plain, "One", "working").await;
+    host.reply(&plain, "ADD Two|HOLD:two").await;
+    assert_eq!(task(&host, &plain, "Two", "waiting").await["status"], "waiting");
+    std::fs::write(plain_dir.join("release-one"), "").unwrap();
+    task(&host, &plain, "One", "done").await;
+    wait("its prompt in the plain folder", async || task_prompts_in(&plain_dir, "Two").pop()).await;
+    assert!(work(&host, &plain).await.iter().all(|i| i["worktree"].is_null()));
+
     let own = bot_with(&host, 3).await;
-    wait("its own folder to keep versions", async || host.workspace(&own).join(".git").exists().then_some(())).await;
-    for (bot, dir) in [(&plain, plain_dir), (&own, host.workspace(&own))] {
-        host.reply(bot, "ADD One|HOLD:one").await;
-        task(&host, bot, "One", "working").await;
-        host.reply(bot, "ADD Two|HOLD:two").await;
-        task(&host, bot, "Two", "working").await;
-        wait("its prompt in the bot's folder", async || task_prompts_in(&dir, "Two").pop()).await;
-        assert!(work(&host, bot).await.iter().all(|i| i["worktree"].is_null()));
-    }
+    let own_dir = host.workspace(&own);
+    wait("its own folder to keep versions", async || own_dir.join(".git").exists().then_some(())).await;
+    host.reply(&own, "ADD One|HOLD:one").await;
+    task(&host, &own, "One", "working").await;
+    host.reply(&own, "ADD Two|HOLD:two").await;
+    task(&host, &own, "Two", "working").await;
+    wait("its prompt in the bot's own folder", async || task_prompts_in(&own_dir, "Two").pop()).await;
+    assert!(work(&host, &own).await.iter().all(|i| i["worktree"].is_null()));
     assert_eq!(row(&host, &plain).await["gitRepo"], false);
 }
 
@@ -3640,4 +3670,44 @@ async fn plan_tools_are_a_plan_threads_alone_and_plan_opens_from_the_chat() {
         "{entries:?}"
     );
     let _ = std::fs::remove_dir_all(project);
+}
+
+#[tokio::test]
+async fn own_folder_runs_concurrently_and_shared_folder_never_blocks_foreground_chat() {
+    let host = Host::start().await;
+
+    // 1. Multiple own_folder tasks run concurrently even with maxThreads: null, without locking foreground chat.
+    let own_bot = host.fixture_bot("Mika", "work_agent.py", "").await;
+    host.call("updateBot", json!({"id": own_bot, "maxThreads": null})).await;
+    host.reply(&own_bot, "ADD Own1|HOLD:own1").await;
+    host.reply(&own_bot, "ADD Own2|HOLD:own2").await;
+    task(&host, &own_bot, "Own1", "working").await;
+    task(&host, &own_bot, "Own2", "working").await;
+    wait("both own_folder prompts", async || {
+        let dir = host.workspace(&own_bot);
+        (!task_prompts_in(&dir, "Own1").is_empty() && !task_prompts_in(&dir, "Own2").is_empty()).then_some(())
+    })
+    .await;
+    host.reply(&own_bot, "foreground ping").await;
+    release(&host, &own_bot, "own1");
+    release(&host, &own_bot, "own2");
+    task(&host, &own_bot, "Own1", "done").await;
+    task(&host, &own_bot, "Own2", "done").await;
+
+    // 2. External non-git folder serializes same-folder tasks, while foreground chat stays completely unblocked.
+    let (ext_bot, ext_dir) = project_bot(&host, 3).await;
+    host.reply(&ext_bot, "ADD Ext1|HOLD:ext1").await;
+    task(&host, &ext_bot, "Ext1", "working").await;
+    wait("Ext1 prompt in external folder", async || task_prompts_in(&ext_dir, "Ext1").pop()).await;
+    host.reply(&ext_bot, "ADD Ext2|HOLD:ext2").await;
+    assert_eq!(task(&host, &ext_bot, "Ext2", "waiting").await["status"], "waiting");
+
+    host.reply(&ext_bot, "foreground during shared folder lock").await;
+    assert_eq!(task(&host, &ext_bot, "Ext2", "waiting").await["status"], "waiting");
+
+    std::fs::write(ext_dir.join("release-ext1"), "").unwrap();
+    task(&host, &ext_bot, "Ext1", "done").await;
+    task(&host, &ext_bot, "Ext2", "working").await;
+    std::fs::write(ext_dir.join("release-ext2"), "").unwrap();
+    task(&host, &ext_bot, "Ext2", "done").await;
 }

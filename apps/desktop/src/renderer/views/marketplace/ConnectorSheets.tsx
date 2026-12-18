@@ -1,13 +1,14 @@
-import { useState } from 'react'
-import { CardForm, CardSection, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
-import { Dialog, ModalHeader, SheetPage, useDismiss } from '../../components/Overlay'
+import { useMemo, useState } from 'react'
+import { Button, CardForm, CardSection, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
+import { Dialog, DialogButton, ModalHeader, SheetPage, useDismiss } from '../../components/Overlay'
 import { useModel } from '../../lib/observable'
 import { useStore } from '../../store/context'
-import { errorText, needsSignIn } from './market-models'
+import { errorText, needsSignIn, summarizeSkillImport, validateSkillImport, type ImportSkillsResponse } from './market-models'
 import { ErrorText, Field } from './pieces'
 import { usePlugins } from './plugins'
 import { signInCode } from './sign-in-code'
 import { useTr } from '../../lib/use-language'
+import { Text } from '../../components/Text'
 
 /** A sign-in with a code (GitHub): the code to paste on its page, before the page opens. */
 export function SignInCodeDialog() {
@@ -134,6 +135,95 @@ export function NewSkillSheet() {
         </CardSection>
         {error ? <CardSection><ErrorText text={error} /></CardSection> : null}
       </CardForm>
+    </SheetPage>
+  )
+}
+
+/** Imports a GitHub repo or local folder into the skill library. Bots keep their skills off. */
+export function ImportSkillPackSheet() {
+  const tr = useTr()
+  const store = useStore()
+  const plugins = usePlugins(store)
+  const dismiss = useDismiss()
+  const [source, setSource] = useState('')
+  const [subpath, setSubpath] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [result, setResult] = useState<ImportSkillsResponse | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const validation = useMemo(() => validateSkillImport({ source, subpath }), [source, subpath])
+  const summary = useMemo(() => result ? summarizeSkillImport(result) : null, [result])
+
+  const importPack = async () => {
+    if (!validation.ok || importing) return
+    setImporting(true)
+    setError(null)
+    setResult(null)
+    try {
+      setResult(await plugins.importSkills(validation.source, validation.subpath))
+    } catch (e) {
+      setError(errorText(e))
+    }
+    setImporting(false)
+  }
+
+  const reset = () => {
+    setSource('')
+    setSubpath('')
+    setResult(null)
+    setError(null)
+  }
+
+  return (
+    <SheetPage>
+      <ModalHeader
+        icon="square.and.arrow.down"
+        title={tr('Import skill pack')}
+        trailing={importing ? <Spinner /> : undefined}
+      />
+      <CardForm>
+        <CardSection footer={tr('Skills are added to your library and stay off for existing bots until you turn them on.')}>
+          <Field
+            value={source}
+            onChange={setSource}
+            placeholder="GitHub repository URL or local folder path"
+            label="Source"
+          />
+          <Field value={subpath} onChange={setSubpath} placeholder="Optional subpath" label="Subpath" />
+        </CardSection>
+        {summary ? (
+          <CardSection title={tr('Import result')}>
+            <div className="import-skills-summary">
+              <Text tabular>{tr('Added {count}').replaceAll('{count}', String(summary.added))}</Text>
+              <Text tabular>{tr('Skipped {count}').replaceAll('{count}', String(summary.skipped))}</Text>
+              <Text tabular>{tr('Failed {count}').replaceAll('{count}', String(summary.failed))}</Text>
+            </div>
+            {result?.skipped.length || result?.errors.length ? (
+              <div className="import-skills-details">
+                {result?.skipped.map((item) => (
+                  <div className="import-skills-detail" key={`${item.name}-${item.id ?? ''}`}>
+                    <Text size="body" tone="secondary">{item.name}</Text>
+                    <Text size="caption" tone="tertiary">{item.reason}</Text>
+                  </div>
+                ))}
+                {result?.errors.map((item, index) => (
+                  <div className="import-skills-detail" key={`${item.path}-${index}`}>
+                    <Text size="body" tone="secondary">{item.path}</Text>
+                    <Text size="caption" tone="tertiary">{item.error}</Text>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </CardSection>
+        ) : null}
+        {error ? <CardSection><ErrorText text={error} /></CardSection> : null}
+      </CardForm>
+      <div className="import-skills-footer">
+        <DialogButton onClick={dismiss}>{tr('Close')}</DialogButton>
+        {result ? <DialogButton onClick={reset}>{tr('Import another')}</DialogButton> : null}
+        <Button kind="primary" disabled={!validation.ok || importing} onClick={() => void importPack()}>
+          {importing ? tr('Importing…') : tr('Import')}
+        </Button>
+      </div>
     </SheetPage>
   )
 }

@@ -1,5 +1,6 @@
 import type { NotificationLevel } from './alerts'
 import type { ArtifactCard } from './artifacts'
+import type { BubbleVisualCard } from './visuals'
 import type { CallLine } from './calls'
 import { normalizeDevServer, type DevServer } from './dev-servers.ts'
 import { chatDot, type Dot } from './dot.ts'
@@ -173,6 +174,8 @@ export interface Bot {
   /** Why its chat offers no plan mode on this computer (its Plan item shows unavailable and says this); null where it
    * does, and from a host before it. */
   planUnavailable: PlanUnavailable | null
+  /** Remote workspace access level on a group (`off` | `readOnly` | `readWrite`); null from an older host. */
+  remoteWorkspaceAccess: RemoteWorkspaceAccess | null
   /** How it stands outside its chat (`outsideStatus`); null from a host before it. `status` is the chat's alone. */
   outside: OutsideStatus | null
   unread: number
@@ -280,6 +283,7 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     sharedFolders: raw.sharedFolders ?? null,
     gitInstalled: raw.gitInstalled ?? true,
     planUnavailable: planUnavailableOf(raw.planUnavailable),
+    remoteWorkspaceAccess: raw.remoteWorkspaceAccess ?? null,
     outside: normalizeOutside(raw.outside),
     unread: raw.unread ?? 0,
     waiting: raw.waiting ?? 0,
@@ -365,6 +369,9 @@ export const folderName = (b: Bot, tr: (text: string) => string) => {
 /** When a bot's threads get a git worktree of their own, in a project that is a git repository. */
 export type WorktreeMode = 'off' | 'sideBySide' | 'always'
 
+/** Controlled remote workspace access level for a group chat's workspace directory. */
+export type RemoteWorkspaceAccess = 'off' | 'readOnly' | 'readWrite'
+
 /** The default project's agent settings (`docs/features/project-agent-settings.md`): `ask` until the user answers. */
 export interface ProjectSettings {
   project: string
@@ -444,14 +451,21 @@ export function groupBotReactions(reactions: BotReaction[]): { emoji: string; bo
 /** The message a user message replies to, as the host quoted it. */
 export interface ReplyQuote {
   id: string
-  /** `user`, or the bot that wrote it. */
+  /** `user`, `side-ask`, or the bot that wrote it. */
   author: string
-  /** Its text (or file names), at most 500 characters; the part the user selected in it when `part` is set. */
+  /** Its text (or file names), at most 500 characters, or 4000 bytes for a selected part or side conclusion. */
   text: string
   /** The reply answers the part of the message the user selected, not all of it. */
   part?: boolean
   /** The artifact, when it quotes an artifact card: the message is about that artifact. */
   artifact?: string
+  /** A conclusion brought back from a side question, sent as its own text and not an entry in this chat. */
+  sideAsk?: true
+}
+
+/** Whether a quote is a side question's conclusion rather than a message in this chat. */
+export function isSideAskQuote(quote: ReplyQuote): boolean {
+  return quote.sideAsk === true || quote.author === 'side-ask' || quote.id.startsWith('side-ask:')
 }
 
 export interface Attachment {
@@ -464,6 +478,8 @@ export interface SharedFile extends Attachment {
   sha256: string
   /** A sound the chat plays in place, as the host stamps it; missing (an older host) means a plain file card. */
   playsInChat?: boolean
+  /** A small video the chat plays in place, as the host stamps it; larger videos stay download cards. */
+  videoInChat?: boolean
   /** How the app shows it in place, as the host stamps it; missing means download only. */
   preview?: 'pdf' | 'text'
 }
@@ -472,6 +488,15 @@ export const isImageName = (name: string) =>
   ['png', 'jpg', 'jpeg', 'heic', 'gif', 'webp', 'tiff', 'bmp'].includes(name.split('.').pop()?.toLowerCase() ?? '')
 
 export const isAudioName = (name: string) => ['mp3', 'm4a', 'wav', 'aac'].includes(name.split('.').pop()?.toLowerCase() ?? '')
+
+export const isVideoName = (name: string) => ['mp4', 'm4v', 'mov', 'webm'].includes(name.split('.').pop()?.toLowerCase() ?? '')
+
+/** The raw video budget. Base64 and channel framing fit in the relay's 8 MiB / 10 s window. */
+export const INLINE_VIDEO_BYTES = 4 * 1024 * 1024
+
+/** A video the host marked playable that still fits the client's inline budget. */
+export const showsAsVideo = (file: SharedFile) =>
+  file.videoInChat === true && isVideoName(file.name) && file.size > 0 && file.size <= INLINE_VIDEO_BYTES
 
 /** The largest shared image a chat fetches whole to show. */
 const INLINE_BYTES = 20 * 1024 * 1024
@@ -601,6 +626,18 @@ export interface ToolLabel {
   site?: string
 }
 
+/** Additional context on an approval/signoff decision card. Additive so older clients keep showing its text. */
+export interface DecisionApproval {
+  title: string
+  action: string
+  risk: 'low' | 'medium' | 'high' | 'critical'
+  target: string
+  summary: string
+  details?: string
+  rollback?: string
+  evidence?: string[]
+}
+
 export interface EntryData {
   conversation?: ConversationLink
   threadAsk?: ThreadAsk
@@ -617,6 +654,8 @@ export interface EntryData {
   modelFallback?: ModelFallback
   /** notice (error): the bot has no fallbacks and its agent ran out; offers to add one. */
   addFallback?: boolean
+  /** notice (error): a connector refused its saved credential in this chat; offers one-click Reconnect. */
+  connectorReconnect?: { connectorId: string; name: string; status?: number | null }
   /** notice: the user started a new session here (the bot's menu or `/new`); drawn as a divider, and nothing above it reaches the agent. */
   newSession?: boolean
   /** notice: a bot chain paused near its usage limit; Continue (`continueChain`) lets it go on, once. */
@@ -672,6 +711,10 @@ export interface EntryData {
   choices?: string[]
   /** decision: which choice the bot suggests (`choices`' index). */
   recommended?: number | null
+  /** decision: structured signoff context; older clients continue to display `text`. */
+  approval?: DecisionApproval
+  /** decision: keep this signoff pending across host restarts. */
+  durable?: boolean
   /** decision: `false` when only an option answers it (an agent's own question); missing: own words answer it too. */
   ownWords?: boolean
   /** decision: the bot's chat answered a thread's card for the user, on their word in their message `message`. */
@@ -700,6 +743,8 @@ export interface EntryData {
   /** The voice call it was said in (user), answered during (agent), or that it ends (notice): the chat shows those
    * messages only in the call's conversation. */
   call?: string
+  /** A `/side` aside: answered away from the conversation and kept out of its readers by the host. */
+  side?: boolean
   /** user: `voice` when a call's voice wrote it for the user (`send_to_bot`), `host` when the host did (what a
    * thread was told). */
   from?: string
@@ -718,6 +763,12 @@ export interface EntryData {
   task?: string | null
   /** notice: what was said on a realtime call, oldest first. */
   transcript?: CallLine[]
+  /** agent: native inline visual cards extracted from the reply. */
+  visuals?: BubbleVisualCard[]
+  /** agent: true when `text` holds only plain-text fallback for `visuals` (desktop hides duplicate prose). */
+  visualFallbackOnly?: boolean
+  /** agent: workspace files referenced in `text` and verified on disk by the host. */
+  verifiedFiles?: VerifiedWorkspaceFile[]
   /** notice in a bot's chat: the plan thread it opens (`Planning · …`, `Working from plan · …`). */
   planThread?: { id: string; title: string }
   /** user: the first message of a plan thread opened from the chat carries the chat's last messages, as plain text. */
@@ -731,6 +782,17 @@ export interface EntryData {
   /** agent in a group: a member's message about a task it started there, read through `groupTaskOf` (`group-task.ts`);
    * `text` keeps an English fallback. */
   groupTask?: unknown
+}
+
+export interface VerifiedWorkspaceFile {
+  raw: string
+  relativePath: string
+  name: string
+  kind: string
+  size: number
+  line?: number
+  sheet?: string
+  page?: number
 }
 
 export interface Entry {
@@ -1019,6 +1081,10 @@ export interface Hello {
   threadAgent?: boolean
   /** A thread can be renamed (`renameWork`). */
   renameThreads?: boolean
+  /** Plugin snapshot revision on the host. */
+  pluginsRev?: number
+  /** Running plugin capabilities (`<id>@<apiVersion>`). */
+  pluginCapabilities?: string[]
   /** A routine's run takes messages like any thread (`talk` false only before its thread is there). Absent from
    *  older hosts, whose runs take none. */
   routineRunsTalk?: boolean
@@ -1037,6 +1103,152 @@ export interface Hello {
    *  `fastMode` and `compaction`), and Thread settings have their own (`threadMode`, `threadFastMode`,
    *  `threadCompaction`). */
   threadOptions?: boolean
+}
+
+export type PluginState =
+  | 'installed'
+  | 'verified'
+  | 'running'
+  | 'draining'
+  | 'disabled'
+  | 'degraded'
+  | 'uninstalled'
+
+export interface PluginUiSummary {
+  bundleHash: string
+  entry: string
+  slots?: string[]
+}
+
+export interface PluginSlot {
+  slot: string
+  title?: string
+  icon?: string
+  entry?: string
+}
+
+export interface PluginCommandSpec {
+  command?: string
+  name?: string
+  title?: string
+  detail?: string
+  description?: string
+  icon?: string
+  slotTarget?: string
+  panel?: string
+  slot?: string
+  when?: string
+}
+
+export interface PluginAttachmentEditorSpec {
+  id: string
+  title: string
+  icon?: string
+  entry?: string
+  extensions?: string[]
+  mimeTypes?: string[]
+  priority?: number
+  modes?: Array<'uploads' | 'shared-files' | string>
+}
+
+export interface PluginMessageActionSpec {
+  id: string
+  title: string
+  icon?: string
+  when?: string
+  targetSlot?: string
+}
+
+/** Thin declarative shell contributions from a `codync/plugin/v2` manifest (all optional). */
+export interface PluginGroupDetailsTabSpec {
+  id: string
+  title: string
+  icon?: string
+  entry?: string
+  slot?: string
+  when?: string
+}
+
+export interface PluginContributes {
+  commands?: PluginCommandSpec[]
+  settings?: Record<string, unknown>
+  attachmentEditors?: PluginAttachmentEditorSpec[]
+  messageActions?: PluginMessageActionSpec[]
+  groupDetailsTabs?: PluginGroupDetailsTabSpec[]
+  floatingWindows?: unknown[]
+  slots?: PluginSlot[] | Array<Record<string, unknown>>
+}
+
+export interface PluginSummary {
+  id: string
+  name: string
+  version: string
+  /** Present on both v1 (`codync/plugin/v1`) and v2 (`codync/plugin/v2`); always required for identity. */
+  apiVersion: string
+  state: PluginState
+  enabled: boolean
+  crashCount: number
+  scopes?: string[]
+  hooks?: string[]
+  tools?: string[]
+  slots?: PluginSlot[]
+  ui?: PluginUiSummary | null
+  lastError?: string | null
+  /** Optional v2 activation events; absent/empty on v1 for backward compatibility. */
+  activationEvents?: string[]
+  /** Optional v2 contributes block; absent on v1. */
+  contributes?: PluginContributes
+  /** Which plugin ecosystem the bundle came from; older hosts omit it. */
+  pluginFormat?: 'codex' | 'claude' | 'codync'
+  /** Skills and connectors owned by this plugin; absent on older hosts. */
+  includedSkills?: string[]
+  includedConnectors?: string[]
+  mcpServers?: string[]
+}
+
+/** Short-lived same-origin attachment handle returned to plugin iframes (no Base64 payload). */
+export interface AttachmentHandle {
+  url: string
+  name: string
+  size: number
+  mimeType: string
+  sha256?: string
+  expiresAt: number
+  source: 'uploads' | 'shared-files' | string
+  id: string
+  entryId: string
+  botId: string
+}
+
+export interface AttachmentRef {
+  source: 'uploads' | 'shared-files' | string
+  id: string
+  entryId: string
+  botId: string
+  name: string
+  size: number
+  mimeType?: string
+}
+
+/** Sanitized chat context snapshot for `codync.chat.getContext` (no raw/thought/toolCalls/paths). */
+export interface ChatContextSnapshot {
+  botId: string
+  isGroup: boolean
+  members: Array<{ id: string; name?: string }>
+  recentMessages: Array<{
+    id: string
+    role: string
+    text: string
+    createdAt?: number
+    hasAttachments?: boolean
+  }>
+  hasWorkspace: boolean
+  workspaceLabel?: string | null
+}
+
+export interface PluginsSnapshot {
+  rev: number
+  plugins: PluginSummary[]
 }
 
 export interface PairingInfo {
@@ -1277,7 +1489,9 @@ export interface GroupDraft {
   name: string
   description: string
   members: string[]
+  projects?: string[]
   pinned?: boolean
+  remoteWorkspaceAccess?: RemoteWorkspaceAccess
   /** Only the limits changed here (`Bot.limits`). */
   limits?: Record<string, Limit>
 }

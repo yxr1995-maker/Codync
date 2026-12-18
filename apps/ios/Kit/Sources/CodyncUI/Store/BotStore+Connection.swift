@@ -20,8 +20,10 @@ extension BotStore {
         onUsageChanged = nil
         onSent = nil
         onRosterChanged = nil
+        onPluginsChanged = nil
         onBotDeleted = nil
         onComputerChanged = nil
+        invalidatePluginToken(nil)
         client = nil
         selection = nil
         screenRequest = nil
@@ -87,6 +89,7 @@ extension BotStore {
     private func stopIfIdle() {
         if !isActive && !hasBackgroundWork {
             // Disconnect so the host knows we're gone and sends pushes instead.
+            invalidatePluginToken(nil)
             stopTransport()
             saveCache()
         }
@@ -198,6 +201,7 @@ extension BotStore {
                     guard !Task.isCancelled, let self, let held = self.heldDrop else { return }
                     self.dropTimer = nil
                     self.heldDrop = nil
+                    self.invalidatePluginToken(nil)
                     Motion.animate { self.connection = held }
                 }
             }
@@ -206,9 +210,11 @@ extension BotStore {
         dropTimer?.cancel()
         dropTimer = nil
         heldDrop = nil
+        if new != .online { invalidatePluginToken(nil) }
         if new != connection { Motion.animate { connection = new } }
         if recovering {
             for botId in Set(readingViews.values) { markRead(botId) }
+            Task { [weak self] in await self?.syncHostPlugins() }
         }
     }
 

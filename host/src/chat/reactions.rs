@@ -37,7 +37,12 @@ pub fn in_room(hub: &Hub, lane: &Lane, bot: &str, to: Option<&str>, shown: i64) 
         (_, Some(author)) if author == bot => false,
         (None, _) => true,
         (Some(to), _) if e.kind == EntryKind::User.as_str() => to == "user",
-        (Some(to), Some(author)) => hub.bot_name(author).trim().to_lowercase() == *to,
+        (Some(to), Some(author)) => {
+            let full = hub.bot_name(author).trim().to_lowercase();
+            full == *to
+                || author.trim().eq_ignore_ascii_case(to)
+                || hub.network.remote_member_info(author).is_some_and(|info| info.name.trim().eq_ignore_ascii_case(to))
+        }
         (Some(_), None) => false,
     };
     hub.store

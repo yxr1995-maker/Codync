@@ -114,6 +114,8 @@ public enum AnalyticsEvent: Equatable, Sendable {
     /// Dictation's microphone took this long (ms) to deliver its first sound while the pill already ran: what was said
     /// meanwhile was lost.
     case dictationSoundLate(Int)
+    /// A chat video's inline preview started from its beginning, or which step broke; never which video.
+    case chatVideoPreviewPlayed(VideoPreviewFailure?)
     /// A shared PDF or text file shown in the app, or why it couldn't be (`nil`: it opened); never which file.
     case filePreviewOpened(SharedFile.Preview, PreviewFailure?)
     /// Find in a conversation opened.
@@ -232,6 +234,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
     public enum PasteFailure: String, Sendable { case unreadable, tooLarge = "too_large" }
     public enum DevServerUse: String, Sendable { case open, copy }
     public enum VoiceNoteFailure: String, Sendable { case load, playback }
+    public enum VideoPreviewFailure: String, Sendable { case load, playback }
     /// `load`: the file didn't arrive whole; `content`: damaged, locked or not UTF-8.
     public enum PreviewFailure: String, Sendable { case load, content }
     /// One share: how it ended, how many files went, whether it had text, and whether its bot came from Recent.
@@ -267,7 +270,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case bots, state, chat, trace, botDetails = "bot_details", botComputer = "bot_computer", memory, routines, marketplace
         case settings, computers, usage, account, pairing, voiceSettings = "voice_settings", remoteScreen = "remote_screen"
         case library, artifact, network, thread, allWork = "all_work", threadUsage = "thread_usage"
-        case workflows, workflow, workflowRun, workflowStep
+        case workflows, workflow, workflowRun, workflowStep, plugin
     }
 
     public enum NotificationKind: String, Sendable {
@@ -444,6 +447,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .devServerAction: "dev_server_action"
         case .voiceNotePlayed: "voice_note_played"
         case .dictationSoundLate: "dictation_sound_late"
+        case .chatVideoPreviewPlayed: "chat_video_preview_played"
         case .filePreviewOpened: "file_preview_opened"
         case .conversationFindOpened: "conversation_find_opened"
         case .conversationFindSearched: "conversation_find_searched"
@@ -553,6 +557,9 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case let .devServerAction(use): return ["action": .string(use.rawValue)]
         case let .dictationSoundLate(delay): return ["delay_ms": .int(delay), "pill_shown": .bool(true)]
         case let .voiceNotePlayed(failure):
+            guard let failure else { return ["outcome": .string("played")] }
+            return ["outcome": .string("failed"), "error": .string(failure.rawValue)]
+        case let .chatVideoPreviewPlayed(failure):
             guard let failure else { return ["outcome": .string("played")] }
             return ["outcome": .string("failed"), "error": .string(failure.rawValue)]
         case let .filePreviewOpened(kind, failure):

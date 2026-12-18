@@ -98,6 +98,8 @@ enum Sink {
     Pipe(ChildStdin),
     #[cfg(unix)]
     Shim(tokio::net::unix::OwnedWriteHalf),
+    #[cfg(test)]
+    Test(tokio::io::DuplexStream),
 }
 
 impl Sink {
@@ -111,6 +113,12 @@ impl Sink {
             }
             #[cfg(unix)]
             Self::Shim(_) => Ok(crate::shim::frame(&crate::shim::ToShim::Line { line: serde_json::to_string(msg)? })),
+            #[cfg(test)]
+            Self::Test(_) => {
+                let mut line = serde_json::to_vec(msg)?;
+                line.push(b'\n');
+                Ok(line)
+            }
         }
     }
 
@@ -119,6 +127,8 @@ impl Sink {
             Self::Pipe(stdin) => stdin,
             #[cfg(unix)]
             Self::Shim(socket) => socket,
+            #[cfg(test)]
+            Self::Test(duplex) => duplex,
         }
     }
 }
@@ -127,6 +137,17 @@ impl Sink {
 /// shim's closed socket tells the shim to stop it).
 pub(crate) struct Writer(tokio::sync::Mutex<Option<Sink>>);
 
+/// How long a single write to an agent's stdin/socket may stall before disconnecting.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn write_timeout() -> Duration {
+    std::env::var("CODYNC_ACP_WRITE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(WRITE_TIMEOUT, Duration::from_secs)
+}
+
 impl Writer {
     /// Closes the agent's stdin; writes fail as stopped after it.
     async fn close(&self) {
@@ -134,29 +155,47 @@ impl Writer {
     }
 
     async fn write(&self, msg: Value) -> Result<()> {
-        self.write_if(msg, || true).await.map(drop)
+        self.write_if_with_timeout(msg, write_timeout(), || true).await.map(drop)
     }
 
     /// Writes `msg` when `wanted` still holds once its turn to write has come, so nothing is written between the two.
     /// Whether it was written.
     async fn write_if(&self, msg: Value, wanted: impl FnOnce() -> bool) -> Result<bool> {
-        let mut sink = self.0.lock().await;
+        self.write_if_with_timeout(msg, write_timeout(), wanted).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn write_with_timeout(&self, msg: Value, timeout: Duration) -> Result<()> {
+        self.write_if_with_timeout(msg, timeout, || true).await.map(drop)
+    }
+
+    async fn write_if_with_timeout(
+        &self,
+        msg: Value,
+        timeout: Duration,
+        wanted: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let mut guard = self.0.lock().await;
         if !wanted() {
             return Ok(false);
         }
-        let sink = sink.as_mut().ok_or_else(|| Failure::error(FailureKind::Exited, "agent stopped"))?;
+        let sink = guard.as_mut().ok_or_else(|| Failure::error(FailureKind::Exited, "agent stopped"))?;
         let line = sink.bytes(&msg)?;
         let stream = sink.stream();
         let written = async {
             stream.write_all(&line).await?;
             stream.flush().await
         };
-        match written.await {
+        match tokio::time::timeout(timeout, written).await {
             // The agent exited before reading it.
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                 Err(Failure::error(FailureKind::Exited, "agent process exited"))
             }
-            r => Ok(r.map(|()| true)?),
+            Ok(r) => Ok(r.map(|()| true)?),
+            Err(_) => {
+                guard.take();
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "agent stdin write timed out").into())
+            }
         }
     }
 }

@@ -351,6 +351,28 @@ mod tests {
     }
 
     #[test]
+    fn waiting_badge_counts_all_pending_cards_without_negative_unseen() {
+        let store = temp_store();
+        let lane = Lane::main("cards");
+        store.insert_entry(&lane, EntryKind::Permission, 1, &serde_json::json!({"status":"pending"})).unwrap();
+        store
+            .insert_entry(&lane, EntryKind::Notice, 1, &serde_json::json!({"decision":true,"status":"pending"}))
+            .unwrap();
+        store
+            .insert_entry(&lane, EntryKind::Notice, 1, &serde_json::json!({"connectionRequest":{"status":"pending"}}))
+            .unwrap();
+        store.insert_entry(&lane, EntryKind::Agent, 1, &serde_json::json!({"text":"finished","final":true})).unwrap();
+        let badge = store.badge("cards", 0);
+        assert_eq!(badge, Badge { unread: 4, waiting: 3 });
+        assert_eq!(badge.unseen(), 1);
+        assert!(badge.unseen() >= 0);
+        for entry in store.history("cards", i64::MAX, 10).unwrap() {
+            store.update_entry(&entry.id, &serde_json::json!({"status":"answered"})).unwrap();
+        }
+        assert_eq!(store.badge("cards", 0), Badge::default());
+    }
+
+    #[test]
     fn rev_sync_and_unread() {
         let s = temp_store();
         let cfg = BotConfig {
@@ -417,6 +439,8 @@ mod tests {
             pause_near_limit_percent: 90,
             limits: crate::store::Limits::default(),
             created_at: 0,
+            remote_workspace_access: None,
+            remote_group_workspace: None,
         };
         // Several at once: each with its own rev, in order.
         let other = BotConfig { id: "b0".into(), ..cfg.clone() };

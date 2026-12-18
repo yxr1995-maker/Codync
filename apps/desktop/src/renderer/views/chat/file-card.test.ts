@@ -75,12 +75,14 @@ test('a card without a loaded sound or download keeps the file detail', () => {
   assert.equal(cardDetail(saved, file(380030), audio('idle')), '380 KB · Saved')
 })
 
-test("a card's first action is a voice note's play (also after a failure), then a picture's view, then the download", () => {
+test("a card's first action is a voice note's play (also after a failure), then a picture's view or a document's preview, then the download", () => {
   const noop = () => {}
   const titles = (args: Partial<Parameters<typeof cardActions>[0]>) => cardActions({ state: undefined, download: noop, ...args }).map((a) => a.title)
   assert.deepEqual(titles({ audio: audio('failed'), toggle: noop }), ['Play', 'Download'])
   assert.deepEqual(titles({ audio: audio('playing', 7, 48), toggle: noop }), ['Pause', 'Download'])
   assert.deepEqual(titles({ view: noop, state: { kind: 'downloading', received: 1 } }), ['View', 'Cancel download'])
+  assert.deepEqual(titles({ preview: noop }), ['Preview', 'Download'])
+  assert.deepEqual(titles({ preview: noop, state: { kind: 'saved' } }), ['Preview', 'Save again'])
   assert.deepEqual(titles({}), ['Download'])
 })
 

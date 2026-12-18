@@ -99,7 +99,7 @@ pub(crate) fn owe_move(store: &Store, cfg: &BotConfig, session: Option<String>) 
 
 /// Whether a move from agent `from` to `to` can reopen the session `from` left: another login of the same agent,
 /// whose logins share their sessions (`Agent::shares_sessions`).
-pub(in crate::agent::bot) fn carries_session(from: &str, to: &BotConfig) -> bool {
+pub(crate) fn carries_session(from: &str, to: &BotConfig) -> bool {
     from == to.backend
         && codync_agent::accounts::agent(&to.backend).is_some_and(codync_agent::accounts::Agent::shares_sessions)
 }

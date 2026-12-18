@@ -73,12 +73,32 @@ impl Channel {
                 };
                 s.boxed()
             }
+            "browser" => {
+                if let Err(error) = devices::permit(&self.caller, "browserOpen") {
+                    self.send(err(id, 403, &error.to_string())).await;
+                    return;
+                }
+                let sid = b["sessionId"].as_str().unwrap_or_default();
+                match api::browser_stream(&self.hub, sid, &self.caller).await {
+                    Ok(stream) => stream.boxed(),
+                    Err(error) => {
+                        let (status, message) = api::error_status(&error);
+                        self.send(err(id, status.as_u16(), &message)).await;
+                        return;
+                    }
+                }
+            }
             _ => {
                 self.send(err(id, 400, "unknown subscription")).await;
                 return;
             }
         };
-        let allowed: Gate = if kind == "screenCandidates" { devices::may_view_screen } else { |_, _| true };
+        let allowed: Gate = match kind {
+            "screenCandidates" => devices::may_view_screen,
+            "browser" => devices::may_use_browser,
+            _ => |_, _| true,
+        };
+        let is_browser = kind == "browser";
         let hub = self.hub.clone();
         let owner = self.caller.device_key().to_owned();
         let (jobs, tx) = (self.jobs.clone(), self.tx.clone());
@@ -101,6 +121,9 @@ impl Channel {
                 if !send_allowed(&hub, &owner, allowed, &mut auth, &tx, json!({"id": id, "ev": ev})).await {
                     break;
                 }
+            }
+            if is_browser && !allowed(&hub, &owner) {
+                hub.browser.revoke_device_sessions(&owner);
             }
             // Dropping a screen receiver closes its viewer, even if the final end
             // notification cannot yet fit in this device's outgoing queue.

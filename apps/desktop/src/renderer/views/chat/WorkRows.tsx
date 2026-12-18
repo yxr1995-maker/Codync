@@ -33,7 +33,7 @@ import './work.css'
  * a row each opening its group, each with an info button that says so) and **Event box** (how many wait). `plain` is the view of all bots: one
  * card of the task rows, no titles, no free rows.
  */
-export function LiveWork({ bot, openCard, openThread, openSettings, plain = false }: { bot: Bot; openCard: (taskId: string) => void; openThread: (taskId: string) => void; openSettings: () => void; plain?: boolean }) {
+export function LiveWork({ bot, openCard, openThread, plain = false }: { bot: Bot; openCard: (taskId: string) => void; openThread: (taskId: string) => void; openSettings?: () => void; plain?: boolean }) {
   const tr = useTr()
   const store = useStore()
   const sections = workSections(bot.work, bot.maxThreads)
@@ -87,10 +87,7 @@ export function LiveWork({ bot, openCard, openThread, openSettings, plain = fals
       onHover={
         <>
           {waitsForUsage(bot, task) ? (
-            <>
-              <IconButton title="Start anyway" icon="play.fill" size={24} disabled={offline} onClick={() => store.workStartAnyway(bot.id, task.id)} />
-              <IconButton title="Slow down near usage limit" icon="gearshape" size={24} onClick={openSettings} />
-            </>
+            <IconButton title="Start anyway" icon="play.fill" size={24} disabled={offline} onClick={() => store.workStartAnyway(bot.id, task.id)} />
           ) : null}
           {at > 0 ? <IconButton title="First" icon="arrow.up.to.line" size={24} disabled={offline} onClick={() => store.workFirst(bot.id, task.id)} /> : null}
           {drop(task)}

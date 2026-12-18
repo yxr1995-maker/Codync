@@ -13,7 +13,7 @@
 //! Two bots' conversation uses the same turns for what wakes one of them there: a request the other side sent, the
 //! reply to one it sent from there, and a thread's question. Nobody else is pulled in after them.
 
-use super::{Answer, Asked, Reply, TurnKind, ask_member, members};
+use super::{Answer, Asked, GroupMember, Reply, TurnKind, ask_member, members};
 use crate::agent::bot::Cmd;
 use crate::analytics::{self, Event};
 use crate::chat::team::{self, BotReply};
@@ -138,12 +138,12 @@ pub fn question(
     place(hub, group, Speak { member: bot.to_owned(), why: Why::Question { prompt, hops, access, asked } });
 }
 
-/// Queues `speak` in `group`'s room, starting its turn when none runs.
+/// Queues `speak` in `group`'s room, starting its coordinator when none runs.
 fn place(hub: &Hub, group: &str, speak: Speak) {
     let lane = Lane::main(group);
-    let Some(turn) = hub.groups.speak(&lane, speak) else { return };
+    let Some(epoch) = hub.groups.speak(&lane, speak) else { return };
     if let Some(hub) = hub.me() {
-        super::spawn(&hub, group.to_owned(), lane, turn);
+        super::spawn_coordinator(&hub, group.to_owned(), lane, epoch);
     } else {
         // The host is going away: a report is redelivered at its next start.
         tracing::warn!(group, "a member's words in a group found no host to run them");
@@ -271,13 +271,13 @@ pub(super) async fn run(
     let follow_up = what.kind == TurnKind::FollowUp;
     let access = what.access;
     let since = hub.store.messages_after(lane, 0, 1)?.last().map_or(0, |e| e.seq);
-    let answer = ask_member(hub, &group, lane, epoch, &member, what, asked).await;
+    let answer = ask_member(hub, &group, lane, epoch, &member, what, asked, None, None, None, None).await;
     if follow_up {
         hub.routines.end_follow_up(&member.id);
     }
     let outcome = match &answer {
         Ok(Answer::Spoke(_)) => Outcome::Spoke,
-        Ok(Answer::Silent | Answer::Overdue) => Outcome::Silent,
+        Ok(Answer::Silent | Answer::Overdue | Answer::Tripped) => Outcome::Silent,
         Ok(Answer::Unheard) | Err(_) => Outcome::Failed,
     };
     let kind = speak.kind();
@@ -333,7 +333,7 @@ async fn answer_once(
     group: &BotConfig,
     lane: &Lane,
     epoch: u64,
-    speaker: &BotConfig,
+    speaker: &GroupMember,
     (since, access): (i64, codync_network::Access),
     asked: &mut HashMap<String, i64>,
 ) -> Result<(usize, Option<Reply>)> {
@@ -344,7 +344,7 @@ async fn answer_once(
         .into_iter()
         .filter(|e| e.kind == EntryKind::Agent.as_str() && e.data["author"] == speaker.id.as_str())
         .collect();
-    let named: Vec<BotConfig> = super::cited(&members, &said, asked).into_iter().cloned().collect();
+    let named: Vec<GroupMember> = super::cited(&members, &said, asked).into_iter().cloned().collect();
     if named.is_empty() {
         return Ok((0, None));
     }
@@ -365,7 +365,9 @@ async fn answer_once(
         }
         let mut mentioned = Asked::mentioned();
         mentioned.access = access;
-        if let Answer::Spoke(text) = ask_member(hub, group, lane, epoch, member, mentioned, asked).await? {
+        if let Answer::Spoke(text) =
+            ask_member(hub, group, lane, epoch, member, mentioned, asked, None, None, None, None).await?
+        {
             replies += 1;
             last = Some(Reply::of(member, text));
         }

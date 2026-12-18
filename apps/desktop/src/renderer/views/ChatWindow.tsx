@@ -51,7 +51,7 @@ import { WorkflowsView, type WorkflowFocus } from './workflows/WorkflowsView'
 import { WorkflowList, type WorkflowPlace } from './workflows/WorkflowList'
 import { computerSymbol } from './ComputerBadge'
 import { canOpenWorkflows } from './workflows/pins'
-import { computerChoice, firstAmong } from './computer-choice'
+import { computerChoice, deploymentChoice, firstAmong } from './computer-choice'
 import { AccountWelcomeView, useWelcomeGate } from './AccountWelcomeView'
 import { ComputerAccessView } from './computer-access/ComputerAccessView'
 import { AccessOnboarding } from './computer-access/AccessOnboarding'
@@ -222,10 +222,11 @@ interface EditTarget {
   store: BotStore
 }
 
-/** A new bot or group chat being made, and the computer it goes to. */
+/** A new bot or group chat being made, and the computer or paired network host it goes to. */
 interface CreateTarget {
   kind: 'bot' | 'group'
   computerId: string
+  targetHost?: string
 }
 
 function ChatSplitView() {
@@ -292,7 +293,9 @@ function ChatSplitView() {
   const onlineStores = shownStores.filter((s) => s.connection.kind === 'online' && !s.mismatch)
   const selectedStore = app.selectedStore
   const screenStore = app.screenComputer ? (app.store(app.screenComputer) ?? null) : null
-  const createStore = creating ? app.store(creating.computerId) : null
+  const createStore = creating
+    ? app.store(creating.targetHost && app.local ? app.local.computer.id : creating.computerId)
+    : null
   const localOnline = !!app.local && onlineStores.includes(app.local)
   const roster = useComputerRoster(app, shown)
   const visibleRoster = roster.items
@@ -349,6 +352,11 @@ function ChatSplitView() {
   const [barEnd, setBarEnd] = useState<HTMLElement | null>(null)
   /** The rail: another page, or, on the entry of the page shown, its list folded away and brought back. */
   const go = (next: AppPage) => {
+    if (next === 'extensions') {
+      // The rail means "Extensions for what is selected now", not the computer pinned earlier.
+      setExtensionsOf(null)
+      setExtensionsFocus(null)
+    }
     if (next !== page) setPage(next)
     else if (listed) setListHidden(!listHidden)
   }
@@ -382,7 +390,19 @@ function ChatSplitView() {
     const target = firstAmong(onlineStores, [selectedStore, app.local])
     if (target) setCreating({ kind, computerId: target.computer.id })
   }
-  const newChoice = creating ? computerChoice(onlineStores, creating.computerId, (computerId) => setCreating({ ...creating, computerId })) : null
+  const newChoice = creating ? computerChoice(onlineStores, creating.computerId, (computerId) => setCreating({ ...creating, computerId, targetHost: undefined })) : null
+  const newDeployment = creating?.kind === 'bot'
+    ? deploymentChoice(
+      onlineStores,
+      localOnline ? app.local?.network : null,
+      creating.targetHost ? `network:${creating.targetHost}` : `store:${creating.computerId}`,
+      (target) => setCreating(
+        target.kind === 'store'
+          ? { kind: 'bot', computerId: target.computerId }
+          : { kind: 'bot', computerId: app.local?.computer.id ?? creating.computerId, targetHost: target.targetHost },
+      ),
+    )
+    : null
 
   useEffect(
     () =>
@@ -450,6 +470,7 @@ function ChatSplitView() {
   const workflowHomes = shownStores.filter(canOpenWorkflows)
   const newWorkflowItems = (): MenuItem[] => workflowHomes.map((s) => ({ title: s.hostName, verbatim: true, icon: computerSymbol(s.computer.device), action: () => newWorkflow(s.computer.id) }))
   const extensionsStore = (extensionsOf ? app.store(extensionsOf) : null) ?? selectedStore ?? app.local ?? onlineStores[0] ?? null
+  const extensionsReady = !!extensionsStore && extensionsStore.connection.kind === 'online' && !extensionsStore.mismatch
   const extensionsChoice = computerChoice(onlineStores, extensionsStore?.computer.id, setExtensionsOf)
 
   const deleteItems = (bot: Bot, store: BotStore): MenuItem[] =>
@@ -730,10 +751,15 @@ function ChatSplitView() {
           <div className="app-page-drag drag" />
           {page !== 'extensions' ? (
             <SettingsView page={settingsPages[page] ?? settingsPage} setPage={setSettingsPage} />
-          ) : extensionsStore ? (
+          ) : extensionsStore && extensionsReady ? (
             <StoreContext.Provider value={extensionsStore}>
               <MarketplaceView key={extensionsStore.computer.id} computer={extensionsChoice} focus={extensionsFocus} />
             </StoreContext.Provider>
+          ) : extensionsStore ? (
+            <div className="empty-detail" data-testid="extensions-offline" role="status">
+              <Text as="div" tone="secondary">{tr(`Waiting for a computer`)}</Text>
+              <Button kind="secondary" onClick={() => setPage('computers')}>{tr('Manage computers')}</Button>
+            </div>
           ) : (
             <div className="empty-detail">
               <Text as="div" tone="secondary">{tr(`Waiting for a computer`)}</Text>
@@ -763,7 +789,7 @@ function ChatSplitView() {
         {creating && createStore ? (
           <StoreContext.Provider value={createStore}>
             {/* A group's bots belong to its computer: another computer starts it over. */}
-            {creating.kind === 'bot' ? <NewBotView computer={newChoice} /> : <NewGroupView key={creating.computerId} computer={newChoice} />}
+            {creating.kind === 'bot' ? <NewBotView computer={newChoice} deployment={newDeployment} /> : <NewGroupView key={creating.computerId} computer={newChoice} />}
           </StoreContext.Provider>
         ) : null}
       </Sheet>

@@ -22,7 +22,7 @@ pub enum Phase {
     /// It waits on someone else before it can go on.
     Awaiting(Await),
     /// Nothing runs and nothing waits: the host asked it for its report once and waits for it until
-    /// [`SETTLE_DEADLINE`].
+    /// [`SETTLE_DEADLINE_MS`] while idle, or [`SETTLE_HARDCAP_MS`] unconditionally.
     Settling,
 }
 
@@ -63,6 +63,9 @@ pub enum Next {
 /// How long a settling thread has to report, counted while nothing of it runs or waits: then its task fails
 /// (`NoReport`).
 pub const SETTLE_DEADLINE_MS: i64 = 15 * 60 * 1000;
+/// Absolute ceiling on how long a task may stay in [`Phase::Settling`], even while `busy` stays true or flaps:
+/// past this, it is unconditionally overdue so a wedged turn or stale wait cannot hold its slot forever (#829).
+pub const SETTLE_HARDCAP_MS: i64 = 30 * 60 * 1000;
 
 /// Why the host asked a thread for its report: `thread_settled`'s `why`, and the line its request starts with.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,9 +95,11 @@ impl Settling {
         Self { at: crate::store::now_ms(), why }
     }
 
-    /// Past its deadline at `now` while nothing of its thread runs or waits (`busy`, [`busy`]).
+    /// Past its deadline at `now` while nothing of its thread runs or waits (`busy`, [`busy`]), or past
+    /// [`SETTLE_HARDCAP_MS`] unconditionally regardless of `busy`.
     pub fn overdue(&self, busy: bool, now: i64) -> bool {
-        !busy && now - self.at >= SETTLE_DEADLINE_MS
+        let elapsed = now.saturating_sub(self.at);
+        elapsed >= SETTLE_HARDCAP_MS || (!busy && elapsed >= SETTLE_DEADLINE_MS)
     }
 }
 
@@ -187,7 +192,7 @@ pub(super) fn of(hub: &Hub, task: &Task) -> Option<Phase> {
 }
 
 /// Whether something of `thread` runs or waits on someone (a turn, a card or a sign-in, a resend, an answer to its
-/// question): a settling thread's deadline holds while it does ([`Settling::overdue`]).
+/// question): a settling thread's ordinary deadline holds while it does up to [`SETTLE_HARDCAP_MS`] ([`Settling::overdue`]).
 pub(super) fn busy(hub: &Hub, thread: &str) -> bool {
     matches!(hub.runtime(thread).status, BotStatus::Working | BotStatus::NeedsYou)
         || crate::agent::fallback::resend::waits(&hub.store, thread)
@@ -243,10 +248,25 @@ mod tests {
     }
 
     #[test]
-    fn a_report_is_overdue_only_while_nothing_runs_or_waits() {
+    fn settling_overdue_when_not_busy_at_deadline() {
         let s = Settling { at: 0, why: SettleWhy::NoText };
         assert!(!s.overdue(false, SETTLE_DEADLINE_MS - 1));
         assert!(s.overdue(false, SETTLE_DEADLINE_MS));
-        assert!(!s.overdue(true, SETTLE_DEADLINE_MS * 4), "its turn is writing the report, or waits on someone");
+    }
+
+    #[test]
+    fn settling_not_overdue_when_busy_below_hardcap() {
+        let s = Settling { at: 0, why: SettleWhy::NoText };
+        assert!(!s.overdue(true, SETTLE_DEADLINE_MS));
+        assert!(!s.overdue(true, SETTLE_HARDCAP_MS - 1));
+    }
+
+    #[test]
+    fn settling_overdue_when_busy_at_or_past_hardcap() {
+        const { assert!(SETTLE_HARDCAP_MS > SETTLE_DEADLINE_MS) };
+        let s = Settling { at: 1_000, why: SettleWhy::NoText };
+        assert!(!s.overdue(true, 1_000 + SETTLE_HARDCAP_MS - 1));
+        assert!(s.overdue(true, 1_000 + SETTLE_HARDCAP_MS));
+        assert!(s.overdue(true, 1_000 + SETTLE_HARDCAP_MS + 60_000));
     }
 }

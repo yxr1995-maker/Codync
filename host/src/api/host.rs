@@ -149,6 +149,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // The user may rename their threads (`renameWork`); a thread's work row carries how full its context is
             // (`context`) when its agent says. (Past `json!`'s recursion limit.)
             hello["renameThreads"] = true.into();
+            // How many steps bots may take in a row without the user (`setTeamMaxHops`).
+            hello["teamMaxHops"] = hub.team.max_hops().into();
+            hello["pluginsRev"] = hub.plugins.snapshot(&hub.store)?.rev.into();
+            hello["pluginCapabilities"] = json!(hub.plugins.capability_summary());
             // A routine's run takes the user's messages like any thread: its row's `talk` false means only that its
             // thread isn't there (yet), so a client says nothing about the routine (an older host's run takes none).
             hello["routineRunsTalk"] = true.into();
@@ -180,6 +184,11 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
         "addLoginProfile" => {
             let kind = crate::agent::login_profiles::Kind::parse(&b["kind"])?;
             let profile = crate::agent::login_profiles::add(&hub.store, str_arg(&b, "backend")?, kind).await?;
+            if kind == crate::agent::login_profiles::Kind::ApiKey
+                && let Some(id) = profile["id"].as_str()
+            {
+                crate::agent::profile_sync::on_local_profile_mutated(hub, id);
+            }
             json!({"loginProfile": profile, "backends": agents(hub).await?})
         }
         // The user's name for a login profile, or with no `loginProfile` for the agent's default one; empty clears it.
@@ -187,6 +196,9 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             let name = b["name"].as_str().unwrap_or_default();
             let profile = b["loginProfile"].as_str();
             crate::agent::login_profiles::rename(&hub.store, str_arg(&b, "backend")?, profile, name)?;
+            if let Some(id) = profile {
+                crate::agent::profile_sync::on_local_profile_mutated(hub, id);
+            }
             usage::login_profiles_changed(hub);
             json!({"backends": agents(hub).await?})
         }
@@ -201,6 +213,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             };
             let id = str_arg(&b, "loginProfile")?;
             let mut status = crate::market::agent_sign_in::set_keys(hub, id, typed, &import).await?;
+            crate::agent::profile_sync::on_local_profile_mutated(hub, id);
             status["backends"] = agents(hub).await?.into();
             status
         }
@@ -216,6 +229,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 usage::refresh(hub).await;
             }
             serde_json::to_value(hub.usage.locked().visible())?
+        }
+        "concurrencyStatus" => {
+            let status: crate::concurrency::ConcurrencyStatus = hub.concurrency.status();
+            serde_json::to_value(status)?
         }
         // Whether the Usage screens list this agent's limits.
         "setUsageShown" => {
@@ -400,6 +417,19 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             hub.set_auto_order(b["enabled"].as_bool().context("enabled must be a boolean")?)?;
             json!({"enabled": hub.auto_order()})
         }
+        "teamMaxHops" => json!({
+            "limit": hub.team.max_hops(),
+            "min": crate::chat::team::hops::MIN_MAX_HOPS,
+            "max": crate::chat::team::hops::MAX_MAX_HOPS,
+        }),
+        "setTeamMaxHops" => {
+            let limit =
+                b["limit"].as_u64().and_then(|n| u32::try_from(n).ok()).context("limit must be a whole number")?;
+            let limit = crate::chat::team::hops::set(&hub.store, limit)?;
+            hub.network.set_max_hops(&hub.team, limit);
+            let _ = hub.events.send(json!({"type": "teamMaxHops", "limit": limit}));
+            json!({"limit": limit})
+        }
         "setBotThreadStatus" => {
             hub.set_bot_thread_status(b["enabled"].as_bool().context("enabled must be a boolean")?)?;
             json!({"enabled": hub.bot_thread_status()})
@@ -422,7 +452,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
 }
 
 /// The agents this computer can run, each with its login profiles.
-async fn agents(hub: &Hub) -> Result<Vec<Value>> {
+pub(super) async fn agents(hub: &Hub) -> Result<Vec<Value>> {
     let mut agents = backends::list_async().await?;
     crate::agent::login_profiles::annotate(&hub.store, &mut agents);
     crate::agent::mcp_status::annotate(&mut agents);

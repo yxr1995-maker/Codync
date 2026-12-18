@@ -131,9 +131,11 @@ impl Actor {
         }
         self.own_turn_due = None;
         if self.turn.is_some() {
+            tracing::info!(bot_id = %self.cfg.id, task_id = %id, mode = "joined", "thread agent turn began");
             self.agent_turn = Some(AgentTurn::Joined(id));
             return;
         }
+        tracing::info!(bot_id = %self.cfg.id, task_id = %id, mode = "own", "thread agent turn began");
         let turn = self.hub.store.max_turn(&self.lane.chat) + 1;
         self.turn = Some(turn);
         self.agent_turn = Some(AgentTurn::Own(id));
@@ -144,6 +146,7 @@ impl Actor {
         self.turn_entries.clear();
         self.turn_call = None;
         self.reset_turn_state();
+        self.last_progress = Some(Instant::now());
         self.turn_turbo = self.conn.as_ref().is_some_and(|c| c.turbo);
         self.relay_own_turn();
         let (lane, session) = (self.lane.clone(), self.turn_session.clone());

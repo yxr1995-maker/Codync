@@ -64,18 +64,20 @@ impl SignIn {
 /// page's `error`, not this call's.
 pub async fn details(store: &Store, id: &str, port: u16) -> Result<Value> {
     if let Some(toolkit) = id.strip_prefix(composio::PREFIX) {
-        let app = composio::connections(store)?
+        let app = composio::listed_connections(store)?
             .into_iter()
             .find(|c| c.toolkit == toolkit)
             .ok_or_else(|| anyhow!("Unknown connector"))?;
+        let active = app.active();
         return Ok(json!({
             "id": id, "name": app.name, "source": Source::Composio, "registryName": null, "url": null,
-            "command": null, "signIn": SignIn::None, "keys": [], "auth": "none", "needsReconnect": !app.active(),
+            "command": null, "signIn": SignIn::OAuth, "keys": [],
+            "auth": if active { "signedIn" } else { "signedOut" }, "needsReconnect": !active,
             "health": null, "tools": [], "toolCount": null, "error": null,
         }));
     }
     let c = super::connectors(store)?.into_iter().find(|c| c.id == id).ok_or_else(|| anyhow!("Unknown connector"))?;
-    let checked = verify::tools(store, &c, port).await;
+    let checked = verify::tools(store, &c, port, true).await;
     checked_page(store, c, checked)
 }
 
@@ -200,5 +202,31 @@ mod tests {
         let store = store_with(&[oauth]);
         let page = page_of(&store, "linear");
         assert_eq!((page["signIn"].clone(), page["needsReconnect"].clone()), (json!("oauth"), json!(true)));
+    }
+
+    #[tokio::test]
+    async fn composio_details_reports_oauth_and_reconnect_state() {
+        let store = Store::open(Path::new(":memory:")).expect("store");
+        let saved = json!({
+            "key": "k",
+            "userId": "u",
+            "connections": [
+                {"id": "ca-1", "toolkit": "gmail", "name": "Gmail", "status": "expired"},
+                {"id": "ca-2", "toolkit": "slack", "name": "Slack", "status": "active"}
+            ]
+        });
+        super::super::vault::write(&store, composio::SLOT, &saved.to_string()).expect("save composio");
+
+        let gmail = details(&store, "composio-gmail", 0).await.expect("gmail details");
+        assert_eq!(gmail["source"], "composio");
+        assert_eq!(gmail["signIn"], "oauth");
+        assert_eq!(gmail["auth"], "signedOut");
+        assert_eq!(gmail["needsReconnect"], true);
+
+        let slack = details(&store, "composio-slack", 0).await.expect("slack details");
+        assert_eq!(slack["source"], "composio");
+        assert_eq!(slack["signIn"], "oauth");
+        assert_eq!(slack["auth"], "signedIn");
+        assert_eq!(slack["needsReconnect"], false);
     }
 }

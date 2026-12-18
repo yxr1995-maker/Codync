@@ -112,9 +112,32 @@ pub(crate) async fn select_model(acp: &Acp, res: &Value, sid: &str, cfg: &BotCon
         }
     }
     for (id, value) in options {
-        let answer = set(id, value).await.map_err(|e| model_error(&format!("{model} with {id}={value}"), &e))?;
-        if answer["configOptions"].is_array() {
-            current = answer;
+        if !option_supported(&current, id, value) {
+            tracing::warn!(
+                bot = %cfg.id,
+                model,
+                option = id,
+                value,
+                "skipping unsupported model option for current session"
+            );
+            continue;
+        }
+        match set(id, value).await {
+            Ok(answer) => {
+                if answer["configOptions"].is_array() {
+                    current = answer;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    bot = %cfg.id,
+                    model,
+                    option = id,
+                    value,
+                    error = format!("{e:#}"),
+                    "ignoring rejected model option; keeping selected model"
+                );
+            }
         }
     }
     // The older `modes` field comes only with the session (`codync_agent::modes`).
@@ -124,6 +147,34 @@ pub(crate) async fn select_model(acp: &Acp, res: &Value, sid: &str, cfg: &BotCon
         current["modes"] = modes.clone();
     }
     Ok(current)
+}
+
+fn option_supported(session: &Value, id: &str, value: &str) -> bool {
+    let Some(opts) = session.get("configOptions").and_then(Value::as_array) else {
+        return true;
+    };
+    let Some(opt) = opts.iter().find(|o| o["id"].as_str() == Some(id)) else {
+        return false;
+    };
+    if opt["type"].as_str() == Some("boolean") {
+        return matches!(value, "true" | "false");
+    }
+    let Some(choices) = opt.get("options").filter(|v| v.is_array()) else {
+        return true;
+    };
+    let mut values = Vec::new();
+    collect_option_values(choices, &mut values);
+    values.is_empty() || values.iter().any(|v| v == value)
+}
+
+fn collect_option_values(options: &Value, out: &mut Vec<String>) {
+    for entry in options.as_array().into_iter().flatten() {
+        if entry["options"].is_array() {
+            collect_option_values(&entry["options"], out);
+        } else if let Some(val) = entry["value"].as_str() {
+            out.push(val.to_owned());
+        }
+    }
 }
 
 /// The model to select and the options to set on it: the model id's variant, then the bot's own. How the agent
@@ -768,5 +819,77 @@ mod tests {
         let options = &claude_options(&cfg, false);
         assert_eq!(options["extraArgs"]["thinking-display"], "summarized");
         assert!(options.get("thinking").is_none(), "whether Claude thinks stays Claude Code's");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn option_supported_and_select_model_degrade_unsupported_model_options() {
+        let flat = json!({
+            "configOptions": [
+                {"id": "model", "category": "model", "type": "select", "options": [{"value": "opus"}]},
+                {"id": "thought_level", "category": "thought_level", "type": "select", "options": [{"value": "low"}, {"value": "high"}]},
+                {"id": "fast", "type": "boolean"}
+            ]
+        });
+        assert!(option_supported(&flat, "thought_level", "high"));
+        assert!(!option_supported(&flat, "thought_level", "xhigh"));
+        assert!(!option_supported(&flat, "reasoning_effort", "medium"));
+        assert!(option_supported(&flat, "fast", "true"));
+        assert!(!option_supported(&flat, "fast", "turbo"));
+        assert!(
+            option_supported(&json!({}), "thought_level", "xhigh"),
+            "missing configOptions falls back to RPC check"
+        );
+
+        let grouped = json!({
+            "configOptions": [
+                {"id": "thought_level", "type": "select", "options": [{"options": [{"value": "medium"}]}]}
+            ]
+        });
+        assert!(option_supported(&grouped, "thought_level", "medium"));
+        assert!(!option_supported(&grouped, "thought_level", "xhigh"));
+
+        // Mock ACP script: supports model `claude-opus-5-5`, accepts `effort=high`, rejects `reject_opt=bad`.
+        let script = r#"python3 -u -c '
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid, m, p = msg.get("id"), msg.get("method"), msg.get("params", {})
+    if rid is None:
+        continue
+    if m == "session/set_config_option":
+        if p.get("configId") == "model" and p.get("value") == "missing-model":
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Unknown model ID: missing-model"}}), flush=True)
+        elif p.get("configId") == "reject_opt":
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"Invalid option value"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+' "#;
+        let (acp, _rx) = Acp::spawn(script, "/tmp", &[]).expect("mock acp starts");
+        let res = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                {"id": "model", "category": "model", "type": "select", "options": [{"value": "claude-opus-5-5"}]},
+                {"id": "effort", "type": "select", "options": [{"value": "low"}, {"value": "high"}]},
+                {"id": "reject_opt", "type": "select"}
+            ]
+        });
+
+        let mut cfg: BotConfig = serde_json::from_value(json!({
+            "id": "b-opt",
+            "name": "B",
+            "backend": "antigravity",
+            "model": "claude-opus-5-5",
+            "modelOptions": {"effort": "high", "thought_level": "xhigh", "reject_opt": "bad"}
+        }))
+        .unwrap();
+        let selected = select_model(&acp, &res, "s1", &cfg).await;
+        assert!(selected.is_ok(), "unsupported or rejected modelOptions must degrade gracefully: {selected:?}");
+
+        cfg.model = Some("missing-model".into());
+        let err = select_model(&acp, &res, "s1", &cfg).await.expect_err("unknown model ID must still fail NoModel");
+        assert_eq!(err.downcast_ref::<acp::Failure>().map(|f| f.kind), Some(acp::FailureKind::NoModel));
+
+        acp.kill().await;
     }
 }

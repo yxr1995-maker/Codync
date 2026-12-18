@@ -182,6 +182,14 @@ fn built_in(server: &str, tool: &str, input: &Value, names: &dyn Names) -> Optio
         ("chat", "react") => Some((I::React, "React".into())),
         ("chat", "send_message") => Some((I::Message, "Send message".into())),
         ("team" | "manage" | "codync", "list_bots" | "list_team") => Some((I::Bot, "List bots".into())),
+        ("team" | "manage", "list_groups") => Some((I::Bot, "List groups".into())),
+        ("team" | "manage", "create_group") => {
+            with(I::Bot, "Create group", "Create group: {name}", "{name}", arg("name"))
+        }
+        ("team" | "manage", "update_group") => {
+            let group = arg("groupId").map(|id| names.bot_name(&id).unwrap_or(id));
+            with(I::Bot, "Change a group's setup", "Change {group}'s setup", "{group}", group)
+        }
         ("manage", "create_bot") => with(I::Bot, "Create bot", "Create bot: {name}", "{name}", arg("name")),
         ("manage", "update_bot") => {
             let bot = arg("botId").map(|id| names.bot_name(&id).unwrap_or(id));
@@ -362,6 +370,9 @@ mod tests {
         assert_eq!(of("mcp__chat__tell_thread", &json!({"thread": "i9"})).0.title, "Message thread: i9");
         let asked = of("mcp__team__message_bot", &json!({"botId": "b2"})).0;
         assert_eq!((asked.title.as_str(), asked.icon), ("Ask Scout for help", ToolIcon::Bot));
+        assert_eq!(of("mcp__manage__list_groups", &json!({})).0.title, "List groups");
+        assert_eq!(of("mcp__manage__create_group", &json!({"name": "Crew"})).0.title, "Create group: Crew");
+        assert_eq!(of("mcp__manage__update_group", &json!({"groupId": "b2"})).0.title, "Change Scout's setup");
         let far = of("mcp__team__message_bot", &json!({"botId": "Scout@mini"})).0;
         assert_eq!((far.title.as_str(), far.icon), ("Ask Scout on mini for help", ToolIcon::Network));
         assert_eq!(of("mcp__workflows__run_workflow", &json!({})).0.icon, ToolIcon::Workflow);

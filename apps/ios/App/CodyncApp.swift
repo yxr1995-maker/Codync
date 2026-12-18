@@ -84,6 +84,7 @@ struct CodyncApp: App {
                     if phase == .active {
                         app.showIconBadge()
                         Task { await app.accounts.refreshCloud() }
+                        Task { await app.accounts.syncPluginsAll() }
                         Task { await updates.refresh() }
                     }
                 }
@@ -115,7 +116,13 @@ struct CodyncApp: App {
     }
 }
 
-enum AppTab: Hashable { case bots, threads, workflows, settings }
+enum AppTab: Hashable {
+    case bots
+    case threads
+    case workflows
+    case plugin(computerId: ComputerID, pluginId: String)
+    case settings
+}
 
 /// A workflow a notification or link asked to open on the Workflows tab, at one run when `runId` is set, or at one
 /// step run on its own when `stepId` is.

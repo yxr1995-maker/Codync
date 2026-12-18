@@ -197,8 +197,45 @@ fn forget(held: &Mutex<Vec<String>>, id: &str) {
 /// Read, change and save happen under this, so two changes can't lose each other.
 static CHANGING: Mutex<()> = Mutex::new(());
 
-fn all(store: &Store) -> Vec<Profile> {
+pub(crate) fn all(store: &Store) -> Vec<Profile> {
     store.kv_get(KV).and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
+}
+
+pub(crate) fn slots_dir() -> std::path::PathBuf {
+    account::slots()
+}
+
+pub(crate) async fn share_account(slots_root: &std::path::Path, account: &Account) -> Result<()> {
+    account::share_in(slots_root, account).await
+}
+
+pub(crate) fn is_running_or_removing(id: &str) -> bool {
+    RUNNING.locked().iter().any(|running| running == id) || REMOVING.locked().iter().any(|removing| removing == id)
+}
+
+/// Whether `profile` has credentials ready for automatic multi-profile rotation: a signed-in account slot,
+/// or an API key profile with at least one saved variable.
+pub(crate) fn is_usable(profile: &Profile) -> bool {
+    match profile.kind {
+        Kind::Account => profile.account.signed_in,
+        Kind::ApiKey => !profile.vars.is_empty(),
+    }
+}
+
+/// Saved login profiles for `backend` that are ready for automatic rotation and not currently being removed,
+/// in their stored order.
+pub(crate) fn usable_for_backend(store: &Store, backend: &str) -> Vec<Profile> {
+    let agent = agent_id(backend);
+    let removing = REMOVING.locked();
+    all(store)
+        .into_iter()
+        .filter(|p| {
+            p.account.agent == agent
+                && !removing.iter().any(|id| id == &p.account.id)
+                && is_usable(p)
+                && !crate::agent::profile_sync::is_delegated(store, &p.account.id)
+        })
+        .collect()
 }
 
 pub(crate) fn find(store: &Store, id: &str) -> Result<Profile> {
@@ -218,11 +255,11 @@ pub(crate) fn find_account(store: &Store, id: &str) -> Result<Account> {
     Ok(profile.account)
 }
 
-fn found<'a>(profiles: &'a mut [Profile], id: &str) -> Result<&'a mut Profile> {
+pub(crate) fn found<'a>(profiles: &'a mut [Profile], id: &str) -> Result<&'a mut Profile> {
     profiles.iter_mut().find(|p| p.account.id == id).ok_or_else(|| anyhow!("unknown login profile"))
 }
 
-fn change<T>(store: &Store, apply: impl FnOnce(&mut Vec<Profile>) -> Result<T>) -> Result<T> {
+pub(crate) fn change<T>(store: &Store, apply: impl FnOnce(&mut Vec<Profile>) -> Result<T>) -> Result<T> {
     let _guard = CHANGING.locked();
     let mut profiles = all(store);
     let out = apply(&mut profiles)?;
@@ -238,7 +275,20 @@ pub fn annotate(store: &Store, agents: &mut [Value]) {
     let (profiles, names) = (all(store), default_names(store));
     for agent in agents {
         let Some(id) = agent["id"].as_str().map(|id| agent_id(id).to_owned()) else { continue };
-        let own: Vec<Value> = profiles.iter().filter(|p| p.account.agent == id).map(Profile::wire).collect();
+        let own: Vec<Value> = profiles
+            .iter()
+            .filter(|p| p.account.agent == id)
+            .map(|p| {
+                let mut wire = p.wire();
+                if let Some(target) = crate::agent::profile_sync::delegated_target(store, &p.account.id)
+                    && let Some(obj) = wire.as_object_mut()
+                {
+                    obj.insert("delegated".into(), json!(true));
+                    obj.insert("assignedComputer".into(), json!(target));
+                }
+                wire
+            })
+            .collect();
         let accounts = codync_agent::accounts::agent(&id);
         agent["loginProfiles"] = own.into();
         agent["defaultLoginProfile"] = default_wire(&id, &names);
@@ -288,6 +338,14 @@ pub async fn remove(hub: &Hub, id: &str) -> Result<()> {
     let (profile, _removing) = {
         let _bots = hub.emit_lock.locked();
         let profile = find(&hub.store, id)?;
+        if profile.kind == Kind::Account {
+            if let Some(assigned) = crate::agent::profile_sync::delegated_target(&hub.store, id) {
+                return Err(crate::agent::profile_sync::delegated_remove_error(id, &assigned));
+            }
+            if hub.profile_sync.is_oauth_slot_in_flight(&profile.account.agent, id) {
+                return Err(crate::agent::profile_sync::slot_in_use_error(id));
+            }
+        }
         let users = users(&hub.store, id)?;
         if !users.is_empty() {
             let why = format!("{} still use this login profile. Move them to another one first.", users.join(", "));
@@ -309,7 +367,9 @@ pub async fn remove(hub: &Hub, id: &str) -> Result<()> {
     change(&hub.store, |profiles| {
         profiles.retain(|p| p.account.id != id);
         Ok(())
-    })
+    })?;
+    crate::agent::profile_sync::on_profile_removed(hub, &profile);
+    Ok(())
 }
 
 /// The bots whose agent or one of whose fallbacks is set to profile `id`, or one of whose threads works or waits to
@@ -342,6 +402,7 @@ pub fn account_env(store: &Store, backend: &str, profile: Option<&str>) -> Resul
 /// the grants a cloud computer's proxied keys are on). Nothing when it runs on the default login (`resolve`).
 pub fn env(store: &Store, backend: &str, profile: Option<&str>) -> Result<(Vec<(String, String)>, Grants)> {
     let Some(profile) = resolve(store, backend, profile)? else { return Ok(Default::default()) };
+    crate::agent::profile_sync::ensure_local_usable(store, &profile)?;
     match profile.kind {
         Kind::Account => Ok((account::env(&profile.account)?, Grants::default())),
         Kind::ApiKey => {
@@ -431,6 +492,7 @@ pub fn note_signed_in(store: &Store, id: &str, signed_in: bool) -> bool {
 /// (skills, rules, MCP servers, sessions). The process keeps what this returns for as long as it runs.
 pub async fn prepare(hub: &Hub, backend: &str, profile: Option<&str>) -> Result<Option<Running>> {
     let Some(profile) = resolve(&hub.store, backend, profile)? else { return Ok(None) };
+    crate::agent::profile_sync::ensure_local_usable(&hub.store, &profile)?;
     let running = Running::on(&profile.account.id);
     share(&profile).await.inspect_err(|e| setup_failed(hub, backend, e))?;
     Ok(Some(running))
@@ -446,7 +508,9 @@ fn setup_failed(hub: &Hub, backend: &str, error: &anyhow::Error) {
 /// Before a usage check runs the agent's CLI on a profile: only kept from being removed meanwhile ([`prepare`] without
 /// the setup, which add and sign-in already gave the slot).
 pub fn hold(store: &Store, backend: &str, profile: Option<&str>) -> Result<Option<Running>> {
-    Ok(resolve(store, backend, profile)?.map(|profile| Running::on(&profile.account.id)))
+    let Some(profile) = resolve(store, backend, profile)? else { return Ok(None) };
+    crate::agent::profile_sync::ensure_local_usable(store, &profile)?;
+    Ok(Some(Running::on(&profile.account.id)))
 }
 
 /// Gives an account's slot the user's setup. An API key profile has no folder.
@@ -461,6 +525,9 @@ async fn share(profile: &Profile) -> Result<()> {
 /// own files. An API key can't be tried (that would be a call with it): it counts once it has a key.
 pub async fn check(store: &Store, id: &str) -> Result<Profile> {
     let profile = find(store, id)?;
+    if profile.kind == Kind::Account && crate::agent::profile_sync::is_delegated(store, id) {
+        return Ok(profile);
+    }
     let (said, email) = match profile.kind {
         Kind::ApiKey => (Some(!profile.vars.is_empty()), None),
         Kind::Account => account::state(&profile.account).await?,
@@ -481,7 +548,12 @@ pub async fn check(store: &Store, id: &str) -> Result<Profile> {
 /// What the Usage screens list under agent `id`: what its default login is called, and its signed-in account
 /// profiles by id and name. An API key has no plan to read, and a signed-out account nothing to ask.
 pub fn usage_rows(store: &Store, id: &str) -> (Option<String>, Vec<(String, String)>) {
-    let listed = |p: &Profile| p.account.agent == id && p.kind == Kind::Account && p.account.signed_in;
+    let listed = |p: &Profile| {
+        p.account.agent == id
+            && p.kind == Kind::Account
+            && p.account.signed_in
+            && !crate::agent::profile_sync::is_delegated(store, &p.account.id)
+    };
     let rows = all(store).iter().filter(|p| listed(p)).map(|p| (p.account.id.clone(), p.called())).collect();
     (default_name(id, &default_names(store)), rows)
 }

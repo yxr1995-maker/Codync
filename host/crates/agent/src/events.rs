@@ -12,6 +12,11 @@ mod task;
 pub use claude::Subagent;
 pub use task::{Task, TaskChange, TaskEnd, TaskKind};
 
+/// Whether an update reports work the agent runs apart from its turn (`async_task_*`).
+pub fn is_background_update(update: &Value) -> bool {
+    update["sessionUpdate"].as_str().is_some_and(|kind| kind.starts_with("async_task_"))
+}
+
 /// One `session/update`: the session it is about and what it says.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]

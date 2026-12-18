@@ -22,13 +22,52 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// The protocol versions the `codync` server speaks, newest first (`server/discover`).
 const VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", PROTOCOL_VERSION, "2025-03-26"];
 
+/// `agy acp` forwards MCP schemas to Gemini's `GenerateContentRequest`, which rejects an array
+/// without `items`. Normalize every schema in `tools/list` before it leaves Codync: missing or null
+/// `items` becomes the loosest legal object schema; an existing `items` is left untouched.
+pub(crate) fn normalize_tool_schemas(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("array") && map.get("items").is_none_or(Value::is_null) {
+                map.insert("items".into(), json!({"type": "object"}));
+            }
+            for child in map.values_mut() {
+                normalize_tool_schemas(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_tool_schemas(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tools_list(value: Value) -> Value {
+    let mut value = value;
+    normalize_tool_schemas(&mut value);
+    value
+}
+
 /// A call that may wait for a session's mail, with time for the host to answer.
 const WAIT_REPLY: Duration = Duration::from_secs(crate::chat::team::mailbox::WAIT_MAX_SECS + 15);
 
 /// Codync's own MCP servers, by the name a session knows each by (`Actor::mcp_servers` picks the ones a bot gets). No
 /// other server of the session (a project's, `agent::project_settings`) takes one of these names.
-pub(crate) const BUILTIN_SERVERS: [&str; 9] =
-    ["connectors", "chat", "team", "manage", "memory", "routines", "workflows", "computer", "composio"];
+pub(crate) const BUILTIN_SERVERS: [&str; 11] = [
+    "connectors",
+    "chat",
+    "team",
+    "manage",
+    "memory",
+    "routines",
+    "workflows",
+    "computer",
+    "composio",
+    "group-workspace",
+    "plugins",
+];
 
 /// ACP `McpServer` for `codync-host mcp <args…> --port <port>`. Its env names the data directory, where the token
 /// is: some agents start MCP servers with a filtered environment (Hermes keeps only PATH, HOME and a few more), so a
@@ -42,7 +81,7 @@ pub fn acp_server(name: &str, exe: &std::path::Path, args: &[&str], port: u16) -
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Server {
     Chat,
     Connectors,
@@ -53,6 +92,9 @@ pub enum Server {
     Manage,
     Memory,
     Composio,
+    GroupWorkspace,
+    Plugins,
+    RemoteShare,
     /// For coding agents' sessions on this computer that aren't Codync bots (`bot` is empty).
     Network,
 }
@@ -122,7 +164,7 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
             let chat = ChatOf::of(&bot);
             let told = match chat {
                 ChatOf::Bot | ChatOf::Group => crate::chat::outbox::BOT_SERVER.to_owned(),
-                ChatOf::Thread => crate::chat::outbox::instructions(true),
+                ChatOf::Thread | ChatOf::RequestThread => crate::chat::outbox::instructions(true),
                 ChatOf::Plan => crate::chat::work::plan::PROMPT.to_owned(),
             };
             let mut tools = chat_tools(chat);
@@ -139,6 +181,17 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
         Server::Memory => ("codync-memory", crate::chat::memory::INSTRUCTIONS.to_owned(), crate::chat::memory::tools()),
         Server::Composio => {
             ("codync-composio", crate::market::composio::INSTRUCTIONS.to_owned(), crate::market::composio::tools())
+        }
+        Server::GroupWorkspace => {
+            ("codync-group-workspace", crate::network::workspace_proxy::MCP_INSTRUCTIONS.to_owned(), Value::Null)
+        }
+        Server::Plugins => (
+            "codync-plugins",
+            "Tools provided by active Codync plugins installed on this computer.".to_owned(),
+            Value::Null,
+        ),
+        Server::RemoteShare => {
+            ("codync-remote-share", crate::network::remote_share::MCP_INSTRUCTIONS.to_owned(), Value::Null)
         }
         // The one server agents that aren't bots add as `codync` (the cloud connector's name too); more tools join it.
         Server::Network => {
@@ -173,9 +226,10 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                     if first && matches!(server, Server::Network) && push::wanted(&agent, |k| std::env::var_os(k)) {
                         tokio::spawn(push::run(port));
                     }
+                    let capabilities = capabilities(server);
                     let info = json!({
                         "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
-                        "capabilities": capabilities(server),
+                        "capabilities": capabilities,
                         "serverInfo": {"name": name, "version": env!("CARGO_PKG_VERSION")},
                         "instructions": instructions,
                     });
@@ -199,12 +253,19 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
                 }
                 "ping" => Ok((json!({}), None)),
                 "tools/list" => Ok((
-                    match server {
+                    tools_list(match server {
                         Server::Computer => computer_tools(port, &token, &bot).await,
+                        Server::GroupWorkspace => group_workspace_tools(port, &token, &bot).await,
+                        Server::Plugins => plugin_tools(port, &token, &bot).await,
+                        Server::RemoteShare => remote_share_tools(port, &token, &bot).await,
                         _ => json!({"tools": available_tools}),
-                    },
+                    }),
                     None,
                 )),
+                "resources/list" if server == Server::Plugins => Ok((plugin_resources(port, &token, &bot).await, None)),
+                "resources/read" if server == Server::Plugins => {
+                    Ok((plugin_resource_read(port, &token, params).await, None))
+                }
                 "tools/call" => Ok(match server {
                     Server::Network => {
                         network_call(port, &token, client.get().map_or("", String::as_str), params).await
@@ -224,9 +285,10 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
     Ok(())
 }
 
-/// What `server` offers: its tools, and for the `codync` server the Tasks extension.
+/// What `server` offers: its tools, MCP Apps `ui://` resources for `plugins`, and the Tasks extension for `network`.
 fn capabilities(server: Server) -> Value {
     match server {
+        Server::Plugins => json!({"tools": {}, "resources": {}}),
         Server::Network => json!({"tools": {}, "extensions": {tasks::EXTENSION: {}}}),
         _ => json!({"tools": {}}),
     }
@@ -238,6 +300,8 @@ pub(crate) enum ChatOf {
     Bot,
     /// A thread of the bot's box.
     Thread,
+    /// A thread of the bot's box serving a `BotRequest` (`--request-thread`): lists `add_task`.
+    RequestThread,
     /// The bot's chat in a group (`chat::group::chats`): another chat of the bot's, with its tools.
     Group,
     /// A plan thread (`chat::work::plan`): its plan tools and what reads, nothing else.
@@ -248,12 +312,16 @@ pub(crate) enum ChatOf {
 static PLAN_CHAT: OnceLock<bool> = OnceLock::new();
 /// Set as a `chat` server starts for the lead bot (`--lead`): it lists `open_plan`.
 static LEAD_CHAT: OnceLock<bool> = OnceLock::new();
+/// Set as a `chat` server starts for a boxed `BotRequest` thread (`--request-thread`): it lists `add_task`.
+static REQUEST_THREAD_CHAT: OnceLock<bool> = OnceLock::new();
 
-/// Serves the `chat` server for `bot`, a plan thread's when `plan`, the lead bot's when `lead`.
-pub async fn serve_chat(bot: String, port: u16, plan: bool, lead: bool) -> Result<()> {
+/// Serves the `chat` server for `bot`, a plan thread's when `plan`, the lead bot's when `lead`,
+/// or a request thread's when `request_thread`.
+pub async fn serve_chat(bot: String, port: u16, plan: bool, lead: bool, request_thread: bool) -> Result<()> {
     // Set once, as the process starts: there is no earlier value to keep.
     let _ = PLAN_CHAT.set(plan);
     let _ = LEAD_CHAT.set(lead);
+    let _ = REQUEST_THREAD_CHAT.set(request_thread);
     serve(bot, port, Server::Chat).await
 }
 
@@ -269,7 +337,7 @@ impl ChatOf {
         } else if crate::store::is_group_chat_id(bot) {
             Self::Group
         } else if crate::store::is_side_id(bot) {
-            Self::Thread
+            if REQUEST_THREAD_CHAT.get() == Some(&true) { Self::RequestThread } else { Self::Thread }
         } else {
             Self::Bot
         }
@@ -290,8 +358,10 @@ pub(crate) fn chat_tools(chat: ChatOf) -> Value {
         list.extend(crate::chat::work::tools());
         list.extend(crate::chat::work::plan::tools::tools());
         list.retain(|tool| crate::chat::work::thread_may(chat, tool["name"].as_str().unwrap_or_default()));
-        if chat == ChatOf::Thread {
+        if matches!(chat, ChatOf::Thread | ChatOf::RequestThread) {
             list.push(crate::chat::work::ask_chat::tool());
+        }
+        if matches!(chat, ChatOf::Thread) {
             list.extend(crate::chat::work::peer::tools());
         }
     }
@@ -305,6 +375,117 @@ async fn computer_tools(port: u16, token: &str, bot: &str) -> Value {
         .bearer_auth(token)
         .json(&json!({"botId": bot}))
         .timeout(Duration::from_secs(30))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
+/// The `group-workspace` tools the host offers for `bot`; empty unless `bot` is a bound room thread.
+async fn group_workspace_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/groupWorkspaceTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
+/// Keeps `content`, `structuredContent` and `_meta` from a plugin tool result.
+/// A readable `content[0].text` is always present so clients that ignore `_meta.ui` still render.
+fn normalize_plugin_result(v: &Value) -> Value {
+    let mut content = v.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    let summary = content
+        .iter()
+        .find_map(|item| item.get("text").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| v.get("structuredContent").map(ToString::to_string))
+        .unwrap_or_else(|| v.to_string());
+    if !content.iter().any(|item| item.get("text").and_then(Value::as_str).is_some_and(|text| !text.is_empty())) {
+        content.insert(0, json!({"type": "text", "text": summary}));
+    }
+    let mut result = json!({"content": content});
+    if v["isError"] == true {
+        result["isError"] = Value::Bool(true);
+    }
+    if let Some(structured) = v.get("structuredContent") {
+        result["structuredContent"] = structured.clone();
+    }
+    if let Some(meta) = v.get("_meta") {
+        result["_meta"] = meta.clone();
+    }
+    result
+}
+
+/// MCP Apps resources exposed by plugin tools, derived from `_meta.ui.resourceUri`.
+async fn plugin_resources(port: u16, token: &str, bot: &str) -> Value {
+    let tools = plugin_tools(port, token, bot).await;
+    let mut resources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tool in tools["tools"].as_array().into_iter().flatten() {
+        let Some(uri) = tool["_meta"]["ui"]["resourceUri"].as_str() else { continue };
+        if !seen.insert(uri.to_owned()) {
+            continue;
+        }
+        resources.push(json!({
+            "uri": uri,
+            "name": tool["name"].as_str().unwrap_or_default(),
+            "mimeType": "text/html;profile=mcp-app",
+            "_meta": {"ui": tool["_meta"]["ui"].clone()},
+        }));
+    }
+    json!({"resources": resources})
+}
+
+/// Reads one `ui://` MCP App resource from the host by URI (never from a client-provided path).
+async fn plugin_resource_read(port: u16, token: &str, params: &Value) -> Value {
+    let Some(uri) = params["uri"].as_str() else {
+        return json!({"error": "uri is required"});
+    };
+    if crate::plugins::manifest::validate_ui_uri(uri).is_err() {
+        return json!({"error": "invalid ui:// resource URI"});
+    }
+    let body = json!({"uri": uri});
+    let result = host_call(port, token, "pluginUiResource", &body, Duration::from_secs(10)).await;
+    let Ok(response) = result else {
+        return json!({"error": "can't reach the Codync host"});
+    };
+    let ok = response.status().is_success();
+    match response.json::<Value>().await {
+        Ok(value) if ok => value,
+        Ok(value) => json!({"error": value["error"].as_str().unwrap_or("the Codync host refused the resource read")}),
+        Err(error) => json!({"error": format!("bad response from the Codync host: {error}")}),
+    }
+}
+
+/// The `plugins` tools the host offers for `bot`; empty if no active plugin exposes tools.
+async fn plugin_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/pluginTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({"tools": []})),
+        _ => json!({"tools": []}),
+    }
+}
+
+/// The `remote-share` tools the host offers for `bot`.
+async fn remote_share_tools(port: u16, token: &str, bot: &str) -> Value {
+    let res = crate::http()
+        .post(format!("http://127.0.0.1:{port}/api/remoteShareTools"))
+        .bearer_auth(token)
+        .json(&json!({"botId": bot}))
+        .timeout(Duration::from_secs(10))
         .send()
         .await;
     match res {
@@ -415,6 +596,9 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
         Server::Manage => ("manageCall", crate::chat::own_action::APPROVAL_TIMEOUT + Duration::from_secs(30)),
         Server::Memory => ("memoryCall", Duration::from_mins(2)),
         Server::Composio => ("composioCall", Duration::from_mins(2)),
+        Server::GroupWorkspace => ("groupWorkspaceCall", Duration::from_secs(20)),
+        Server::Plugins => ("pluginCall", Duration::from_secs(15)),
+        Server::RemoteShare => ("remoteShareCall", Duration::from_secs(25)),
         // A session may wait for its mail, or on a thread.
         Server::Network if params["name"] == "check_inbox" || params["name"] == "thread_wait" => {
             ("agentCall", WAIT_REPLY)
@@ -433,6 +617,7 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                     return match server {
                         Server::Computer if v["isError"] == true => json!({"content": v["content"], "isError": true}),
                         Server::Computer => json!({"content": v["content"]}),
+                        Server::Plugins => normalize_plugin_result(&v),
                         // A task (the Tasks extension) is the call's whole answer.
                         Server::Network if v["resultType"] == "task" => v,
                         Server::Chat
@@ -442,7 +627,9 @@ async fn send(port: u16, token: &str, server: Server, params: &Value, mut body: 
                         | Server::Routines
                         | Server::Workflows
                         | Server::Network
-                        | Server::Connectors => {
+                        | Server::Connectors
+                        | Server::GroupWorkspace
+                        | Server::RemoteShare => {
                             json!({"content": [{"type": "text", "text": v.to_string()}]})
                         }
                         Server::Composio => json!({"content": [{"type": "text", "text": v["result"].to_string()}]}),
@@ -494,6 +681,25 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn tools_list_fills_missing_array_items_without_touching_existing_schemas() {
+        let listed = tools_list(json!({"tools": [{
+            "name": "save_workflow",
+            "inputSchema": {"type": "object", "properties": {
+                "triggers": {"type": "array", "description": "triggers"},
+                "nested": {"type": "array", "items": {"type": "string"}},
+                "nulled": {"type": "array", "items": null},
+                "composed": {"anyOf": [{"type": "array"}, {"oneOf": [{"allOf": [{"type": "array"}]}]}]}
+            }}
+        }]}));
+        let properties = &listed["tools"][0]["inputSchema"]["properties"];
+        assert_eq!(properties["triggers"]["items"], json!({"type": "object"}));
+        assert_eq!(properties["nested"]["items"], json!({"type": "string"}));
+        assert_eq!(properties["nulled"]["items"], json!({"type": "object"}));
+        assert_eq!(properties["composed"]["anyOf"][0]["items"], json!({"type": "object"}));
+        assert_eq!(properties["composed"]["anyOf"][1]["oneOf"][0]["allOf"][0]["items"], json!({"type": "object"}));
+    }
+
     pub(crate) fn assert_tool_arrays_declare_items(server: &str, tools: &Value) {
         let Some(tools) = tools.as_array() else { panic!("{server}: tools must be an array") };
         assert!(!tools.is_empty(), "{server}: tools must not be empty");
@@ -534,6 +740,7 @@ pub(crate) mod tests {
             ("routines", crate::routines::tools()),
             ("chat/bot", chat_tools(ChatOf::Bot)),
             ("chat/thread", chat_tools(ChatOf::Thread)),
+            ("chat/request-thread", chat_tools(ChatOf::RequestThread)),
             ("chat/group", chat_tools(ChatOf::Group)),
             ("manage", crate::chat::manage::tools()),
             ("team", crate::chat::team::tools()),
@@ -541,6 +748,7 @@ pub(crate) mod tests {
             ("memory", crate::chat::memory::tools()),
             ("connectors", crate::market::requests::tools()),
             ("composio", crate::market::composio::tools()),
+            ("remote-share", crate::network::remote_share::mcp_tools()),
         ] {
             assert_tool_arrays_declare_items(server, &tools);
         }
@@ -607,6 +815,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_request_threads_chat_server_lists_add_task_while_normal_threads_do_not() {
+        let names = |chat: ChatOf| -> Vec<String> {
+            let tools = chat_tools(chat);
+            tools.as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+        };
+        let thread = names(ChatOf::Thread);
+        let request_thread = names(ChatOf::RequestThread);
+        assert!(!thread.iter().any(|n| n == "add_task"), "normal thread must not list add_task: {thread:?}");
+        assert!(
+            request_thread.iter().any(|n| n == "add_task"),
+            "request thread must list add_task: {request_thread:?}"
+        );
+        for kept in
+            ["request_decision", "send_file", "publish_artifact", "list_artifacts", "start_dev_server", "ask_chat"]
+        {
+            assert!(request_thread.iter().any(|n| n == kept), "{kept} missing from {request_thread:?}");
+        }
+        for gone in [
+            "send_message",
+            "react",
+            "save_skill",
+            "steer_task",
+            "tell_thread",
+            "answer_thread",
+            "set_name",
+            "set_fallbacks",
+        ] {
+            assert!(!request_thread.iter().any(|n| n == gone), "{gone} offered to request thread");
+        }
+    }
+
+    #[test]
     fn a_reads_cursor_is_found_in_the_result_written_for_the_agent() {
         let read = json!({"cursor": "c1", "count": 1, "letters": "…", "you": "api-claude"});
         let written = json!({"content": [{"type": "text", "text": read.to_string()}]});
@@ -619,5 +859,38 @@ pub(crate) mod tests {
     fn the_network_server_refuses_a_bots_agent() {
         assert!(refuse_bot(Some("bot-1".into())).is_some_and(|v| v["isError"] == true));
         assert!(refuse_bot(None).is_none());
+    }
+
+    #[test]
+    fn the_plugins_server_advertises_mcp_apps_resources() {
+        assert_eq!(capabilities(Server::Plugins)["resources"], json!({}));
+        assert!(capabilities(Server::Plugins)["tools"].is_object());
+        assert!(capabilities(Server::Chat)["resources"].is_null());
+    }
+
+    #[test]
+    fn plugin_results_keep_content_structured_content_and_meta() {
+        let raw = json!({
+            "content": [{"type": "text", "text": "42 rows"}],
+            "structuredContent": {"rows": 42},
+            "_meta": {"ui": {"resourceUri": "ui://demo/chart.html"}},
+        });
+        let normalized = normalize_plugin_result(&raw);
+        assert_eq!(normalized["content"][0]["text"], "42 rows");
+        assert_eq!(normalized["structuredContent"]["rows"], 42);
+        assert_eq!(normalized["_meta"]["ui"]["resourceUri"], "ui://demo/chart.html");
+    }
+
+    #[test]
+    fn a_structured_only_plugin_result_gets_a_readable_text_summary() {
+        let normalized = normalize_plugin_result(&json!({"structuredContent": {"ok": true}}));
+        assert!(normalized["content"][0]["text"].as_str().is_some_and(|text| text.contains("ok")));
+        assert_eq!(normalized["structuredContent"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_ui_resource_uri_is_refused_without_a_host_call() {
+        let result = plugin_resource_read(0, "token", &json!({"uri": "ui://demo/../../etc/passwd"})).await;
+        assert_eq!(result["error"], "invalid ui:// resource URI");
     }
 }

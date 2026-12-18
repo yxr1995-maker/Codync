@@ -71,6 +71,8 @@ Bots can send files back when you ask, such as a report or a build. Each one sho
 
 A voice note or other sound file (MP3, M4A, WAV or AAC) up to 20 MB has a play button in place of its icon in the same apps. It shows a loading mark while the sound loads; then the card shows the time played and its length over a progress bar. If the sound can't be played, the card says **Couldn't play** and the next tap tries again. With VoiceOver or TalkBack, each card is one item, with play and download among its actions.
 
+A small video (MP4, M4V, MOV or WebM) up to 4 MiB from a bot gets a player in the chat on iPhone, Android and desktop. The bytes load only when you press **Play**, so opening a chat doesn't download the video; there is no autoplay. The player has the platform's usual play, pause and seek controls, and whether a video decodes depends on your device's codecs. A larger video, or one this device can't play, stays a download card. The terminal UI keeps the text-only file line with its name, size and download path.
+
 To save a file:
 
 - **Desktop:** saves through the system Save dialog.
@@ -323,6 +325,10 @@ Every command shows as a **capsule** wherever it does something: any command at 
 On the desktop a capsule sits in the message box as one token, its symbol and name; typing a command's whole `/<name>` makes the same capsule, and Backspace right after it takes the whole command out and keeps your words. On iPhone and Android a command shows as a capsule with its symbol and its name, and Backspace at its end deletes the whole command. Sent, the message still reads `/<name> …`; its bubble shows the leading command and later skills as the same capsules, with their symbols, inline with your words: a long message wraps back to the bubble's edge under the leading capsule. A thread works the same way: its message box lists the bot's skills and the agent's commands (not `/side`, `/new` or `/plan`, which belong to the bot's own chat), and its messages show them as capsules. In the terminal UI each command is highlighted instead, in the box and in the sent message, and the `/` list names where each comes from (the agent's name for its own commands and skills).
 
 A message that starts with one of the agent's commands goes to the agent exactly as you typed it, so the agent runs it, even when it names a skill later on. Any other `/command` goes to the agent unchanged too, so the agent's own commands keep working. In the terminal UI that includes `/servers` while the bot has no dev servers. `/new` sent on its own starts a [new session](/docs/bots#sessions), the same as **New session** in the bot's menu but without the confirm; it's not in a group chat, which has no session of its own.
+
+### Side questions beside the chat
+
+On the desktop, the toolbar's question-mark-and-bubbles button (or **Alt+Cmd/Ctrl+O**) opens **Side question** beside the conversation. It reads the current conversation as a snapshot, keeps its own multiple turns, and never writes to the chat: ask follow-ups in the **Keep asking…** box, and the earlier side answers go with them. **Main conversation** in the window's top-left brings the newest answer back as a quote above the main message box: the quote can be dismissed, and sending the message sends the quoted answer with it. The top-right **×** just closes the window. **Clear** starts the side conversation over. A group chat opens the same right-hand workbench, but a side question there explains that you need to ask one bot directly. The panel's width drags like the details inspector, and the conversation keeps at least 340 points.
 
 ## Follow-ups
 

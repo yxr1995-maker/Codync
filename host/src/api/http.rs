@@ -2,17 +2,18 @@
 //! upgrade, OAuth callbacks and local routine webhooks.
 
 use super::devices::Caller;
-use super::{dispatch, error_status, events_stream, term_events};
+use super::{browser_stream as open_browser_stream, dispatch, error_status, events_stream, term_events};
 use crate::hub::Hub;
 use crate::remote::crypto;
 use crate::{market, usage};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
@@ -29,24 +30,95 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/hooks/routines/{id}", post(routine_hook))
         .route("/hooks/workflows/{id}", post(workflow_hook))
         .route("/events", get(events))
+        .route("/api/plugins", get(super::plugins::list))
+        .route("/api/plugins/install", post(super::plugins::install))
+        .route("/api/plugins/{id}/enable", post(super::plugins::enable))
+        .route("/api/plugins/{id}/disable", post(super::plugins::disable))
+        .route("/api/plugins/{id}/reload", post(super::plugins::reload))
+        .route("/api/plugins/{id}/uninstall", post(super::plugins::uninstall))
+        .route("/api/plugins/{id}/bridge-token", post(super::plugins::issue_bridge_token))
+        .route("/api/plugins/{id}/ui/{hash}", get(super::plugins::ui_index))
+        .route("/api/plugins/{id}/ui/{hash}/{*path}", get(super::plugins::ui_asset))
+        .route("/api/plugins/bridge/bots", get(super::plugins::bridge_bots))
+        .route("/api/plugins/bridge/routines", get(super::plugins::bridge_routines))
+        .route("/api/plugins/bridge/storage", get(super::plugins::bridge_kv_list))
+        .route(
+            "/api/plugins/bridge/storage/{key}",
+            get(super::plugins::bridge_kv_get).delete(super::plugins::bridge_kv_remove).merge(
+                put(super::plugins::bridge_kv_set)
+                    .post(super::plugins::bridge_kv_set)
+                    .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+            ),
+        )
+        .route(
+            "/api/plugins/bridge/call",
+            post(super::plugins::bridge_http_call).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/{method}", post(command))
-        .route("/api/setIcon", post(icon_command).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/api/preview/pdf", get(super::workspace::pdf_response))
+        .route("/api/setIcon", post(icon_command))
         .route("/term/{id}", get(term_stream))
+        .route("/browser/{sessionId}", get(browser_stream))
         .route("/ingest/statusline", post(statusline))
         .route("/channel", get(channel))
         .route("/oauth/callback", get(oauth_callback))
         .with_state(hub)
 }
 
+const DEFAULT_API_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const LARGE_API_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+fn api_body_limit(method: &str) -> usize {
+    match method {
+        "setUserAvatar" | "createBot" | "updateBot" | "updateRemoteBot" | "manageCall" => LARGE_API_BODY_LIMIT,
+        _ => DEFAULT_API_BODY_LIMIT,
+    }
+}
+
+fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if err.to_string().contains("length limit exceeded") {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+async fn read_json_body(headers: &HeaderMap, body: Body, limit: usize, allow_empty: bool) -> Result<Value, ApiError> {
+    if let Some(len) =
+        headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
+        && usize::try_from(len).ok().is_none_or(|n| n > limit)
+    {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into()));
+    }
+    let bytes = axum::body::to_bytes(body, limit).await.map_err(|e| {
+        if is_length_limit_error(&e) {
+            ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into())
+        } else {
+            ApiError(StatusCode::BAD_REQUEST, format!("failed to read request body: {e}"))
+        }
+    })?;
+    if bytes.is_empty() {
+        if allow_empty {
+            return Ok(Value::Null);
+        }
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid JSON: empty body".into()));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))
+}
+
 async fn icon_command(
     State(hub): State<Arc<Hub>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    body: Body,
 ) -> Result<Json<Value>, ApiError> {
     if !authorized(&hub, &headers, peer) {
         return Err(unauthorized());
     }
+    let body = read_json_body(&headers, body, LARGE_API_BODY_LIMIT, false).await?;
     dispatch(&hub, &Caller::Local, "setIcon", body).await.map(Json).map_err(|e| {
         let (status, message) = error_status(&e);
         ApiError(status, message)
@@ -54,12 +126,12 @@ async fn icon_command(
 }
 
 /// Loopback, also as an IPv4-mapped IPv6 address (`::ffff:127.0.0.1` under `--bind ::`).
-fn is_loopback(ip: IpAddr) -> bool {
+pub(super) fn is_loopback(ip: IpAddr) -> bool {
     ip.to_canonical().is_loopback()
 }
 
 /// The bearer token only works from this computer; phones use the E2E channel.
-fn authorized(hub: &Hub, headers: &HeaderMap, peer: SocketAddr) -> bool {
+pub(super) fn authorized(hub: &Hub, headers: &HeaderMap, peer: SocketAddr) -> bool {
     let given = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -105,11 +177,11 @@ fn report_rejected_token(hub: &Hub) {
     }
 }
 
-fn unauthorized() -> ApiError {
+pub(super) fn unauthorized() -> ApiError {
     ApiError(StatusCode::UNAUTHORIZED, "invalid token".into())
 }
 
-struct ApiError(StatusCode, String);
+pub(super) struct ApiError(pub(super) StatusCode, pub(super) String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -180,19 +252,19 @@ async fn command(
     Path(method): Path<String>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<Value>, ApiError> {
-    // The token is checked before the body is even looked at.
+    // Both authentication and sandbox method permissions are verified before reading any body bytes.
     let sandboxed = if authorized(&hub, &headers, peer) {
         None
     } else {
-        Some(sandbox_grant(&hub, &headers, peer).ok_or_else(unauthorized)?)
+        let grant = sandbox_grant(&hub, &headers, peer).ok_or_else(unauthorized)?;
+        if !grant.allows(&method) {
+            return Err(ApiError(StatusCode::FORBIDDEN, format!("a sandboxed session can't call {method}")));
+        }
+        Some(grant)
     };
-    let body = if body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?
-    };
+    let body = read_json_body(&headers, body, api_body_limit(&method), true).await?;
     let body = match sandboxed {
         Some(grant) => scoped(&grant, &method, body)?,
         None => body,
@@ -225,6 +297,9 @@ async fn oauth_callback(
     let result =
         market::oauth::finish(&hub.store, q.state.as_deref().unwrap_or_default(), q.code.as_deref(), error.as_deref())
             .await;
+    if let Ok(c) = &result {
+        super::marketplace::refresh_tools_for_bots_using(&hub, &c.id);
+    }
     let (title, detail) = match &result {
         Ok(c) => (format!("{} is connected", c.name), "You can close this tab and go back to Codync.".to_owned()),
         Err(e) => ("Sign-in didn't finish".to_owned(), format!("{e:#}")),
@@ -271,6 +346,23 @@ async fn term_stream(
     let events =
         term_events(&hub, &id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "that terminal is gone".into()))?;
     let events = events.map(|v| Ok(Event::default().data(v.to_string())));
+    Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn browser_stream(
+    State(hub): State<Arc<Hub>>,
+    Path(session_id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    if !authorized(&hub, &headers, peer) {
+        return Err(unauthorized());
+    }
+    let stream = open_browser_stream(&hub, &session_id, &Caller::Local).await.map_err(|e| {
+        let (status, message) = error_status(&e);
+        ApiError(status, message)
+    })?;
+    let events = stream.map(|v| Ok(Event::default().data(v.to_string())));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -411,5 +503,302 @@ mod tests {
         assert!(!is_loopback(ip("192.168.1.20")));
         assert!(!is_loopback(ip("::ffff:192.168.1.20")));
         assert!(!is_loopback(ip("100.101.102.103")));
+    }
+
+    #[tokio::test]
+    async fn avatar_api_routes_set_clear_and_reject_unsafe_inputs() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (hub, dir) = temp_hub();
+        let mut png = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgba8(6, 6).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+        let png_data_url = format!("data:image/png;base64,{}", STANDARD.encode(png.into_inner()));
+        let svg_b64 = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#);
+
+        // User avatar: read empty -> set -> read -> clear.
+        assert!(dispatch(&hub, &Caller::Local, "userAvatar", json!({})).await.unwrap()["avatarImage"].is_null());
+        let saved_user =
+            dispatch(&hub, &Caller::Local, "setUserAvatar", json!({"avatarImage": png_data_url})).await.unwrap();
+        assert!(saved_user["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(
+            dispatch(&hub, &Caller::Local, "userAvatar", json!({})).await.unwrap()["avatarImage"],
+            saved_user["avatarImage"]
+        );
+        assert!(
+            dispatch(
+                &hub,
+                &Caller::Local,
+                "setUserAvatar",
+                json!({"avatarImage": format!("data:image/svg+xml;base64,{svg_b64}")})
+            )
+            .await
+            .is_err()
+        );
+        let cleared_user = dispatch(&hub, &Caller::Local, "setUserAvatar", json!({"remove": true})).await.unwrap();
+        assert!(cleared_user["avatarImage"].is_null());
+
+        // createBot & updateBot with avatarImage on bot and group, rejecting SVG without saving.
+        let created_bot = dispatch(
+            &hub,
+            &Caller::Local,
+            "createBot",
+            json!({"name": "AvatarBot", "backend": "claude", "cwd": dir, "avatarImage": png_data_url}),
+        )
+        .await
+        .unwrap();
+        let bot_id = created_bot["bot"]["id"].as_str().unwrap().to_owned();
+        assert!(created_bot["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        assert!(
+            dispatch(
+                &hub,
+                &Caller::Local,
+                "createBot",
+                json!({"name": "BadBot", "backend": "claude", "cwd": dir, "avatarImage": format!("data:text/html;base64,{svg_b64}")}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!hub.store.bots().unwrap().iter().any(|r| r.config.name == "BadBot"));
+
+        let created_group = dispatch(
+            &hub,
+            &Caller::Local,
+            "createBot",
+            json!({"name": "AvatarGroup", "kind": "group", "members": [bot_id], "avatarImage": png_data_url}),
+        )
+        .await
+        .unwrap();
+        let group_id = created_group["bot"]["id"].as_str().unwrap().to_owned();
+        assert!(created_group["avatarImage"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        assert!(
+            dispatch(
+                &hub,
+                &Caller::Local,
+                "updateBot",
+                json!({"id": group_id, "avatarImage": format!("data:image/svg+xml;base64,{svg_b64}")}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(crate::icons::get_data_url(&hub.store, &format!("bot:{group_id}")).unwrap().is_some());
+
+        let cleared_group =
+            dispatch(&hub, &Caller::Local, "updateBot", json!({"id": group_id, "avatarImage": Value::Null}))
+                .await
+                .unwrap();
+        assert!(cleared_group["avatarImage"].is_null());
+        assert!(crate::icons::get_data_url(&hub.store, &format!("bot:{group_id}")).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tracked_body() -> (Body, Arc<AtomicBool>) {
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let stream = futures::stream::poll_fn(move |_cx| {
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{}"))))
+        });
+        (Body::from_stream(stream), polled)
+    }
+
+    fn streaming_oversized_body(size: usize) -> Body {
+        let mut remaining = size;
+        let stream = futures::stream::poll_fn(move |_cx| {
+            if remaining == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            let chunk = remaining.min(64 * 1024);
+            remaining -= chunk;
+            std::task::Poll::Ready(Some(Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; chunk]))))
+        });
+        Body::from_stream(stream)
+    }
+
+    fn auth_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).expect("auth header"),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn unauthorized_and_forbidden_commands_reject_without_reading_body_and_enforce_limits() {
+        let (hub, dir) = temp_hub();
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().expect("loopback addr");
+        let lan: SocketAddr = "192.168.1.20:50000".parse().expect("lan addr");
+        let sandbox_tok = crate::sandbox::token_for(
+            &hub.token,
+            &crate::sandbox::Grant { bot: "b1".into(), kind: crate::sandbox::GrantKind::Plan },
+        );
+
+        for method in ["setUserAvatar", "updateBot", "updateRemoteBot", "createBot", "manageCall"] {
+            let (body, polled) = tracked_body();
+            let err =
+                command(State(hub.clone()), Path(method.to_owned()), ConnectInfo(loopback), HeaderMap::new(), body)
+                    .await
+                    .expect_err("missing token must fail");
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+            assert!(!polled.load(Ordering::SeqCst), "body polled on unauth {method}");
+
+            let (body, polled) = tracked_body();
+            let err =
+                command(State(hub.clone()), Path(method.to_owned()), ConnectInfo(lan), auth_headers(&hub.token), body)
+                    .await
+                    .expect_err("non-loopback must fail");
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+            assert!(!polled.load(Ordering::SeqCst), "body polled on non-loopback {method}");
+
+            let (body, polled) = tracked_body();
+            let err = command(
+                State(hub.clone()),
+                Path(method.to_owned()),
+                ConnectInfo(loopback),
+                auth_headers(&sandbox_tok),
+                body,
+            )
+            .await
+            .expect_err("sandbox disallowed method must fail");
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+            assert!(!polled.load(Ordering::SeqCst), "body polled on forbidden sandbox {method}");
+        }
+
+        for headers in [HeaderMap::new(), auth_headers(&sandbox_tok)] {
+            let (body, polled) = tracked_body();
+            let err = icon_command(State(hub.clone()), ConnectInfo(loopback), headers, body)
+                .await
+                .expect_err("setIcon requires local bearer auth");
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+            assert!(!polled.load(Ordering::SeqCst), "body polled on unauth setIcon");
+        }
+
+        let err = command(
+            State(hub.clone()),
+            Path("userAvatar".to_owned()),
+            ConnectInfo(loopback),
+            auth_headers(&hub.token),
+            streaming_oversized_body(DEFAULT_API_BODY_LIMIT + 1),
+        )
+        .await
+        .expect_err("oversized default route must return 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let err = command(
+            State(hub.clone()),
+            Path("updateRemoteBot".to_owned()),
+            ConnectInfo(loopback),
+            auth_headers(&hub.token),
+            streaming_oversized_body(LARGE_API_BODY_LIMIT + 1),
+        )
+        .await
+        .expect_err("oversized updateRemoteBot must return 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let err = icon_command(
+            State(hub.clone()),
+            ConnectInfo(loopback),
+            auth_headers(&hub.token),
+            streaming_oversized_body(LARGE_API_BODY_LIMIT + 1),
+        )
+        .await
+        .expect_err("oversized setIcon must return 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn send_headers_only_and_read_status(addr: SocketAddr, request: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(request.as_bytes()).await.expect("write headers");
+        let mut buf = [0_u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("router should reply immediately without waiting for body")
+            .expect("read response");
+        let head = std::str::from_utf8(&buf[..n]).expect("utf8 status line");
+        let status_line = head.lines().next().expect("status line");
+        status_line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).expect("http status code")
+    }
+
+    #[tokio::test]
+    async fn http_router_rejects_unauth_before_reading_and_allows_large_update_remote_bot() {
+        let (hub, dir) = temp_hub();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let token = hub.token.clone();
+        let sandbox_tok = crate::sandbox::token_for(
+            &token,
+            &crate::sandbox::Grant { bot: "b1".into(), kind: crate::sandbox::GrantKind::Plan },
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(hub).into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        for path in ["/api/setUserAvatar", "/api/setIcon", "/api/updateRemoteBot"] {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 9437184\r\n\r\n"
+            );
+            assert_eq!(send_headers_only_and_read_status(addr, &req).await, 401, "{path}");
+        }
+
+        let sandbox_req = format!(
+            "POST /api/updateRemoteBot HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {sandbox_tok}\r\nContent-Type: application/json\r\nContent-Length: 9437184\r\n\r\n"
+        );
+        assert_eq!(send_headers_only_and_read_status(addr, &sandbox_req).await, 403);
+
+        let too_large_default = format!(
+            "POST /api/userAvatar HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 3145728\r\n\r\n"
+        );
+        assert_eq!(send_headers_only_and_read_status(addr, &too_large_default).await, 413);
+
+        let too_large_remote = format!(
+            "POST /api/updateRemoteBot HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 9437184\r\n\r\n"
+        );
+        assert_eq!(send_headers_only_and_read_status(addr, &too_large_remote).await, 413);
+
+        // Authorized 3 MiB JSON body (> 2 MiB default limit, < 8 MiB large limit) reaches handler validation (400), not 413.
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let large_json = json!({"pad": "x".repeat(3 * 1024 * 1024)});
+        for path in ["/api/updateRemoteBot", "/api/updateBot", "/api/setUserAvatar", "/api/setIcon"] {
+            let res = client
+                .post(format!("http://{addr}{path}"))
+                .bearer_auth(&token)
+                .json(&large_json)
+                .send()
+                .await
+                .expect("send large authorized request");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path} should accept 3 MiB body");
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn browser_sse_route_enforces_local_auth_and_returns_404_for_missing_session() {
+        let (hub, dir) = temp_hub();
+        let at = |addr: &str| ConnectInfo(addr.parse::<SocketAddr>().expect("address"));
+        let mut headers = HeaderMap::new();
+        let unauth = browser_stream(State(hub.clone()), Path("s1".into()), at("127.0.0.1:50000"), headers.clone())
+            .await
+            .expect_err("missing token must fail");
+        assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        let remote = browser_stream(State(hub.clone()), Path("s1".into()), at("192.168.1.20:50000"), headers.clone())
+            .await
+            .expect_err("non-loopback must fail");
+        assert_eq!(remote.0, StatusCode::UNAUTHORIZED);
+
+        let missing = browser_stream(State(hub.clone()), Path("s1".into()), at("127.0.0.1:50000"), headers)
+            .await
+            .expect_err("missing session must return 404");
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

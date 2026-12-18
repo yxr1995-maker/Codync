@@ -100,7 +100,8 @@ impl Drop for BotFeed {
 impl BotFeed {
     /// Opens the event stream and reads its catch-up.
     pub async fn connect(base: &str, token: &str) -> Result<Self, Failure> {
-        let request = crate::http().get(format!("{base}/events?since=0&client=cli-send")).bearer_auth(token).send();
+        let request =
+            crate::local_http().get(format!("{base}/events?since=0&client=cli-send")).bearer_auth(token).send();
         let response = tokio::time::timeout(Duration::from_secs(20), request)
             .await
             .ok()

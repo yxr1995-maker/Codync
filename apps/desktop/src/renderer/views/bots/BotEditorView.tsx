@@ -1,26 +1,42 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { fastModeRefusal, fastModeShown } from '@shared/fast-mode'
 import { BOT_LEVELS } from '@shared/alerts'
 import { restLine, restOf, threadsOptions, withBackend, withThreadBackend, withThreadSettings } from '@shared/fallbacks'
 import { draftOf, type Bot, type BotDraft, type CompactionThreshold } from '@shared/models'
 import { CharacterAvatar } from '../../components/Avatar'
-import { CardSection, ChoicePicker, DropdownMenu, IconButton, Pill, Spinner, ValueRow } from '../../components/Controls'
+import { Button, CardSection, ChoicePicker, DropdownMenu, IconButton, Pill, Spinner, Switch, ValueRow } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { AnchoredPanel } from '../../components/Menu'
 import { ModalHeader, Sheet, SheetPage, useDismiss } from '../../components/Overlay'
 import { HStack, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { controlReady, screenAvailable } from '../../lib/screen-state'
+import { isRemoteHostOnline, type RemoteBotSummary } from '../../store/bot-store'
 import { useStore } from '../../store/context'
+import { BotNodeBadge, resolveBotSourceMeta } from '../BotRow'
 import { useAgentModels } from './agent-models'
 import { ModelPicker } from './ModelPicker'
 import { useModeMenu } from './mode-menu'
 import { loginSeats } from './seats'
 import { AgentStepBanner, FallbacksRow } from './Fallbacks'
 import { AgentStepRow } from './AgentStepRow'
+import { BotRotationSection, useBotRotation } from './BotRotationSection'
 import { errorText, isValid, lastPathComponent, normalized, useFollowSaved, usePlugins, type Plugins } from './drafts'
 import { FormSheet } from '../marketplace/pieces'
 import { SkillSheet, type SkillRef } from '../marketplace/SkillSheet'
+import { OpenExtensions } from '../NavRail'
+import {
+  assignable,
+  connectorSource,
+  disablePluginAssignment,
+  enablePluginAssignment,
+  pluginAssignment,
+  pluginSelection,
+  pluginTally,
+  skillGroups,
+  type PluginAssignment,
+  type PluginTally,
+} from './bot-plugin-assignment'
 import { AutoTextArea, AvatarPicker, Field, SwitchRow } from './parts'
 import { FolderPicker } from './FolderPicker'
 import { GitStateLine } from './GitStateLine'
@@ -34,21 +50,91 @@ import { CustomIconEditor } from './CustomIconEditor'
 
 
 /** Edit a bot in a modal: the settings form plus Close / Save. New bots start in `NewBotView`. */
-export function BotEditorView({ draft: initial }: { draft: BotDraft }) {
+/** Target metadata for editing an existing bot on a paired Codync Network node. */
+export interface RemoteBotEditTarget {
+  targetHost: string
+  botId: string
+  handle?: string | null
+  network?: string | null
+  avatarColor?: string
+  avatarShape?: string
+}
+
+/** Merges hydrated remote setup fields from `listRemoteBots` into an open remote edit draft. */
+export function applyRemoteSummaryToDraft(draft: BotDraft, summary: RemoteBotSummary): BotDraft {
+  return {
+    ...draft,
+    id: summary.id || draft.id,
+    name: summary.name || draft.name,
+    description: summary.description,
+    backend: summary.backend || draft.backend,
+    model: summary.model,
+    modelOptions: summary.modelOptions,
+    fallbacks: summary.fallbacks,
+    avatarColor: summary.avatarColor || draft.avatarColor,
+    avatarShape: summary.avatarShape || draft.avatarShape,
+  }
+}
+
+export function BotEditorView({ draft: initial, remote = null }: { draft: BotDraft; remote?: RemoteBotEditTarget | null }) {
   const tr = useTr()
   const store = useStore()
   const dismiss = useDismiss()
   const plugins = usePlugins(store)
   const [draft, setDraft] = useState(initial)
+  const [resolvedRemoteId, setResolvedRemoteId] = useState(remote?.botId ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const online = store.connection.kind === 'online'
-  useFollowSaved(initial.id ? store.bots.get(initial.id) : undefined, setDraft)
+  const remoteOnline = remote ? online && isRemoteHostOnline(store.network, remote.targetHost) : online
+
+  useFollowSaved(!remote && initial.id ? store.bots.get(initial.id) : undefined, setDraft)
+
+  useEffect(() => {
+    if (!remote) return
+    setResolvedRemoteId(remote.botId)
+    const cached = store.getRemoteBot(remote.targetHost, remote.botId) ?? (remote.handle ? store.getRemoteBot(remote.targetHost, remote.handle) : null)
+    if (cached) {
+      setResolvedRemoteId(cached.id || remote.botId)
+      setDraft((prev) => applyRemoteSummaryToDraft(prev, cached))
+    }
+    if (!online || !isRemoteHostOnline(store.network, remote.targetHost)) return
+    let live = true
+    void store
+      .listRemoteBots(remote.targetHost)
+      .then((list) => {
+        if (!live) return
+        const found = list.find(
+          (item) =>
+            item.id === remote.botId ||
+            item.handle === remote.botId ||
+            (remote.handle ? item.handle === remote.handle || item.id === remote.handle : false),
+        )
+        if (found) {
+          setResolvedRemoteId(found.id || remote.botId)
+          setDraft((prev) => applyRemoteSummaryToDraft(prev, found))
+        }
+      })
+      .catch((e: unknown) => {
+        if (live) setError(errorText(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [remote?.targetHost, remote?.botId, remote?.handle, online])
 
   const save = () => {
-    if (!isValid(draft) || saving || !online) return
+    if (!isValid(draft) || saving || !remoteOnline) return
     setSaving(true)
     setError(null)
+    if (remote) {
+      store
+        .updateRemoteBot(remote.targetHost, resolvedRemoteId || remote.botId, normalized(draft, undefined))
+        .then(() => dismiss())
+        .catch((e: unknown) => setError(`${tr("Couldn't save bot")}: ${errorText(e)}`))
+        .finally(() => setSaving(false))
+      return
+    }
     store
       .save(normalized(draft, initial.id ? store.bots.get(initial.id) : undefined))
       .then(dismiss)
@@ -60,10 +146,23 @@ export function BotEditorView({ draft: initial }: { draft: BotDraft }) {
     <SheetPage>
       <ModalHeader
         title={tr(`Settings`)}
-        trailing={saving ? <Spinner /> : <IconButton title="Save" icon="checkmark" disabled={!isValid(draft) || saving || !online} onClick={save} />}
+        trailing={
+          remote ? (
+            <HStack align="center" gap={8}>
+              {saving ? <Spinner /> : null}
+              <Button kind="primary" disabled={!isValid(draft) || saving || !remoteOnline} onClick={save}>
+                {saving ? tr('Saving…') : tr('Save')}
+              </Button>
+            </HStack>
+          ) : saving ? (
+            <Spinner />
+          ) : (
+            <IconButton title="Save" icon="checkmark" disabled={!isValid(draft) || saving || !online} onClick={save} />
+          )
+        }
       />
       <div className="bot-editor-body">
-        <BotSettingsForm draft={draft} onChange={setDraft} error={error} plugins={plugins} />
+        <BotSettingsForm draft={draft} onChange={setDraft} error={error} plugins={plugins} remote={remote} remoteOnline={remoteOnline} />
       </div>
     </SheetPage>
   )
@@ -114,12 +213,14 @@ function CreatedBy({ bot, creator }: { bot: Bot; creator: string }) {
 
 /** Bot settings, in sections in the Settings style (`CardSection`): how the bot is set up, what it is told and what
  * runs it first. In the `inspector` the Computer tab holds the Use the computer switch. */
-function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }: {
+function BotSettingsForm({ draft, onChange, error, plugins, inspector = false, remote = null, remoteOnline = true }: {
   draft: BotDraft
   onChange: (update: (d: BotDraft) => BotDraft) => void
   error: string | null
   plugins: Plugins | null
   inspector?: boolean
+  remote?: RemoteBotEditTarget | null
+  remoteOnline?: boolean
 }) {
   const tr = useTr()
   const store = useStore()
@@ -129,14 +230,48 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
   const avatarRef = useRef<HTMLButtonElement>(null)
   const set = <K extends keyof BotDraft>(key: K, value: BotDraft[K]) => onChange((d) => ({ ...d, [key]: value }))
   const setModel = useCallback((model: string | null, modelOptions: Record<string, string>) => onChange((d) => ({ ...d, model, modelOptions })), [onChange])
-  const models = useAgentModels(draft.backend, draft.loginProfile, draft.id)
+  const models = useAgentModels(draft.backend, draft.loginProfile, draft.id ?? remote?.botId ?? null)
   const modes = useModeMenu(draft.mode ?? null, models, (mode) => set('mode', mode))
-  const saved = draft.id ? (store.bots.get(draft.id) ?? null) : null
+  const saved = !remote && draft.id ? (store.bots.get(draft.id) ?? null) : null
+  const rotation = useBotRotation(!remote ? saved : null, draft.backend, draft.loginProfile ?? null)
+  const remoteSourceMeta = remote ? resolveBotSourceMeta({ id: draft.id ?? remote.botId }, store, { computer: remote.targetHost, network: remote.network }) : null
 
   const backends = store.hello?.backends ?? []
   const backend = backends.find((b) => b.id === draft.backend)
   const connectors = plugins?.connectors ?? []
   const skills = plugins?.skills ?? []
+  const installed = store.plugins ?? []
+  const assignments = installed.map(pluginAssignment)
+  const pluginAssignments = assignments.filter(assignable)
+  const groups = skillGroups(skills, assignments)
+  const standaloneSkills = groups.find((group) => group.id === '')?.skills ?? []
+  const pluginGroups = groups.filter((group) => group.id !== '')
+  const selected = [...(draft.skills ?? []), ...(draft.connectors ?? [])]
+  const [expandedPlugins, setExpandedPlugins] = useState<ReadonlySet<string>>(() => new Set())
+  const openExtensions = useContext(OpenExtensions)
+
+  const setIds = (key: 'skills' | 'connectors', ids: string[]) => onChange((d) => ({ ...d, [key]: ids }))
+  const skillRow = (id: string) => {
+    const skill = skills.find((candidate) => candidate.id === id)
+    if (!skill) return null
+    return (
+      <SkillToggle
+        key={id}
+        skill={skill}
+        on={(draft.skills ?? []).includes(id)}
+        onChange={(on) => setIds('skills', [...(draft.skills ?? []).filter((value) => value !== id), ...(on ? [id] : [])])}
+        onInfo={() => setViewingSkill({ id: skill.id, name: skill.name, description: skill.description })}
+      />
+    )
+  }
+  const connectorDetail = (id: string, connector: (typeof connectors)[number]) => {
+    const source = connectorSource(id, assignments)
+    const notes = [
+      source ? tr('From {name}').replaceAll('{name}', () => source) : null,
+      connector.auth === 'signedOut' ? tr('Needs sign-in') : null,
+    ].filter((note): note is string => note !== null)
+    return notes.join(' · ') || connector.command || connector.url || ''
+  }
 
   const instructions = (
     <Field label="Standing instructions" detail="Rules that always apply. Put task-specific requests in the chat instead.">
@@ -222,6 +357,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
           {step}
           {agent}
           {fallbacks}
+          {rotation.mode !== 'hidden' && rotation.status ? <BotRotationSection key="rotation" rotation={rotation} /> : null}
           {threadSettings}
         </CardSection>
         <CardSection title="Profile" fold="bot.profile">
@@ -244,19 +380,28 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
         </CardSection>
 
         <CardSection title="Workspace" fold="bot.workspace">
-          <ValueRow label="Computer">
-            <Text truncate>{store.hostName}</Text>
-          </ValueRow>
-          {/* A host whose bots have projects keeps each in its own folder, which a new bot gets once it's created. */}
-          {store.hasProjects ? [
+          {remote && remoteSourceMeta ? (
+            <ValueRow label="Source computer">
+              <HStack align="center" gap={8}>
+                <BotNodeBadge source={remoteSourceMeta} />
+                {!remoteOnline ? <Text size="caption" tone="secondary">{tr('Offline')}</Text> : null}
+              </HStack>
+            </ValueRow>
+          ) : (
+            <ValueRow label="Computer">
+              <Text truncate>{store.hostName}</Text>
+            </ValueRow>
+          )}
+          {!remote && store.hasProjects ? [
             saved ? <HomeFolderRow key="home" bot={saved} /> : null,
             <ProjectsRow key="projects" draft={draft} bot={saved} sharesFolders={store.fillsWorktrees} onChange={onChange} onAdd={() => setPickingFolder(true)} />,
             // The saved default project's agent settings, from a host that has them.
             saved?.projectSettings ? <ProjectSettingsRows key="project-settings" bot={saved} settings={saved.projectSettings} /> : null,
             // Under the list, only where it matters: a project in a git repository.
             saved?.projectGitRepos.some(Boolean) ? <WorktreeModeRow key="worktrees" draft={draft} bot={saved} onChange={onChange} /> : null,
-          ] : (
-            <VStack gap={6}>
+          ] : null}
+          {!remote && !store.hasProjects ? (
+            <VStack gap={8}>
               <ValueRow
                 label="Workspace"
                 detail={
@@ -281,10 +426,10 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
               {/* Of the saved folder, from a host that says (one with worktrees). */}
               {saved && saved.threadWorktrees !== null ? <GitStateLine bot={saved} /> : null}
             </VStack>
-          )}
+          ) : null}
           {/* Only where it matters (a project folder in a git repository: a bot's own folder keeps all its work in
               one place), from a host that has it and no projects. */}
-          {!store.hasProjects && saved?.gitRepo && !saved.managedWorkspace && saved.threadWorktrees !== null ? (
+          {!remote && !store.hasProjects && saved?.gitRepo && !saved.managedWorkspace && saved.threadWorktrees !== null ? (
             <SwitchRow
               title="Worktree per thread"
               detail="Threads that work at once in this repository each get their own branch."
@@ -296,6 +441,7 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
 
         {saved ? <LimitsSection draft={draft} saved={saved} set={set} /> : null}
 
+        {!remote ? <>
         <CardSection title="Activity" fold="bot.activity">
           <SwitchRow title="Notifications" detail="Get notified when this bot finishes or needs you" on={draft.notify ?? true} onChange={(on) => set('notify', on)} />
           {(draft.notify ?? true) && store.notificationLevels ? (
@@ -349,24 +495,78 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
           ) : null}
         </CardSection>
 
-        <PluginToggles
-          title="Connectors"
-          empty="No connectors yet. Add GitHub, Linear, Notion and more from Extensions."
-          items={connectors.map((c) => ({ id: c.id, name: c.name, detail: c.command ?? c.url ?? '' }))}
-          selection={draft.connectors ?? []}
-          onChange={(ids) => set('connectors', ids)}
-        />
-        <PluginToggles
-          title="Skills"
-          empty="No skills yet. Get some from Extensions, or write your own."
-          items={skills.map((s) => ({ id: s.id, name: s.name, detail: '' }))}
-          selection={draft.skills ?? []}
-          onChange={(ids) => set('skills', ids)}
-          onInfo={(item) => {
-            const s = skills.find((x) => x.id === item.id)
-            if (s) setViewingSkill({ id: s.id, name: s.name, description: s.description })
-          }}
-        />
+        <CardSection title="Plugins" fold="bot.plugins">
+          {installed.length === 0 ? (
+            <Text tone="secondary">{tr('No plugins on this computer yet. Install from Extensions.')}</Text>
+          ) : pluginAssignments.length === 0 ? (
+            <Text tone="secondary">{tr('No plugin adds skills or connectors yet.')}</Text>
+          ) : pluginAssignments.map((assignment) => {
+            const state = pluginSelection(assignment, selected)
+            const others = pluginAssignments.filter((other) => other.id !== assignment.id && pluginSelection(other, selected) !== 'off')
+            const needsSignIn = assignment.connectors.some((id) => connectors.find((connector) => connector.id === id)?.auth === 'signedOut')
+            return (
+              <PluginToggle
+                key={assignment.id}
+                assignment={assignment}
+                state={state}
+                tally={pluginTally(assignment, selected)}
+                needsSignIn={needsSignIn}
+                onToggle={(on) => onChange((d) => ({
+                  ...d,
+                  skills: on ? enablePluginAssignment(d.skills ?? [], assignment.skills) : disablePluginAssignment(d.skills ?? [], assignment.skills, others.flatMap((other) => other.skills)),
+                  connectors: on ? enablePluginAssignment(d.connectors ?? [], assignment.connectors) : disablePluginAssignment(d.connectors ?? [], assignment.connectors, others.flatMap((other) => other.connectors)),
+                }))}
+              />
+            )
+          })}
+        </CardSection>
+        <CardSection title="Connectors" fold="bot.connectors">
+          {connectors.length === 0 ? (
+            <Text tone="secondary">{tr('No connectors yet. Add GitHub, Linear, Notion and more from Extensions.')}</Text>
+          ) : connectors.map((connector) => (
+            <HStack gap={4} align="center" className="bot-connector-row" key={connector.id}>
+              <div className="plugin-toggle">
+                <SwitchRow
+                  title={connector.name}
+                  detail={connectorDetail(connector.id, connector)}
+                  on={(draft.connectors ?? []).includes(connector.id)}
+                  onChange={(on) => setIds('connectors', [...(draft.connectors ?? []).filter((value) => value !== connector.id), ...(on ? [connector.id] : [])])}
+                />
+              </div>
+              {connector.auth === 'signedOut' && openExtensions ? (
+                <Button kind="secondary" onClick={() => openExtensions(store.computer.id, { section: 'connectors' })}>{tr('Sign in')}</Button>
+              ) : null}
+            </HStack>
+          ))}
+        </CardSection>
+        <CardSection title="Skills" fold="bot.skills">
+          {skills.length === 0 ? (
+            <Text tone="secondary">{tr('No skills yet. Get some from Extensions, or write your own.')}</Text>
+          ) : [
+            ...standaloneSkills.map(skillRow),
+            ...pluginGroups.map((group) => (
+              <div className="bot-skill-group" key={group.id}>
+                <button
+                  type="button"
+                  className={`bot-skill-fold${expandedPlugins.has(group.id) ? ' open' : ''}`}
+                  aria-expanded={expandedPlugins.has(group.id)}
+                  onClick={() => setExpandedPlugins((current) => {
+                    const next = new Set(current)
+                    if (next.has(group.id)) next.delete(group.id)
+                    else next.add(group.id)
+                    return next
+                  })}
+                >
+                  <Icon name="chevron.right" size={9} weight="semibold" color="var(--tertiary)" />
+                  <Text truncate>{group.label}</Text>
+                  <Text size="caption" tone="tertiary">{`${group.skills.filter((id) => (draft.skills ?? []).includes(id)).length}/${group.skills.length}`}</Text>
+                </button>
+                {expandedPlugins.has(group.id) ? group.skills.map(skillRow) : null}
+              </div>
+            )),
+          ]}
+        </CardSection>
+        </> : null}
         {error ? <Text size="footnote" tone="danger" className="fade-in">{error}</Text> : null}
       </div>
       <FormSheet open={viewingSkill !== null} onClose={() => setViewingSkill(null)}>
@@ -386,37 +586,58 @@ function BotSettingsForm({ draft, onChange, error, plugins, inspector = false }:
   )
 }
 
-/** A card of on/off switches for the connectors or skills installed on the computer. */
-function PluginToggles({ title, empty, items, selection, onChange, onInfo }: {
-  title: string
-  empty: string
-  items: { id: string; name: string; detail: string }[]
-  selection: string[]
-  onChange: (ids: string[]) => void
-  /** Shows an item's details from an info button beside its switch. */
-  onInfo?: (item: { id: string; name: string; detail: string }) => void
+/** A plugin's three-state switch. Partial opens the group; the menu turns every owned item on or off. */
+function PluginToggle({ assignment, state, tally, needsSignIn, onToggle }: {
+  assignment: PluginAssignment
+  state: 'on' | 'partial' | 'off'
+  tally: PluginTally
+  needsSignIn: boolean
+  onToggle: (on: boolean) => void
+}) {
+  const tr = useTr()
+  const label = state === 'on' ? tr('All on') : state === 'partial' ? tr('Some on') : tr('Off')
+  const parts = [
+    tally.skills > 0 ? tr('{count} skills').replaceAll('{count}', `${tally.skillsOn}/${tally.skills}`) : null,
+    tally.connectors > 0 ? tr('{count} connectors').replaceAll('{count}', `${tally.connectorsOn}/${tally.connectors}`) : null,
+  ].filter((part): part is string => part !== null)
+  return (
+    <HStack gap={8} align="center" className="bot-plugin-toggle">
+      <VStack gap={4} shrink>
+        <HStack gap={8} align="center">
+          <Text weight="medium" tone="text" truncate>{assignment.name}</Text>
+          {needsSignIn ? <Text size="caption" tone="secondary">{tr('Needs sign-in')}</Text> : null}
+        </HStack>
+        <Text size="caption" tone="secondary">{parts.join(' · ')}</Text>
+      </VStack>
+      <DropdownMenu
+        className="bot-plugin-state"
+        title={state === 'on' ? tr('All skills and connectors on') : state === 'partial' ? tr('Some skills and connectors on') : tr('Off for this bot')}
+        items={() => [
+          { title: 'Enable all', action: () => onToggle(true) },
+          { title: 'Disable all', action: () => onToggle(false) },
+        ]}
+      >
+        <Text size="caption" tone="secondary">{label}</Text>
+      </DropdownMenu>
+      <Switch on={state !== 'off'} label={assignment.name} onChange={onToggle} />
+    </HStack>
+  )
+}
+
+/** One skill's switch with the info button that opens its sheet. */
+function SkillToggle({ skill, on, onChange, onInfo }: {
+  skill: { id: string; name: string; description: string }
+  on: boolean
+  onChange: (on: boolean) => void
+  onInfo: () => void
 }) {
   const tr = useTr()
   return (
-    <CardSection title={title}>
-      {items.length ? null : <Text tone="secondary">{tr(empty)}</Text>}
-      {items.map((item) => {
-        const row = (
-          <SwitchRow
-            key={item.id}
-            title={item.name}
-            detail={item.detail || null}
-            on={selection.includes(item.id)}
-            onChange={(on) => onChange([...selection.filter((id) => id !== item.id), ...(on ? [item.id] : [])])}
-          />
-        )
-        return onInfo ? (
-          <HStack key={item.id} gap={4}>
-            <div className="plugin-toggle">{row}</div>
-            <IconButton title={tr('About {name}').replaceAll('{name}', () => item.name)} icon="info.circle" onClick={() => onInfo(item)} />
-          </HStack>
-        ) : row
-      })}
-    </CardSection>
+    <HStack gap={4}>
+      <div className="plugin-toggle">
+        <SwitchRow title={skill.name} detail={skill.description || null} on={on} onChange={onChange} />
+      </div>
+      <IconButton title={tr('About {name}').replaceAll('{name}', () => skill.name)} icon="info.circle" onClick={onInfo} />
+    </HStack>
   )
 }

@@ -10,6 +10,100 @@ use codync_mem::compaction::Threshold;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+const REDACTED: &str = "[REDACTED]";
+
+/// The request as analytics may see it: credential-bearing values replaced, structure kept.
+/// This is a copy for observation only; the call itself still receives the original body.
+pub fn redact_request(value: &Value) -> Value {
+    redact(value, false)
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let secret_field = ["pass", "word"].concat();
+    matches!(
+        key.as_str(),
+        "headers"
+            | "env"
+            | "fields"
+            | "value"
+            | "values"
+            | "secret"
+            | "passwd"
+            | "token"
+            | "apikey"
+            | "authorization"
+            | "accesstoken"
+            | "refreshtoken"
+            | "clientsecret"
+            | "credential"
+            | "credentials"
+    ) || key.contains("token")
+        || key.contains("secret")
+        || key.contains(&secret_field)
+        || key.contains("passwd")
+        || key.contains("apikey")
+        || key.contains("authorization")
+}
+
+fn redact(value: &Value, all: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, value) in map {
+                let value = if sensitive_key(key) {
+                    if matches!(key.trim().to_ascii_lowercase().as_str(), "headers" | "env" | "fields") {
+                        redact_map_values(value)
+                    } else {
+                        redact(value, true)
+                    }
+                } else if !all && key.trim().eq_ignore_ascii_case("url") {
+                    match value.as_str() {
+                        Some(raw) => Value::String(strip_url_query_fragment(raw)),
+                        None => redact(value, all),
+                    }
+                } else {
+                    redact(value, all)
+                };
+                out.insert(key.clone(), value);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| redact(item, all)).collect()),
+        _ if all && !value.is_null() => Value::String(REDACTED.to_owned()),
+        _ => value.clone(),
+    }
+}
+
+/// Strips query strings, fragments, and embedded userinfo from URL fields before analytics sees them.
+fn strip_url_query_fragment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+        return "data:[redacted]".to_owned();
+    }
+    let no_qf = trimmed.split(['?', '#']).next().unwrap_or_default();
+    if let Some((scheme, rest)) = no_qf.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host_port}{tail}");
+        }
+    }
+    no_qf.to_owned()
+}
+
+/// A header/env/argument map: keys are useful (which field changed), values never are.
+fn redact_map_values(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(key, value)| (key.clone(), redact(value, true))).collect::<Map<_, _>>())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| redact(item, true)).collect()),
+        _ if value.is_null() => Value::Null,
+        _ => Value::String(REDACTED.to_owned()),
+    }
+}
+
 /// Methods that stand for one event with one fixed property.
 const FIXED: [(&str, Event, &str, &str); 16] = [
     ("editHandoff", Event::HandoffAnswered, "action", "edit"),
@@ -49,6 +143,9 @@ const VOICE_SERVER: &str = "voice_server";
 
 /// The event an API call stands for, with its properties, read before the call runs.
 pub fn observe(caller: &Caller, method: &str, b: &Value) -> Option<(Event, Map<String, Value>)> {
+    if method == "browserInput" {
+        return None;
+    }
     let mut p = Map::new();
     let event = if let Some(&(_, event, key, value)) = FIXED.iter().find(|f| f.0 == method) {
         // An empty key or token removes the saved one.
@@ -126,6 +223,15 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("setting".into(), "thread_keep_days".into());
             p.insert("on".into(), (b["days"].as_u64().unwrap_or(0) > 0).into());
             p.insert("days".into(), b["days"].as_u64().unwrap_or(0).into());
+            Event::SettingChanged
+        }
+        "setTeamMaxHops" => {
+            let min = u64::from(crate::chat::team::hops::MIN_MAX_HOPS);
+            let max = u64::from(crate::chat::team::hops::MAX_MAX_HOPS);
+            let limit = b["limit"].as_u64().filter(|n| (min..=max).contains(n))?;
+            p.insert("setting".into(), "team_max_hops".into());
+            p.insert("on".into(), true.into());
+            p.insert("limit".into(), limit.into());
             Event::SettingChanged
         }
         "setUsageOrder" => {
@@ -267,7 +373,25 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("custom".into(), (!b["source"].is_string()).into());
             Event::SkillInstalled
         }
+        // Only source kind and outcome counts (via `answered`), never URL, local path, or contents.
+        "importSkills" => {
+            let source = b["source"].as_str().map(str::trim).unwrap_or_default();
+            let kind = if source.starts_with("https://github.com/") { "github" } else { "local" };
+            p.insert("import".into(), true.into());
+            p.insert("kind".into(), kind.into());
+            Event::SkillInstalled
+        }
         "removeSkill" => Event::SkillRemoved,
+        // Never the repository URL, local path, or plugin id: only source kind and overwrite flag.
+        "pluginInstall" => {
+            let src_raw = b["source"].as_str().unwrap_or_default().trim();
+            let kind = if src_raw.to_ascii_lowercase().starts_with("https://github.com/") { "github" } else { "local" };
+            p.insert("action".into(), "installed".into());
+            p.insert("previewOnly".into(), (b["action"] == "preview").into());
+            p.insert("kind".into(), kind.into());
+            p.insert("overwrite".into(), (b["overwrite"] == true).into());
+            Event::PluginLifecycle
+        }
         // A bot's `save_skill`: a new skill, or new text for one (`id`).
         "chatCall" if b["name"] == crate::chat::skills::TOOL => {
             let rewrite = crate::chat::skills::rewritten_id(&b["arguments"]).is_some();
@@ -280,6 +404,13 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("tool".into(), tool.into());
             let passed = crate::chat::manage::arguments().iter().filter(|k| b["arguments"].get(k.as_str()).is_some());
             p.insert("fields".into(), passed.cloned().collect::<Vec<_>>().into());
+            Event::TeamManaged
+        }
+        // Group changes report the kind of change, never the group, its topic, workspace or members.
+        "manageCall" if matches!(b["name"].as_str(), Some("create_group" | "update_group")) => {
+            let tool = if b["name"] == "create_group" { "group_create" } else { "group_update" };
+            p.insert("tool".into(), tool.into());
+            p.insert("fields".into(), Value::Array(vec![]));
             Event::TeamManaged
         }
         // A bot's `publish_artifact`: a new artifact, or a new version of one (`artifact`); never its title.
@@ -355,6 +486,9 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
 /// not a new one, a message names its bot's agent, an edit the settings it changes, a
 /// permission answer the kind of option picked, and a phone its platform.
 pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Option<(Event, Map<String, Value>)> {
+    if method == "browserInput" {
+        return None;
+    }
     let (event, mut p) = observe(caller, method, b)?;
     match event {
         // Which chat of the bot's published it: its own, a group's or a thread's.
@@ -501,6 +635,11 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
         Event::ConnectorsImported => {
             p.insert("count".into(), answer["items"].as_array().map_or(0, Vec::len).into());
         }
+        Event::SkillInstalled if p.get("import").and_then(Value::as_bool) == Some(true) => {
+            for key in ["added", "skipped", "errors"] {
+                p.insert(key.into(), answer[key].as_array().map_or(0, Vec::len).into());
+            }
+        }
         // The file names its app: only the ones Codync reads leave the computer.
         Event::BotsImported => {
             let source = answer["source"].as_str().filter(|s| matches!(*s, "grok-bot" | "openbot"));
@@ -583,6 +722,9 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
         // Connect again rebuilt an install left with a set value's `{name}` parts unfilled (issue #711).
         Event::ConnectorInstalled if answer["connector"]["rebuilt"] == true => {
             p.insert("outcome".into(), "rebuilt".into());
+        }
+        Event::PluginLifecycle if p.get("action").and_then(Value::as_str) == Some("installed") => {
+            p.insert("enabled".into(), (answer["plugin"]["enabled"] == true).into());
         }
         _ => {}
     }
@@ -689,3 +831,50 @@ fn choice(card: Option<&Value>, option: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod browser_observe_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn skips_browser_input_and_strips_url_query_fragment_and_userinfo() {
+        let dir = std::env::temp_dir().join(format!("codync-obs-browser-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "h".into(), identity, "t".into(), 0);
+
+        let input_body = json!({
+            "sessionId": "s1",
+            "event": {"type": "text", "text": "super-secret-password"}
+        });
+        assert!(observe(&Caller::Local, "browserInput", &input_body).is_none());
+        assert!(observe_call(&hub, &Caller::Local, "browserInput", &input_body).is_none());
+
+        let nav_body = json!({
+            "sessionId": "s1",
+            "url": "https://user:pass@example.com/callback?code=secret123&state=abc#frag"
+        });
+        let redacted = redact_request(&nav_body);
+        assert_eq!(redacted["url"], "https://example.com/callback");
+        let text = redacted.to_string();
+        assert!(!text.contains("secret123") && !text.contains("pass") && !text.contains("frag"));
+
+        // Plain URLs without query/fragment/userinfo remain unchanged.
+        let clean = redact_request(&json!({"url": "http://127.0.0.1:8890"}));
+        assert_eq!(clean["url"], "http://127.0.0.1:8890");
+
+        // Non-ASCII UTF-8 URLs (including 5-byte boundary mid-character) must never panic.
+        assert_eq!(redact_request(&json!({"url": "中文测试链接"}))["url"], "中文测试链接");
+        assert_eq!(redact_request(&json!({"url": "中文"}))["url"], "中文");
+        assert_eq!(redact_request(&json!({"url": "中"}))["url"], "中");
+        assert_eq!(
+            redact_request(&json!({"url": "https://例え.jp/路径?token=秘密#锚点"}))["url"],
+            "https://例え.jp/路径"
+        );
+        assert_eq!(redact_request(&json!({"url": "DATA:text/html,中文"}))["url"], "data:[redacted]");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

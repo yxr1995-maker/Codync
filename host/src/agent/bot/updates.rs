@@ -56,10 +56,20 @@ impl Actor {
                 self.background_lost();
             }
             Some(Incoming::Update(update)) => {
-                if !self.on_session_wide(&update)
-                    && update.session.as_deref() == self.turn_session.as_deref()
-                    && self.turn.is_some()
-                {
+                let in_turn = self.turn.is_some() && update.session.as_deref() == self.turn_session.as_deref();
+                let background = match &update.event {
+                    Event::Task(_) => true,
+                    Event::Other(value) => codync_agent::events::is_background_update(value),
+                    _ => false,
+                };
+                // Background work shares the prompt session and lives on after this turn. Its updates must not hold
+                // this turn's watchdog open; every other update on the turn session is activity, including ones
+                // that produce no chat entry (usage, compaction, mode changes, or a later adapter event).
+                if in_turn && !background {
+                    self.touch_progress();
+                }
+                let session_wide = self.on_session_wide(&update);
+                if !session_wide && in_turn {
                     self.on_update(update.event);
                 }
             }
@@ -253,8 +263,8 @@ impl Actor {
     }
 
     /// `Cmd::Approve`: Allow or Deny on a card, with what the tool will do in its details.
-    pub(super) fn ask_approval(&mut self, title: &str, detail: &str, reply: oneshot::Sender<bool>) {
-        if self.turn.is_none() {
+    pub(super) fn ask_approval(&mut self, title: &str, detail: &str, reply: oneshot::Sender<bool>, allow_idle: bool) {
+        if !allow_idle && self.turn.is_none() {
             return; // dropping `reply` refuses: no turn waits on it
         }
         self.show_card(title, approval_card(title, detail), Answer::Codync(reply));
@@ -264,7 +274,8 @@ impl Actor {
     /// its bot's chat, named by the task it works on.
     pub(super) fn add_for_user(&self, kind: EntryKind, mut data: Value) -> Option<Entry> {
         let Some(mark) = crate::chat::work::mark(&self.hub.store, &self.cfg) else {
-            return self.add(kind, self.turn.unwrap_or(0), data);
+            let turn = self.turn.unwrap_or_else(|| self.hub.store.max_turn(&self.cfg.id));
+            return self.add(kind, turn, data);
         };
         mark.apply(&mut data);
         self.hub.add_entry(&Lane::main(&mark.bot), kind, self.hub.store.max_turn(&mark.bot), &data)
@@ -362,11 +373,19 @@ impl Actor {
             e.data["selected"] = option_id.into();
             self.hub.set_entry(entry_id, &e.data);
         }
-        if self.perms.is_empty() && self.asked.is_empty() && self.turn.is_some() {
-            self.hub.set_runtime(&self.cfg.id, |r| {
-                r.status = BotStatus::Working;
-                r.activity = "Continuing…".into();
-            });
+        if self.perms.is_empty() && self.asked.is_empty() {
+            if self.turn.is_some() {
+                self.touch_progress();
+                self.hub.set_runtime(&self.cfg.id, |r| {
+                    r.status = BotStatus::Working;
+                    r.activity = "Continuing…".into();
+                });
+            } else {
+                self.hub.set_runtime(&self.cfg.id, |r| {
+                    r.status = BotStatus::Idle;
+                    r.activity.clear();
+                });
+            }
         }
     }
 
@@ -374,7 +393,10 @@ impl Actor {
     /// group's (where the room reads it as the bot's message); a routine reads the turn's reply.
     /// `quote`: the message it answers.
     pub(super) fn send_to_user(&mut self, text: String, quote: Option<Value>) -> anyhow::Result<()> {
-        let data = crate::chat::replies::with_quote(json!({"text": text, "final": true}), quote);
+        let mut data = crate::chat::replies::with_quote(json!({"text": text, "final": true}), quote);
+        crate::chat::visuals::apply_to_entry_data(&mut data);
+        crate::chat::file_refs::apply_for_bot(&self.hub, &self.cfg.id, &mut data);
+        let text = data["text"].as_str().unwrap_or(&text).to_owned();
         let Some(turn) = self.turn else { return self.send_between_turns(&text, data) };
         // A background result can't be told from this turn's own send (no session in the call): it may try again later.
         if self.in_routine() || self.active_workflow.is_some() {

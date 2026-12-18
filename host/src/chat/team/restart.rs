@@ -22,6 +22,7 @@ const RECIPIENT_GONE: &str = "The recipient was deleted or hidden before it coul
 
 /// At host start, after the bots' actors and boxes: replies first, so a request this ends isn't relayed twice.
 pub fn restore(hub: &Arc<Hub>) {
+    super::remote::restore_remote_waiters(hub);
     match hub.store.unrelayed_replies() {
         Ok(requests) => requests.iter().for_each(|request| relay(hub, request)),
         Err(error) => host_error!(hub, "couldn't read the replies bots never took", error = format!("{error:#}")),
@@ -59,6 +60,10 @@ fn settle(hub: &Arc<Hub>, entry: &Entry) {
         conversation::finish(hub, &entry.id, &End::Failed(INTERRUPTED), false);
         return;
     }
+    if record.relay_parent.is_some() {
+        conversation::finish(hub, &entry.id, &End::Failed(INTERRUPTED), false);
+        return;
+    }
     let text = entry.data["text"].as_str().unwrap_or_default();
     let recipient = visible_bot(hub, &record.to);
     let name = recipient.as_ref().map_or_else(|_| hub.bot_name(&record.to), |cfg| cfg.name.clone());
@@ -86,6 +91,7 @@ fn settle(hub: &Arc<Hub>, entry: &Entry) {
             let request = BotRequest {
                 lead: String::new(),
                 access: level,
+                relay: None,
                 member: cfg.id,
                 conversation: entry.bot_id.clone(),
                 lifetime,

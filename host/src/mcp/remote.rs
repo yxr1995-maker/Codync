@@ -4,6 +4,7 @@ use crate::LockExt;
 use crate::market::health::State;
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -11,9 +12,9 @@ use tokio::sync::mpsc;
 /// `codync-host mcp remote`: a stdio MCP server that forwards every message to a remote
 /// connector with the headers and fresh sign-in token the host gives it. Speaks streamable
 /// HTTP, and falls back to the older HTTP+SSE transport when the server doesn't.
-pub async fn serve_remote(connector: String, port: u16) -> Result<()> {
+pub async fn serve_remote(connector: String, bot: Option<String>, port: u16) -> Result<()> {
     let token = super::local_token();
-    let remote = Remote::new(port, token.trim().to_owned(), connector);
+    let remote = Remote::new(port, token.trim().to_owned(), connector).for_bot(bot);
     // Both transports answer through one writer: the SSE one answers from its own stream.
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -75,6 +76,7 @@ struct Remote {
     port: u16,
     token: String,
     connector: String,
+    bot: Option<String>,
     // Sessions and legacy posting endpoints belong to the first connection this proxy used: the one the agent
     // initialized against.
     endpoint: std::sync::Mutex<Option<Connection>>,
@@ -89,12 +91,15 @@ struct Heard {
     revision: String,
     /// How many times the host cleared this connector's outcome when the target was read.
     epoch: Option<u64>,
+    /// Whether this proxy has already notified the current chat for `State::Rejected` in this `(revision, epoch)`.
+    notified_rejected: bool,
 }
 
 /// What the server did with a message, in words the agent reads; `connectorHealth` reads only its kind and status.
 #[derive(Debug)]
 enum Upstream {
     Answered { at: String, status: reqwest::StatusCode },
+    HeaderRejected { message: &'static str, status: reqwest::StatusCode },
     Unreachable { at: String, error: String },
 }
 
@@ -102,6 +107,7 @@ impl std::fmt::Display for Upstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Answered { at, status } => write!(f, "{at} answered {status}"),
+            Self::HeaderRejected { message, .. } => f.write_str(message),
             Self::Unreachable { at, error } => write!(f, "can't reach {at}: {error}"),
         }
     }
@@ -128,6 +134,7 @@ fn outcome(result: &Result<Vec<Value>>) -> Option<(State, Option<u16>)> {
         Upstream::Answered { status, .. } if matches!(status.as_u16(), 401 | 403) => {
             (State::Rejected, Some(status.as_u16()))
         }
+        Upstream::HeaderRejected { status, .. } => (State::Rejected, Some(status.as_u16())),
         Upstream::Answered { status, .. } => (State::Failed, Some(status.as_u16())),
         Upstream::Unreachable { .. } => (State::Failed, None),
     })
@@ -174,6 +181,7 @@ impl Endpoint {
 struct Target {
     url: String,
     headers: reqwest::header::HeaderMap,
+    oauth: bool,
     /// On a cloud computer: the keeper's grant the URL is under.
     base: Option<String>,
     /// The user edited the connection since this proxy first used it (`Edited::Adopt` only).
@@ -184,6 +192,19 @@ struct Target {
 /// (`Cmd::RefreshTools`), with a proxy on the new settings.
 const SETTINGS_CHANGED: &str =
     "The connector connection settings changed. Its tools reconnect with the new settings from the next turn.";
+
+const HEADER_401: &str =
+    "Remote connector returned 401 Unauthorized; check or update its header credentials in Extensions.";
+
+fn no_redirect_http() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("TLS setup failed: install the ca-certificates package")
+    });
+    &CLIENT
+}
 
 /// What a request does when the user edited the connector's connection since this proxy first used it.
 #[derive(Clone, Copy, PartialEq)]
@@ -201,27 +222,43 @@ impl Remote {
             port,
             token,
             connector,
+            bot: None,
             endpoint: std::sync::Mutex::new(None),
             heard: std::sync::Mutex::new(Heard::default()),
         }
     }
 
-    /// Tells the host how the server answered when that isn't what it has recorded (`connectorHealth`). Awaited
-    /// before the reply goes out, so a check that stops this proxy right after (`connectorVerify`) still records it;
-    /// only a change waits, which is rare.
+    fn for_bot(mut self, bot: Option<String>) -> Self {
+        self.bot = bot;
+        self
+    }
+
+    /// Tells the host how the server answered when that isn't what it has recorded (`connectorHealth`),
+    /// or once per chat session when `State::Rejected` should notify the bot's chat. Awaited
+    /// before the reply goes out, so a check that stops this proxy right after (`connectorVerify`) still records it.
     async fn report(&self, result: &Result<Vec<Value>>) {
         let Some((state, status)) = outcome(result) else { return };
         let (revision, epoch) = {
             let mut heard = self.heard.locked();
-            if heard.state.unwrap_or(State::Ok) == state {
+            let same_state = heard.state.unwrap_or(State::Ok) == state;
+            let notify_chat = state == State::Rejected && self.bot.is_some() && !heard.notified_rejected;
+            if same_state && !notify_chat {
                 return;
             }
             heard.state = Some(state);
+            if state == State::Rejected && self.bot.is_some() {
+                heard.notified_rejected = true;
+            } else if state == State::Ok {
+                heard.notified_rejected = false;
+            }
             (heard.revision.clone(), heard.epoch)
         };
-        let body =
+        let mut body =
             json!({"id": self.connector, "authRevision": revision, "epoch": epoch, "state": state, "status": status});
-        let sent = crate::http()
+        if let Some(bot) = &self.bot {
+            body["botId"] = json!(bot);
+        }
+        let sent = crate::local_http()
             .post(format!("http://127.0.0.1:{}/api/connectorHealth", self.port))
             .bearer_auth(&self.token)
             .json(&body)
@@ -235,10 +272,14 @@ impl Remote {
 
     /// The connector's URL and headers, with a fresh sign-in token (`stale` forces a refresh).
     async fn target(&self, stale: bool, edited: Edited) -> Result<Target> {
-        let res = crate::http()
+        let mut req_body = json!({"id": self.connector, "stale": stale});
+        if let Some(bot) = &self.bot {
+            req_body["botId"] = json!(bot);
+        }
+        let res = crate::local_http()
             .post(format!("http://127.0.0.1:{}/api/connectorTarget", self.port))
             .bearer_auth(&self.token)
-            .json(&json!({"id": self.connector, "stale": stale}))
+            .json(&req_body)
             .timeout(Duration::from_secs(30))
             .send()
             .await
@@ -268,26 +309,33 @@ impl Remote {
                 reqwest::header::HeaderValue::from_str(v.as_str().unwrap_or_default())?,
             );
         }
-        *self.heard.locked() = Heard {
-            state: serde_json::from_value(target["health"].clone()).ok(),
-            revision: target["authRevision"].as_str().unwrap_or_default().to_owned(),
-            epoch: target["healthEpoch"].as_u64(),
-        };
+        {
+            let mut heard = self.heard.locked();
+            let state = serde_json::from_value(target["health"].clone()).ok();
+            let revision = target["authRevision"].as_str().unwrap_or_default().to_owned();
+            let epoch = target["healthEpoch"].as_u64();
+            let keep_notified = heard.notified_rejected
+                && state == Some(State::Rejected)
+                && heard.revision == revision
+                && heard.epoch == epoch;
+            *heard = Heard { state, revision, epoch, notified_rejected: keep_notified };
+        }
         let base = target["base"].as_str().map(str::to_owned);
-        Ok(Target { url: target["url"].as_str().unwrap_or_default().to_owned(), headers, base, moved })
+        let oauth = target["oauth"].as_bool() == Some(true);
+        Ok(Target { url: target["url"].as_str().unwrap_or_default().to_owned(), headers, oauth, base, moved })
     }
 
     /// Sends one message over streamable HTTP; returns what the server answered (JSON, or
     /// the events of an SSE stream). None: the server doesn't speak streamable HTTP.
     async fn forward(&self, msg: &Value, session: &mut Option<String>) -> Result<Option<Vec<Value>>> {
         for stale in [false, true] {
-            let Target { url, headers, moved, .. } = self.target(stale, Edited::Adopt).await?;
+            let Target { url, headers, oauth, moved, .. } = self.target(stale, Edited::Adopt).await?;
             if moved {
                 // ponytail: the new server never saw this agent's `initialize`, so one that needs a session refuses
                 // (below) for the rest of the turn; replay the agent's own one here if that proves too blunt.
                 *session = None;
             }
-            let mut req = crate::http()
+            let mut req = no_redirect_http()
                 .post(&url)
                 .headers(headers)
                 .header("accept", "application/json, text/event-stream")
@@ -298,7 +346,10 @@ impl Remote {
             }
             let res = req.send().await.map_err(|e| unreachable(&url, &e))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                return Err(Upstream::HeaderRejected { message: HEADER_401, status: res.status() }.into());
             }
             if res.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() && !stale {
                 // The server forgot our session; start over without it.
@@ -344,8 +395,8 @@ impl Remote {
     /// (sent to `tx`); returns the URL messages are posted to and the task reading the stream.
     async fn open_legacy(&self, tx: mpsc::UnboundedSender<Value>) -> Result<(Endpoint, tokio::task::JoinHandle<()>)> {
         for stale in [false, true] {
-            let Target { url, headers, base, .. } = self.target(stale, Edited::Adopt).await?;
-            let res = crate::http()
+            let Target { url, headers, oauth, base, .. } = self.target(stale, Edited::Adopt).await?;
+            let res = no_redirect_http()
                 .get(&url)
                 .headers(headers)
                 .header("accept", "text/event-stream")
@@ -353,7 +404,10 @@ impl Remote {
                 .await
                 .map_err(|e| unreachable(&url, &e))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                return Err(Upstream::HeaderRejected { message: HEADER_401, status: res.status() }.into());
             }
             if !res.status().is_success() {
                 return Err(answered(&url, res.status()));
@@ -392,9 +446,9 @@ impl Remote {
     /// a server that answers in the body is heard too.
     async fn post_legacy(&self, endpoint: &Endpoint, msg: &Value) -> Result<Vec<Value>> {
         for stale in [false, true] {
-            let Target { headers, base, .. } = self.target(stale, Edited::Refuse).await?;
+            let Target { headers, oauth, base, .. } = self.target(stale, Edited::Refuse).await?;
             let endpoint = endpoint.url(base.as_deref())?;
-            let res = crate::http()
+            let res = no_redirect_http()
                 .post(&endpoint)
                 .headers(headers)
                 .json(msg)
@@ -403,7 +457,10 @@ impl Remote {
                 .await
                 .map_err(|e| unreachable(&endpoint, &e))?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED && !stale {
-                continue;
+                if oauth {
+                    continue;
+                }
+                return Err(Upstream::HeaderRejected { message: HEADER_401, status: res.status() }.into());
             }
             if !res.status().is_success() {
                 return Err(answered(&endpoint, res.status()));
@@ -480,6 +537,14 @@ mod health_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_auth_401_has_a_clear_message() {
+        assert_eq!(
+            HEADER_401,
+            "Remote connector returned 401 Unauthorized; check or update its header credentials in Extensions."
+        );
+    }
 
     #[test]
     fn legacy_endpoints_follow_each_grant() {

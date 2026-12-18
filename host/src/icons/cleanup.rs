@@ -23,10 +23,12 @@ pub(super) async fn sweep(hub: &Hub) -> Result<()> {
     let mut icons = list(&hub.store)?;
     for target in stale(&hub.store, &icons)?.into_iter().take(8) {
         let Some(icon) = icons.remove(&target) else { continue };
-        if let Err(error) = storage::delete(hub, icon.slot).await {
-            // A deleted bot's image stays until the cloud removes it. Agent icons leave the cache
-            // even when the cloud refuses (unclaimed, signed out, cloud off): their slot is
-            // overwritten when reused, and account deletion wipes every slot.
+        if super::should_sync_cloud(hub)
+            && let Err(error) = storage::delete(hub, icon.slot).await
+        {
+            // When cloud sync is active, a deleted bot's image stays until the cloud removes it.
+            // Agent icons still leave the cache (their slot is overwritten when reused, and account
+            // deletion wipes every slot). Without cloud sync, stale local slots are reclaimed directly.
             if target.starts_with("bot:") {
                 return Err(error);
             }
@@ -38,10 +40,13 @@ pub(super) async fn sweep(hub: &Hub) -> Result<()> {
     Ok(())
 }
 
-/// Targets that aren't a live bot: deleted bots, and agents (which no longer take custom icons).
+/// Targets that aren't a live bot or the user: deleted bots/groups, and agents (which no longer take custom icons).
 pub(super) fn stale(store: &Store, icons: &BTreeMap<String, Icon>) -> Result<Vec<String>> {
     let mut stale = Vec::new();
     for target in icons.keys() {
+        if target == super::USER_TARGET {
+            continue;
+        }
         if !live_bot(store, target)? {
             stale.push(target.clone());
         }

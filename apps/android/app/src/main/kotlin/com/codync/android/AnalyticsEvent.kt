@@ -191,6 +191,11 @@ internal sealed class AnalyticsEvent(val name: String) {
         override val properties get() = mapOf("action" to action.json, "from" to from.json,
             "outcome" to JsonPrimitive(if (error == null) "done" else "failed")) + listOfNotNull(error?.let { "error" to it.json })
     }
+    /** A chat video preview started from its beginning, or which step broke ([failure]); never which video. */
+    data class ChatVideoPreviewPlayed(val failure: VideoPreviewFailure? = null) : AnalyticsEvent("chat_video_preview_played") {
+        override val properties get() =
+            mapOf("outcome" to JsonPrimitive(if (failure == null) "played" else "failed")) + listOfNotNull(failure?.let { "error" to it.json })
+    }
     /** A file a bot shared in a chat saved to the phone's Downloads, or handed to the share sheet ([to]), once its download
      *  ends (a cancel reports nothing); never its name or content. */
     data class ChatFileSaved(val to: FileDestination, val error: FileSaveError? = null) : AnalyticsEvent("chat_file_saved") {
@@ -563,6 +568,7 @@ internal enum class PreviewError(override val wire: String) : CatalogValue { Loa
 
 internal enum class DevServerUse(override val wire: String) : CatalogValue { Open("open"), Copy("copy") }
 internal enum class VoiceNoteFailure(override val wire: String) : CatalogValue { Load("load"), Playback("playback") }
+internal enum class VideoPreviewFailure(override val wire: String) : CatalogValue { Load("load"), Playback("playback") }
 
 internal enum class PasteFrom(override val wire: String) : CatalogValue { Field("field"), Menu("menu") }
 internal enum class PasteFailure(override val wire: String) : CatalogValue { Unreadable("unreadable") }
@@ -628,4 +634,5 @@ internal enum class AnalyticsScreen(override val wire: String) : CatalogValue {
     Account("account"), Pairing("pairing"), VoiceSettings("voice_settings"), RemoteScreen("remote_screen"),
     Library("library"), Artifact("artifact"), Network("network"), BotComputer("bot_computer"), Thread("thread"), AllWork("all_work"), ThreadUsage("thread_usage"),
     Workflows("workflows"), Workflow("workflow"), WorkflowRun("workflowRun"), WorkflowStep("workflowStep"),
+    Plugin("plugin"),
 }

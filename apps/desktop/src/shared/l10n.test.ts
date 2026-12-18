@@ -283,3 +283,14 @@ test('dates keep the system region when the app shows the system language', () =
   assert.equal(intlLocale('en', 'nl-NL'), 'en')
   assert.equal(intlLocale('system', 'pl-PL'), 'en')
 })
+
+test('truncated preview list notice translates cleanly across Chinese and English', () => {
+  assert.equal(
+    translate('Showing first {count} previewable files.', 'zh', false),
+    '仅显示前 {count} 个可预览文件。',
+  )
+  assert.equal(
+    translate('Showing first {count} previewable files.', 'en', true),
+    'Showing first {count} previewable files.',
+  )
+})

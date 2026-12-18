@@ -173,7 +173,7 @@ fn room_to_reopen(hub: &Hub, owner: &BotConfig, tasks: &[Task], seated: bool) ->
     let hops =
         super::next_hop(hub, owner, &owner.id, &owner.id).map_err(|why| Refused::error("usage", why.to_owned()))?;
     let full = seated && super::dispatch::free_seats(hub, owner, tasks) == 0;
-    if let Some(most) = owner.max_threads.filter(|_| full) {
+    if let Some(most) = owner.max_threads.filter(|&most| most > 0 && full) {
         let why = format!(
             "all {most} of your threads at once are busy: tell_thread it again once one is free (a report comes to \
              you when one is)"

@@ -7,12 +7,12 @@ use crate::remote::identity::Identity;
 use crate::remote::push;
 use crate::screen::Screen;
 use crate::service;
-use crate::store::{BotConfig, Entry, EntryKind, Lane, Store};
+use crate::store::{BotConfig, Entry, EntryKind, Lane, RemoteGroupWorkspace, Store};
 use crate::usage::Usage;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -142,6 +142,7 @@ pub struct Hub {
     pub ceilings: crate::chat::team::Ceilings,
     /// Side questions' approval cards (`chat::side::cards`).
     pub side_cards: crate::chat::side::cards::Cards,
+    pub concurrency: crate::concurrency::Governor,
     /// The team lock: changes to the team through `manage`, one at a time.
     pub team_writes: crate::chat::manage::Writes,
     /// What outside apps' MCP calls keep while the host runs (`chat::team::control`).
@@ -195,6 +196,8 @@ pub struct Hub {
     pub cloud_synced: AtomicBool,
     pub cloud: crate::remote::cloud::Cloud,
     pub screen: Arc<Screen>,
+    /// Isolated per-bot remote browser engine and CDP bridge.
+    pub browser: Arc<crate::browser::BrowserManager>,
     /// Setup terminals (installs, sign-ins).
     pub terms: Arc<crate::agent::term::Terms>,
     /// Model lists being fetched (`agentModels`).
@@ -203,8 +206,20 @@ pub struct Hub {
     pub mcp_views: crate::agent::auth::InFlight,
     /// The programs bots keep running, and what they left running through their own shells.
     pub dev_servers: crate::dev_servers::DevServers,
+    /// Host-managed plugins runtime, manifest verification, and L2 hook dispatch.
+    pub plugins: Arc<crate::plugins::PluginManager>,
+    /// Bounded in-memory audit ring buffer for remote group workspace operations.
+    workspace_audit: Mutex<VecDeque<crate::network::workspace_proxy::WorkspaceAuditEntry>>,
+    /// Active remote group workspace binding per room thread bot id (`room.<group>.<member>`).
+    remote_workspaces: Mutex<HashMap<String, RemoteGroupWorkspace>>,
     /// Each bot's `projectSettings`, so its snapshot never reads the disk under `emit_lock`.
     pub project_settings: crate::agent::project_settings::Cache,
+    /// Ephemeral confirmation tokens and write locks for MCP App UI RPCs (`api::mcp_ui`).
+    pub(crate) mcp_ui: crate::api::mcp_ui::McpUiState,
+    /// Login profile cross-machine sync & OAuth exclusive-ownership coordinator.
+    pub(crate) profile_sync: crate::agent::profile_sync::Coordinator,
+    /// Cross-machine read-only MCP tool and skill sharing state.
+    pub(crate) remote_share: crate::network::remote_share::State,
     /// This hub, for work a `&self` method hands to another thread.
     me: std::sync::Weak<Self>,
 }
@@ -231,56 +246,126 @@ impl Hub {
     }
 
     pub fn new(store: Store, host_id: String, identity: Identity, token: String, port: u16) -> Arc<Self> {
+        Self::with_plugins_root(store, host_id, identity, token, port, service::data_dir().join("plugins"))
+    }
+
+    pub(crate) fn with_plugins_root(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        plugins_root: std::path::PathBuf,
+    ) -> Arc<Self> {
         #[cfg(test)]
-        crate::agent::init_runtime();
-        let (events, _) = broadcast::channel(1024);
-        let screen = Arc::new(Screen::new(Screen::load_enabled(&store), events.clone()));
-        let terms = Arc::new(crate::agent::term::Terms::new(events.clone()));
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
-            project_settings: crate::agent::project_settings::Cache::default(),
-            analytics: crate::analytics::Analytics::load(&store),
-            routines: crate::routines::Routines::default(),
-            workflows: crate::workflows::Workflows::default(),
-            team: crate::chat::team::Requests::default(),
-            ceilings: crate::chat::team::Ceilings::default(),
-            side_cards: crate::chat::side::cards::Cards::default(),
-            team_writes: crate::chat::manage::Writes::default(),
-            control: crate::chat::team::control::Control::default(),
-            work: crate::chat::work::Work::default(),
-            groups: crate::chat::group::Rooms::default(),
-            conversations: Mutex::new(()),
-            network: crate::network::Network::default(),
-            waiting: crate::chat::team::remote::Waiting::default(),
-            assistant: crate::chat::team::assistant::Replies::default(),
+        let concurrency = crate::concurrency::Governor::for_tests();
+        #[cfg(not(test))]
+        let concurrency = crate::concurrency::Governor::new();
+        Self::new_with_concurrency(store, host_id, identity, token, port, plugins_root, concurrency)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_governor(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        concurrency: crate::concurrency::Governor,
+    ) -> Arc<Self> {
+        Self::new_with_concurrency(
             store,
             host_id,
             identity,
             token,
             port,
-            events,
-            emit_lock: Mutex::new(()),
-            actors: Mutex::new(()),
-            bots: Mutex::default(),
-            runtime: Mutex::default(),
-            outside: Mutex::default(),
-            phone_clients: AtomicUsize::new(0),
-            usage: Mutex::default(),
-            usage_wake: tokio::sync::Notify::new(),
-            keep_awake: Mutex::default(),
-            auth: watch::Sender::new(0),
-            pairing: Mutex::default(),
-            pairing_requests: crate::remote::pairing_requests::PairingRequests::default(),
-            connected: Mutex::default(),
-            cloud_synced: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-            adoptions: crate::agent::shim::Adoptions::default(),
-            cloud: crate::remote::cloud::Cloud::default(),
-            screen,
-            terms,
-            model_lists: crate::agent::auth::InFlight::default(),
-            mcp_views: crate::agent::auth::InFlight::default(),
-            dev_servers: crate::dev_servers::DevServers::default(),
+            service::data_dir().join("plugins"),
+            concurrency,
+        )
+    }
+
+    fn new_with_concurrency(
+        store: Store,
+        host_id: String,
+        identity: Identity,
+        token: String,
+        port: u16,
+        plugins_root: std::path::PathBuf,
+        concurrency: crate::concurrency::Governor,
+    ) -> Arc<Self> {
+        #[cfg(test)]
+        crate::agent::init_runtime();
+        let (events, _) = broadcast::channel(1024);
+        let screen = Arc::new(Screen::new(Screen::load_enabled(&store), events.clone()));
+        let terms = Arc::new(crate::agent::term::Terms::new(events.clone()));
+        let events_for_plugins = events.clone();
+        let team = crate::chat::team::Requests::default();
+        team.set_max_hops(crate::chat::team::hops::limit(&store));
+        Arc::new_cyclic(|me: &std::sync::Weak<Self>| {
+            let hub_for_browser = me.clone();
+            let browser = crate::browser::BrowserManager::new(
+                port,
+                Arc::new(move |bot_id| {
+                    hub_for_browser
+                        .upgrade()
+                        .map(|h| h.dev_servers.active(bot_id).into_iter().flat_map(|(_, ports)| ports).collect())
+                        .unwrap_or_default()
+                }),
+            );
+            Self {
+                me: me.clone(),
+                project_settings: crate::agent::project_settings::Cache::default(),
+                mcp_ui: crate::api::mcp_ui::McpUiState::default(),
+                profile_sync: crate::agent::profile_sync::Coordinator::default(),
+                remote_share: crate::network::remote_share::State::default(),
+                analytics: crate::analytics::Analytics::load(&store),
+                routines: crate::routines::Routines::default(),
+                workflows: crate::workflows::Workflows::default(),
+                team,
+                ceilings: crate::chat::team::Ceilings::default(),
+                side_cards: crate::chat::side::cards::Cards::default(),
+                concurrency,
+                team_writes: crate::chat::manage::Writes::default(),
+                control: crate::chat::team::control::Control::default(),
+                work: crate::chat::work::Work::default(),
+                groups: crate::chat::group::Rooms::default(),
+                conversations: Mutex::new(()),
+                network: crate::network::Network::default(),
+                waiting: crate::chat::team::remote::Waiting::default(),
+                assistant: crate::chat::team::assistant::Replies::default(),
+                store,
+                host_id,
+                identity,
+                token,
+                port,
+                events,
+                emit_lock: Mutex::new(()),
+                actors: Mutex::new(()),
+                bots: Mutex::default(),
+                runtime: Mutex::default(),
+                outside: Mutex::default(),
+                phone_clients: AtomicUsize::new(0),
+                usage: Mutex::default(),
+                usage_wake: tokio::sync::Notify::new(),
+                keep_awake: Mutex::default(),
+                auth: watch::Sender::new(0),
+                pairing: Mutex::default(),
+                pairing_requests: crate::remote::pairing_requests::PairingRequests::default(),
+                connected: Mutex::default(),
+                cloud_synced: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+                adoptions: crate::agent::shim::Adoptions::default(),
+                cloud: crate::remote::cloud::Cloud::default(),
+                screen,
+                browser,
+                terms,
+                model_lists: crate::agent::auth::InFlight::default(),
+                mcp_views: crate::agent::auth::InFlight::default(),
+                dev_servers: crate::dev_servers::DevServers::default(),
+                plugins: crate::plugins::PluginManager::new(plugins_root, events_for_plugins),
+                workspace_audit: Mutex::default(),
+                remote_workspaces: Mutex::default(),
+            }
         })
     }
 
@@ -301,10 +386,18 @@ impl Hub {
         crate::agent::project_settings::migrate(self);
         self.routines.restore(&self.store)?;
         crate::market::turn_on_installed_once(&self.store)?;
+        if let Err(error) = self.plugins.scan(&self.store) {
+            tracing::warn!(error = format!("{error:#}"), "plugin scan failed during startup");
+        }
         for row in self.store.bots()? {
             if row.deleted {
                 self.routines.disable_bot(&self.store, &row.config.id)?;
             } else if !row.config.is_group() {
+                if row.config.is_group_chat()
+                    && let Some(ws) = row.config.remote_group_workspace.clone()
+                {
+                    self.set_remote_workspace(&row.config.id, Some(ws));
+                }
                 self.spawn_bot(row.config);
             }
         }
@@ -320,6 +413,7 @@ impl Hub {
         crate::workflows::start(self);
         crate::analytics::start(self);
         crate::agent::term::setups::start(self);
+        self.browser.start_reaper();
         Ok(())
     }
 
@@ -356,6 +450,8 @@ impl Hub {
         if tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(tasks)).await.is_err() {
             tracing::warn!("some bots didn't stop within 5 s");
         }
+        self.plugins.shutdown_all().await;
+        self.browser.shutdown().await;
         self.dev_servers.shutdown().await;
         self.keep_awake.locked().set(false);
     }
@@ -369,6 +465,7 @@ impl Hub {
     pub fn end_turn(&self, bot_id: &str) {
         self.team.end_turn(bot_id);
         self.screen.release(bot_id);
+        self.browser.release_bot_turn(bot_id);
     }
 
     /// Whether `bot_id`'s actor runs.
@@ -406,7 +503,23 @@ impl Hub {
     // MARK: bots
 
     pub fn bot_name(&self, id: &str) -> String {
-        self.store.bot(id).ok().flatten().map_or_else(|| "A deleted bot".into(), |b| b.config.name)
+        if let Ok(Some(b)) = self.store.bot(id) {
+            return b.config.name;
+        }
+        // Cross-machine group UX expects `"Name on computer"` (directory lookup, else address parts).
+        if let Some(info) = self.network.remote_member_info(id) {
+            return format!("{} on {}", info.name, info.computer);
+        }
+        if crate::network::is_remote_address(id)
+            && let Some((agent, rest)) = id.split_once('@')
+        {
+            let computer = rest.split('.').next().unwrap_or(rest);
+            if !agent.is_empty() && !computer.is_empty() {
+                return format!("{agent} on {computer}");
+            }
+            return id.to_owned();
+        }
+        "A deleted bot".into()
     }
 
     /// Marks what the user has seen as read. Nothing new there is a no-op (a waiting approval card stays counted
@@ -505,6 +618,7 @@ impl Hub {
         // takes it again at its next computer call (`screen::lock`).
         if before.status != after.status && after.status == BotStatus::NeedsYou {
             self.screen.release(id);
+            self.browser.release_bot_turn(id);
         }
         if before.status != after.status && crate::store::is_group_chat_id(id) {
             // A group chat is its group's busy member: the group's Live Activity follows it.
@@ -635,6 +749,26 @@ impl Hub {
         self.set_entry_turn(id, None, data)
     }
 
+    /// Answers a durable decision once, broadcasting the settled card only if its pending state was won atomically.
+    pub fn answer_pending_decision(&self, id: &str, data: &Value) -> Option<Entry> {
+        let entry = {
+            let _g = self.emit_lock.locked();
+            match self.store.answer_pending_decision(id, data) {
+                Ok(Some(entry)) => {
+                    let _ = self.events.send(entry_event(&entry));
+                    Some(entry)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(error = format!("{error:#}"), entry = id, "couldn't answer durable decision");
+                    None
+                }
+            }
+        }?;
+        self.emit_bot(&entry.bot_id);
+        Some(entry)
+    }
+
     /// [`Self::set_entry`] that also moves the entry into `turn` when given.
     pub fn set_entry_turn(&self, id: &str, turn: Option<i64>, data: &Value) -> Option<Entry> {
         let old = self.store.entry(id);
@@ -741,9 +875,11 @@ impl Hub {
 
     // MARK: devices
 
-    /// Tells open channels (and the ACL publisher) that devices or pairing offers changed.
+    /// Tells open channels (and the ACL publisher) that devices or pairing offers changed,
+    /// and clears browser sessions/takeovers for devices that lost browser authorization.
     pub fn auth_changed(&self) {
         self.auth.send_modify(|g| *g += 1);
+        self.browser.revoke_unauthorized_devices(|key| crate::api::devices::may_use_browser(self, key));
     }
 
     /// Removes an authorized device: its tickets go with it and its open channels close.
@@ -758,5 +894,34 @@ impl Hub {
 
     pub fn phone_connected(&self) -> bool {
         self.phone_clients.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn record_workspace_audit(&self, entry: crate::network::workspace_proxy::WorkspaceAuditEntry) {
+        const MAX_AUDIT_ENTRIES: usize = 200;
+        let mut guard = self.workspace_audit.locked();
+        if guard.len() >= MAX_AUDIT_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn workspace_audit_entries(&self) -> Vec<crate::network::workspace_proxy::WorkspaceAuditEntry> {
+        self.workspace_audit.locked().iter().cloned().collect()
+    }
+
+    pub fn set_remote_workspace(&self, bot_id: &str, ws: Option<RemoteGroupWorkspace>) {
+        let mut guard = self.remote_workspaces.locked();
+        match ws {
+            Some(ws) => {
+                guard.insert(bot_id.to_owned(), ws);
+            }
+            None => {
+                guard.remove(bot_id);
+            }
+        }
+    }
+
+    pub fn remote_workspace_for(&self, bot_id: &str) -> Option<RemoteGroupWorkspace> {
+        self.remote_workspaces.locked().get(bot_id).cloned()
     }
 }

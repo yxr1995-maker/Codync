@@ -44,6 +44,63 @@ textarea.field-box {
 .workspace-pill-label {
   max-width: 160px;
 }
+.bot-plugin-toggle {
+  width: 100%;
+  min-width: 0;
+}
+
+.bot-plugin-state {
+  flex: none;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  color: var(--tertiary);
+  font-size: var(--text-caption);
+}
+
+.bot-plugin-state:hover {
+  background: var(--field);
+}
+
+.bot-skill-group {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
+.bot-connector-row {
+  width: 100%;
+  min-width: 0;
+}
+
+.bot-connector-row .detail-note {
+  color: var(--tertiary);
+}
+
+.bot-skill-fold {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--secondary);
+  font-size: var(--text-callout);
+}
+
+.bot-skill-fold.open svg {
+  transform: rotate(90deg);
+}
+
+.bot-skill-fold > .truncate {
+  flex: 1;
+  min-width: 0;
+}
+
+.bot-skill-fold svg {
+  transition: transform var(--hover);
+}
 /* A plugin's switch beside its info button. */
 .plugin-toggle {
   flex: 1;
@@ -179,8 +236,39 @@ textarea.field-box {
 .create-member-name {
   max-width: 100%;
 }
+.create-workspace {
+  width: 100%;
+}
+.create-workspace-pick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  transition: background-color var(--hover), transform var(--press);
+}
+.create-workspace-pick:hover {
+  background: var(--bubble-agent);
+}
+.create-workspace-row {
+  width: 100%;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+}
 .create-footer {
   padding: 12px 20px 20px;
+}
+.create-node-row {
+  width: 100%;
+  max-width: 100%;
+}
+.create-node-row .choice-picker {
+  min-width: 0;
 }
 /* A long computer name (a cloud computer's) shortens; Cancel and Create stay whole. */
 .create-footer .choice-picker {
@@ -375,13 +463,76 @@ button.member-row:hover {
   padding: 4px 20px 20px;
 }
 
+.group-workspace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  width: 100%;
+}
+
+.group-workspace-access {
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+
+.group-workspace-warning {
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
 /* Project agent settings: a group's files sit under its title. */
 .project-file-row {
   padding-left: 12px;
 }
-/* Threads at once: the number typed in under the Unlimited / Specific number choice. */
-.threads-input {
-  width: 64px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
+/* Same-engine profile rotation controls (BotRotationSection.tsx). */
+.bot-rotation-section {
+  width: 100%;
+  min-width: 0;
+}
+.bot-rotation-group {
+  width: 100%;
+  min-width: 0;
+  padding-top: 2px;
+}
+.bot-rotation-row {
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+}
+.bot-rotation-row.unavailable {
+  opacity: 0.72;
+}
+.bot-rotation-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  white-space: nowrap;
+}
+.bot-rotation-badge.attention {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+}
+.bot-rotation-reset {
+  min-height: calc(24px * var(--scale));
+  padding: 0 10px;
+  font-size: var(--text-caption);
+}
+.bot-rotation-action {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+}
+.bot-rotation-status-row {
+  min-height: 22px;
+  padding: 0 2px;
+}
+.bot-rotation-control-disabled {
+  display: inline-flex;
+  opacity: 0.4;
+  pointer-events: none;
 }

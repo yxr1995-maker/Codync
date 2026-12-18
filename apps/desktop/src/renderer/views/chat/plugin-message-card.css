@@ -1,0 +1,25 @@
+.plugin-message-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(100%, 420px);
+  margin-top: 4px;
+}
+
+.plugin-message-card-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  border: 0;
+  border-radius: var(--radius-s);
+  padding: 4px 8px;
+  background: rgba(var(--text-rgb), 0.05);
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.plugin-message-card-frame {
+  min-height: 180px;
+  border-radius: var(--radius-m);
+}

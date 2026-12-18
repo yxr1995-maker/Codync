@@ -17,14 +17,25 @@ import {
   type SharedFile,
   type Usage,
 } from '@shared/models'
+import { groupMetaForSave, parseGroupMeta, type GroupMeta } from '@shared/group-meta'
 import { normalizePullRequest, type PullRequest } from '@shared/pull-request'
 import type { CallLine } from '@shared/calls'
 import { localEntryId } from '@shared/threads'
 import { OLD_MAX_THREADS, type ThreadModel, type ThreadOptions, type ThreadSetup } from '@shared/work'
 import { normalizePlanText, type PlanText } from '@shared/plans'
 import type { Login } from '@shared/fallbacks'
-import type { HostClient } from '../client/host-client'
+import { isUnknownMethodError, type HostClient } from '../client/host-client'
+import type { NetworkView } from '@shared/network'
+import type { ConcurrencyStatus } from '@shared/concurrency'
+import type { SkillProposal, WorkflowDraft } from '@shared/distill'
+import type {
+  LoginProfileSyncStatus,
+  PushOAuthLoginProfileResult,
+  SetOAuthLoginProfileOwnershipResult,
+  SyncLoginProfilesEnvResult,
+} from '@shared/profile-sync'
 import { readSharedFile } from '../../shared/files.ts'
+import { parseRemoteAddress } from '../lib/remote-members.ts'
 import { errorText } from '../lib/error-text'
 import { latestOnly } from '../lib/latest-only'
 import { trNow } from '../lib/tr-now.ts'
@@ -38,6 +49,7 @@ import { DevServerCommands } from './dev-servers'
 import { BotSync, sleep } from './bot-sync'
 import { fileSize, filesToResend, type OutgoingFile } from './outgoing-files.ts'
 import { canRecall, canRecallStopped, refusalText, stopNotice, type RecallAnswer } from '@shared/recall'
+import { emitPluginSettingsChanged } from '../views/plugin-sandbox'
 import { refilled } from '@shared/rewind'
 
 export { builtInBackendName, type Connection } from './bot-mirror'
@@ -50,6 +62,9 @@ export interface SendOptions {
   replyTo?: ReplyQuote | null
   /** The voice call it was said in. */
   call?: string | null
+  /** Explicit group member targets selected/mentioned in the message. */
+  mentions?: string[]
+  directed?: boolean
 }
 
 /** What became of the bot's folder in a rewind (`rewind`'s `folder`). */
@@ -75,10 +90,14 @@ export class BotStore extends BotSync {
   readonly sections = new BotSections(() => this.bots, () => this.changed(), (op, undo) => this.perform(op, true, undo))
   readonly devServers = new DevServerCommands((op) => this.perform(op), (op) => this.withLink(op))
   readonly botExport = new BotExport(this)
+  readonly remoteBotsByHost = new Map<string, RemoteBotSummary[]>()
 
   override retire() { this.fileDownloads.retire(); super.retire() }
 
   private outgoingFiles = new Map<string, OutgoingFile[]>()
+  private groupMetas = new Map<string, GroupMeta>()
+  private groupMetaLoading = new Map<string, Promise<GroupMeta | null>>()
+  private groupMetaSaving = new Set<string>()
 
   /** The message sent from here last: its row in the queue scrolls into view (`QueuedMessages`). */
   lastSentNonce: string | null = null
@@ -91,9 +110,67 @@ export class BotStore extends BotSync {
     this.changed()
   }
 
-  send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null }: SendOptions = {}) {
+  groupMeta(botId: string): GroupMeta | null {
+    return this.groupMetas.get(botId) ?? null
+  }
+
+  isGroupMetaSaving(botId: string): boolean {
+    return this.groupMetaSaving.has(botId)
+  }
+
+  loadGroupMeta(botId: string): Promise<GroupMeta | null> {
+    if (this.retired) return Promise.resolve(null)
+    const inflight = this.groupMetaLoading.get(botId)
+    if (inflight) return inflight
+    const task = (async () => {
+      try {
+        const res = await this.withLink((client) => client.groupMetaGet(botId))
+        const parsed = parseGroupMeta(res.meta)
+        this.groupMetas.set(botId, parsed)
+        this.changed()
+        return parsed
+      } catch {
+        return this.groupMetas.get(botId) ?? null
+      } finally {
+        this.groupMetaLoading.delete(botId)
+      }
+    })()
+    this.groupMetaLoading.set(botId, task)
+    return task
+  }
+
+  async setGroupChatPaused(botId: string, chatPaused: boolean): Promise<boolean> {
+    if (this.retired || this.groupMetaSaving.has(botId)) return false
+    this.groupMetaSaving.add(botId)
+    this.changed()
+    try {
+      const saved = await this.withLink(async (client) => {
+        let base = this.groupMetas.get(botId)
+        if (!base) {
+          base = parseGroupMeta((await client.groupMetaGet(botId)).meta)
+        }
+        let result = await client.groupMetaSave(botId, groupMetaForSave({ ...base, chatPaused }))
+        if (result.conflict && result.current) {
+          const fresh = parseGroupMeta(result.current)
+          result = await client.groupMetaSave(botId, groupMetaForSave({ ...fresh, chatPaused }))
+        }
+        return result.meta ?? result.current ?? { ...base, chatPaused }
+      }, true)
+      this.groupMetas.set(botId, parseGroupMeta(saved))
+      this.changed()
+      return true
+    } catch (error) {
+      this.setError(errorText(error))
+      return false
+    } finally {
+      this.groupMetaSaving.delete(botId)
+      this.changed()
+    }
+  }
+
+  async send(text: string, botId: string, { files = [], nonce = crypto.randomUUID(), pasted = [], replyTo = null, call = null, mentions, directed }: SendOptions = {}): Promise<boolean> {
     const trimmed = text.trim()
-    if ((!trimmed && !files.length) || this.retired) return
+    if ((!trimmed && !files.length && !replyTo) || this.retired) return false
     this.lastSentNonce = nonce
     const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
     if (call) data.call = call
@@ -107,25 +184,25 @@ export class BotStore extends BotSync {
       turn: 0, data, createdAt: Date.now(), updatedAt: 0,
     })
     this.changed()
-    void (async () => {
-      try {
-        // Safe to repeat: the computer skips a nonce it already has.
-        const e = await this.withLink(async (client) => {
-          const pending = this.outgoingFiles.get(nonce)
-          const ids = pending ? await uploadFiles(client, botId, pending) : null
-          return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call)
-        }, true)
-        this.outgoingFiles.delete(nonce)
-        this.upsert(e)
-        this.changed()
-        // Only once it arrived, so a resend counts once.
-        noteActiveDay()
-        if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
-      } catch (error) {
-        if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
-        this.markLocal(nonce, botId, 'failed')
-      }
-    })()
+    try {
+      // Safe to repeat: the computer skips a nonce it already has.
+      const e = await this.withLink(async (client) => {
+        const pending = this.outgoingFiles.get(nonce)
+        const ids = pending ? await uploadFiles(client, botId, pending) : null
+        return client.send(botId, trimmed, nonce, ids, pasted, replyTo, call, { mentions, directed })
+      }, true)
+      this.outgoingFiles.delete(nonce)
+      this.upsert(e)
+      this.changed()
+      // Only once it arrived, so a resend counts once.
+      noteActiveDay()
+      if (!call) prefs.promptsSent.set(prefs.promptsSent.get() + 1)
+      return true
+    } catch (error) {
+      if (this.outgoingFiles.has(nonce)) this.lastError = `Couldn't send the files: ${error instanceof Error ? error.message : error}`
+      this.markLocal(nonce, botId, 'failed')
+      return false
+    }
   }
 
   /** Asks this computer to update itself while it's behind this app (`installHostUpdate`). */
@@ -142,7 +219,7 @@ export class BotStore extends BotSync {
     const files = filesToResend(entry, this.outgoingFiles)
     if (!files) return this.setError(trNow("This message's files aren't on this device anymore. Delete it and attach them again."))
     const text = entry.data.text ?? ''
-    if (!text && !files.length) return
+    if (!text && !files.length && !entry.data.replyTo) return
     this.dropEntry(entry)
     this.send(text, entry.botId, { files, nonce: entry.data.clientNonce, replyTo: entry.data.replyTo })
   }
@@ -848,8 +925,21 @@ export class BotStore extends BotSync {
   }
 
   /** Creates a group chat (or opens the one these bots already share) and selects it. */
-  async createGroup(name: string, description: string, members: string[]) {
-    const draft: GroupDraft = { kind: 'group', name, description, members }
+  async createGroup(
+    name: string,
+    description: string,
+    members: string[],
+    projects?: string[],
+    remoteWorkspaceAccess?: import('@shared/models').RemoteWorkspaceAccess,
+  ) {
+    const draft: GroupDraft = {
+      kind: 'group',
+      name,
+      description,
+      members,
+      ...(projects !== undefined ? { projects } : {}),
+      ...(remoteWorkspaceAccess !== undefined ? { remoteWorkspaceAccess } : {}),
+    }
     const res = await (await this.ready()).call<{ bot: Bot }>('createBot', draft)
     const bot = this.putHostBot(normalizeBot(res.bot))
     this.selection = bot.id
@@ -871,7 +961,7 @@ export class BotStore extends BotSync {
     const name = group.name === autoName(group.members) ? autoName(members) : group.name
     this.bots.set(group.id, { ...group, name, members })
     this.changed()
-    const draft: GroupDraft = { id: group.id, kind: 'group', name, description: group.description, members, pinned: group.pinned }
+    const draft: GroupDraft = { id: group.id, kind: 'group', name, description: group.description, members, projects: group.projects, pinned: group.pinned }
     this.perform((c) => c.call('updateBot', draft), true)
   }
 
@@ -998,6 +1088,124 @@ export class BotStore extends BotSync {
     this.onRosterChanged?.()
     this.changed()
     return bot
+  }
+
+  /** Cached remote bots returned by `listRemoteBots` for `targetHost`. */
+  getRemoteBots(targetHost: string): RemoteBotSummary[] {
+    return this.remoteBotsByHost.get(remoteHostKey(targetHost)) ?? []
+  }
+
+  /** Finds a cached remote bot on `targetHost` by UUID, network handle, or `handle@host` address. */
+  getRemoteBot(targetHost: string, botIdOrHandle: string): RemoteBotSummary | null {
+    const target = resolveRemoteBotTargetId(targetHost, botIdOrHandle)
+    const list = this.getRemoteBots(targetHost)
+    return list.find((b) => b.id === target || b.id === botIdOrHandle || b.handle === target || b.handle === botIdOrHandle) ?? null
+  }
+
+  /** Creates a bot on a paired online Codync Network peer through this host (`targetHost`). */
+  async createRemoteBot(targetHost: string, draft: BotDraft) {
+    const client = await this.ready()
+    const res = await client.call<{ bot: Record<string, unknown>; targetHost: string }>('createBot', { ...draft, targetHost }, 300_000)
+    const host = res.targetHost || targetHost
+    const summary = normalizeRemoteBotSummary(host, res.bot)
+    const key = remoteHostKey(host)
+    const prev = this.remoteBotsByHost.get(key) ?? []
+    this.remoteBotsByHost.set(key, [...prev.filter((b) => b.id !== summary.id), summary])
+    this.changed()
+    return { bot: res.bot as unknown as Bot, targetHost: host }
+  }
+
+  /** Lists all bots on a paired online Codync Network peer through this host (`targetHost`). */
+  async listRemoteBots(targetHost: string): Promise<RemoteBotSummary[]> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const client = await this.ready()
+    const res = await client.call<{ bots?: Record<string, unknown>[]; targetHost?: string }>('listRemoteBots', { targetHost: cleanHost }, 30_000)
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    const list = (res.bots ?? []).map((item) => normalizeRemoteBotSummary(resolvedHost, item))
+    this.remoteBotsByHost.set(remoteHostKey(cleanHost), list)
+    if (remoteHostKey(resolvedHost) !== remoteHostKey(cleanHost)) {
+      this.remoteBotsByHost.set(remoteHostKey(resolvedHost), list)
+    }
+    this.changed()
+    return list
+  }
+
+  /** Updates a bot on a paired online Codync Network peer (`targetHost + botId`) without touching local `this.bots`. */
+  async updateRemoteBot(targetHost: string, botId: string, draft: BotDraft): Promise<RemoteBotSummary> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const cached = this.getRemoteBot(cleanHost, botId)
+    const resolvedId = cached?.id ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const client = await this.ready()
+    const res = await client.call<{ bot: Record<string, unknown>; handle?: string | null; targetHost?: string }>(
+      'updateRemoteBot',
+      {
+        targetHost: cleanHost,
+        botId: resolvedId,
+        name: draft.name.trim(),
+        description: draft.description,
+        model: draft.model ?? null,
+        modelOptions: draft.modelOptions ?? {},
+        fallbacks: draft.fallbacks ?? [],
+        avatarColor: draft.avatarColor,
+        avatarShape: draft.avatarShape,
+      },
+      300_000,
+    )
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    const summary = normalizeRemoteBotSummary(resolvedHost, res.bot, res.handle ?? cached?.handle)
+    for (const key of new Set([remoteHostKey(cleanHost), remoteHostKey(resolvedHost)])) {
+      const prev = this.remoteBotsByHost.get(key) ?? []
+      const without = prev.filter((b) => b.id !== summary.id && b.id !== resolvedId)
+      this.remoteBotsByHost.set(key, [...without, summary])
+    }
+    if (this.network) {
+      this.network = patchNetworkAgentName(this.network, cleanHost, resolvedId, summary.handle ?? cached?.handle ?? resolvedId, summary.name)
+    }
+    this.changed()
+    return summary
+  }
+
+  /** Deletes a bot on a paired online Codync Network peer (`targetHost + botId`); only updates caches after remote confirmation. */
+  async deleteRemoteBot(targetHost: string, botId: string, reason?: string): Promise<{ deleted: boolean; botId: string; name: string; targetHost: string }> {
+    const cleanHost = targetHost.trim()
+    if (!cleanHost) throw new Error('targetHost is required')
+    const cached = this.getRemoteBot(cleanHost, botId)
+    const resolvedId = cached?.id ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const client = await this.ready()
+    const payload: Record<string, unknown> = { targetHost: cleanHost, botId: resolvedId }
+    if (reason?.trim()) payload.reason = reason.trim()
+    const res = await client.call<{ deleted?: boolean; botId?: string; handle?: string | null; name?: string; targetHost?: string }>(
+      'deleteRemoteBot',
+      payload,
+      300_000,
+    )
+    if (res.deleted === false) {
+      throw new Error("Couldn't delete bot")
+    }
+    const confirmedId = res.botId?.trim() || resolvedId
+    const confirmedHandle = res.handle ?? cached?.handle ?? resolveRemoteBotTargetId(cleanHost, botId)
+    const resolvedHost = res.targetHost?.trim() || cleanHost
+    for (const key of new Set([remoteHostKey(cleanHost), remoteHostKey(resolvedHost)])) {
+      const prev = this.remoteBotsByHost.get(key)
+      if (prev) {
+        this.remoteBotsByHost.set(
+          key,
+          prev.filter((b) => b.id !== confirmedId && b.id !== resolvedId && b.handle !== confirmedHandle),
+        )
+      }
+    }
+    if (this.network) {
+      this.network = removeNetworkAgent(this.network, cleanHost, confirmedId, confirmedHandle)
+    }
+    this.changed()
+    return {
+      deleted: true,
+      botId: confirmedId,
+      name: res.name?.trim() || cached?.name || confirmedHandle || confirmedId,
+      targetHost: resolvedHost,
+    }
   }
 
   /** Shows the agent list a call answered with. */
@@ -1127,9 +1335,202 @@ export class BotStore extends BotSync {
     return found
   }
 
+  async enablePlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'enable')
+    await this.syncPlugins(true)
+  }
+
+  async disablePlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'disable')
+    await this.syncPlugins(true)
+  }
+
+  async reloadPlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    await api.action(this.computer.id, id, 'reload')
+    await this.syncPlugins(true)
+  }
+
+  async uninstallPlugin(id: string) {
+    const api = window.codync.plugins
+    const target = this.client?.transport.pluginTarget?.()
+    if (target) api.registerTarget(this.computer.id, target)
+    const result = await api.action(this.computer.id, id, 'uninstall')
+    await this.syncPlugins(true)
+    return result
+  }
+
+  /** Reads a plugin's `_settings` object directly via Host `pluginGetSettings`. */
+  async getPluginSettings(pluginId: string): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Host is offline')
+    const res = await this.client.pluginGetSettings(pluginId)
+    const value = res?.value
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  }
+
+  /** Writes a plugin's `_settings` object via Host `pluginSetSettings` and notifies active iframes. */
+  async setPluginSettings(pluginId: string, value: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.client) throw new Error('Host is offline')
+    const res = await this.client.pluginSetSettings(pluginId, value)
+    const saved = res?.value && typeof res.value === 'object' && !Array.isArray(res.value) ? res.value : value
+    emitPluginSettingsChanged(this.computer.id, pluginId, saved)
+    return saved
+  }
+
+  /** Fetches attachment bytes from a short-lived `codync-plugin://` handle URL on behalf of views. */
+  async readPluginAttachmentHandle(handleUrl: string): Promise<Uint8Array | null> {
+    const res = await fetch(handleUrl)
+    if (!res.ok) return null
+    return new Uint8Array(await res.arrayBuffer())
+  }
+
   setSelection(id: string | null) {
     this.selection = id
     this.changed()
+  }
+
+  /** Refreshes the read-only global auto-concurrency snapshot; hides gracefully on older hosts. */
+  async refreshConcurrencyStatus(force = false): Promise<ConcurrencyStatus | null> {
+    if (this.retired || (!force && this.concurrencyUnsupported)) return null
+    const client = this.live
+    if (!client) return this.concurrencyStatus
+    try {
+      const status = await client.concurrencyStatus()
+      if (this.retired) return null
+      this.concurrencyUnsupported = false
+      this.concurrencyStatus = status
+      this.changed()
+      return status
+    } catch (error) {
+      if (this.retired) return null
+      if (isUnknownMethodError(error)) {
+        this.concurrencyUnsupported = true
+        this.concurrencyStatus = null
+        this.changed()
+        return null
+      }
+      return null
+    }
+  }
+
+  /** Refreshes distilled skill proposals and workflow drafts; degrades silently on older hosts. */
+  async refreshDistill(force = false): Promise<void> {
+    await this.loadDistillLists(force)
+  }
+
+  async getDistillRecord(id: string, kind?: 'skill' | 'workflow') {
+    return (await this.ready()).distillGet(id, kind)
+  }
+
+  async distillTrajectory(body: Record<string, unknown>) {
+    const res = await (await this.ready()).distillTrajectory(body)
+    await this.loadDistillLists(true)
+    return res
+  }
+
+  private replaceSkillProposal(proposal: SkillProposal) {
+    const exists = this.distillSkillProposals.some((item) => item.id === proposal.id)
+    this.distillSkillProposals = exists
+      ? this.distillSkillProposals.map((item) => (item.id === proposal.id ? proposal : item))
+      : [...this.distillSkillProposals, proposal]
+  }
+
+  private replaceWorkflowDraft(draft: WorkflowDraft) {
+    const exists = this.distillWorkflowDrafts.some((item) => item.id === draft.id)
+    this.distillWorkflowDrafts = exists
+      ? this.distillWorkflowDrafts.map((item) => (item.id === draft.id ? draft : item))
+      : [...this.distillWorkflowDrafts, draft]
+  }
+
+  async approveSkillProposal(body: {
+    id: string
+    name?: string
+    description?: string
+    instructions?: string
+    enableForBots?: string[]
+  }) {
+    const res = await (await this.ready()).distillApproveSkillProposal(body)
+    this.replaceSkillProposal(res.proposal)
+    this.changed()
+    void this.loadDistillLists(true)
+    return res
+  }
+
+  async dismissSkillProposal(id: string, reason?: string) {
+    const res = await (await this.ready()).distillDismissSkillProposal({ id, reason })
+    if (res.deleted) {
+      this.distillSkillProposals = this.distillSkillProposals.filter((item) => item.id !== id)
+    } else if (res.proposal) {
+      this.replaceSkillProposal(res.proposal)
+    }
+    this.changed()
+    return res
+  }
+
+  /** Approves a distilled workflow draft, saving it disabled by default unless `enable: true` is passed. */
+  async approveWorkflowDraft(body: { id: string; title?: string; enable?: boolean }) {
+    const res = await (await this.ready()).distillApproveWorkflowDraft({ ...body, enable: body.enable ?? false })
+    this.replaceWorkflowDraft(res.draft)
+    this.upsertWorkflow(res.workflow)
+    this.changed()
+    void this.loadDistillLists(true)
+    return res
+  }
+
+  async dismissWorkflowDraft(id: string, reason?: string) {
+    const res = await (await this.ready()).distillDismissWorkflowDraft({ id, reason })
+    if (res.deleted) {
+      this.distillWorkflowDrafts = this.distillWorkflowDrafts.filter((item) => item.id !== id)
+    } else if (res.draft) {
+      this.replaceWorkflowDraft(res.draft)
+    }
+    this.changed()
+    return res
+  }
+
+  async loginProfileSyncStatus(profileId?: string): Promise<LoginProfileSyncStatus> {
+    return (await this.ready()).loginProfileSyncStatus(profileId)
+  }
+
+  async syncLoginProfilesEnv(body: {
+    computerId?: string
+    profileIds?: string[]
+    autoSyncEnv?: boolean
+  }): Promise<SyncLoginProfilesEnvResult> {
+    const res = await (await this.ready()).syncLoginProfilesEnv(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
+  }
+
+  async pushOAuthLoginProfile(body: {
+    profileId: string
+    computerId: string
+    targetSlotId?: string
+    overwrite?: boolean
+  }): Promise<PushOAuthLoginProfileResult> {
+    const res = await (await this.ready()).pushOAuthLoginProfile(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
+  }
+
+  async setOAuthLoginProfileOwnership(body: {
+    profileId: string
+    action: 'reclaim' | 'release'
+    computerId?: string
+    force?: boolean
+    clearRemote?: boolean
+  }): Promise<SetOAuthLoginProfileOwnershipResult> {
+    const res = await (await this.ready()).setOAuthLoginProfileOwnership(body)
+    if (res.backends) this.showBackends(res.backends)
+    return res
   }
 }
 
@@ -1163,6 +1564,164 @@ export interface AgentGearItem {
   name: string
   description?: string
   detail?: string
+}
+
+export interface RemoteBotSummary {
+  id: string
+  handle?: string | null
+  targetHost: string
+  name: string
+  description: string
+  backend: string
+  model: string | null
+  modelOptions: Record<string, string>
+  fallbacks: Bot['fallbacks']
+  avatarColor: string
+  avatarShape: string
+  hidden: boolean
+  lead: boolean
+}
+
+function remoteHostKey(targetHost: string): string {
+  return targetHost.trim().toLowerCase()
+}
+
+function splitTargetHost(targetHost: string): { computer: string; network: string | null } {
+  const raw = targetHost.trim()
+  const dot = raw.indexOf('.')
+  return {
+    computer: (dot >= 0 ? raw.slice(0, dot) : raw).toLowerCase(),
+    network: dot >= 0 ? raw.slice(dot + 1).toLowerCase() : null,
+  }
+}
+
+/** Whether `targetHost` resolves to an unambiguous online peer computer in `network`. */
+export function isRemoteHostOnline(network: NetworkView | null | undefined, targetHost: string): boolean {
+  if (!network?.networks?.length) return false
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  if (!computer) return false
+  const matches = network.networks.flatMap((net) =>
+    netFilter && net.name.toLowerCase() !== netFilter
+      ? []
+      : net.computers.filter((c) => !c.me && c.name.toLowerCase() === computer),
+  )
+  return matches.length === 1 ? matches[0]!.online : false
+}
+
+/** Extracts the raw bot id or network handle bound to `targetHost` and rejects cross-host mismatches. */
+export function resolveRemoteBotTargetId(targetHost: string, botId: string): string {
+  const cleanHost = targetHost.trim()
+  const cleanBot = botId.trim()
+  if (!cleanHost) throw new Error('targetHost is required')
+  if (!cleanBot) throw new Error('botId is required')
+  const parsed = parseRemoteAddress(cleanBot)
+  if (!parsed) return cleanBot
+  const expected = parsed.network ? `${parsed.computer}.${parsed.network}` : parsed.computer
+  const { computer: hostComp, network: hostNet } = splitTargetHost(cleanHost)
+  if (parsed.computer.toLowerCase() !== hostComp || (parsed.network && hostNet && parsed.network.toLowerCase() !== hostNet)) {
+    throw new Error(`Remote bot '${cleanBot}' does not belong to '${expected !== cleanHost ? cleanHost : expected}'`)
+  }
+  return parsed.agent
+}
+
+function normalizeRemoteFallbacks(raw: unknown): Bot['fallbacks'] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item): Bot['fallbacks'][number] | null => {
+      if (!item || typeof item !== 'object') return null
+      const obj = item as Record<string, unknown>
+      const backend = typeof obj.backend === 'string' ? obj.backend : typeof obj.agent === 'string' ? obj.agent : ''
+      if (!backend) return null
+      const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model : null
+      const command = typeof obj.command === 'string' && obj.command.trim() ? obj.command : undefined
+      const loginProfile = typeof obj.loginProfile === 'string' && obj.loginProfile.trim() ? obj.loginProfile : null
+      const modelOptions =
+        obj.modelOptions && typeof obj.modelOptions === 'object' && !Array.isArray(obj.modelOptions)
+          ? (obj.modelOptions as Record<string, string>)
+          : {}
+      return { backend, command, loginProfile, model, modelOptions }
+    })
+    .filter((item): item is Bot['fallbacks'][number] => item !== null)
+}
+
+export function normalizeRemoteBotSummary(targetHost: string, raw: Record<string, unknown>, handleOverride?: string | null): RemoteBotSummary {
+  const id = typeof raw.id === 'string' ? raw.id : ''
+  const handle = handleOverride ?? (typeof raw.handle === 'string' ? raw.handle : null)
+  const name = typeof raw.name === 'string' ? raw.name : ''
+  const description =
+    typeof raw.description === 'string'
+      ? raw.description
+      : typeof raw.instructions === 'string'
+        ? raw.instructions
+        : ''
+  const backend =
+    typeof raw.backend === 'string'
+      ? raw.backend
+      : typeof raw.agent === 'string'
+        ? raw.agent
+        : 'claude'
+  const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model : null
+  const modelOptions =
+    raw.modelOptions && typeof raw.modelOptions === 'object' && !Array.isArray(raw.modelOptions)
+      ? (raw.modelOptions as Record<string, string>)
+      : {}
+  const avatarColor = typeof raw.avatarColor === 'string' && raw.avatarColor ? raw.avatarColor : 'blue'
+  const avatarShape = typeof raw.avatarShape === 'string' && raw.avatarShape ? raw.avatarShape : 'blob'
+  return {
+    id,
+    handle,
+    targetHost,
+    name,
+    description,
+    backend,
+    model,
+    modelOptions,
+    fallbacks: normalizeRemoteFallbacks(raw.fallbacks),
+    avatarColor,
+    avatarShape,
+    hidden: Boolean(raw.hidden),
+    lead: Boolean(raw.lead),
+  }
+}
+
+function patchNetworkAgentName(network: NetworkView, targetHost: string, botId: string, handle: string, nextName: string): NetworkView {
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  const matchesId = (agentId: string) =>
+    agentId.toLowerCase() === botId.toLowerCase() || (handle ? agentId.toLowerCase() === handle.toLowerCase() : false)
+  let changed = false
+  const networks = network.networks.map((net) => {
+    if (netFilter && net.name.toLowerCase() !== netFilter) return net
+    const computers = net.computers.map((comp) => {
+      if (comp.me || comp.name.toLowerCase() !== computer) return comp
+      const agents = comp.agents.map((agent) => {
+        if (!matchesId(agent.id) || agent.name === nextName) return agent
+        changed = true
+        return { ...agent, name: nextName }
+      })
+      return agents === comp.agents ? comp : { ...comp, agents }
+    })
+    return { ...net, computers }
+  })
+  return changed ? { ...network, networks } : network
+}
+
+function removeNetworkAgent(network: NetworkView, targetHost: string, botId: string, handle?: string | null): NetworkView {
+  const { computer, network: netFilter } = splitTargetHost(targetHost)
+  const matchesId = (agentId: string) =>
+    agentId.toLowerCase() === botId.toLowerCase() || (handle ? agentId.toLowerCase() === handle.toLowerCase() : false)
+  let changed = false
+  const networks = network.networks.map((net) => {
+    if (netFilter && net.name.toLowerCase() !== netFilter) return net
+    const computers = net.computers.map((comp) => {
+      if (comp.me || comp.name.toLowerCase() !== computer) return comp
+      const nextAgents = comp.agents.filter((agent) => !matchesId(agent.id))
+      if (nextAgents.length === comp.agents.length) return comp
+      changed = true
+      return { ...comp, agents: nextAgents }
+    })
+    return { ...net, computers }
+  })
+  return changed ? { ...network, networks } : network
 }
 
 /** One MCP server an agent has on a login (`agentMcp`): `account` ones come with the login, `shared` ones from the computer's setup. */

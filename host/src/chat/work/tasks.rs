@@ -55,6 +55,8 @@ pub enum Source {
     /// The user started it themselves, as a thread with the bot (`startThread`): what it comes to is read in that
     /// thread, and never becomes a turn in the chat.
     User,
+    /// Another bot's request (`chat::team`), placed in the box while it waits or runs.
+    Request { id: Option<String> },
     /// A run of one of the bot's routines: `id` is the routine.
     Routine { id: String, run: String },
 }
@@ -168,6 +170,7 @@ impl Source {
         match self {
             Self::Bot => "bot",
             Self::User => "user",
+            Self::Request { .. } => "request",
             Self::Routine { .. } => "routine",
         }
     }
@@ -177,6 +180,7 @@ impl Source {
     fn wire(&self) -> Option<Value> {
         match self {
             Self::Bot | Self::User => None,
+            Self::Request { id } => Some(json!({"kind": self.kind(), "id": id})),
             Self::Routine { id, .. } => Some(json!({"kind": self.kind(), "id": id})),
         }
     }
@@ -487,6 +491,9 @@ pub(super) struct Task {
     /// The chat it was started from, where its report goes.
     #[serde(default, skip_serializing_if = "TaskChat::is_own")]
     pub chat: TaskChat,
+    /// When spawned via `add_task` during a `BotRequest` turn, the parent request's `requestId` (`delegationId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<String>,
     /// Messages its thread sent to other threads (`peer`), which the user's limit counts.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messaged: u32,
@@ -598,6 +605,7 @@ impl Task {
             copy_of: None,
             start_card: None,
             chat: TaskChat::Own,
+            parent_request_id: None,
             messaged: 0,
         }
     }
@@ -751,7 +759,8 @@ impl OverCeiling {
 
 /// How many more than `most` work in `in_seats` seats, if more do (never with no ceiling).
 pub(super) fn over_ceiling(in_seats: usize, most: Option<u8>) -> Option<usize> {
-    in_seats.checked_sub(usize::from(most?)).filter(|over| *over > 0)
+    let most = most.filter(|&n| n > 0)?;
+    in_seats.checked_sub(usize::from(most)).filter(|over| *over > 0)
 }
 
 /// Counts `work_over_ceiling`: `over` more of a bot's work than its `maxThreads` takes seats, for `cause`.
@@ -1004,8 +1013,11 @@ impl Runs<'_> {
 /// What `thread` runs on ([`Runs`]), from the fallback step it is on or ended on.
 pub(super) fn runs<'a>(store: &Store, thread: &'a BotConfig) -> Runs<'a> {
     let step = crate::agent::bot::kept_step(store, thread);
-    let on =
-        if step == 0 { Cow::Borrowed(thread) } else { Cow::Owned(crate::agent::fallback::effective(thread, step)) };
+    let on = if step == 0 {
+        Cow::Borrowed(thread)
+    } else {
+        Cow::Owned(crate::agent::fallback::effective_in(store, thread, step))
+    };
     let fallback = (step > 0).then(|| on_fallback(store, thread, &on, step));
     let mode = mode_in_effect(store, &on);
     Runs { agent: on.backend.clone(), plan: super::plan_ring::Key::of(store, &on), on, fallback, mode }
@@ -1223,6 +1235,7 @@ pub fn put_working_for_test(store: &Store, bot: &str, thread: &str) {
 
 /// `slow`: the bot runs one thread at a time near the usage limit (its Slow down near usage limit switch).
 fn summary(live: &[(Status, &str, &str)], most: Option<u8>, slow: bool, whose: &str) -> Option<String> {
+    let most = most.filter(|&n| n > 0);
     if live.is_empty() {
         return None;
     }
@@ -1480,7 +1493,7 @@ mod tests {
         };
         let saved = json!([
             task("a", json!({"kind": "bot"})),
-            task("old", json!({"kind": "request", "id": "x"})),
+            task("old", json!({"kind": "unknown_legacy", "id": "x"})),
             task("c", json!({"kind": "user"}))
         ]);
         let kept: Vec<String> = decode(&saved.to_string()).into_iter().map(|t| t.id).collect();

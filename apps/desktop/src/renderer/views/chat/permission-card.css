@@ -125,6 +125,37 @@
 .decision-card-more {
   flex: none;
 }
+.decision-approval-details {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.decision-approval-heading {
+  min-width: 0;
+}
+.decision-approval-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.decision-risk {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--warning) 14%, var(--bubble-agent));
+}
+.decision-risk.risk-high,
+.decision-risk.risk-critical {
+  background: color-mix(in srgb, var(--danger) 12%, var(--bubble-agent));
+}
+.decision-approval-field {
+  min-width: 0;
+}
+.decision-approval-value {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.decision-durable-hint {
+  overflow-wrap: anywhere;
+}
 /* The rows' fill reaches past the question's edge so their numbers line up under it. */
 .decision-options {
   margin-inline: -8px;

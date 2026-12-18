@@ -5,6 +5,18 @@ use super::{Event, capture};
 use crate::hub::Hub;
 use serde_json::{Value, json};
 
+/// How a workbench side question ended (`chat::side::ask_read_only`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideOutcome {
+    /// The throwaway agent or fallback answered.
+    Answered,
+    /// No native tool-free / read-only path or fallback endpoint was available.
+    Unsupported,
+    /// The agent failed or ran out of time.
+    Failed,
+}
+
 /// How a `/side` question ended, as `chat::side` told the user.
 #[derive(Debug)]
 pub enum SideEnd<'a> {
@@ -65,6 +77,18 @@ impl SideCard {
 pub fn side_asked(hub: &Hub, agent: &str) {
     let p = json!({"agent": agent});
     capture(hub, Event::SideAsked, p.as_object().cloned().unwrap_or_default());
+}
+
+/// A side question from the desktop workbench started; `source` tells it from the chat's `/side` command.
+pub fn panel_side_asked(hub: &Hub, agent: &str) {
+    let p = json!({"agent": agent, "source": "panel"});
+    capture(hub, Event::SideAsked, p.as_object().cloned().unwrap_or_default());
+}
+
+/// A workbench side question ended; the same outcomes as `/side`, with the panel as its source.
+pub fn panel_side_answered(hub: &Hub, agent: &str, outcome: SideOutcome, ms: u64) {
+    let p = json!({"agent": agent, "outcome": outcome, "ms": ms, "source": "panel"});
+    capture(hub, Event::SideAnswered, p.as_object().cloned().unwrap_or_default());
 }
 
 /// A `/side` question ended as `end` says. `ms` is how long the side agent took.

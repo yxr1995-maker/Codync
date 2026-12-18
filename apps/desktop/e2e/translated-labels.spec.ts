@@ -14,7 +14,7 @@ test('tooltips and accessible names read in the app language', async () => {
     await page.locator('.roster-row', { hasText: name }).click()
 
     await expect(page.locator('.computer-filter').first()).toHaveAttribute('title', /台已连接$/)
-    await expect(page.locator('.window-bar-end .icon-button')).toHaveAttribute('title', '对话详情')
+    await expect(page.getByRole('button', { name: '对话详情', exact: true })).toHaveAttribute('title', '对话详情')
 
     await typeMessage(page, 'hello')
     await page.locator('.bubble.user', { hasText: 'hello' }).click({ button: 'right' })
@@ -30,7 +30,7 @@ test('tooltips and accessible names read in the app language', async () => {
     })
     await expect(page.locator('.file-chip-remove')).toHaveAttribute('aria-label', '移除 note.txt')
 
-    await page.locator('.window-bar-end .icon-button').click()
+    await page.getByRole('button', { name: '对话详情', exact: true }).click()
     // Open, the panel's own buttons come before its toggle in the window's bar.
     const actions = page.locator('.window-bar-end .icon-button')
     await expect(actions).toHaveCount(4)

@@ -1,14 +1,24 @@
 import { useState, type ReactNode } from 'react'
 import { isGroup, type Bot } from '@shared/models'
 import { BotAvatar, CharacterAvatar, GroupAvatar } from '../../components/Avatar'
-import { Button, ChoicePicker, Spinner } from '../../components/Controls'
-import { ModalHeader, useDismiss } from '../../components/Overlay'
+import { Button, ChoicePicker, IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
+import { Icon } from '../../components/Icon'
+import { ModalHeader, Sheet, useDismiss } from '../../components/Overlay'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
+import { remoteDirectory, resolveRemoteMember } from '../../lib/remote-members'
 import { useTr } from '../../lib/use-language'
-import type { ComputerChoice } from '../computer-choice'
-import { errorText, fillDefaults, newDraft } from './drafts'
+import type { ComputerChoice, DeploymentChoice } from '../computer-choice'
+import { errorText, fillDefaults, lastPathComponent, newDraft } from './drafts'
+import { FolderPicker } from './FolderPicker'
+import {
+  REMOTE_WORKSPACE_ACCESS_OPTIONS,
+  REMOTE_WORKSPACE_WRITE_WARNING,
+  buildGroupWorkspaceDraftFields,
+  nextAccessForPickedWorkspace,
+} from './group-workspace'
+import type { RemoteWorkspaceAccess } from '@shared/models'
 import { AvatarPicker } from './parts'
 import './bots.css'
 
@@ -16,11 +26,21 @@ import './bots.css'
  * A new bot from its looks and an optional name (Grok Bot's "Create New Bot"); the rest starts on
  * the defaults and changes in its Settings. Unnamed, the host names it after its first conversations.
  */
-export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
+export function NewBotView({ computer, deployment }: { computer: ComputerChoice | null; deployment?: DeploymentChoice | null }) {
   const store = useStore()
+  const tr = useTr()
   const [draft, setDraft] = useState(newDraft)
 
   const create = async () => {
+    if (deployment?.selectedTarget.kind === 'network') {
+      await store.createRemoteBot(deployment.selectedTarget.targetHost, {
+        ...draft,
+        name: draft.name.trim(),
+        backend: '',
+        cwd: '',
+      })
+      return
+    }
     const bot = await store.save(fillDefaults(store, { ...draft, name: draft.name.trim() }))
     store.setSelection(bot.id)
   }
@@ -33,7 +53,7 @@ export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
       placeholder="Name your bot"
       onName={(name) => setDraft((d) => ({ ...d, name }))}
       canCreate
-      computer={computer}
+      computer={deployment ? null : computer}
       create={create}
     >
       <AvatarPicker
@@ -42,56 +62,145 @@ export function NewBotView({ computer }: { computer: ComputerChoice | null }) {
         onShape={(avatarShape) => setDraft((d) => ({ ...d, avatarShape }))}
         onColor={(avatarColor) => setDraft((d) => ({ ...d, avatarColor }))}
       />
+      {deployment ? (
+        <HStack gap={8} justify="center" align="center" className="create-node-row">
+          <Text size="footnote" tone="secondary">{tr('Deployment Node')}</Text>
+          <ChoicePicker selection={deployment.selection} options={deployment.options} onChange={deployment.onChange} />
+        </HStack>
+      ) : null}
     </CreateLayout>
   )
 }
 
-/** A new group chat, laid out like a new bot: its face, an optional name, then the bots to put in it. */
+/** A new group chat, laid out like a new bot: its face, an optional name, then local and cross-machine bots to put in it. */
 export function NewGroupView({ computer }: { computer: ComputerChoice | null }) {
   const tr = useTr()
   const store = useStore()
   const [name, setName] = useState('')
   const [members, setMembers] = useState<string[]>([])
+  const [workspace, setWorkspace] = useState<string | null>(null)
+  const [remoteWorkspaceAccess, setRemoteWorkspaceAccess] = useState<RemoteWorkspaceAccess>('off')
+  const [pickingFolder, setPickingFolder] = useState(false)
   const bots = store.roster.filter((b) => !isGroup(b))
-  const picked = members.map((id) => store.bots.get(id)).filter((b): b is Bot => !!b)
+  const remoteBots = remoteDirectory(store.network)
+  const picked = members
+    .map((id) => store.bots.get(id) ?? resolveRemoteMember(id, store.network)?.bot)
+    .filter((b): b is Bot => !!b)
   // "Alice, Bob" when no name is typed.
   const defaultName = picked.map((b) => b.name).join(', ')
 
   const toggle = (id: string) => setMembers((list) => (list.includes(id) ? list.filter((m) => m !== id) : [...list, id]))
   const create = async () => {
-    await store.createGroup(name.trim() || defaultName, '', members)
+    const wsFields = buildGroupWorkspaceDraftFields(workspace, remoteWorkspaceAccess)
+    await store.createGroup(name.trim() || defaultName, '', members, wsFields.projects, wsFields.remoteWorkspaceAccess)
   }
 
   return (
-    <CreateLayout
-      title="New group chat"
-      preview={<GroupAvatar members={picked} size={96} />}
-      name={name}
-      placeholder={defaultName || 'Name your group'}
-      onName={setName}
-      canCreate={members.length > 0}
-      computer={computer}
-      create={create}
-    >
-      {bots.length ? (
-        <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
-          {bots.map((bot) => {
-            const on = members.includes(bot.id)
-            return (
-              <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
-                <span className={`swatch ${on ? 'on' : ''}`}>
-                  <BotAvatar bot={bot} size={44} animated={false} />
-                </span>
-                <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
-              </button>
-            )
-          })}
-        </HStack>
-      ) : (
-        <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
-      )}
-      <Text as="div" size="caption" tone="tertiary">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
-    </CreateLayout>
+    <>
+      <CreateLayout
+        title="New group chat"
+        preview={<GroupAvatar members={picked} size={96} />}
+        name={name}
+        placeholder={defaultName || 'Name your group'}
+        onName={setName}
+        canCreate={members.length > 0}
+        computer={computer}
+        create={create}
+      >
+        {bots.length || remoteBots.length ? (
+          <VStack align="center" gap={12} className="create-members">
+            {bots.length ? (
+              <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
+                {bots.map((bot) => {
+                  const on = members.includes(bot.id)
+                  return (
+                    <button key={bot.id} className="press create-member" aria-pressed={on} onClick={() => toggle(bot.id)}>
+                      <span className={`swatch ${on ? 'on' : ''}`}>
+                        <BotAvatar bot={bot} size={44} animated={false} />
+                      </span>
+                      <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{bot.name}</Text>
+                    </button>
+                  )
+                })}
+              </HStack>
+            ) : null}
+            {remoteBots.length ? (
+              <VStack align="center" gap={6} className="create-members">
+                <Text size="caption" weight="semibold" tone="tertiary">{tr('Network')}</Text>
+                <HStack wrap justify="center" align="flex-start" gap={4} className="create-members">
+                  {remoteBots.map((remote) => {
+                    const on = members.includes(remote.id)
+                    return (
+                      <button key={remote.id} className="press create-member" aria-pressed={on} title={`${remote.name} @ ${remote.computer}`} onClick={() => toggle(remote.id)}>
+                        <span className={`swatch ${on ? 'on' : ''}`}>
+                          <BotAvatar bot={remote.bot} size={44} animated={false} />
+                        </span>
+                        <Text size="caption" tone={on ? 'text' : 'secondary'} truncate className="create-member-name">{remote.name}</Text>
+                        <Text size="caption2" tone="tertiary" truncate className="create-member-name">{remote.computer}</Text>
+                      </button>
+                    )
+                  })}
+                </HStack>
+              </VStack>
+            ) : null}
+          </VStack>
+        ) : (
+          <Text tone="secondary">{tr(`No bots yet. Create a bot first.`)}</Text>
+        )}
+        <div className="group-workspace-card">
+          <HStack gap={8} align="center">
+            <Icon name="folder" size={14} color="var(--secondary)" />
+            {workspace ? (
+              <VStack gap={2} grow shrink>
+                <Text size="callout" weight="medium" truncate>{lastPathComponent(workspace)}</Text>
+                <Text size="caption" tone="secondary" truncate title={workspace}>{workspace}</Text>
+              </VStack>
+            ) : (
+              <Text size="callout" tone="secondary" grow>{tr('Workspace folder (optional)')}</Text>
+            )}
+            <Button kind="secondary" onClick={() => setPickingFolder(true)}>
+              {tr(workspace ? 'Change' : 'Choose folder')}
+            </Button>
+            {workspace ? (
+              <IconButton
+                title={tr('Clear workspace')}
+                icon="xmark"
+                onClick={() => {
+                  setWorkspace(null)
+                  setRemoteWorkspaceAccess('off')
+                }}
+              />
+            ) : null}
+          </HStack>
+          {workspace ? (
+            <VStack gap={6} className="group-workspace-access">
+              <Text size="caption" tone="secondary">{tr('Remote workspace access')}</Text>
+              <SegmentedChoice
+                selection={remoteWorkspaceAccess}
+                options={REMOTE_WORKSPACE_ACCESS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                onChange={setRemoteWorkspaceAccess}
+              />
+              {remoteWorkspaceAccess === 'readWrite' ? (
+                <Text size="caption" tone="attention" className="group-workspace-warning">
+                  {tr(REMOTE_WORKSPACE_WRITE_WARNING)}
+                </Text>
+              ) : null}
+            </VStack>
+          ) : null}
+        </div>
+        <Text as="div" size="caption" tone="tertiary">{tr(`Everyone answers in turn unless you @mention someone.`)}</Text>
+      </CreateLayout>
+      <Sheet open={pickingFolder} onClose={() => setPickingFolder(false)} width={460} height={520}>
+        <FolderPicker
+          start={workspace ?? store.hello?.home ?? null}
+          onPick={(path) => {
+            setWorkspace(path)
+            setRemoteWorkspaceAccess(nextAccessForPickedWorkspace)
+            setPickingFolder(false)
+          }}
+        />
+      </Sheet>
+    </>
   )
 }
 

@@ -149,12 +149,20 @@ fn watch(data: &Path, stall: Duration) {
 }
 
 /// Leaves the mark the next start reports, and aborts.
+fn kill_trees_before_abort() {
+    if std::env::var_os("CODYNC_WATCHDOG_KILL_TREE").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        codync_agent::process::kill_recorded_sync();
+    }
+}
+
+/// Leaves the mark the next start reports, and aborts.
 fn restart(data: &Path, now: i64, stalled_ms: i64) -> ! {
     tracing::error!(stalled_ms, "the host stopped answering: restarting it");
     if let Err(error) = std::fs::write(data.join(MARK), now.to_string()) {
         // Restarted all the same: the next start just won't report it, nor hold back a second stall soon after.
         tracing::error!(error = format!("{error:#}"), "couldn't leave the watchdog's mark");
     }
+    kill_trees_before_abort();
     std::process::abort();
 }
 
@@ -219,5 +227,21 @@ mod tests {
         assert!(!restarted(&data), "reported once");
         assert_eq!(std::fs::read_to_string(data.join(LAST)).ok().as_deref(), Some("42"));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn restart_invokes_kill_recorded_hook_and_process_pdeathsig() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").stdin(std::process::Stdio::null());
+        codync_agent::process::own_tree(&mut cmd);
+        let proc_child = codync_agent::process::Process::new(cmd.spawn().expect("sleep spawns")).expect("owned");
+        #[cfg(target_os = "linux")]
+        assert!(!proc_child.exited().unwrap_or(true), "the child starts under PR_SET_PDEATHSIG + setsid");
+        kill_trees_before_abort();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !proc_child.exited().unwrap_or(false) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(proc_child.exited().unwrap_or(false), "kill_trees_before_abort must terminate child");
     }
 }

@@ -164,11 +164,96 @@ const bridge: CodyncBridge = {
     show: (id, html) => ipcRenderer.invoke('artifacts:show', id, html),
     openInBrowser: (id, html) => ipcRenderer.invoke('artifacts:openInBrowser', id, html),
   },
+  plugins: {
+    registerTarget: (computerId, target) => ipcRenderer.send('plugins:registerTarget', computerId, target),
+    unregisterTarget: (computerId) => ipcRenderer.send('plugins:unregisterTarget', computerId),
+    noteSnapshot: (computerId, plugins) => ipcRenderer.send('plugins:noteSnapshot', computerId, plugins),
+    activateFrame: (computerId, pluginId, bundleHash) => ipcRenderer.send('plugins:activateFrame', computerId, pluginId, bundleHash),
+    invalidateSession: (computerId, pluginId, botId) =>
+      ipcRenderer.send('plugins:invalidateSession', computerId, pluginId, botId),
+    async list(computerId, sinceRev) {
+      const result = (await ipcRenderer.invoke('plugins:list', computerId, sinceRev)) as
+        | { ok: true; value: import('../shared/models').PluginsSnapshot | { unchanged: true } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async action(computerId, pluginId, action) {
+      const result = (await ipcRenderer.invoke('plugins:action', computerId, pluginId, action)) as
+        | { ok: true; value: unknown }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async bridgeCall(computerId, pluginId, uiHash, method, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:bridgeCall',
+        computerId,
+        pluginId,
+        uiHash,
+        method,
+        params,
+        boundBotId,
+      )) as { ok: true; value: unknown } | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async issueAttachmentHandle(computerId, pluginId, uiHash, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:issueAttachmentHandle',
+        computerId,
+        pluginId,
+        uiHash,
+        params,
+        boundBotId,
+      )) as { ok: true; value: import('../shared/models').AttachmentHandle } | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async showContextMenu(params) {
+      const result = (await ipcRenderer.invoke('plugins:showContextMenu', params)) as
+        | { ok: true; value: { clicked: boolean; itemId?: string; cancelled?: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async clipboardWriteText(params) {
+      const result = (await ipcRenderer.invoke('plugins:clipboardWriteText', params)) as
+        | { ok: true; value: { ok: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async clipboardWriteImage(params) {
+      const result = (await ipcRenderer.invoke('plugins:clipboardWriteImage', params)) as
+        | { ok: true; value: { ok: boolean } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    async exportAttachmentFile(computerId, pluginId, uiHash, params, boundBotId) {
+      const result = (await ipcRenderer.invoke(
+        'plugins:exportAttachmentFile',
+        computerId,
+        pluginId,
+        uiHash,
+        params,
+        boundBotId,
+      )) as
+        | { ok: true; value: { saved: boolean; cancelled?: boolean; filename?: string; bytes?: number } }
+        | { ok: false; error: CallError }
+      if (!result.ok) throw result.error
+      return result.value
+    },
+    openExternal: (url) => ipcRenderer.send('plugins:openExternal', url),
+  },
   files: {
     begin: (file) => ipcRenderer.invoke('files:begin', file),
     write: (id, offset, data) => ipcRenderer.invoke('files:write', id, offset, data),
     finish: (id) => ipcRenderer.invoke('files:finish', id),
     cancel: (id) => ipcRenderer.invoke('files:cancel', id),
+    prepareTempForDrag: (source) => ipcRenderer.invoke('files:prepareTempForDrag', source),
+    startDrag: (dragId) => ipcRenderer.invoke('files:startDrag', dragId),
   },
   app: {
     attended: () => ipcRenderer.invoke('app:attended'),

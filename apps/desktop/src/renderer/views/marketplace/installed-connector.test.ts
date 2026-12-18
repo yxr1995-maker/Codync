@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { SIGN_IN_ENDED, hasConnectorPage, installedStatus, lastError, reconnectAction, rowAction } from './installed-connector.ts'
+import {
+  SIGN_IN_ENDED, chatReconnectState, checkAgainResolved, composioAppOf, composioToolkit, hasConnectorPage, installedStatus, lastError, reconnectAction, rowAction,
+} from './installed-connector.ts'
 import type { ConnectorDetails, InstalledConnector } from './market-models.ts'
 
 const listed = (extra: Partial<InstalledConnector> = {}): InstalledConnector =>
@@ -26,12 +28,43 @@ test('the card checks, then says what the check found', () => {
   assert.equal(lastError(page()), null)
 })
 
-test('Reconnect signs in again, replaces the key, or checks again', () => {
+test('Reconnect signs in again, replaces the key, re-authorizes Composio, or checks again', () => {
   assert.equal(reconnectAction(listed(), null), 'replaceKey')
   assert.equal(reconnectAction(listed({ auth: 'signedOut', keys: [] }), null), 'signIn')
   assert.equal(reconnectAction(listed({ keys: [] }), null), 'checkAgain')
   assert.equal(reconnectAction(listed(), page({ signIn: 'oauth' })), 'signIn')
   assert.equal(reconnectAction(listed(), page({ signIn: 'none' })), 'checkAgain')
+  const composio = listed({ id: 'composio-slack', name: 'Slack', kind: 'composio', keys: [], auth: 'signedOut', needsReconnect: true, logo: 'https://logo' })
+  assert.equal(reconnectAction(composio, null), 'composio')
+  assert.equal(reconnectAction(composio, page({ source: 'composio', signIn: 'oauth', keys: [] })), 'composio')
+  assert.equal(composioToolkit(composio), 'slack')
+  assert.equal(composioToolkit(listed()), null)
+  assert.deepEqual(composioAppOf(composio), { slug: 'slack', name: 'Slack', description: null, logo: 'https://logo' })
+  assert.equal(rowAction(composio), 'reconnect')
+  assert.equal(rowAction({ ...composio, auth: 'signedIn', needsReconnect: false }), null)
+})
+
+test('chatReconnectState tracks initial stale state, refresh outcome, and removal', () => {
+  const broken = listed({ needsReconnect: true, health: refused })
+  const healthy = listed({ needsReconnect: false, health: { state: 'ok', at: 2 } })
+  assert.equal(chatReconnectState({ connector: undefined, refreshedSinceMount: false, locallyReconnected: false }), 'actionable')
+  assert.equal(chatReconnectState({ connector: healthy, refreshedSinceMount: false, locallyReconnected: false }), 'actionable')
+  assert.equal(chatReconnectState({ connector: broken, refreshedSinceMount: true, locallyReconnected: false }), 'actionable')
+  assert.equal(chatReconnectState({ connector: healthy, refreshedSinceMount: true, locallyReconnected: false }), 'connected')
+  assert.equal(chatReconnectState({ connector: undefined, refreshedSinceMount: true, locallyReconnected: false }), 'removed')
+  assert.equal(chatReconnectState({ connector: undefined, refreshedSinceMount: true, locallyReconnected: true }), 'removed')
+  assert.equal(chatReconnectState({ connector: broken, refreshedSinceMount: false, locallyReconnected: true }), 'connected')
+})
+
+test('checkAgainResolved requires ready status and cleared needsReconnect on refreshed listing', () => {
+  const healthy = listed({ needsReconnect: false, health: { state: 'ok', at: 2 } })
+  const stillRejected = listed({ needsReconnect: true, health: refused })
+  const legacySignedOut = listed({ auth: 'signedOut', needsReconnect: undefined, keys: [] })
+  assert.equal(checkAgainResolved('ready', healthy), true)
+  assert.equal(checkAgainResolved('ready', stillRejected), false)
+  assert.equal(checkAgainResolved('ready', legacySignedOut), false)
+  assert.equal(checkAgainResolved('ready', undefined), false)
+  assert.equal(checkAgainResolved('error', healthy), false)
 })
 
 test('an older host keeps its Sign in button and opens no page', () => {

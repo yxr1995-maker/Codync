@@ -237,10 +237,10 @@ fn look(hub: &Arc<Hub>, awake: i64) {
     memory.reminded.retain(|card| cards.contains(card));
 }
 
-/// Holds `task` of `bot` to its thread's `phase`: a report asked for and overdue fails the task (`work::overdue`), and
-/// a turn that hangs instead of giving it is stopped, whatever tool call it shows as running (`Cmd::StopHung`); no
-/// phase at all, found twice in a row (a message between turns is one), is reported once as a bug. Whether to look at
-/// the thread further.
+/// Holds `task` of `bot` to its thread's `phase`: a report asked for and overdue (or past [`phase::SETTLE_HARDCAP_MS`]
+/// even while `busy`) fails the task (`work::overdue`), and a turn that hangs instead of giving it is stopped, whatever
+/// tool call it shows as running (`Cmd::StopHung`); no phase at all, found twice in a row (a message between turns is
+/// one), is reported once as a bug. Whether to look at the thread further.
 fn hold_to_phase(
     hub: &Arc<Hub>,
     bot: &str,
@@ -727,5 +727,107 @@ mod tests {
         assert_eq!(prompt, watchdog.to_string());
         let elsewhere = Stuck { thread: "thread-2".into(), ..stuck };
         assert!(elsewhere.turn(&hub.store, "b1").is_none(), "set aside, or another thread has it now");
+    }
+
+    #[test]
+    fn a_settling_thread_past_the_hardcap_fails_even_while_busy_and_releases_its_slot() {
+        let hub = looping(None);
+        let cfg = BotConfig { max_threads: Some(1), ..bot("b1", "Mika", "/tmp") };
+        hub.store.save_bot(&cfg).expect("save owner");
+        let thread_cfg = BotConfig { thread_of: Some("b1".into()), ..bot("thread-1", "Mika", "/tmp") };
+        hub.store.save_bot(&thread_cfg).expect("save thread");
+
+        // Busy thread below SETTLE_HARDCAP_MS must not be prematurely killed.
+        let before_hardcap =
+            phase::Settling { at: now_ms() - (phase::SETTLE_HARDCAP_MS - 60_000), why: phase::SettleWhy::NoText };
+        tasks::change(&hub, "b1", |tasks| {
+            tasks[0].settling = Some(before_hardcap);
+            Ok(())
+        })
+        .expect("saved before hardcap");
+        hub.set_runtime("thread-1", |rt| rt.status = BotStatus::Working);
+        look(&hub, 0);
+        let loaded = tasks::load(&hub.store, "b1");
+        assert_eq!(loaded[0].status, Status::Working, "busy thread below hardcap stays working");
+        assert_eq!(super::super::dispatch::free_seats(&hub, &cfg, &loaded), 0, "seat remains occupied");
+
+        // Busy thread at/past SETTLE_HARDCAP_MS must unconditionally fail and release the seat.
+        let past_hardcap = phase::Settling { at: now_ms() - phase::SETTLE_HARDCAP_MS, why: phase::SettleWhy::NoText };
+        tasks::change(&hub, "b1", |tasks| {
+            tasks[0].settling = Some(past_hardcap);
+            Ok(())
+        })
+        .expect("saved past hardcap");
+        look(&hub, 0);
+        let after = tasks::load(&hub.store, "b1");
+        assert_eq!(
+            (after[0].status, after[0].failure),
+            (Status::Failed, Some(crate::chat::work::Failure::NoReport)),
+            "wedged busy settling task past hardcap must fail"
+        );
+        assert_eq!(hub.runtime("thread-1").status, BotStatus::Idle, "wedged runtime status cleared");
+        assert_eq!(super::super::dispatch::free_seats(&hub, &cfg, &after), 1, "slot must be released");
+    }
+
+    #[tokio::test]
+    async fn a_running_actor_settling_past_the_hardcap_shuts_down_and_releases_its_slot() {
+        let hub = looping(None);
+        let cfg = BotConfig { max_threads: Some(1), ..bot("b1", "Mika", "/tmp") };
+        hub.store.save_bot(&cfg).expect("save owner");
+        let thread_cfg = BotConfig { thread_of: Some("b1".into()), ..bot("thread-1", "Mika", "/tmp") };
+        hub.store.save_bot(&thread_cfg).expect("save thread");
+
+        hub.spawn_bot(thread_cfg);
+        assert!(hub.has_actor("thread-1"), "thread actor should be registered and running");
+        hub.set_runtime("thread-1", |rt| rt.status = BotStatus::Working);
+
+        let before_hardcap =
+            phase::Settling { at: now_ms() - (phase::SETTLE_HARDCAP_MS - 60_000), why: phase::SettleWhy::NoText };
+        tasks::change(&hub, "b1", |tasks| {
+            tasks[0].settling = Some(before_hardcap);
+            Ok(())
+        })
+        .expect("saved before hardcap");
+        look(&hub, 0);
+        tokio::task::yield_now().await;
+        let loaded = tasks::load(&hub.store, "b1");
+        assert_eq!(loaded[0].status, Status::Working, "busy thread below hardcap stays working");
+        assert!(hub.has_actor("thread-1"), "running actor below hardcap must not be stopped");
+        assert_eq!(hub.runtime("thread-1").status, BotStatus::Working, "busy runtime preserved below hardcap");
+        assert_eq!(super::super::dispatch::free_seats(&hub, &cfg, &loaded), 0, "seat remains occupied");
+
+        let past_hardcap = phase::Settling { at: now_ms() - phase::SETTLE_HARDCAP_MS, why: phase::SettleWhy::NoText };
+        tasks::change(&hub, "b1", |tasks| {
+            tasks[0].settling = Some(past_hardcap);
+            Ok(())
+        })
+        .expect("saved past hardcap");
+        look(&hub, 0);
+
+        let after = tasks::load(&hub.store, "b1");
+        assert_eq!(
+            (after[0].status, after[0].failure),
+            (Status::Failed, Some(crate::chat::work::Failure::NoReport)),
+            "wedged busy settling task with running actor past hardcap must fail"
+        );
+        assert!(!hub.has_actor("thread-1"), "overdue must unregister and stop running actor");
+        assert!(hub.send_cmd("thread-1", Cmd::Stop).is_err(), "stopped actor must not accept commands");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if hub.runtime("thread-1").status == BotStatus::Idle {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("running thread actor must process Shutdown and clear runtime to Idle");
+
+        assert_eq!(hub.runtime("thread-1").status, BotStatus::Idle, "exited actor clears runtime status");
+        assert!(!hub.has_actor("thread-1"), "actor stays gone after exit");
+        assert_eq!(super::super::dispatch::free_seats(&hub, &cfg, &after), 1, "slot must be released");
+
+        hub.shutdown().await;
     }
 }

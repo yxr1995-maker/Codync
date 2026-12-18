@@ -5,6 +5,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FileSink } from '../main/file-sink.ts'
+import { DragTempCache, MAX_DRAG_FILES, MAX_DRAG_TOTAL_BYTES, validateWorkspaceRelPath } from '../main/drag-temp-cache.ts'
 import { decodeFileChunk, FILE_CHUNK_SIZE, readSharedFile, saveName } from './files.ts'
 
 test('verified downloads preserve binary and empty files and replace only on success', async () => {
@@ -98,4 +99,130 @@ test('a shared file read whole is checked against its digest', async () => {
   const read = async (offset: number) => ({ data: data.subarray(offset, offset + FILE_CHUNK_SIZE).toString('base64'), size: data.length })
   assert.deepEqual(Buffer.from(await readSharedFile(file, read)), data)
   await assert.rejects(readSharedFile({ ...file, sha256: '0'.repeat(64) }, read), /integrity/)
+})
+
+test('DragTempCache verifies workspace and shared sources, sanitizes filenames, and deduplicates', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codync-drag-test-'))
+  const cache = new DragTempCache(root)
+  try {
+    await cache.init()
+    const payload = Buffer.from('hello docx drag')
+    const sha = createHash('sha256').update(payload).digest('hex')
+
+    const prepared = await cache.prepare({
+      kind: 'workspace',
+      relativePath: 'docs/quarterly/CON.pdf',
+      sha256: sha,
+      bytes: payload,
+    })
+    assert.equal(prepared.filename, '_CON.pdf')
+    assert.equal(prepared.size, payload.length)
+    assert.equal(prepared.sha256, sha)
+
+    const dedup = await cache.prepare({
+      kind: 'workspace',
+      relativePath: 'docs/quarterly/CON.pdf',
+      sha256: sha,
+      bytes: payload,
+    })
+    assert.equal(dedup.dragId, prepared.dragId)
+
+    const entry = await cache.get(prepared.dragId)
+    assert.ok(entry)
+    assert.deepEqual(await readFile(entry.filePath), payload)
+    assert.equal(await cache.get('missing-drag-id'), null)
+
+    const sharedPayload = Buffer.from('shared attachment pdf')
+    const sharedSha = createHash('sha256').update(sharedPayload).digest('hex')
+    const sharedPrepared = await cache.prepare({
+      kind: 'shared',
+      file: { id: 'att-1', name: 'report:2026?.pdf', size: sharedPayload.length, sha256: sharedSha },
+      bytes: sharedPayload,
+    })
+    assert.equal(sharedPrepared.filename, 'report_2026_.pdf')
+    assert.equal(cache.stats().count, 2)
+  } finally {
+    await cache.clear()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('DragTempCache rejects unverified digests, unsafe relative paths, and > 90 MiB payloads', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codync-drag-reject-'))
+  const cache = new DragTempCache(root)
+  try {
+    await cache.init()
+    const payload = Buffer.from('tampered')
+    const goodSha = createHash('sha256').update(payload).digest('hex')
+
+    assert.throws(() => validateWorkspaceRelPath('../etc/passwd'), /Invalid workspace/)
+    assert.throws(() => validateWorkspaceRelPath('/abs/path.txt'), /Invalid workspace/)
+    assert.throws(() => validateWorkspaceRelPath('a\\b.txt'), /Invalid workspace/)
+
+    await assert.rejects(
+      cache.prepare({ kind: 'workspace', relativePath: '../secret.txt', sha256: goodSha, bytes: payload }),
+      /Invalid workspace/,
+    )
+    await assert.rejects(
+      cache.prepare({ kind: 'workspace', relativePath: 'ok.txt', sha256: '0'.repeat(64), bytes: payload }),
+      /integrity/,
+    )
+    await assert.rejects(
+      cache.prepare({
+        kind: 'shared',
+        file: { id: 'att-bad', name: 'ok.pdf', size: payload.length + 1, sha256: goodSha },
+        bytes: payload,
+      }),
+      /size/,
+    )
+
+    // 90 MiB cap constant & small byte-budget rejection check without allocating 90+ MiB in unit test
+    assert.equal(MAX_DRAG_TOTAL_BYTES, 90 * 1024 * 1024)
+    const smallBudgetCache = new DragTempCache(join(root, 'budget'), MAX_DRAG_FILES, 10)
+    await smallBudgetCache.init()
+    const big = Buffer.alloc(16, 1)
+    const bigSha = createHash('sha256').update(big).digest('hex')
+    await assert.rejects(
+      smallBudgetCache.prepare({ kind: 'workspace', relativePath: 'a.bin', sha256: bigSha, bytes: big }),
+      /size limit/,
+    )
+  } finally {
+    await cache.clear()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('DragTempCache evicts LRU entries past 8-file limit and byte cap and removes evicted files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codync-drag-lru-'))
+  const cache = new DragTempCache(root, MAX_DRAG_FILES, 200)
+  try {
+    await cache.init()
+    const items: Array<{ dragId: string }> = []
+    for (let i = 0; i < MAX_DRAG_FILES; i += 1) {
+      const data = Buffer.from(`file-${i}-payload`)
+      const sha = createHash('sha256').update(data).digest('hex')
+      items.push(await cache.prepare({ kind: 'workspace', relativePath: `f${i}.txt`, sha256: sha, bytes: data }))
+    }
+    assert.equal(cache.stats().count, 8)
+    // Touch item 0 so item 1 becomes least recently used
+    assert.ok(await cache.get(items[0].dragId))
+
+    const ninth = Buffer.from('ninth-file')
+    const ninthSha = createHash('sha256').update(ninth).digest('hex')
+    await cache.prepare({ kind: 'workspace', relativePath: 'f8.txt', sha256: ninthSha, bytes: ninth })
+
+    assert.equal(cache.stats().count, 8)
+    assert.ok(await cache.get(items[0].dragId))
+    assert.equal(await cache.get(items[1].dragId), null)
+
+    // Byte cap (200 bytes): adding a 160-byte file must evict older entries until <= 200 bytes
+    const heavy = Buffer.alloc(160, 9)
+    const heavySha = createHash('sha256').update(heavy).digest('hex')
+    await cache.prepare({ kind: 'workspace', relativePath: 'heavy.bin', sha256: heavySha, bytes: heavy })
+    assert.ok(cache.stats().totalBytes <= 200)
+    assert.ok((await readdir(root)).length <= cache.stats().count)
+  } finally {
+    await cache.clear()
+    await rm(root, { recursive: true, force: true })
+  }
 })

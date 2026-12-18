@@ -14,7 +14,13 @@ pub use flap::{note_return, returning};
 pub use model::{clear_model, model_key, model_resting, model_rests, record_model};
 
 use super::{Reason, login};
+use crate::LockExt;
 use crate::store::Store;
+use std::sync::Mutex;
+
+/// Serializes read-modify-write updates on `rest.<login>`, `back.<login>`, and `rest_model.<login>.*`
+/// so concurrent bots and background threads cannot overwrite each other's cooldowns or flap counts.
+pub(super) static REST_LOCK: Mutex<()> = Mutex::new(());
 use crate::usage::Usage;
 use codync_agent::models_chain::{self, Family};
 
@@ -79,7 +85,21 @@ pub fn get(store: &Store, login: &str, now: i64) -> Option<Rest> {
 /// Records that `login` couldn't answer for `reason` at `now`. `resets_at`: when its usage limit resets, if it
 /// said. A model the agent lacks is the bot's setup, not the agent's, so it doesn't rest the agent.
 pub fn record(store: &Store, login: &str, reason: Reason, now: i64, resets_at: Option<i64>) -> Option<Rest> {
-    let (wait, failures) = wait(saved(store, login), login, reason, now, resets_at)?;
+    record_with_cooldown(store, login, reason, now, resets_at, None)
+}
+
+/// Like [`record`], with an optional bounded fallback cooldown (`default_cooldown_ms`, e.g. from `rotate.<bot>`)
+/// used for limit/rate failures when no explicit `resets_at` timestamp was reported.
+pub fn record_with_cooldown(
+    store: &Store,
+    login: &str,
+    reason: Reason,
+    now: i64,
+    resets_at: Option<i64>,
+    default_cooldown_ms: Option<i64>,
+) -> Option<Rest> {
+    let _guard = REST_LOCK.locked();
+    let (wait, failures) = wait_with_cooldown(saved(store, login), login, reason, now, resets_at, default_cooldown_ms)?;
     let (wait, flapped) = flap::lengthen(store, login, now, wait);
     let rest = Rest { until: now + wait, reason, failures, since: now, flapped };
     save(store, &key(login), &rest);
@@ -89,16 +109,34 @@ pub fn record(store: &Store, login: &str, reason: Reason, now: i64, resets_at: O
 /// How long `login` (or one of its models) rests for `reason` at `now`, after `before`, its last rest; and its
 /// failures in a row. `None` for a reason that doesn't rest it.
 fn wait(before: Option<Rest>, login: &str, reason: Reason, now: i64, resets_at: Option<i64>) -> Option<(i64, u32)> {
+    wait_with_cooldown(before, login, reason, now, resets_at, None)
+}
+
+fn wait_with_cooldown(
+    before: Option<Rest>,
+    login: &str,
+    reason: Reason,
+    now: i64,
+    resets_at: Option<i64>,
+    default_cooldown_ms: Option<i64>,
+) -> Option<(i64, u32)> {
+    let bounded_override = default_cooldown_ms.filter(|ms| *ms > 0).map(|ms| ms.clamp(1_000, flap::MAX_REST));
     // An hour after its last rest ended, a failure starts the backoff over.
     let failures = before.filter(|r| now - r.until < BACKOFF[3]).map_or(0, |r| r.failures) + 1;
     let wait = match reason {
         Reason::ModelMissing | Reason::ModeMissing => return None,
-        Reason::UsageLimit => resets_at.filter(|t| *t > now).map_or(UNKNOWN_RESET, |t| t - now),
+        Reason::UsageLimit => {
+            resets_at.filter(|t| *t > now).map_or_else(|| bounded_override.unwrap_or(UNKNOWN_RESET), |t| t - now)
+        }
         Reason::OutOfCredits => OUT_OF_CREDITS,
         Reason::SignedOut if codync_agent::backends::harness(login::backend_of(login)).is_some() => SIGNED_OUT,
         Reason::SignedOut => SIGNED_OUT_ELSEWHERE,
         Reason::NotStarting => NOT_STARTING,
-        Reason::RateLimited | Reason::Overloaded => BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)],
+        Reason::RateLimited => resets_at.filter(|t| *t > now).map_or_else(
+            || bounded_override.unwrap_or(BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)]),
+            |t| t - now,
+        ),
+        Reason::Overloaded | Reason::EmptyReply => BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)],
     };
     Some((wait, failures))
 }
@@ -113,6 +151,7 @@ fn save(store: &Store, key: &str, value: &impl Serialize) {
 /// it, so a rest guessed at an hour (no reset known when it began) ends when the limit really resets. The logins whose
 /// rest changed.
 pub fn retime(store: &Store, usage: &Usage, now: i64) -> Vec<String> {
+    let _guard = REST_LOCK.locked();
     let mut changed = Vec::new();
     for (login, mut rest) in all(store).filter(|(_, r)| r.until > now && r.reason == Reason::UsageLimit) {
         let Some(resets) = reset_time(usage, login::backend_of(&login), login::login_profile(&login), None, now) else {
@@ -182,6 +221,7 @@ pub fn end_outage(store: &Store, since: i64) -> Vec<String> {
 
 /// The agent answered (or the user asked for it again): its rest and backoff are over. Whether it was resting.
 pub fn clear(store: &Store, login: &str) -> bool {
+    let _guard = REST_LOCK.locked();
     if store.kv_get(&key(login)).is_none() {
         return false;
     }
@@ -403,5 +443,53 @@ mod tests {
         let store = Store::open(std::path::Path::new(":memory:")).expect("a store");
         record(&store, "claude", Reason::UsageLimit, 0, Some(UNKNOWN_RESET));
         assert!(retime(&store, &usage, 1).is_empty(), "a model's week doesn't stretch the login's rest");
+    }
+
+    #[test]
+    fn custom_cooldown_is_bounded_and_resets_at_takes_precedence() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("a store");
+        let r1 = record_with_cooldown(&store, "antigravity#profile-p1", Reason::UsageLimit, 1_000, None, Some(45_000))
+            .expect("rests");
+        assert_eq!(r1.until, 46_000, "uses configured bounded cooldown when reset time is absent");
+        let r2 = record_with_cooldown(
+            &store,
+            "antigravity#profile-p2",
+            Reason::UsageLimit,
+            1_000,
+            Some(900_000),
+            Some(45_000),
+        )
+        .expect("rests");
+        assert_eq!(r2.until, 900_000, "explicit resets_at takes precedence over default cooldown");
+        let r3 = record_with_cooldown(&store, "antigravity#profile-p3", Reason::UsageLimit, 1_000, None, Some(10))
+            .expect("rests");
+        assert_eq!(r3.until, 2_000, "sub-second overrides clamp to 1000ms lower bound");
+    }
+
+    #[test]
+    fn concurrent_cooldown_updates_stay_consistent_and_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("codync-rest-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = dir.join("store.db");
+        {
+            let store = std::sync::Arc::new(Store::open(&db).expect("open db"));
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    let store = std::sync::Arc::clone(&store);
+                    s.spawn(move || {
+                        for i in 0..5 {
+                            record(&store, "claude#profile-p1", Reason::RateLimited, 1_000 + i, None);
+                        }
+                    });
+                }
+            });
+            let rest = get(&store, "claude#profile-p1", 1_005).expect("cooldown recorded");
+            assert!(rest.failures >= 4, "concurrent updates serialize cleanly: failures={}", rest.failures);
+        }
+        // Reopen DB (simulating host restart, zero DDL needed).
+        let reopened = Store::open(&db).expect("reopen db");
+        let persisted = get(&reopened, "claude#profile-p1", 1_005).expect("cooldown survives restart");
+        assert_eq!(persisted.reason, Reason::RateLimited);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

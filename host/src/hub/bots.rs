@@ -25,6 +25,12 @@ impl Hub {
         cfg.dream_models.retain(|agent, _| codync_agent::backends::is_known(agent));
         cfg.section = sections::normalize_section(cfg.section.as_deref())?;
         projects::settle(cfg, before)?;
+        if cfg.is_group() {
+            cfg.remote_group_workspace = None;
+            if cfg.projects.is_empty() {
+                cfg.remote_workspace_access = None;
+            }
+        }
         // ponytail: validated under the lock, so a workspace folder on a hung network share (its `is_dir`)
         // stalls every bot's events until it answers. Upgrade: build and validate outside the lock from a
         // snapshot, then save under it only if the stored config is unchanged (compare the serialized configs,
@@ -34,13 +40,19 @@ impl Hub {
     }
 
     pub fn create_bot(self: &Arc<Self>, cfg: BotConfig) -> Result<Value> {
-        self.create_bot_if(cfg, || Ok(()))
+        self.create_bot_if(cfg, |_, _| Ok(()))
     }
 
-    /// Creates `cfg` like [`Self::create_bot`], but runs `check` inside the same `emit_lock` as the save: a caller
-    /// that waited on an approval card can refuse what changed meanwhile without a read-then-write gap
-    /// (`chat::manage::writes`).
-    pub fn create_bot_if(self: &Arc<Self>, mut cfg: BotConfig, check: impl FnOnce() -> Result<()>) -> Result<Value> {
+    /// Creates `cfg` like [`Self::create_bot`], but runs `check` inside the same `emit_lock` as the save,
+    /// handing it the config and the **original** member list: a caller that waited on an approval card can
+    /// refuse a member deleted meanwhile without a read-then-write gap (`chat::manage::groups`). Group member
+    /// normalization and the "open the existing group" lookup happen after that check, under the same lock,
+    /// so neither can turn a vanished member into a shorter group.
+    pub fn create_bot_if(
+        self: &Arc<Self>,
+        mut cfg: BotConfig,
+        check: impl FnOnce(&BotConfig, &[String]) -> Result<()>,
+    ) -> Result<Value> {
         cfg.id = uuid::Uuid::new_v4().to_string();
         cfg.created_at = crate::store::now_ms();
         cfg.position = self.new_bot_position()?;
@@ -51,31 +63,39 @@ impl Hub {
         if cfg.auto_name {
             crate::chat::naming::PLACEHOLDER.clone_into(&mut cfg.name);
         }
-        if cfg.is_group() {
-            cfg.members = crate::chat::group::valid_members(&self.store, &cfg.id, &cfg.members)?;
-            // The same bots again: open the group they already share (Grok Bot's rule).
-            if let Some(existing) = crate::chat::group::with_members(&self.store, &cfg.members)? {
-                return Ok(self.bot_value(&existing).unwrap_or(Value::Null));
-            }
-        }
-        let closed = !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread();
-        {
+        let closed = !cfg.reachable_by_assistants && !cfg.plain && !cfg.is_thread() && !cfg.is_group();
+        let requested_members = cfg.members.clone();
+        let existing = {
             let _g = self.emit_lock.locked();
             self.settle_config(&mut cfg, None)?;
             // Codync's memory goes off only beside the harness's own, as an edit settles it (`own_memory::settle`).
             cfg.codync_memory |= !crate::agent::own_memory::kept(&cfg);
-            check()?;
-            // Closed to cloud assistants right before its row is saved: a refused rule (a full table) refuses the
-            // bot, instead of leaving it saved live without its actor (#715).
-            if closed {
-                crate::access::set_open_to_cloud(&self.store, &cfg.id, false)?;
+            check(&cfg, &requested_members)?;
+            if cfg.is_group() {
+                cfg.members = crate::chat::group::valid_members(&self.store, &cfg.id, &cfg.members)?;
             }
-            if let Err(refused) = self.store.save_bot(&cfg) {
-                if closed && let Err(e) = crate::access::forget(&self.store, crate::access::Kind::Cloud, &cfg.id) {
-                    tracing::warn!(bot = %cfg.id, error = format!("{e:#}"), "couldn't drop a refused bot's access row");
+            // The same bots and project workspace again: open the group they already share (Grok Bot's rule).
+            if cfg.is_group()
+                && let Some(existing) = crate::chat::group::with_members(&self.store, &cfg.members, &cfg.projects)?
+            {
+                Some(existing)
+            } else {
+                // Closed to cloud assistants right before its row is saved: a refused rule (a full table) refuses the
+                // bot, instead of leaving it saved live without its actor (#715).
+                if closed {
+                    crate::access::set_open_to_cloud(&self.store, &cfg.id, false)?;
                 }
-                return Err(refused);
+                if let Err(refused) = self.store.save_bot(&cfg) {
+                    if closed && let Err(e) = crate::access::forget(&self.store, crate::access::Kind::Cloud, &cfg.id) {
+                        tracing::warn!(bot = %cfg.id, error = format!("{e:#}"), "couldn't drop a refused bot's access row");
+                    }
+                    return Err(refused);
+                }
+                None
             }
+        };
+        if let Some(existing) = existing {
+            return Ok(self.bot_value(&existing).unwrap_or(Value::Null));
         }
         projects::changed(self, &[], &cfg.projects);
         crate::agent::project_settings::offer(self, None, &cfg);
@@ -84,7 +104,9 @@ impl Hub {
         } else {
             crate::network::publish(self);
         }
-        if !cfg.is_group() {
+        if cfg.is_group() {
+            crate::chat::group::sync_remote_workspaces(self, &cfg, &[], false);
+        } else {
             self.start_actor(&cfg.id)?;
             crate::market::agent_sign_in::ask_before_first_message(self, &cfg);
         }
@@ -105,11 +127,28 @@ impl Hub {
 
     /// Applies `patch` like [`Self::update_bot`], but runs `check` on the live row inside the same `emit_lock` as
     /// the write: a caller that waited on an approval card can refuse a stale edit without another read-then-write
-    /// window.
+    /// window, whether it changes a bot or a group.
     pub fn update_bot_if(
         self: &Arc<Self>,
         patch: &Value,
         check: impl FnOnce(&crate::store::BotRow) -> Result<()>,
+    ) -> Result<Value> {
+        self.apply_bot_patch(
+            patch,
+            |row| match row {
+                Some(row) => check(row),
+                None => Err(anyhow!("unknown bot")),
+            },
+            Source::Host,
+        )
+    }
+
+    /// Like [`Self::update_bot_if`], but passes `None` to `check` if the target row is missing or deleted so callers
+    /// can surface a domain-specific refusal (such as `Refused("stale")`).
+    pub fn update_bot_or_missing_if(
+        self: &Arc<Self>,
+        patch: &Value,
+        check: impl FnOnce(Option<&crate::store::BotRow>) -> Result<()>,
     ) -> Result<Value> {
         self.apply_bot_patch(patch, check, Source::Host)
     }
@@ -117,15 +156,16 @@ impl Hub {
     fn apply_bot_patch(
         self: &Arc<Self>,
         patch: &Value,
-        check: impl FnOnce(&crate::store::BotRow) -> Result<()>,
+        check: impl FnOnce(Option<&crate::store::BotRow>) -> Result<()>,
         source: Source,
     ) -> Result<Value> {
         let id = patch["id"].as_str().ok_or_else(|| anyhow!("id required"))?.to_owned();
         // Read, check, merge and save under one lock: a section rename in between would otherwise be written back.
         let (before, cfg, reverted) = {
             let _g = self.emit_lock.locked();
-            let row = self.store.bot(&id)?.filter(|b| !b.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
-            check(&row)?;
+            let row = self.store.bot(&id)?.filter(|b| !b.deleted);
+            check(row.as_ref())?;
+            let row = row.ok_or_else(|| anyhow!("unknown bot"))?;
             let mut cfg = patch::patched(&row.config, patch)?;
             // A conversation is its two sides: they and its name aren't the user's to change.
             cfg.conversation.clone_from(&row.config.conversation);
@@ -166,7 +206,41 @@ impl Hub {
         }
         // A bot taken out of a group loses its group chat there.
         for gone in before.members.iter().filter(|m| !cfg.members.contains(m)) {
+            self.set_remote_workspace(&crate::chat::group::chats::id(&id, gone), None);
             crate::chat::group::chats::forget(self, &id, gone);
+        }
+        if cfg.is_group() {
+            if cfg.projects != before.projects {
+                crate::chat::group::chats::group_changed(self, &cfg);
+            }
+            let removed: Vec<String> = before.members.iter().filter(|m| !cfg.members.contains(m)).cloned().collect();
+            if cfg.projects != before.projects || cfg.remote_workspace_access != before.remote_workspace_access {
+                let access = cfg.effective_remote_workspace_access();
+                for member in &cfg.members {
+                    let thread_id = crate::chat::group::chats::id(&id, member);
+                    if let Some(mut ws) = self.remote_workspace_for(&thread_id) {
+                        if cfg.projects.is_empty() || !access.is_enabled() {
+                            self.set_remote_workspace(&thread_id, None);
+                        } else {
+                            ws.access = access;
+                            self.set_remote_workspace(&thread_id, Some(ws));
+                        }
+                        if let Ok(Some(row)) = self.store.bot(&thread_id)
+                            && !row.deleted
+                        {
+                            let _ = self.send_cmd(&thread_id, Cmd::Reconfigure(Box::new(row.config)));
+                        }
+                    }
+                }
+            }
+            if !removed.is_empty()
+                || cfg.projects != before.projects
+                || cfg.remote_workspace_access != before.remote_workspace_access
+                || cfg.name != before.name
+                || cfg.members != before.members
+            {
+                crate::chat::group::sync_remote_workspaces(self, &cfg, &removed, false);
+            }
         }
         if !cfg.is_group() {
             if crate::chat::memory::shared(&cfg) != crate::chat::memory::shared(&before) {
@@ -276,6 +350,7 @@ impl Hub {
         self.ceilings.forget(id);
         crate::chat::group::stop(self, id);
         if let Some(group) = row.as_ref().filter(|row| row.config.is_group()) {
+            crate::chat::group::sync_remote_workspaces(self, &group.config, &group.config.members, true);
             for member in &group.config.members {
                 crate::chat::group::chats::forget(self, id, member);
             }
@@ -298,6 +373,7 @@ impl Hub {
             self.emit_bot(&member);
         }
         self.dev_servers.forget_bot(&self.store, id);
+        self.browser.forget_bot(id);
         crate::chat::work::forget(self, id);
         if had_rows {
             crate::access::api::applied(self);
@@ -487,7 +563,7 @@ mod tests {
         use crate::access::{Level, Row, load};
         let (hub, dir) = started(&[]);
 
-        assert!(hub.create_bot_if(closed_bot(&dir), || Err(anyhow!("refused"))).is_err());
+        assert!(hub.create_bot_if(closed_bot(&dir), |_, _| Err(anyhow!("refused"))).is_err());
         assert_eq!(live_bots(&hub), Vec::<String>::new());
         assert_eq!(load(&hub.store), vec![]);
 
@@ -528,6 +604,145 @@ mod tests {
         assert!(!hub.ceilings.holds(&id));
         assert_eq!(routines(&hub, &id), vec![]);
         assert_eq!(steps_of(&dir, &id), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A check that refuses under the save lock leaves no bot behind: the caller saw a card, not a half create.
+    #[test]
+    fn a_create_whose_check_refuses_saves_nothing() {
+        use crate::remote::identity::Identity;
+        use crate::store::Store;
+        let dir = std::env::temp_dir().join(format!("codync-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "create-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        let member: BotConfig = serde_json::from_value(json!({
+            "id": "a", "name": "Alice", "backend": "claude", "cwd": "/tmp",
+        }))
+        .unwrap();
+        hub.store.save_bot(&member).unwrap();
+        let crew: BotConfig = serde_json::from_value(json!({
+            "id": "", "name": "Crew", "kind": "group", "members": ["a"],
+        }))
+        .unwrap();
+
+        let error = hub
+            .create_bot_if(crew.clone(), |_, _| {
+                Err(anyhow!("a member of the group was removed while your card was up"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("was removed"), "{error}");
+        assert!(hub.store.bots().unwrap().iter().all(|r| r.config.name != "Crew"), "nothing was saved");
+        assert!(hub.create_bot(crew).is_ok(), "and the same create without that check still works");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delete landing in the lock window is visible against the original roster, not the normalized
+    /// one `valid_members` would have already shortened before the check ran.
+    #[test]
+    fn a_member_deleted_in_the_create_lock_is_seen_in_the_original_roster() {
+        use crate::remote::identity::Identity;
+        use crate::store::Store;
+        use anyhow::bail;
+        let dir = std::env::temp_dir().join(format!("codync-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "create-test".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        for id in ["a", "b"] {
+            let member: BotConfig = serde_json::from_value(json!({
+                "id": id, "name": id, "backend": "claude", "cwd": "/tmp",
+            }))
+            .unwrap();
+            hub.store.save_bot(&member).unwrap();
+        }
+        let crew: BotConfig = serde_json::from_value(json!({
+            "id": "", "name": "Crew", "kind": "group", "members": ["a", "b"],
+        }))
+        .unwrap();
+        let checking = hub.clone();
+        let error = hub
+            .create_bot_if(crew.clone(), move |_, requested| {
+                assert_eq!(requested, &["a".to_owned(), "b".to_owned()], "the check gets the original roster");
+                checking.store.delete_bot("b")?;
+                let kept = crate::chat::group::valid_members(&checking.store, "", requested)?;
+                if kept.len() != requested.len() {
+                    bail!("a member of the group was removed while your card was up");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("was removed"), "{error}");
+        assert!(hub.store.bots().unwrap().iter().all(|r| r.config.name != "Crew"), "nothing was saved");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_bot_stops_its_browser_and_clears_lock_and_sessions() {
+        use crate::browser::BrowserError;
+        use crate::browser::cdp::mock_cdp::MockCdp;
+        use crate::browser::lock::BrowserLockState;
+        use crate::browser::manager::{BrowserLauncher, LaunchedBrowser};
+        use crate::browser::policy::DnsResolver;
+        use std::future::Future;
+        use std::net::IpAddr;
+        use std::path::Path;
+        use std::pin::Pin;
+
+        struct BotBrowserLauncher;
+        impl BrowserLauncher for BotBrowserLauncher {
+            fn available_binary(&self) -> Option<String> {
+                Some("/mock/chrome".to_owned())
+            }
+            fn launch<'a>(
+                &'a self,
+                _bot_id: &'a str,
+                _profile_dir: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<LaunchedBrowser, BrowserError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let mock = MockCdp::start().await;
+                    let (port, path) = (mock.port(), mock.ws_path().to_owned());
+                    std::mem::forget(mock);
+                    Ok(LaunchedBrowser { cdp_port: port, ws_path: path, child: None })
+                })
+            }
+        }
+        struct BotBrowserDns;
+        impl DnsResolver for BotBrowserDns {
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, BrowserError>> + Send + 'a>> {
+                Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+            }
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let (hub, dir) = started(&[&id]);
+        hub.browser.set_test_deps(Arc::new(BotBrowserLauncher), Arc::new(BotBrowserDns));
+
+        let opened = hub.browser.open_session(&id, "local", None, None, None).await.unwrap();
+        hub.browser.takeover(None, &id, &opened.session_id, "local", true, false).await.unwrap();
+        assert!(hub.browser.status(&id, "local").running);
+        assert_eq!(hub.browser.lock_state(&id).as_wire(), "humanTakeover");
+
+        // A failed delete keeps the bot's browser running.
+        refuse_deletes(&dir);
+        assert!(hub.delete_bot(&id).is_err());
+        assert!(hub.browser.status(&id, "local").running);
+
+        // Drop the trigger so delete_bot succeeds and tears down browser, session, and takeover lock.
+        rusqlite::Connection::open(dir.join("t.db"))
+            .expect("open")
+            .execute_batch("DROP TRIGGER refuse")
+            .expect("drop trigger");
+        hub.delete_bot(&id).expect("deleted");
+        assert!(!hub.browser.status(&id, "local").running);
+        assert_eq!(hub.browser.lock_state(&id), BrowserLockState::Idle);
+        assert!(matches!(hub.browser.close(&opened.session_id, "local", false).await, Err(BrowserError::NotFound(_))));
+        hub.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }

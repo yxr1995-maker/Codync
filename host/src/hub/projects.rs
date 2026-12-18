@@ -15,16 +15,20 @@ use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
 use std::path::{Component, Path};
 
-/// Whether `cfg` is a bot that has projects: not a group, a thread, or the box of threads without a bot (which works
-/// in the user's home folder on purpose).
+/// Whether `cfg` is a bot that has projects: not a thread or the box of threads without a bot (which works
+/// in the user's home folder on purpose). Groups may bind at most one host workspace directory.
 fn has_projects(cfg: &BotConfig) -> bool {
-    !(cfg.is_group() || cfg.is_thread() || cfg.plain)
+    !(cfg.is_thread() || cfg.plain)
 }
 
 /// A `cwd` that isn't the bot's own folder becomes its first project, and `cwd` empty, which `workspace::prepare`
-/// fills with the bot's own folder.
+/// fills with the bot's own folder. Groups never adopt `cwd` into `projects`.
 pub(crate) fn adopt_cwd(cfg: &mut BotConfig) {
-    if !has_projects(cfg) || cfg.cwd.is_empty() || Path::new(&cfg.cwd) == crate::agent::workspace::path(&cfg.id) {
+    if !has_projects(cfg)
+        || cfg.is_group()
+        || cfg.cwd.is_empty()
+        || Path::new(&cfg.cwd) == crate::agent::workspace::path(&cfg.id)
+    {
         return;
     }
     let folder = std::mem::take(&mut cfg.cwd);
@@ -32,8 +36,9 @@ pub(crate) fn adopt_cwd(cfg: &mut BotConfig) {
 }
 
 /// Makes `cfg`'s projects ready to save over `before` (none: a new bot): a new `cwd` taken in as the first, no two
-/// alike, each new one an absolute folder that exists. One saved before whose folder went since stays: an older app
-/// can't take it off.
+/// alike, each new one an absolute folder that exists and isn't a system directory. One saved before whose folder went
+/// since stays: an older app can't take it off. Groups may bind at most one project workspace, keeping `cwd` and
+/// `shared_folders` empty.
 pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<()> {
     if before.is_none_or(|b| b.cwd != cfg.cwd) {
         adopt_cwd(cfg);
@@ -44,8 +49,26 @@ pub(super) fn settle(cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<
         return Ok(());
     }
     dedupe(&mut cfg.projects);
+    if cfg.is_group() {
+        // Groups keep workspace only in `projects`; never leave a leftover `cwd` on the group row.
+        cfg.cwd.clear();
+        cfg.shared_folders.clear();
+        ensure!(cfg.projects.len() <= 1, "a group can bind at most one workspace folder");
+        for project in &cfg.projects {
+            if before.is_some_and(|b| b.projects.contains(project)) {
+                // Unrelated saves must still refuse a previously stored dangerous/relative path.
+                crate::agent::workspace::check_project_safety(project)?;
+            } else {
+                check(project)?;
+                crate::network::workspace_proxy::validate_group_workspace_dir(Path::new(project))?;
+            }
+        }
+        return Ok(());
+    }
     for project in &cfg.projects {
-        if !before.is_some_and(|b| b.projects.contains(project)) {
+        if before.is_some_and(|b| b.projects.contains(project)) {
+            crate::agent::workspace::check_project_safety(project)?;
+        } else {
             check(project)?;
         }
     }
@@ -86,13 +109,9 @@ fn dedupe(projects: &mut Vec<String>) {
     projects.retain(|p| seen.insert(p.clone()));
 }
 
-/// A project the user adds: the full path of a folder that exists.
+/// A project the user adds: the full path of a folder that exists and is safe to work in.
 fn check(project: &str) -> Result<()> {
-    ensure!(
-        crate::agent::workspace::is_existing_folder(project),
-        "project folder does not exist or isn't a full path: {project}"
-    );
-    Ok(())
+    crate::agent::workspace::check_project_folder(project)
 }
 
 /// `bot_project_added` / `bot_project_removed` for a save that took `before` to `after`: how many, never which.
@@ -137,9 +156,16 @@ mod tests {
         settle(&mut home, None).unwrap();
         assert_eq!((home.cwd, home.projects), (own, vec![a.clone()]), "its own folder stays");
 
-        let mut group = bot(&json!({"kind": "group", "cwd": "", "projects": [a]}));
+        let mut group = bot(&json!({"kind": "group", "cwd": b, "projects": [a, a]}));
         settle(&mut group, None).unwrap();
-        assert!(group.projects.is_empty(), "a group has none");
+        assert_eq!(group.projects, vec![a.clone()], "a group keeps its validated workspace folder");
+
+        let mut group_multi = bot(&json!({"kind": "group", "cwd": "", "projects": [a, b]}));
+        assert!(settle(&mut group_multi, None).is_err(), "a group accepts at most one workspace folder");
+
+        let mut group_sys = bot(&json!({"kind": "group", "cwd": "", "projects": ["/etc"]}));
+        assert!(settle(&mut group_sys, None).is_err(), "a group rejects system directories");
+
         let mut plain = bot(&json!({"plain": true, "hidden": true, "cwd": a}));
         settle(&mut plain, None).unwrap();
         assert_eq!((plain.cwd, plain.projects.len()), (a, 0), "the box of threads without a bot keeps its folder");
@@ -192,5 +218,66 @@ mod tests {
         edit.description = "new".into();
         settle(&mut edit, Some(&stored)).unwrap();
         assert_eq!(edit.projects, vec![gone]);
+    }
+
+    #[test]
+    fn dangerous_system_folders_are_rejected_as_workspaces() {
+        for sys in [
+            "/",
+            "/etc",
+            "/usr",
+            "/bin",
+            "/var",
+            "/var/tmp",
+            "/var/lib",
+            "/private/etc",
+            "/System",
+            "/sbin",
+            "/private/var",
+            "/private/var/tmp",
+        ] {
+            if Path::new(sys).is_dir() {
+                let mut group = bot(&json!({"kind": "group", "projects": [sys]}));
+                assert!(settle(&mut group, None).is_err(), "group should reject {sys}");
+                let mut agent = bot(&json!({"projects": [sys]}));
+                assert!(settle(&mut agent, None).is_err(), "bot should reject {sys}");
+            }
+            assert!(crate::agent::workspace::is_dangerous_system_folder(Path::new(sys)), "flagged dangerous: {sys}");
+        }
+        for win in ["C:\\", "D:\\", "C:\\Windows", "C:\\Windows\\System32", "C:\\Users"] {
+            assert!(
+                crate::agent::workspace::is_dangerous_system_folder(Path::new(win)),
+                "flagged dangerous on windows pattern: {win}"
+            );
+        }
+        assert!(crate::agent::workspace::is_dangerous_system_folder(Path::new("/etc/ssh")));
+        assert!(!crate::agent::workspace::is_dangerous_system_folder(Path::new(&folder())));
+    }
+
+    #[test]
+    fn saved_dangerous_or_relative_projects_are_rechecked_and_rejected_on_save() {
+        for bad in ["/var/tmp", "/var/lib", "/etc", "relative/path"] {
+            let stored = bot(&json!({"projects": [bad]}));
+            let mut edit = stored.clone();
+            edit.description = "unrelated edit".into();
+            assert!(
+                settle(&mut edit, Some(&stored)).is_err(),
+                "saved unsafe/invalid project {bad} must still be rejected on unrelated save"
+            );
+
+            let stored_group = bot(&json!({"kind": "group", "projects": [bad]}));
+            let mut edit_group = stored_group.clone();
+            edit_group.name = "Renamed Group".into();
+            assert!(
+                settle(&mut edit_group, Some(&stored_group)).is_err(),
+                "saved unsafe/invalid group project {bad} must still be rejected on unrelated save"
+            );
+        }
+
+        // Clearing or replacing a legacy unsafe path with a safe folder succeeds.
+        let legacy = bot(&json!({"kind": "group", "projects": ["/var/tmp"]}));
+        let mut cleared = legacy.clone();
+        cleared.projects.clear();
+        assert!(settle(&mut cleared, Some(&legacy)).is_ok());
     }
 }

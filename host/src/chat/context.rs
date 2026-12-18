@@ -273,6 +273,11 @@ groups/<group-name>.md (lowercase letters, digits and dashes; frontmatter descri
 line. Here memory only grows: changing or forgetting lines waits for your own chat. Don't save the conversation itself, only \
 what is worth knowing later.";
 
+/// What a thread on another bot's request is told of where it is.
+const REQUEST: &str = "Away from your chat: another bot asked you something. Its message says who and what; your \
+final reply goes back to that bot as your answer, so write it for that bot. If you spawn subtasks with add_task \
+during this turn, Codync automatically waits for them to finish and aggregates their results into your reply to \
+the requester. Only call message_bot if this request explicitly authorizes relay.";
 /// What every session is told of the user's own settings: Codync's instructions are defaults, and give way to them.
 const PRECEDENCE: &str = "Codync's instructions here and in a task's brief are defaults: follow them where the user's \
 own settings and instructions (project instruction files, your engine's user and global settings, skills, hooks, \
@@ -384,9 +389,10 @@ fn render_bot(store: &Store, cfg: &BotConfig, conversations: &str) -> String {
         section("Environment", &environment(cfg, true)),
         section("The user's settings come first", PRECEDENCE),
         section("Messages", &crate::chat::outbox::instructions(false)),
+        section("Visuals", crate::chat::visuals::BRIEF),
         section(heading, conversations),
         section("Other computers", OTHER_COMPUTERS),
-        section("Workspace", &workspace(cfg)),
+        section("Workspace", &if cfg.is_group_chat() { room_workspace(store, cfg) } else { workspace(cfg) }),
         section("Long-running programs", crate::dev_servers::BRIEF),
         section("Coming back later", crate::routines::BRIEF),
         section("Background work", crate::chat::work::BRIEF),
@@ -394,6 +400,7 @@ fn render_bot(store: &Store, cfg: &BotConfig, conversations: &str) -> String {
     assemble(store, cfg, Some(identity(cfg)), sections, true, None)
 }
 
+/// A group chat's instructions are rendered by [`render_bot`] with `GROUP`.
 /// A thread's instructions: what its task needs, never the chat's own paragraphs (messages, rooms, the event box).
 /// On a handed-out task it is told the task alone; otherwise who the bot is too, as the bot away from its chat.
 fn render_thread(store: &Store, cfg: &BotConfig, source: &Source) -> String {
@@ -406,6 +413,7 @@ fn render_thread(store: &Store, cfg: &BotConfig, source: &Source) -> String {
             Source::Bot => section("Your task", TASK),
             Source::User => section("Away from your chat", USER),
             Source::Routine { .. } => section("Away from your chat", ROUTINE),
+            Source::Request { .. } => section("Away from your chat", REQUEST),
         },
     }];
     if let Some(by) = crate::chat::work::external::of_thread(store, cfg) {
@@ -423,6 +431,9 @@ fn render_thread(store: &Store, cfg: &BotConfig, source: &Source) -> String {
             ),
         ),
     ]);
+    if matches!(source, Source::User | Source::Routine { .. }) {
+        sections.push(section("Visuals", crate::chat::visuals::BRIEF));
+    }
     if plan.is_none() {
         sections.push(section("Long-running programs", crate::dev_servers::BRIEF));
     }
@@ -454,6 +465,20 @@ fn thread_origin(cfg: &BotConfig) -> &'static str {
     } else {
         "It is a folder the user chose."
     }
+}
+
+/// A group reply thread's Workspace paragraph: its group's shared project workspace when bound to one, else the
+/// member's own workspace paragraph.
+fn room_workspace(store: &Store, cfg: &BotConfig) -> String {
+    if let Some(group) = crate::chat::group::chats::owner_group(store, cfg)
+        && let Some(ws) = group.projects.first().map(String::as_str).filter(|p| !p.is_empty())
+        && ws == cfg.cwd
+    {
+        return format!(
+            "Workspace: your working directory is {ws}, this group chat's shared project workspace (the user chose this project folder). Work directly in this workspace as needed. This directory is not a sandbox or a grant of access: follow the user's instructions and your permissions, and don't assume other bots' files are yours."
+        );
+    }
+    workspace(cfg)
 }
 
 /// The bot's Workspace paragraph: its own folder, and its projects.
@@ -710,7 +735,9 @@ mod tests {
         let thread = thread_of(&cfg("Fixer", "Fix bugs"));
         let run = render_thread(&store, &thread, &Source::Routine { id: "r1".into(), run: "run-1".into() });
         assert!(run.contains(crate::routines::BRIEF) && run.contains(OTHER_COMPUTERS), "{run}");
-        assert!(!run.contains("add_task"));
+        let asked = render_thread(&store, &thread, &Source::Request { id: None });
+        assert!(asked.contains(crate::routines::BRIEF) && !asked.contains(OTHER_COMPUTERS), "{asked}");
+        assert!(!run.contains("add_task") && asked.contains("add_task") && asked.contains("aggregates their results"));
     }
 
     #[test]
@@ -961,5 +988,103 @@ mod tests {
         assert!(resolve(&store, &a, "s1").expect("resolve").unprompted, "survives a restart");
         mark_prompted(&store, &a.id, &first).expect("mark");
         assert!(!resolve(&store, &a, "s1").expect("resolve").unprompted);
+    }
+
+    #[test]
+    fn a_bound_group_reply_thread_is_told_about_the_groups_shared_workspace() {
+        let store = store();
+        let member = cfg("Fixer", "Fix bugs");
+        let group: BotConfig = serde_json::from_value(serde_json::json!({
+            "id": "group-1",
+            "name": "Crew",
+            "kind": "group",
+            "members": [member.id],
+            "projects": ["/code/shared-repo"],
+        }))
+        .expect("valid group");
+        store.save_bot(&group).expect("save group");
+
+        let bound_room = BotConfig {
+            id: crate::chat::group::chats::id(&group.id, &member.id),
+            thread_of: Some(member.id.clone()),
+            cwd: "/code/shared-repo".into(),
+            projects: Vec::new(),
+            ..member.clone()
+        };
+        let rendered = render(&store, &bound_room);
+        assert!(
+            rendered.contains(
+                "Workspace: your working directory is /code/shared-repo, this group chat's shared project workspace"
+            ),
+            "{rendered}"
+        );
+
+        let unbound_group: BotConfig = serde_json::from_value(serde_json::json!({
+            "id": "group-2",
+            "name": "Chat",
+            "kind": "group",
+            "members": [member.id],
+        }))
+        .expect("valid unbound group");
+        store.save_bot(&unbound_group).expect("save unbound group");
+        let unbound_room = BotConfig {
+            id: crate::chat::group::chats::id(&unbound_group.id, &member.id),
+            thread_of: Some(member.id.clone()),
+            ..member
+        };
+        let unbound_rendered = render(&store, &unbound_room);
+        assert!(unbound_rendered.contains("# Workspace\n\nYour own folder is /tmp"), "{unbound_rendered}");
+    }
+
+    #[test]
+    fn instructions_include_concise_auto_visuals_contract() {
+        let store = store();
+        let bot = cfg("Analyst", "");
+        let thread = thread_of(&bot);
+        assert!(crate::chat::visuals::BRIEF.len() <= 1400, "BRIEF too long: {}", crate::chat::visuals::BRIEF.len());
+
+        let own = render(&store, &bot);
+        let group = render_bot(&store, &bot, GROUP);
+        let user_thread = render_thread(&store, &thread, &Source::User);
+        let routine_thread = render_thread(&store, &thread, &Source::Routine { id: "r1".into(), run: "run-1".into() });
+        let request_thread = render_thread(&store, &thread, &Source::Request { id: None });
+
+        for rendered in [&own, &group, &user_thread, &routine_thread] {
+            for token in [
+                crate::chat::visuals::BRIEF,
+                "codync-visual",
+                "compare",
+                "diagram",
+                "metrics",
+                "pick",
+                "publish_artifact",
+                "24 KiB",
+                "4",
+            ] {
+                assert!(rendered.contains(token), "missing {token} in: {rendered}");
+            }
+        }
+        assert!(!request_thread.contains(crate::chat::visuals::BRIEF), "{request_thread}");
+
+        let sample = concat!(
+            "```codync-visual\n",
+            r#"{"version":1,"type":"compare","title":"Engines","verdict":"A is faster","winner":0,"columns":[{"label":"A","sub":"v2","url":"https://example.com/a"},{"label":"B"}],"rows":[{"label":"Latency","values":["2ms","8ms"],"best":0,"amounts":[2,8]}],"note":"local"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"diagram","title":"Flow","nodes":[{"id":"a","label":"Start","detail":"Init"},{"id":"b","label":"End"}],"edges":[{"from":"a","to":"b","label":"next"}],"note":"dag"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"metrics","title":"Health","status":{"label":"OK","tone":"good"},"stats":[{"label":"Pass","value":"100%","sub":"10/10"}],"items":[{"label":"Commit","value":"abc123","copy":true,"strong":true}],"note":"ci"}"#,
+            "\n```\n\n",
+            "```codync-visual\n",
+            r#"{"version":1,"type":"pick","title":"Target","question":"Where?","multiple":false,"allowCustom":true,"options":[{"id":"s","label":"Staging","badge":"Safe","sub":"Preview","value":"staging"}],"note":"choose"}"#,
+            "\n```"
+        );
+        let extracted = crate::chat::visuals::extract_visuals(sample);
+        assert_eq!(extracted.visuals.len(), 4);
+        assert!(matches!(extracted.visuals[0], crate::chat::visuals::BubbleVisualCard::Compare(_)));
+        assert!(matches!(extracted.visuals[1], crate::chat::visuals::BubbleVisualCard::Diagram(_)));
+        assert!(matches!(extracted.visuals[2], crate::chat::visuals::BubbleVisualCard::Metrics(_)));
+        assert!(matches!(extracted.visuals[3], crate::chat::visuals::BubbleVisualCard::Pick(_)));
     }
 }

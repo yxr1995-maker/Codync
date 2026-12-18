@@ -139,7 +139,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
     setPlanVersion(version)
     changePanel({ open: true, planShown: true })
     if (bot.plain) setPane(showView([pane], PLAN_VIEW.id)[0] ?? pane)
-    else showPanelView('plan')
+    else showPanelView(bot.id, 'plan')
   }
   // Once a plan exists the panel opens on it beside the thread, once: after that it is as the user left it.
   const hasPlan = plan && !!task.planDoc && bar.end !== null
@@ -229,6 +229,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
           <PlanLines task={task} work={bot.work} open={openTask} />
           {/* The bot's chat's buttons, in its order; a thread without a bot has no template and one pane, so only Maximize. */}
           {bar.end ? createPortal(<PanelBarButtons
+            botId={bot.id}
             open={panel.open}
             filled={panel.filled}
             setFilled={panel.setFilled}

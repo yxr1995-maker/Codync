@@ -501,7 +501,11 @@ impl Actor {
         self.forget_tried();
         if let Err(e) = self.start_turn(Lane::main(&self.cfg.id), &[], &command, true, done_tx).await {
             self.compacting = None;
-            self.start_failed(&e);
+            if let Some(cancelled) = e.downcast_ref::<super::PermitWaitCancelled>() {
+                self.handle_permit_cancel(*cancelled).await;
+            } else {
+                self.start_failed(&e);
+            }
         }
     }
 

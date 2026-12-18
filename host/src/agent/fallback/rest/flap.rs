@@ -31,6 +31,7 @@ pub fn returning(store: &Store, login: &str, now: i64) -> bool {
 /// `login` is used again at `now` after its rest ended (`returning`): a failure within `FLAP` rests it at least
 /// twice as long as that rest.
 pub fn note_return(store: &Store, login: &str, now: i64) {
+    let _guard = crate::LockExt::locked(&super::REST_LOCK);
     let Some(rest) = saved(store, login).filter(|r| r.since > 0 && r.until > r.since) else { return };
     save(store, &back_key(login), &Back { at: now, wait: rest.until - rest.since });
 }

@@ -78,6 +78,17 @@ fn visible(store: &Store, slot: &str) -> Result<BTreeMap<String, String>> {
     Ok(serde_json::from_str(&raw)?)
 }
 
+pub(crate) fn saved_map(store: &Store, slot: &str) -> Result<BTreeMap<String, String>> {
+    visible(store, slot)
+}
+
+pub(crate) fn proxied_names(store: &Store, slot: &str) -> Result<Vec<String>> {
+    if !is_managed(store) {
+        return Ok(Vec::new());
+    }
+    proxied::names(store, slot)
+}
+
 /// What the user typed (name → value) as changes: an empty value removes the variable.
 pub(crate) fn env_changes(vars: &Map<String, Value>) -> Result<Vec<(String, Option<String>)>> {
     let mut changes = Vec::new();

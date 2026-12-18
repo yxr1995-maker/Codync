@@ -180,6 +180,44 @@ async fn a_card_refused_in_a_room_says_why() {
 }
 
 #[tokio::test]
+async fn durable_room_signoff_survives_restart_and_resumes_once() {
+    let mut host = Host::start().await;
+    let member = host.bot().await;
+    let group =
+        host.call("createBot", json!({"name":"Signoff room","kind":"group","members":[member]})).await["bot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    host.call("send", json!({"botId":group,"text":"ROOM_SIGNOFF"})).await;
+    let card = host.card(&group).await;
+    assert_eq!(card["data"]["durable"], true);
+    assert_eq!(card["data"]["approval"]["risk"], "high");
+    assert!(card["data"]["text"].as_str().unwrap().contains("Rollback: Restore previous release"));
+
+    common::stop(&mut host.child);
+    let (child, base) = common::serve(&host.home).await;
+    host.child = child;
+    host.base = base;
+    host.wait_for(&group, "notice", |entry| entry["id"] == card["id"] && entry["data"]["status"] == "pending").await;
+
+    let response = host.call("respondDecision", json!({"entryId":card["id"],"option":"Allow"})).await;
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["resumed"], true);
+    let answer = host.wait_for(&group, "user", |entry| entry["data"]["decisionId"] == card["id"]).await;
+    assert_eq!(answer["data"]["from"], "decision");
+    assert_eq!(answer["data"]["decisionChoice"], "Allow");
+    assert!(answer["data"]["text"].as_str().unwrap().contains("Release 2.57"));
+    host.wait_for(&group, "agent", |entry| entry["data"]["final"] == true).await;
+    let twice = host.post("respondDecision", json!({"entryId":card["id"],"option":"Reject"})).await;
+    assert!(!twice.status().is_success(), "a durable signoff can only be answered once");
+    let history = host.call("history", json!({"botId":group})).await;
+    assert_eq!(
+        history["entries"].as_array().unwrap().iter().filter(|entry| entry["data"]["decisionId"] == card["id"]).count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn numeric_button_labels_and_simultaneous_answers_are_delivered_once() {
     let host = Host::start().await;
     let bot = host.bot().await;

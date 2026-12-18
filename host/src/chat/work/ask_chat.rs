@@ -600,6 +600,7 @@ mod tests {
         assert_eq!(category("b1", for_user.clone()).await, Some("no_users_word"), "no message of the user's this turn");
         hub.set_runtime("thread-1", |r| r.status = crate::hub::BotStatus::NeedsYou);
         answer(&hub, "b1", &plain).await.expect("no card: the words go on as told");
+        hub.stop_actor("thread-1");
         let card = json!({"decision": true, "status": "pending", "thread": {"id": "thread-1"}});
         hub.add_entry(&Lane::main("b1"), EntryKind::Notice, 1, &card).expect("the thread's card");
         assert_eq!(category("b1", plain).await, Some("awaits_user"));

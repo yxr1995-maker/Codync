@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Where every account's slot is.
-fn slots() -> PathBuf {
+pub(crate) fn slots() -> PathBuf {
     crate::service::data_dir().join("login-profiles")
 }
 
@@ -47,8 +47,13 @@ pub(super) fn env(account: &Account) -> Result<Vec<(String, String)>> {
 
 /// Gives `account`'s slot the user's own setup (skills, rules, MCP servers, sessions).
 pub(super) async fn share(account: &Account) -> Result<()> {
+    share_in(&slots(), account).await
+}
+
+/// Same as [`share`], targeting an explicit `slots_root`.
+pub(crate) async fn share_in(slots_root: &std::path::Path, account: &Account) -> Result<()> {
     let Some(agent) = accounts_of(&account.agent) else { return Ok(()) };
-    let dir = account.slot(&slots())?;
+    let dir = account.slot(slots_root)?;
     let home = dirs::home_dir().context("no home folder")?;
     tokio::task::spawn_blocking(move || agent.share(&home, &dir)).await?.context("setting up the account's folder")
 }
@@ -97,8 +102,16 @@ pub(super) async fn state(account: &Account) -> Result<(Option<bool>, Option<Str
             .map(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).contains(none)),
         SignedIn::File(_) | SignedIn::Files(_) | SignedIn::Logins(_) => None,
     };
-    let (on_disk, email) =
-        tokio::task::spawn_blocking(move || (agent.signed_in_on_disk(&dir), agent.identity(&dir))).await?;
+    let use_agy_cli = agent.id == "antigravity" && backends::antigravity::cli().is_ok();
+    let (on_disk, email) = tokio::task::spawn_blocking(move || {
+        let on_disk = if use_agy_cli {
+            Some(codync_agent::accounts::antigravity_cli_signed_in(&dir))
+        } else {
+            agent.signed_in_on_disk(&dir)
+        };
+        (on_disk, agent.identity(&dir))
+    })
+    .await?;
     Ok((said.or(on_disk), email))
 }
 

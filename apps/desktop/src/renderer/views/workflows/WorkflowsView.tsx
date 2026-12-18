@@ -21,6 +21,7 @@ import { WorkflowChat } from './WorkflowChat'
 import { ChatSidePanel, useSidePanelWidth } from '../chat/ChatSidePanel'
 import type { BotRef } from '../../lib/bot-ref'
 import type { RosterItem } from '../../store/app-model'
+import { pendingWorkflowDrafts } from '@shared/distill'
 import { cloneGraphNewIds, copyTitle, emptyGraph, latestStepByNode, type Graph, type RunDetail, type RunSummary, type WorkflowDetail, type WorkflowStep, type WorkflowVersion } from './workflow'
 import './workflows.css'
 
@@ -402,6 +403,11 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
           <VStack gap={8} align="center">
             {notice ? <Text tone="secondary">{notice}</Text> : null}
             {store.workflows.length === 0 ? <Text weight="semibold">{tr('No workflows yet')}</Text> : null}
+            {store.workflows.length === 0 && !store.distillUnsupported && pendingWorkflowDrafts(store.distillWorkflowDrafts).length > 0 ? (
+              <Text size="subheadline" tone="secondary">
+                {tr('Suggested workflow drafts are ready for review in the list.')}
+              </Text>
+            ) : null}
             {store.workflows.length === 0 ? <Button onClick={() => void create()}>New workflow</Button> : null}
           </VStack>
         </div>

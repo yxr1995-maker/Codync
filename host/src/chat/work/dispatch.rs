@@ -227,10 +227,12 @@ fn stopping(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>) -> u
 }
 
 /// The seats under `cfg`'s ceiling no task and none of its `stopping` threads takes. A thread waiting on the user (a
-/// card, a sign-in) keeps its seat: its answer would take it past the ceiling. No ceiling (`maxThreads` null): every
-/// waiting task may start.
+/// card, a sign-in) keeps its seat: its answer would take it past the ceiling. No ceiling (`maxThreads` null or 0):
+/// every waiting task may start.
 fn seats_left(cfg: &BotConfig, tasks: &[Task], stopping: usize) -> usize {
-    cfg.max_threads.map_or(usize::MAX, |most| usize::from(most).saturating_sub(tasks::in_seats(tasks) + stopping))
+    cfg.max_threads
+        .filter(|&most| most > 0)
+        .map_or(usize::MAX, |most| usize::from(most).saturating_sub(tasks::in_seats(tasks) + stopping))
 }
 
 /// What the usage guard did (`usage_guard`'s `action`).
@@ -279,8 +281,15 @@ pub fn dispatch(hub: &Arc<Hub>, bot: &str) {
     run(hub, bot, None);
 }
 
+/// Maximum chained `plan.again` re-dispatch passes in one synchronous burst.
+const MAX_DISPATCH_DEPTH: u8 = 4;
+
 /// [`dispatch`], from the end of `over`'s turn (the bot's own, or one of its threads').
 pub(super) fn run(hub: &Arc<Hub>, bot: &str, over: Option<&str>) {
+    run_depth(hub, bot, over, 0);
+}
+
+fn run_depth(hub: &Arc<Hub>, bot: &str, over: Option<&str>, depth: u8) {
     let Some(cfg) = hub.store.bot(bot).ok().flatten().filter(|r| !r.deleted).map(|r| r.config) else { return };
     let plan = match tasks::change(hub, bot, |tasks| plan(hub, &cfg, tasks, over)) {
         Ok(plan) => plan,
@@ -324,7 +333,10 @@ pub(super) fn run(hub: &Arc<Hub>, bot: &str, over: Option<&str>) {
         });
     }
     if plan.again {
-        return run(hub, bot, over);
+        if depth + 1 < MAX_DISPATCH_DEPTH {
+            return run_depth(hub, bot, over, depth + 1);
+        }
+        tracing::warn!(bot, depth = depth + 1, "dispatch reached max recursion depth; deferring to sweep");
     }
     hub.emit_bot(bot);
     // What follows the bot from outside its chat counts it working while its box holds work.
@@ -357,95 +369,145 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
     let mut plan = Plan::default();
     // A run whose routine was paused or deleted while it waited, a request the last host process took with it.
     tasks.retain(|i| i.status != Status::Waiting || !sources::withdrawn(hub, i));
-    let capacity = capacity(hub, cfg, tasks, over);
     let seated = tasks::in_seats(tasks);
-    let standings = {
-        let all: &[Task] = tasks;
-        standings(
-            all,
-            &capacity,
-            |thread| thread_state(hub, thread, over),
-            |task| held(hub, task) || super::plan::held(all, task),
-        )
-    };
-    for (id, standing) in standings {
-        if standing == Standing::Wait(Wait::Usage)
-            && let Some(task) = tasks.iter_mut().find(|i| i.id == id && !i.usage_held)
-        {
-            task.usage_held = true;
-            usage_guard(hub, cfg, GuardAction::Held);
-        }
-        if matches!(standing, Standing::Wait(_)) {
-            continue;
-        }
-        // What it follows began its thread's session, which it goes on in.
-        let before = tasks.iter().find(|i| i.id == id).and_then(|i| i.after.clone());
-        let before = before.and_then(|id| tasks.iter().position(|i| i.id == id));
-        let began = before.is_some_and(|at| tasks[at].began);
-        // The checkouts the bot's other threads work in now: a new one in the same checkout may get a worktree.
-        let others = if matches!(standing, Standing::Join(_)) { Vec::new() } else { checkouts(hub, tasks, &id) };
-        let Some(at) = tasks.iter().position(|i| i.id == id) else { continue };
-        match sources::begin(hub, &cfg.id, &mut tasks[at])? {
-            Begin::Go => {}
-            // It became held in this pass (a run of its routine just began): another pass gives its place on.
-            Begin::Later => {
-                plan.again = true;
-                continue;
-            }
-            Begin::Gone => {
-                tasks.remove(at);
-                plan.again = true;
-                continue;
-            }
-        }
-        // It goes on where the thread it joins works: a worktree that thread is in is this task's from here.
-        // One its thread removed (as the project's rules asked) is gone: the task goes on in its folder.
-        let inherited = before.filter(|_| matches!(standing, Standing::Join(_))).and_then(|before| {
-            let handed = worktree::hand_on(&mut tasks[before].worktree);
-            if handed.is_none() {
-                plan.gone.extend(tasks[before].worktree.clone().filter(|w| w.left == worktree::Left::Gone));
-            }
-            handed
-        });
-        // The project the work it follows was in: a task that goes on doesn't carry one of its own.
-        let folder = inherited.as_ref().map(|w| w.path.clone()).or_else(|| before.map(|b| tasks[b].folder(cfg)));
-        let setup = before.map(|b| tasks[b].setup.clone());
-        let task = &mut tasks[at];
-        task.status = Status::Working;
-        task.started_at = Some(now_ms());
-        if let Standing::Join(thread) = standing {
-            task.began = began;
-            task.thread = Some(thread.clone());
-            task.worktree = inherited.or(task.worktree.take());
-            keep_setup(task, setup.as_ref());
-            // Its actor moves there at the turn's start (`Actor::leave_gone_folder`).
-            if let Some(mut row) = hub.store.bot(&thread)?.map(|row| row.config) {
-                let folder = folder.unwrap_or_else(|| task.folder(cfg));
-                super::thread::back_to_folder(hub, folder, &mut row)?;
-            }
-            plan.join.push((thread, task.clone()));
-        } else {
-            let mut thread = thread_bot(cfg, task);
-            super::plan::prepare_thread(&hub.store, &mut thread, task);
-            task.began = false;
-            // One it has from before (it gave way, or is tried again) is where its work is.
-            task.worktree.take_if(|w| !worktree::usable(w));
-            // A bot's own folder keeps all its work in one place, with its versions (`agent::versions`); a routine's
-            // run and another bot's request work where the bot said.
-            let beside = task.source.own()
-                && crate::agent::workspace::own_folder(&thread).is_none()
-                && worktree::wanted(task.setup.place, cfg.worktree_mode, &thread.cwd, &others);
-            task.place = if task.worktree.is_some() || beside { Place::Worktree } else { Place::Folder };
-            task.thread = Some(thread.id.clone());
+    let initial_recovery_epoch = hub.concurrency.recovery_epoch();
+    let mut planned_folders: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    let mut deferred_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut admitted_in_pass = 0usize;
+    let mut admitted_p0_in_pass = 0usize;
+    let mut deferred_by_governor = false;
+
+    loop {
+        let capacity = capacity(hub, cfg, tasks, over);
+        let standings = {
+            let all: &[Task] = tasks;
+            standings(
+                all,
+                &capacity,
+                |thread| thread_state(hub, thread, over),
+                |task| deferred_ids.contains(&task.id) || held(hub, task) || super::plan::held(all, task),
+            )
+        };
+        let mut deferred_this_round = false;
+        let mut has_seat_waiter = false;
+        for (id, standing) in standings {
+            if standing == Standing::Wait(Wait::Usage)
+                && let Some(task) = tasks.iter_mut().find(|i| i.id == id && !i.usage_held)
             {
-                let _g = hub.emit_lock.locked();
-                // As its bot is now: a change saved since `cfg` was read reaches only the threads saved by then
-                // (`bot_changed`, which waits for the box's lock this pass holds).
-                let now = hub.store.bot(&cfg.id)?.map_or_else(|| cfg.clone(), |row| row.config);
-                super::follow(&now, std::slice::from_ref(task), &mut thread);
-                hub.store.save_bot(&thread)?;
+                task.usage_held = true;
+                usage_guard(hub, cfg, GuardAction::Held);
             }
-            plan.start.push((thread, task.clone()));
+            if matches!(standing, Standing::Wait(Wait::Next | Wait::Behind { .. })) && !deferred_ids.contains(&id) {
+                has_seat_waiter = true;
+            }
+            if matches!(standing, Standing::Wait(_)) {
+                continue;
+            }
+            // What it follows began its thread's session, which it goes on in.
+            let before = tasks.iter().find(|i| i.id == id).and_then(|i| i.after.clone());
+            let before = before.and_then(|id| tasks.iter().position(|i| i.id == id));
+            let began = before.is_some_and(|at| tasks[at].began);
+            // The checkouts the bot's other threads work in now: a new one in the same checkout may get a worktree.
+            let others = if matches!(standing, Standing::Join(_)) { Vec::new() } else { checkouts(hub, tasks, &id) };
+            let Some(at) = tasks.iter().position(|i| i.id == id) else { continue };
+            if held(hub, &tasks[at]) || super::plan::held(tasks, &tasks[at]) {
+                plan.again = true;
+                continue;
+            }
+            let is_join = matches!(standing, Standing::Join(_));
+            let before_wt = before.and_then(|b| tasks[b].worktree.as_ref()).filter(|w| w.left == worktree::Left::InUse);
+            let before_folder = before.map(|b| tasks[b].folder(cfg));
+            let priority = task_priority(&tasks[at]);
+            let isolation =
+                task_isolation_for_plan(hub, cfg, &tasks[at], before_wt, before_folder.as_deref(), &others, is_join);
+            let folder_key = isolation.shared_folder_key();
+            let extra_for_pass = if priority == crate::concurrency::Priority::P0Foreground && admitted_p0_in_pass == 0 {
+                0
+            } else {
+                admitted_in_pass
+            };
+            if folder_key.as_ref().is_some_and(|key| planned_folders.contains(key))
+                || !hub.concurrency.can_dispatch_work(priority, &isolation, cfg.max_threads, extra_for_pass)
+            {
+                deferred_by_governor = true;
+                if deferred_ids.insert(id) {
+                    deferred_this_round = true;
+                }
+                continue;
+            }
+            match sources::begin(hub, &cfg.id, &mut tasks[at])? {
+                Begin::Go => {
+                    admitted_in_pass += 1;
+                    if priority == crate::concurrency::Priority::P0Foreground {
+                        admitted_p0_in_pass += 1;
+                    }
+                    if let Some(key) = folder_key {
+                        planned_folders.insert(key);
+                    }
+                }
+                // It became held in this pass (a run of its routine just began): another pass gives its place on.
+                Begin::Later => {
+                    plan.again = true;
+                    continue;
+                }
+                Begin::Gone => {
+                    tasks.remove(at);
+                    plan.again = true;
+                    continue;
+                }
+            }
+            // It goes on where the thread it joins works: a worktree that thread is in is this task's from here.
+            // One its thread removed (as the project's rules asked) is gone: the task goes on in its folder.
+            let inherited = before.filter(|_| matches!(standing, Standing::Join(_))).and_then(|before| {
+                let handed = worktree::hand_on(&mut tasks[before].worktree);
+                if handed.is_none() {
+                    plan.gone.extend(tasks[before].worktree.clone().filter(|w| w.left == worktree::Left::Gone));
+                }
+                handed
+            });
+            // The project the work it follows was in: a task that goes on doesn't carry one of its own.
+            let folder = inherited.as_ref().map(|w| w.path.clone()).or_else(|| before.map(|b| tasks[b].folder(cfg)));
+            let setup = before.map(|b| tasks[b].setup.clone());
+            let task = &mut tasks[at];
+            task.status = Status::Working;
+            task.started_at = Some(now_ms());
+            if let Standing::Join(thread) = standing {
+                task.began = began;
+                task.thread = Some(thread.clone());
+                task.worktree = inherited.or(task.worktree.take());
+                keep_setup(task, setup.as_ref());
+                // Its actor moves there at the turn's start (`Actor::leave_gone_folder`).
+                if let Some(mut row) = hub.store.bot(&thread)?.map(|row| row.config) {
+                    let folder = folder.unwrap_or_else(|| task.folder(cfg));
+                    super::thread::back_to_folder(hub, folder, &mut row)?;
+                }
+                plan.join.push((thread, task.clone()));
+            } else {
+                let mut thread = thread_bot(hub, cfg, task);
+                super::plan::prepare_thread(&hub.store, &mut thread, task);
+                task.began = false;
+                // One it has from before (it gave way, or is tried again) is where its work is.
+                task.worktree.take_if(|w| !worktree::usable(w));
+                // A bot's own folder keeps all its work in one place, with its versions (`agent::versions`); a routine's
+                // run and another bot's request work where the bot said.
+                let beside = task.source.own()
+                    && !crate::agent::workspace::is_own_or_workflow_folder(&thread, &thread.cwd)
+                    && worktree::wanted(task.setup.place, cfg.worktree_mode, &thread.cwd, &others);
+                task.place = if task.worktree.is_some() || beside { Place::Worktree } else { Place::Folder };
+                task.thread = Some(thread.id.clone());
+                {
+                    let _g = hub.emit_lock.locked();
+                    // As its bot is now: a change saved since `cfg` was read reaches only the threads saved by then
+                    // (`bot_changed`, which waits for the box's lock this pass holds).
+                    let now = hub.store.bot(&cfg.id)?.map_or_else(|| cfg.clone(), |row| row.config);
+                    super::follow(&now, std::slice::from_ref(task), &mut thread);
+                    hub.store.save_bot(&thread)?;
+                }
+                plan.start.push((thread, task.clone()));
+            }
+        }
+        if !deferred_this_round || !has_seat_waiter {
+            break;
         }
     }
     if let Some(over) = seated_past(seated, tasks::in_seats(tasks), cfg.max_threads) {
@@ -465,7 +527,53 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
             plan.end.push(thread.id);
         }
     }
+    if deferred_by_governor && !hub.concurrency.note_waiting_bot_if_epoch(&cfg.id, initial_recovery_epoch) {
+        plan.again = true;
+    }
     Ok(plan)
+}
+
+fn task_priority(task: &Task) -> crate::concurrency::Priority {
+    use crate::concurrency::Priority;
+    match task.source {
+        Source::User => Priority::P0Foreground,
+        Source::Bot => Priority::P1Interactive,
+        Source::Request { .. } => Priority::P2CrossBot,
+        Source::Routine { .. } => Priority::P3Routine,
+    }
+}
+
+fn task_isolation_for_plan(
+    hub: &Hub,
+    cfg: &BotConfig,
+    task: &Task,
+    inherited: Option<&Worktree>,
+    before_folder: Option<&str>,
+    others: &[std::path::PathBuf],
+    is_join: bool,
+) -> crate::concurrency::WorkIsolation {
+    use crate::concurrency::WorkIsolation;
+    if task.kind == Kind::Plan {
+        return WorkIsolation::ReadOnlyOrChat;
+    }
+    if is_join {
+        let has_wt = inherited.is_some() || task.worktree.as_ref().is_some_and(|w| w.left == worktree::Left::InUse);
+        let cwd = inherited.map(|w| w.path.as_str()).or(before_folder).map_or_else(|| task.folder(cfg), str::to_owned);
+        if !has_wt && crate::agent::workspace::is_own_or_workflow_folder(cfg, &cwd) {
+            return WorkIsolation::ReadOnlyOrChat;
+        }
+        return WorkIsolation::classify(Some(&cwd), has_wt, false);
+    }
+    let cwd = match &task.source {
+        Source::Routine { id, .. } => hub.routines.folder(id).unwrap_or_else(|| task.folder(cfg)),
+        _ => task.folder(cfg),
+    };
+    if crate::agent::workspace::is_own_or_workflow_folder(cfg, &cwd) {
+        return WorkIsolation::ReadOnlyOrChat;
+    }
+    let has_wt = task.worktree.as_ref().is_some_and(worktree::usable)
+        || (task.source.own() && worktree::wanted(task.setup.place, cfg.worktree_mode, &cwd, others));
+    WorkIsolation::classify(Some(&cwd), has_wt, false)
 }
 
 /// How many past the ceiling `most` a pass put the bot's work, which took `before` seats and now `after`: none when it
@@ -524,6 +632,8 @@ fn begin(hub: &Arc<Hub>, bot: &str, thread: &BotConfig, task: &Task, first: bool
                 }
                 message
             }),
+            // A bot request placed in the box carries its self-contained prompt in `brief`.
+            Source::Request { .. } => Ok(json!({"text": task.brief, "from": "host"})),
             // Its routine's prompt; what the chat passed on while it waited, its agent hears after it.
             Source::Routine { .. } => {
                 let mut message = json!({"text": task.brief, "from": "host"});
@@ -571,7 +681,7 @@ fn checkouts(hub: &Hub, tasks: &[Task], except: &str) -> Vec<std::path::PathBuf>
 
 /// A thread bot for `cfg`: its config (on the threads' own agent, with Thread settings on) with what `task`'s `setup`
 /// changes, without what stays with the chat: it works in `task.folder(cfg)` and has no projects.
-fn thread_bot(cfg: &BotConfig, task: &Task) -> BotConfig {
+fn thread_bot(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
     let base = BotConfig {
         cwd: task.folder(cfg),
         // Its folder is its own: the bot's projects are the bot's to send work to, with their shared folders.
@@ -579,7 +689,16 @@ fn thread_bot(cfg: &BotConfig, task: &Task) -> BotConfig {
         shared_folders: std::collections::BTreeMap::new(),
         ..task.setup.over(&fallback::threads(cfg))
     };
-    as_side(cfg, base, format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4()), now_ms())
+    let id = format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4());
+    let mut thread = as_side(cfg, base, id, now_ms());
+    if task.setup.login_profile.is_none()
+        && let Some(profile) = super::rotate::pick(hub, &thread, &thread.id, std::time::Instant::now())
+    {
+        thread.login_profile = Some(profile).filter(|profile| !profile.is_empty());
+        let mut seen = std::collections::HashSet::from([fallback::login::of(&thread)]);
+        thread.fallbacks.retain(|fallback| seen.insert(fallback::step_login_for(fallback)));
+    }
+    thread
 }
 
 /// `base` as thread `id` of bot `cfg`: without what stays with the chat, whatever kind of thread it is (a task's
@@ -609,6 +728,8 @@ pub fn as_side(cfg: &BotConfig, base: BotConfig, id: String, created_at: i64) ->
         // A thread runs no threads of its own.
         thread_agent: None,
         thread_fallbacks: Vec::new(),
+        remote_workspace_access: None,
+        remote_group_workspace: None,
         thread_mode: None,
         thread_fast_mode: None,
         thread_compaction: None,
@@ -651,9 +772,10 @@ mod tests {
     #[test]
     fn a_thread_gets_its_bots_computer_use_and_manage_the_team() {
         let on = BotConfig { computer: true, manage_team: true, ..bot("b", "Bot", "/tmp") };
-        let thread = thread_bot(&on, &task("a", Status::Waiting, 0));
+        let hub = hub();
+        let thread = thread_bot(&hub, &on, &task("a", Status::Waiting, 0));
         assert_eq!((thread.computer, thread.manage_team), (true, true));
-        let thread = thread_bot(&bot("b", "Bot", "/tmp"), &task("a", Status::Waiting, 0));
+        let thread = thread_bot(&hub, &bot("b", "Bot", "/tmp"), &task("a", Status::Waiting, 0));
         assert_eq!((thread.computer, thread.manage_team), (false, false));
     }
 
@@ -895,13 +1017,22 @@ mod tests {
     #[test]
     fn a_new_thread_is_approved_as_its_bot_is_as_it_is_saved() {
         let hub = hub();
+        let dir_a = std::env::temp_dir().join(format!("codync-approval-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("codync-approval-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
         // Thread settings: the threads run on Codex, a thread the user starts on Claude runs on the bot's own agent.
         let codex: crate::store::Fallback = serde_json::from_value(json!({"backend": "codex"})).expect("a step");
-        let read = BotConfig { max_threads: Some(2), thread_agent: Some(codex), ..bot("b1", "Mika", "/tmp") };
+        let read =
+            BotConfig { max_threads: Some(2), thread_agent: Some(codex), ..bot("b1", "Mika", dir_a.to_str().unwrap()) };
         // Saved after the dispatcher read the bot: Bypass permissions reaches the threads it starts.
         let now = BotConfig { mode: Some("bypassPermissions".into()), ..read.clone() };
         hub.store.save_bot(&now).expect("saved");
-        let on_claude = Setup { backend: Some("claude".into()), ..Setup::default() };
+        let on_claude = Setup {
+            cwd: Some(dir_b.to_string_lossy().into_owned()),
+            backend: Some("claude".into()),
+            ..Setup::default()
+        };
         let box_ = [
             Task::waiting("Dig", "x", None, None, 0),
             Task { setup: on_claude, ..Task::waiting("Fix", "x", None, None, 0) },
@@ -913,6 +1044,8 @@ mod tests {
         assert_eq!(modes, [("codex", Some("bypassPermissions")), ("claude", Some("bypassPermissions"))]);
         let saved = |thread: &BotConfig| hub.store.bot(&thread.id).expect("read").expect("saved").config.mode;
         assert!(planned.start.iter().all(|(thread, _)| saved(thread) == thread.mode), "saved as it starts");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]
@@ -995,5 +1128,526 @@ mod tests {
         assert_eq!(json!(Wait::Behind { ahead: 2 }), json!({"kind": "behind", "ahead": 2}));
         assert_eq!(json!(Wait::After), json!({"kind": "after"}));
         assert_eq!(json!(Wait::Usage), json!({"kind": "usage"}));
+    }
+    #[test]
+    fn dispatch_again_stops_at_max_depth() {
+        let hub = hub();
+        let cfg = BotConfig { max_threads: Some(1), ..bot("b-depth", "Depth", "/tmp") };
+        hub.store.save_bot(&cfg).expect("saved");
+        let missing_dir = std::env::temp_dir().join(format!("codync-missing-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&missing_dir).expect("mkdir");
+        let routine = json!({
+            "name": "MissingDir",
+            "instruction": "x",
+            "folder": missing_dir.to_str().unwrap(),
+            "triggers": [{"type": "interval", "seconds": 1800}]
+        });
+        let routine_id = hub.routines.save(&hub, "b-depth", &routine).expect("saved")["routine"]["id"]
+            .as_str()
+            .expect("routine id")
+            .to_owned();
+        let box_: Vec<Task> = (0..6)
+            .map(|n| {
+                let run_id = hub
+                    .routines
+                    .enqueue(&hub.store, "b-depth", &routine_id, json!({}), Some(format!("d{n}")), false)
+                    .expect("queued")["run"]["id"]
+                    .as_str()
+                    .expect("run id")
+                    .to_owned();
+                Task {
+                    source: Source::Routine { id: routine_id.clone(), run: run_id },
+                    order: n,
+                    ..Task::waiting("MissingDir", "", None, None, 0)
+                }
+            })
+            .collect();
+        hub.store
+            .kv_set(&format!("{}b-depth", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        std::fs::remove_dir_all(&missing_dir).expect("rmdir");
+        run(&hub, "b-depth", None);
+        // With MAX_DISPATCH_DEPTH = 4, only 4 passes run (4 tasks removed by Begin::Gone, 2 remain).
+        let remaining = tasks::load(&hub.store, "b-depth");
+        assert_eq!(remaining.len(), 2, "must stop at MAX_DISPATCH_DEPTH=4 passes instead of recursing forever");
+    }
+
+    #[test]
+    fn concurrency_caps_respect_env_override_default_16_and_shared_folder_without_backpressure_shedding() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("2"));
+
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-auto-{}", uuid::Uuid::new_v4()));
+        let sub_a = dir.join("a");
+        let sub_b = dir.join("b");
+        let sub_c = dir.join("c");
+        std::fs::create_dir_all(&sub_a).expect("mkdir a");
+        std::fs::create_dir_all(&sub_b).expect("mkdir b");
+        std::fs::create_dir_all(&sub_c).expect("mkdir c");
+        let hub = hub();
+        hub.concurrency.set_honor_env_overrides(true);
+        let cfg = BotConfig { max_threads: None, ..bot("b-auto", "Auto", dir.to_str().unwrap()) };
+        hub.store.save_bot(&cfg).expect("saved");
+
+        let with_dir = |title: &str, folder: &std::path::Path, order: i64| Task {
+            setup: Setup { cwd: Some(folder.to_string_lossy().into_owned()), ..Setup::default() },
+            order,
+            ..Task::waiting(title, "x", None, None, 0)
+        };
+        let box_ = [with_dir("t1", &sub_a, 0), with_dir("t2", &sub_b, 1), with_dir("t3", &sub_c, 2)];
+        hub.store
+            .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.len(), 2, "max_threads=None must respect explicit CODYNC_MAX_CONCURRENCY (2)");
+        assert_eq!(
+            tasks::load(&hub.store, "b-auto").iter().filter(|t| t.status == Status::Waiting).count(),
+            1,
+            "third task remains Waiting"
+        );
+
+        // Live folder lease defers a P0 task on the same folder, and dropping the lease allows wake.
+        let iso_dir = crate::concurrency::WorkIsolation::SharedFolder(dir.clone());
+        let lease = hub
+            .concurrency
+            .try_acquire(crate::concurrency::Priority::P1Interactive, &iso_dir)
+            .expect("acquire folder lease");
+        let user_task = Task { source: Source::User, order: 3, ..Task::waiting("u1", "x", None, None, 0) };
+        hub.store
+            .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&[user_task]).expect("json"))
+            .expect("saved");
+        let deferred = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert!(deferred.start.is_empty(), "same-folder lease must defer even P0 task");
+        drop(lease);
+        let resumed = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(resumed.start.len(), 1, "releasing folder lease admits deferred task");
+
+        // Backpressure telemetry no longer sheds P3 routine: both R and P0 plan under cap=2.
+        hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
+        hub.concurrency.record_backpressure(crate::concurrency::BackpressureKind::UsageLimit, "claude");
+        let routine = json!({"name": "Check", "instruction": "x", "triggers": [{"type": "interval", "seconds": 1800}]});
+        let routine_id = hub.routines.save(&hub, "b-auto", &routine).expect("saved")["routine"]["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let run_id = hub
+            .routines
+            .enqueue(&hub.store, "b-auto", &routine_id, json!({}), Some("d0".into()), false)
+            .expect("queued")["run"]["id"]
+            .as_str()
+            .expect("run id")
+            .to_owned();
+        let mixed = [
+            Task {
+                source: Source::Routine { id: routine_id, run: run_id },
+                order: 0,
+                ..Task::waiting("R", "", None, None, 0)
+            },
+            Task { kind: Kind::Plan, source: Source::User, order: 1, ..Task::waiting("P0", "x", None, None, 0) },
+        ];
+        hub.store
+            .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&mixed).expect("json"))
+            .expect("saved");
+        let kept = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(kept.start.len(), 2, "P3 routine and P0 plan both start with auto throttling off");
+
+        // Without CODYNC_MAX_CONCURRENCY, default 16 admits >8 concurrent tasks when folders do not contend.
+        drop(env);
+        let _unset = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, None);
+        let subs: Vec<_> = (0..12).map(|i| dir.join(format!("s{i}"))).collect();
+        for s in &subs {
+            std::fs::create_dir_all(s).expect("mkdir sub");
+        }
+        let wide_box: Vec<Task> =
+            subs.iter().enumerate().map(|(i, p)| with_dir(&format!("w{i}"), p, i64::try_from(i).unwrap())).collect();
+        hub.store
+            .kv_set(&format!("{}b-auto", tasks::PREFIX), &serde_json::to_string(&wide_box).expect("json"))
+            .expect("saved");
+        let wide_plan = tasks::change(&hub, "b-auto", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(wide_plan.start.len(), 12, "max_threads=None opens directly up to default 16");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_plan_skips_same_folder_duplicates_without_blocking_other_folders_or_worktrees() {
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-dedup-{}", uuid::Uuid::new_v4()));
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+        let hub = hub();
+        let with_dir = |title: &str, folder: &std::path::Path, order: i64| Task {
+            setup: Setup { cwd: Some(folder.to_string_lossy().into_owned()), ..Setup::default() },
+            order,
+            ..Task::waiting(title, "x", None, None, 0)
+        };
+
+        // 1. max_threads = None: [A1, A2, B1] starts [A1, B1] and leaves A2 Waiting without head-of-line blocking.
+        let cfg_auto = BotConfig { max_threads: None, ..bot("b-dedup", "Dedup", dir_a.to_str().unwrap()) };
+        hub.store.save_bot(&cfg_auto).expect("saved");
+        let box_auto = [with_dir("A1", &dir_a, 0), with_dir("A2", &dir_a, 1), with_dir("B1", &dir_b, 2)];
+        hub.store
+            .kv_set(&format!("{}b-dedup", tasks::PREFIX), &serde_json::to_string(&box_auto).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-dedup", |tasks| plan(&hub, &cfg_auto, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["A1", "B1"]);
+        let remaining = tasks::load(&hub.store, "b-dedup");
+        assert_eq!(
+            remaining.iter().find(|t| t.title == "A2").map(|t| t.status),
+            Some(Status::Waiting),
+            "second same-folder task stays Waiting"
+        );
+        assert!(hub.concurrency.has_waiting_bots(), "deferred same-folder task registers bot for wakeup");
+
+        // 2. Legacy positive max_threads: Some(2): A2's skipped seat passes cleanly to B1.
+        let cfg_legacy = BotConfig { max_threads: Some(2), ..cfg_auto.clone() };
+        hub.store.save_bot(&cfg_legacy).expect("saved");
+        hub.store
+            .kv_set(&format!("{}b-dedup", tasks::PREFIX), &serde_json::to_string(&box_auto).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-dedup", |tasks| plan(&hub, &cfg_legacy, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["A1", "B1"]);
+
+        // 3. Live folder lease on dir_a under max_threads: Some(1) skips A1 and admits B1.
+        let lease_a = hub
+            .concurrency
+            .try_acquire(
+                crate::concurrency::Priority::P1Interactive,
+                &crate::concurrency::WorkIsolation::SharedFolder(dir_a.clone()),
+            )
+            .expect("lease dir_a");
+        let cfg_one = BotConfig { max_threads: Some(1), ..cfg_auto.clone() };
+        hub.store.save_bot(&cfg_one).expect("saved");
+        let box_lease = [with_dir("A1", &dir_a, 0), with_dir("B1", &dir_b, 1)];
+        hub.store
+            .kv_set(&format!("{}b-dedup", tasks::PREFIX), &serde_json::to_string(&box_lease).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-dedup", |tasks| plan(&hub, &cfg_one, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["B1"], "live folder lease on dir_a must not block dir_b");
+        drop(lease_a);
+
+        // 4. Plan task (ReadOnlyOrChat) in dir_a starts alongside writable A1 without conflicting on dir_a.
+        let box_plan = [
+            with_dir("A1", &dir_a, 0),
+            with_dir("A2", &dir_a, 1),
+            Task { kind: Kind::Plan, ..with_dir("Plan1", &dir_a, 2) },
+        ];
+        hub.store
+            .kv_set(&format!("{}b-dedup", tasks::PREFIX), &serde_json::to_string(&box_plan).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-dedup", |tasks| plan(&hub, &cfg_legacy, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["A1", "Plan1"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_threads_some_zero_behaves_like_none_auto_managed() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("2"));
+
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-zero-{}", uuid::Uuid::new_v4()));
+        let subs: Vec<_> = (0..3).map(|i| dir.join(format!("d{i}"))).collect();
+        for s in &subs {
+            std::fs::create_dir_all(s).expect("mkdir");
+        }
+        let hub = hub();
+        hub.concurrency.set_honor_env_overrides(true);
+        let cfg = BotConfig { max_threads: Some(0), ..bot("b-zero", "Zero", dir.to_str().unwrap()) };
+        hub.store.save_bot(&cfg).expect("saved");
+
+        assert_eq!(super::capacity(&hub, &cfg, &[], None).free, usize::MAX);
+        assert_eq!(tasks::over_ceiling(2, Some(0)), None);
+
+        let box_: Vec<Task> = subs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Task {
+                setup: Setup { cwd: Some(p.to_string_lossy().into_owned()), ..Setup::default() },
+                order: i64::try_from(i).unwrap(),
+                ..Task::waiting(&format!("t{i}"), "x", None, None, 0)
+            })
+            .collect();
+        hub.store
+            .kv_set(&format!("{}b-zero", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-zero", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.len(), 2, "Some(0) must map to global auto budget (2) just like None");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_max_concurrency_caps_legacy_positive_max_threads_in_plan() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("2"));
+
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-envcap-{}", uuid::Uuid::new_v4()));
+        let subs: Vec<_> = (0..4).map(|i| dir.join(format!("d{i}"))).collect();
+        for s in &subs {
+            std::fs::create_dir_all(s).expect("mkdir");
+        }
+        let hub = hub();
+        hub.concurrency.set_honor_env_overrides(true);
+        let cfg = BotConfig { max_threads: Some(5), ..bot("b-cap", "Cap", dir.to_str().unwrap()) };
+        hub.store.save_bot(&cfg).expect("saved");
+
+        let box_: Vec<Task> = subs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Task {
+                setup: Setup { cwd: Some(p.to_string_lossy().into_owned()), ..Setup::default() },
+                order: i64::try_from(i).unwrap(),
+                ..Task::waiting(&format!("t{i}"), "x", None, None, 0)
+            })
+            .collect();
+        hub.store
+            .kv_set(&format!("{}b-cap", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        let planned = tasks::change(&hub, "b-cap", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.len(), 2, "CODYNC_MAX_CONCURRENCY=2 must cap legacy maxThreads=5");
+        assert_eq!(tasks::load(&hub.store, "b-cap").iter().filter(|t| t.status == Status::Waiting).count(), 2);
+
+        let _env_one = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("1"));
+        hub.store
+            .kv_set(&format!("{}b-cap", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("saved");
+        let planned_one = tasks::change(&hub, "b-cap", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned_one.start.len(), 1, "CODYNC_MAX_CONCURRENCY=1 must cap legacy maxThreads=5 to 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_watcher_wakes_deferred_waiting_bots_after_folder_lease_release() {
+        struct FixedProbe;
+        impl crate::concurrency::probe::SystemProbe for FixedProbe {
+            fn sample(&self) -> crate::concurrency::probe::SystemSnapshot {
+                crate::concurrency::probe::SystemSnapshot {
+                    logical_cpus: 4,
+                    total_ram_bytes: 16 * crate::concurrency::GIB,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("codync-recovery-watch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let gov = crate::concurrency::Governor::with_probe(
+            Arc::new(FixedProbe),
+            crate::concurrency::GovernorConfig {
+                probe_ttl: std::time::Duration::ZERO,
+                backpressure_window: std::time::Duration::from_millis(60),
+                backpressure_cooldown: std::time::Duration::from_millis(60),
+                wait_recheck_interval: std::time::Duration::from_millis(20),
+                honor_env_overrides: false,
+            },
+        );
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("open store");
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).expect("identity");
+        let hub = Hub::with_test_governor(store, "test-host".into(), identity, "token".into(), 0, gov);
+
+        let cfg = BotConfig { max_threads: None, ..bot("b-watch", "Watch", dir.to_str().unwrap()) };
+        hub.store.save_bot(&cfg).expect("saved");
+
+        // Hold SharedFolder(dir) so the bot's task stays deferred until the lease drops.
+        let lease = hub
+            .concurrency
+            .try_acquire(
+                crate::concurrency::Priority::P1Interactive,
+                &crate::concurrency::WorkIsolation::SharedFolder(dir.clone()),
+            )
+            .expect("acquire shared folder lease");
+
+        let routine =
+            json!({"name": "WatchJob", "instruction": "x", "triggers": [{"type": "interval", "seconds": 1800}]});
+        let routine_id = hub.routines.save(&hub, "b-watch", &routine).expect("saved")["routine"]["id"]
+            .as_str()
+            .expect("routine id")
+            .to_owned();
+        let run_id = hub
+            .routines
+            .enqueue(&hub.store, "b-watch", &routine_id, json!({}), Some("d0".into()), false)
+            .expect("queued")["run"]["id"]
+            .as_str()
+            .expect("run id")
+            .to_owned();
+        let task = Task {
+            source: Source::Routine { id: routine_id, run: run_id },
+            order: 0,
+            ..Task::waiting("WatchJob", "", None, None, 0)
+        };
+        hub.store
+            .kv_set(&format!("{}b-watch", tasks::PREFIX), &serde_json::to_string(&[task]).expect("json"))
+            .expect("saved");
+
+        dispatch(&hub, "b-watch");
+        assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Waiting, "deferred by SharedFolder lease");
+        assert!(hub.concurrency.has_waiting_bots());
+        assert_eq!(hub.concurrency.status().active_count, 1);
+
+        crate::chat::work::start_recovery_watcher_with_interval(&hub, std::time::Duration::from_millis(20));
+        drop(lease);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while tasks::load(&hub.store, "b-watch").first().is_some_and(|t| t.status == Status::Waiting) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("recovery watcher must wake deferred routine after folder lease drops");
+
+        assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Working);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_folder_and_workflow_folder_run_multiple_tasks_concurrently_without_shared_folder_lock() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("4"));
+
+        let hub = hub();
+        let bot_id = format!("b-own-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&bot_id);
+        std::fs::create_dir_all(&own_dir).expect("mkdir own workspace");
+        let own_str = own_dir.to_string_lossy().into_owned();
+        let cfg = BotConfig { max_threads: None, ..bot(&bot_id, "OwnConc", &own_str) };
+        hub.store.save_bot(&cfg).expect("save owner");
+
+        let with_source = |title: &str, order: i64, source: Source, cwd: Option<&str>| -> Task {
+            let mut t = task(title, Status::Waiting, order);
+            t.source = source;
+            t.setup.cwd = cwd.map(str::to_owned);
+            t
+        };
+
+        let t1 = with_source("T1", 0, Source::Bot, None);
+        let t2 = with_source("T2", 1, Source::Bot, Some(&own_str));
+        let t3 = with_source("T3", 2, Source::User, Some(&own_str));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t1, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "bot own_folder task must be exempt from SharedFolder lock"
+        );
+        let own_slash = format!("{own_str}/");
+        let t1_slash = with_source("T1-slash", 0, Source::Bot, Some(&own_slash));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t1_slash, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "trailing-slash own_folder task must remain exempt from SharedFolder lock"
+        );
+
+        let wf_id = format!("wf-{}", uuid::Uuid::new_v4());
+        let wf_dir = crate::agent::workspace::workflow_path(&wf_id);
+        std::fs::create_dir_all(&wf_dir).expect("mkdir workflow workspace");
+        let wf_str = wf_dir.to_string_lossy().into_owned();
+        let t_wf = with_source("WF1", 3, Source::Bot, Some(&wf_str));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t_wf, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "workflow workspace task must be exempt from SharedFolder lock"
+        );
+        let wf_slash = format!("{wf_str}/");
+        let t_wf_slash = with_source("WF1-slash", 4, Source::Bot, Some(&wf_slash));
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &cfg, &t_wf_slash, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "trailing-slash workflow workspace task must remain exempt from SharedFolder lock"
+        );
+
+        let box_ = [t1, t2, t3];
+        hub.store
+            .kv_set(&format!("{}{bot_id}", tasks::PREFIX), &serde_json::to_string(&box_).expect("json"))
+            .expect("save box");
+
+        // Even while a foreground ReadOnlyOrChat turn holds a slot, all 3 own_folder tasks plan concurrently.
+        let _fg = hub
+            .concurrency
+            .try_acquire(crate::concurrency::Priority::P0Foreground, &crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+            .expect("fg permit");
+        let planned = tasks::change(&hub, &bot_id, |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["T1", "T2", "T3"], "own_folder tasks must not serialize on SharedFolder");
+        assert!(
+            planned.start.iter().all(|(thread, _)| thread.cwd == own_str),
+            "all own_folder tasks stay in own_folder"
+        );
+
+        let plain_cfg = BotConfig { plain: true, ..bot("b-plain", "Plain", "/tmp") };
+        let plain_task_id = uuid::Uuid::new_v4().to_string();
+        let plain_dir = super::super::plain::own_folder(&plain_task_id).expect("plain own folder");
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+        let mut t_plain = with_source("Plain1", 5, Source::User, Some(&plain_str));
+        t_plain.id = plain_task_id;
+        assert!(
+            matches!(
+                task_isolation_for_plan(&hub, &plain_cfg, &t_plain, None, None, &[], false),
+                crate::concurrency::WorkIsolation::ReadOnlyOrChat
+            ),
+            "plain thread own_folder task must be exempt from SharedFolder lock"
+        );
+        let _ = std::fs::remove_dir_all(&plain_dir);
+
+        let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
+        let _ = std::fs::remove_dir_all(&wf_dir);
+    }
+
+    #[test]
+    fn external_folder_retains_shared_folder_serialization_even_when_owner_has_projects() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("4"));
+
+        let hub = hub();
+        let ext_dir = std::env::temp_dir().join(format!("codync-dispatch-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        let ext_str = ext_dir.to_string_lossy().into_owned();
+
+        // Owner whose own workspace is an external folder (not bots/<id>/workspace).
+        let cfg_ext = BotConfig { max_threads: None, ..bot("b-ext", "ExtBot", &ext_str) };
+        hub.store.save_bot(&cfg_ext).expect("save ext bot");
+        let e1 =
+            Task { setup: Setup { cwd: Some(ext_str.clone()), ..Setup::default() }, ..task("E1", Status::Waiting, 0) };
+        let e2 =
+            Task { setup: Setup { cwd: Some(ext_str.clone()), ..Setup::default() }, ..task("E2", Status::Waiting, 1) };
+        hub.store
+            .kv_set(&format!("{}b-ext", tasks::PREFIX), &serde_json::to_string(&[e1, e2]).expect("json"))
+            .expect("save box");
+        let planned = tasks::change(&hub, "b-ext", |tasks| plan(&hub, &cfg_ext, tasks, None)).expect("planned");
+        let started: Vec<&str> = planned.start.iter().map(|(_, t)| t.title.as_str()).collect();
+        assert_eq!(started, ["E1"], "external SharedFolder tasks still serialize");
+        assert_eq!(
+            tasks::load(&hub.store, "b-ext").iter().find(|t| t.title == "E2").map(|t| t.status),
+            Some(Status::Waiting)
+        );
+
+        // Owner in own_folder with an external project still gets SharedFolder when running non-worktree in ext_dir.
+        let own_bot_id = format!("b-ownproj-{}", uuid::Uuid::new_v4());
+        let own_dir = crate::agent::workspace::path(&own_bot_id);
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        let cfg_own = BotConfig {
+            projects: vec![ext_str.clone()],
+            ..bot(&own_bot_id, "OwnWithProj", &own_dir.to_string_lossy())
+        };
+        let t_proj = Task { setup: Setup { cwd: Some(ext_str), ..Setup::default() }, ..task("P1", Status::Waiting, 0) };
+        let iso = task_isolation_for_plan(&hub, &cfg_own, &t_proj, None, None, &[], false);
+        assert!(
+            matches!(iso, crate::concurrency::WorkIsolation::SharedFolder(ref p) if p == &ext_dir),
+            "task in external project directory must keep SharedFolder protection: {iso:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        let _ = std::fs::remove_dir_all(own_dir.parent().unwrap_or(&own_dir));
     }
 }

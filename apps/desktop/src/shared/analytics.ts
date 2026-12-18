@@ -92,6 +92,8 @@ export type AnalyticsEvent =
   | { event: 'dev_server_action'; action: 'open' | 'copy' }
   | { event: 'voice_note_played'; outcome: 'played' }
   | { event: 'voice_note_played'; outcome: 'failed'; error: 'load' | 'playback' }
+  | { event: 'chat_video_preview_played'; outcome: 'played' }
+  | { event: 'chat_video_preview_played'; outcome: 'failed'; error: 'load' | 'playback' }
   | { event: 'screen_viewed'; screen: Screen }
   | { event: 'remote_screen_paused'; screen: 'bot_computer' | 'remote_screen' }
   | { event: 'image_preview_opened' }
@@ -159,7 +161,11 @@ export type AnalyticsEvent =
    * beside it, or `no_tab` when the panel had no tab for it (it showed the empty chooser before 2.59.0). */
   | { event: 'plan_tab_opened'; outcome: 'shown' | 'no_tab' }
   | { event: 'panel_maximized'; on: boolean }
+  | { event: 'side_question_asked' }
+  | { event: 'side_question_answered'; outcome: 'answered' | 'unsupported' | 'failed' }
   | { event: 'preview_opened'; from: 'address' | 'dev_server' }
+  | { event: 'group_kanban'; action: 'open' | 'save' | 'quote' | 'criterion' | 'announcement' | 'conflict' }
+  | { event: 'group_meta'; action: 'open' | 'save' | 'conflict' }
   | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
   /** A folded Threads heading showed a coral mark, once per app session: whose thread gave it, and whether bot
    * threads' status shows on its computer (`bot` with it off is the folded-heading bug, always 0 since its fix). */

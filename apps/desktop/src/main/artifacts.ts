@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app, ipcMain, protocol, shell, webFrameMain, type WebContents, type WebFrameMain } from 'electron'
-import { isPreviewURL, previewing, PREVIEW_SCHEME } from './previews'
+import { isPreviewURL, previewing } from './previews'
 import { ARTIFACT_SCHEME, followsUser, isArtifactURL, isArtifactViewer, underViewerHeader } from '../shared/artifacts'
 
 /**
@@ -11,11 +11,6 @@ import { ARTIFACT_SCHEME, followsUser, isArtifactURL, isArtifactViewer, underVie
  */
 const KEPT = 50
 const shown = new Map<string, Uint8Array>()
-
-/** Before the app is ready, once: Electron takes the privileged schemes in one call. */
-export function registerContentSchemes() {
-  protocol.registerSchemesAsPrivileged([ARTIFACT_SCHEME, PREVIEW_SCHEME].map((scheme) => ({ scheme, privileges: { standard: true, secure: true } })))
-}
 
 export function registerArtifacts() {
   protocol.handle(ARTIFACT_SCHEME, (request) => {

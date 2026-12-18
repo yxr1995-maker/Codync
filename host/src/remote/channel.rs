@@ -39,7 +39,7 @@ const MAX_AGE: Duration = Duration::from_hours(24);
 const PAIRING_MAX_AGE: Duration = Duration::from_mins(2);
 const DIRECT_PING: Duration = Duration::from_secs(15);
 const MAX_REQUESTS: usize = 32;
-const MAX_SUBS: usize = 4;
+const MAX_SUBS: usize = 8;
 
 /// WebSocket close codes (§7.6).
 mod close {
@@ -420,6 +420,7 @@ impl Channel {
                 Ok(())
             }
             Err(code) => {
+                self.hub.browser.revoke_device_sessions(&self.key);
                 // Gone from the table while connected: it was revoked.
                 let code = if code == RejectCode::Unauthorized { RejectCode::Revoked } else { code };
                 tracing::info!(device = self.key, ?code, "closing channel: device no longer authorized");
@@ -971,5 +972,117 @@ mod tests {
         p.rx.close();
         p.send(json!({"id": 2, "m": "hello", "b": {}})).await;
         timeout(Duration::from_secs(5), p.run).await.expect("the channel ends").expect("without a panic");
+    }
+
+    #[tokio::test]
+    async fn browser_subscription_requires_scopes_streams_frames_and_stops_on_revocation() {
+        use crate::browser::BrowserError;
+        use crate::browser::cdp::mock_cdp::MockCdp;
+        use crate::browser::manager::{BrowserLauncher, LaunchedBrowser};
+        use crate::browser::policy::DnsResolver;
+        use std::future::Future;
+        use std::net::IpAddr;
+        use std::path::Path;
+        use std::pin::Pin;
+
+        struct ChLauncher(Mutex<Option<Arc<MockCdp>>>);
+        impl BrowserLauncher for ChLauncher {
+            fn available_binary(&self) -> Option<String> {
+                Some("/mock/chrome".to_owned())
+            }
+            fn launch<'a>(
+                &'a self,
+                _bot_id: &'a str,
+                _profile_dir: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<LaunchedBrowser, BrowserError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let mock = MockCdp::start().await;
+                    let (port, path) = (mock.port(), mock.ws_path().to_owned());
+                    *self.0.locked() = Some(mock);
+                    Ok(LaunchedBrowser { cdp_port: port, ws_path: path, child: None })
+                })
+            }
+        }
+        struct ChDns;
+        impl DnsResolver for ChDns {
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, BrowserError>> + Send + 'a>> {
+                Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+            }
+        }
+
+        let hub = temp_hub();
+        let launcher = Arc::new(ChLauncher(Mutex::default()));
+        hub.browser.set_test_deps(launcher.clone(), Arc::new(ChDns));
+        let bot: crate::store::BotConfig =
+            serde_json::from_value(json!({"id": "b1", "name": "B1", "backend": "claude", "cwd": "/tmp"})).unwrap();
+        hub.store.save_bot(&bot).unwrap();
+
+        // Phone without Scope::Screen is denied browser RPC and `sub: "browser"`.
+        let key_ctl = paired_phone(&hub).await;
+        let dk_ctl = crypto::b64(key_ctl.verifying_key().as_bytes());
+        let mut dev_ctl = hub.store.device(&dk_ctl).unwrap();
+        dev_ctl.scopes = vec![Scope::Control];
+        hub.store.put_device(&dev_ctl).unwrap();
+        let mut phone_ctl = Phone::direct(&hub, key_ctl);
+        phone_ctl.hello(&hub, false).await;
+        assert_eq!(phone_ctl.call(1, "browserStatus", json!({"botId": "b1"})).await["err"]["status"], 403);
+        phone_ctl.send(json!({"id": 2, "sub": "browser", "b": {"sessionId": "missing"}})).await;
+        assert_eq!(phone_ctl.recv().await.unwrap()["err"]["status"], 403);
+
+        // Phone with Control + Screen opens session, subscribes, receives frames, and stops on revocation.
+        let key = paired_phone(&hub).await;
+        let dk = crypto::b64(key.verifying_key().as_bytes());
+        let mut p = Phone::direct(&hub, key);
+        p.hello(&hub, false).await;
+
+        let opened = p.call(10, "browserOpen", json!({"botId": "b1"})).await;
+        let sid = opened["ok"]["sessionId"].as_str().unwrap().to_owned();
+        p.send(json!({"id": 11, "sub": "browser", "b": {"sessionId": sid}})).await;
+        let meta = p.recv().await.unwrap();
+        assert_eq!(meta["id"], 11);
+        assert_eq!(meta["ev"]["type"], "meta");
+
+        // Verify MAX_SUBS was raised from 4 to 8 (open 7 more subscriptions alongside `browser`, 9th gets 429).
+        for sub_id in 20..27 {
+            p.send(json!({"id": sub_id, "sub": "events", "b": {"since": 0}})).await;
+            let hello = p.recv().await.unwrap();
+            assert_eq!(hello["id"], sub_id);
+            let catch_up = hello["ev"]["catchUp"].as_u64().unwrap();
+            for _ in 0..catch_up {
+                let _ = p.recv().await.unwrap();
+            }
+        }
+        p.send(json!({"id": 27, "sub": "events", "b": {"since": 0}})).await;
+        assert_eq!(p.recv().await.unwrap()["err"]["status"], 429);
+
+        let mock = launcher.0.locked().clone().unwrap();
+        mock.inject_screencast_frame(1, &[0xff, 0xd8, 0xff, 0xd9], 1280, 720);
+        let frame_msg = p.recv().await.unwrap();
+        assert_eq!(frame_msg["id"], 11);
+        assert_eq!(frame_msg["ev"]["type"], "frame");
+
+        // Enter HumanTakeover before stripping Scope::Screen to ensure takeover lock is also released on revocation.
+        let taken = p.call(12, "browserTakeover", json!({"botId": "b1", "sessionId": sid, "on": true})).await;
+        assert_eq!(taken["ok"]["state"], "humanTakeover");
+        let meta_takeover = p.recv().await.unwrap();
+        assert_eq!(meta_takeover["id"], 11);
+        assert_eq!(meta_takeover["ev"]["type"], "meta");
+        assert_eq!(meta_takeover["ev"]["state"], "humanTakeover");
+
+        // Dropping Scope::Screen revokes `browser` subscription, releases takeover lock, and stops screencast.
+        let mut dev = hub.store.device(&dk).unwrap();
+        dev.scopes = vec![Scope::Control];
+        hub.store.put_device(&dev).unwrap();
+        hub.auth_changed();
+        let ended = p.recv().await.unwrap();
+        assert_eq!(ended, json!({"id": 11, "end": true}));
+        assert!(mock.wait_for_call(|c| c.method == "Page.stopScreencast", Duration::from_secs(2)).await.is_some());
+        assert_eq!(hub.browser.lock_state("b1"), crate::browser::lock::BrowserLockState::Idle);
+        assert!(hub.browser.acquire_bot_turn("b1", "turn-after-revoke").is_ok());
+        hub.browser.release_bot_turn("b1");
     }
 }

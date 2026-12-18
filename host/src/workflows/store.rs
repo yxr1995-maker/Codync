@@ -41,6 +41,27 @@ pub fn create(
     script: Option<&str>,
     owner: Option<&str>,
 ) -> Result<String> {
+    create_inner(store, title, graph, script, owner, true)
+}
+
+pub fn create_draft(
+    store: &Store,
+    title: &str,
+    graph: Option<Graph>,
+    script: Option<&str>,
+    owner: Option<&str>,
+) -> Result<String> {
+    create_inner(store, title, graph, script, owner, false)
+}
+
+fn create_inner(
+    store: &Store,
+    title: &str,
+    graph: Option<Graph>,
+    script: Option<&str>,
+    owner: Option<&str>,
+    enabled: bool,
+) -> Result<String> {
     let mut graph = graph.unwrap_or_else(default_graph);
     let mut title = title_of(title);
     let (source, script_text) = if let Some(script) = script {
@@ -58,8 +79,8 @@ pub fn create(
     let now = now_ms();
     store.with_immediate(|tx| {
         tx.execute(
-            "INSERT INTO workflows(id, title, revision, enabled, strokes_json, next_run_number, created_at, updated_at, source, script_text, owner_bot_id) VALUES(?1,?2,1,1,?3,1,?4,?4,?5,?6,?7)",
-            params![id, title, serde_json::to_string(&graph.strokes)?, now, source, script_text, owner],
+            "INSERT INTO workflows(id, title, revision, enabled, strokes_json, next_run_number, created_at, updated_at, source, script_text, owner_bot_id) VALUES(?1,?2,1,?3,?4,1,?5,?5,?6,?7,?8)",
+            params![id, title, i64::from(enabled), serde_json::to_string(&graph.strokes)?, now, source, script_text, owner],
         )?;
         write_graph(tx, &id, &graph, now, &HashSet::new())?;
         Ok(())

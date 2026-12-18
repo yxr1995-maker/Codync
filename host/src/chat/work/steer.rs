@@ -324,6 +324,12 @@ pub fn stop(hub: &Arc<Hub>, bot: &str, id: Option<&str>) -> Result<()> {
 /// Stops one of `bot`'s tasks, or every one that is working or waiting (`None`). What a thread already changed stays.
 /// A plan's open start card ends with it: nothing starts from a stopped plan.
 pub fn stop_by(hub: &Arc<Hub>, bot: &str, id: Option<&str>, by: Stopper) -> Result<()> {
+    if id.is_none() {
+        // Cancel any parked BotRequest (and stop its derived children) before `ended()` runs on
+        // stopped children below; otherwise `on_child_terminal` sees every child stopped and
+        // completes the parent BotReply with `Ok(...)` instead of `Cancelled`.
+        super::request_wait::cancel_for_owner(hub, bot);
+    }
     let stopped = tasks::change(hub, bot, |tasks| {
         // An open plan named by its id stops too: between its turns it reads done, but it is still open.
         let named = |i: &Task| id.is_some_and(|id| i.id == id);
@@ -393,6 +399,7 @@ pub fn drop_task(hub: &Arc<Hub>, bot: &str, id: &str) -> Result<()> {
         Ok(task)
     })?;
     if dropped.status == Status::Waiting {
+        super::request_wait::on_child_dropped(hub, &dropped);
         sources::deliver(hub, bot, &dropped);
         // The group it came from last heard that it started, and no report will tell it more.
         if let Some(group) = dropped.chat.group() {
