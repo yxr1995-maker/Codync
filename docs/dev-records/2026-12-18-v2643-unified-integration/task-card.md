@@ -1,7 +1,7 @@
 # Task Card: 统一整合 Codync Official v2.64.3 + Fork origin/main + Workflow R1 + Doc Workbench + 手动并发旋钮
 
 - **日期**: 2026-12-18
-- **目标分支 / 隔离 Worktree**: `integration/codync-v2643-all`（`/tmp/codync-wt-integration-v2643-all`）
+- **目标分支 / 隔离 Worktree**: `integration/codync-v2643-all`（`<isolated-worktree>`）
 - **合并源引用**:
   - Official `v2.64.3`: `34daa9c40752b839b3aaf1b5d930c03b557e457e`
   - Fork `origin/main`: `5648b220d3253f04452781857a44a83a41fa8fa1`
