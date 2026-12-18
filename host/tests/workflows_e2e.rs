@@ -213,3 +213,133 @@ async fn wait_status(host: &common::host::Host, run_id: &str, status: &str) -> V
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test]
+async fn chat_approval_handoff_and_paths_work_across_graph_and_script_runs() {
+    let host = common::host::Host::start().await;
+    let initiator = host.fixture_bot("Initiator", "mode_agent.py", "").await;
+    let worker = host.fixture_bot("Worker", "mode_agent.py", "").await;
+
+    // 1. Graph workflow: Agent -> Approval -> Agent -> Output, started with JSON-wrapped input + paths + initiatorBotId.
+    let created = host.call("createWorkflow", json!({"title": "Graph E2E"})).await;
+    let wf_id = created["workflow"]["id"].as_str().unwrap().to_owned();
+    let graph = json!({
+        "nodes": [
+            {"id": "t", "kind": "trigger", "at": {"x": 80, "y": 80}, "fields": {"trigger": "manual"}},
+            {"id": "a1", "kind": "agent", "at": {"x": 320, "y": 80}, "fields": {"botId": worker, "task": "Inspect files", "label": "Inspector"}},
+            {"id": "ap", "kind": "approval", "at": {"x": 580, "y": 80}, "fields": {"question": "Proceed with fix?"}},
+            {"id": "a2", "kind": "agent", "at": {"x": 840, "y": 80}, "fields": {"botId": worker, "task": "Finalize patch"}},
+            {"id": "out", "kind": "output", "at": {"x": 1100, "y": 80}, "fields": {"target": "notify"}}
+        ],
+        "edges": [
+            {"id": "t>a1:text", "from": "t", "to": "a1", "type": "text"},
+            {"id": "a1>ap:text", "from": "a1", "to": "ap", "type": "text"},
+            {"id": "ap>a2:text", "from": "ap", "to": "a2", "type": "text"},
+            {"id": "a2>out:text", "from": "a2", "to": "out", "type": "text"}
+        ]
+    });
+    host.call("saveWorkflowGraph", json!({"id": wf_id, "baseRevision": 1, "graph": graph})).await;
+
+    let started = host
+        .call(
+            "startWorkflowRun",
+            json!({
+                "id": wf_id,
+                "requestId": "graph-ctx-1",
+                "initiatorBotId": initiator,
+                "input": "{\"input\":\"Check auth bug\",\"paths\":[\"/repo/src/auth.rs\"],\"cwd\":\"/repo\"}"
+            }),
+        )
+        .await;
+    let run_id = started["run"]["id"].as_str().unwrap().to_owned();
+    let waiting = wait_status(&host, &run_id, "approval").await;
+    let ap_step_id = waiting["run"]["steps"].as_array().unwrap().iter().find(|s| s["nodeId"] == "ap").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Pending approval card is posted into the initiating bot chat.
+    let history_pending = host.call("history", json!({"botId": initiator})).await;
+    let card_pending = history_pending["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == format!("workflow-approval-{ap_step_id}"))
+        .expect("pending approval card in initiator chat");
+    assert_eq!(card_pending["data"]["workflowApproval"]["status"], "pending");
+    assert_eq!(card_pending["data"]["workflowApproval"]["question"], "Proceed with fix?");
+
+    host.call("decideWorkflowStep", json!({"stepId": ap_step_id, "approved": true})).await;
+    let done = wait_done(&host, &run_id).await;
+    let final_out = done["run"]["output"].as_str().unwrap_or("");
+    assert!(final_out.contains("Finalize patch"), "graph output populated: {done}");
+    assert!(final_out.contains("/repo/src/auth.rs"), "paths preserved after approval: {done}");
+    assert!(final_out.contains("Check auth bug"), "initial payload preserved after approval: {done}");
+
+    let history_done = host.call("history", json!({"botId": initiator})).await;
+    let entries = history_done["entries"].as_array().unwrap();
+    let card_settled = entries
+        .iter()
+        .find(|e| e["id"] == format!("workflow-approval-{ap_step_id}"))
+        .expect("approval card settled in initiator chat");
+    assert_eq!(card_settled["data"]["workflowApproval"]["status"], "approved");
+    let handoff = entries
+        .iter()
+        .find(|e| e["id"] == format!("workflow-handoff-{run_id}"))
+        .expect("handoff card posted to initiator chat");
+    assert_eq!(handoff["data"]["workflowHandoff"]["status"], "done");
+    assert!(handoff["data"]["workflowHandoff"]["output"].as_str().unwrap_or("").contains("Finalize patch"));
+
+    // 2. Script workflow owned by worker with object input + path, plus approval gate.
+    let script = format!(
+        "export const meta = {{ name: \"Script Ctx\", description: \"\" }}\nexport default async function ({{ agent, approval, args }}) {{\n  const first = await agent({}, \"Audit: \" + args.input, {{ label: \"Auditor\" }})\n  await approval(\"Ship script result?\")\n  return first\n}}\n",
+        json!(worker)
+    );
+    let swf = host.call("createWorkflow", json!({"title": "Script Ctx", "script": script})).await;
+    let swf_id = swf["workflow"]["id"].as_str().unwrap().to_owned();
+    let srun = host
+        .call(
+            "startWorkflowRun",
+            json!({
+                "id": swf_id,
+                "requestId": "script-ctx-1",
+                "initiatorBotId": initiator,
+                "input": {"repo": "/repo/app", "goal": "ship"},
+                "paths": ["/repo/app/Cargo.toml"]
+            }),
+        )
+        .await;
+    let srun_id = srun["run"]["id"].as_str().unwrap().to_owned();
+    let swait = wait_status_within(&host, &srun_id, "approval", Duration::from_secs(20)).await;
+    let sap_id = swait["run"]["steps"].as_array().unwrap().iter().find(|s| s["kind"] == "approval").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    host.call("decideWorkflowStep", json!({"stepId": sap_id, "approved": true})).await;
+    let sdone = wait_status_within(&host, &srun_id, "done", Duration::from_secs(20)).await;
+    let sout = sdone["run"]["output"].as_str().unwrap_or("");
+    assert!(sout.contains("/repo/app/Cargo.toml"), "script preserves Target paths: {sdone}");
+    assert!(sout.contains("ship"), "script preserves object input: {sdone}");
+
+    let shistory = host.call("history", json!({"botId": initiator})).await;
+    let shandoff = shistory["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == format!("workflow-handoff-{srun_id}"))
+        .expect("script handoff card in initiator chat");
+    assert_eq!(shandoff["data"]["workflowHandoff"]["status"], "done");
+}
+
+async fn wait_status_within(host: &common::host::Host, run_id: &str, status: &str, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let detail = host.call("workflowRun", json!({"runId": run_id})).await;
+        if detail["run"]["status"] == status {
+            return detail;
+        }
+        assert!(Instant::now() < deadline, "run stayed {}: {detail}", detail["run"]["status"]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

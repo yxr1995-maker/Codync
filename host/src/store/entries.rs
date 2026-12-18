@@ -43,7 +43,8 @@ const OPEN_CARD: &str = "(kind = 'permission' AND json_extract(data, '$.status')
 /// read it. [`Entry::waits_on_user`] is the same rule for an entry in hand.
 pub(super) const WAITING_CARD: &str = "(((kind = 'permission' AND json_extract(data, '$.status') = 'pending')
   OR (kind = 'notice' AND json_extract(data, '$.decision') = 1 AND json_extract(data, '$.status') = 'pending')
-  OR (kind = 'notice' AND json_extract(data, '$.connectionRequest.status') = 'pending'))
+  OR (kind = 'notice' AND json_extract(data, '$.connectionRequest.status') = 'pending')
+  OR (kind = 'notice' AND json_extract(data, '$.workflowApproval.status') = 'pending'))
   AND json_extract(data, '$.removed') IS NOT 1)";
 
 /// Why a request that was running when the host stopped has no reply.
@@ -70,6 +71,7 @@ impl Entry {
                 "notice" => {
                     (self.data["decision"] == true && pending(&self.data["status"]))
                         || pending(&self.data["connectionRequest"]["status"])
+                        || pending(&self.data["workflowApproval"]["status"])
                 }
                 _ => false,
             }

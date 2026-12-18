@@ -96,6 +96,7 @@ export interface RunSummary {
   startedAt: number
   endedAt?: number | null
   error?: string | null
+  output?: string | null
 }
 
 export interface WorkflowStep {
@@ -365,12 +366,21 @@ export function latestStepByNode(steps: WorkflowStep[]) {
   return byNode
 }
 
-export function progressOf(graph: Graph, steps: Iterable<WorkflowStep>) {
-  const total = runnableNodes(graph).length
+export function progressOf(graph: Graph, steps: Iterable<WorkflowStep>, scripted = false) {
   const settled = new Set(['done', 'failed', 'skipped', 'stopped'])
   let done = 0
   for (const step of latestStepByNode([...steps]).values()) if (settled.has(step.status)) done += 1
-  return { done, total }
+  if (scripted) return { done, total: 0, scripted: true }
+  const total = runnableNodes(graph).length
+  return { done: Math.min(done, total), total, scripted: false }
+}
+
+/** Formats run progress cleanly, omitting empty `0/0` graphs and showing `{count} done` for script runs. */
+export function progressLabel(progress: { done: number; total: number; scripted: boolean } | null, tr: (text: string) => string): string | null {
+  if (!progress) return null
+  if (progress.scripted) return progress.done > 0 ? tr('{count} done').replaceAll('{count}', String(progress.done)) : null
+  if (progress.total <= 0) return null
+  return `${progress.done}/${progress.total}`
 }
 
 export function runClock(startedAt: number, endedAt: number | null | undefined, now = Date.now()) {

@@ -1174,6 +1174,7 @@ const fn alert_source(host_turn: Option<HostTurn>) -> AlertSource {
         Some(HostTurn::FollowUp) => AlertSource::FollowUp,
         Some(HostTurn::Watchdog) => AlertSource::Watchdog,
         Some(HostTurn::TaskAnswer) => AlertSource::Continuation,
+        Some(HostTurn::WorkflowHandoff) => AlertSource::Workflow,
     }
 }
 

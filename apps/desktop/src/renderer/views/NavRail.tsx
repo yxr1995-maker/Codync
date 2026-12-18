@@ -26,6 +26,8 @@ export const OpenBot = createContext<((ref: BotRef) => void) | null>(null)
 /** Opens a task's thread on the Threads page, from deep in a view (a plan's links, a `Planning · …` notice whose thread
  * the chat's panel can't show). */
 export const OpenThread = createContext<((ref: BotRef, taskId: string) => void) | null>(null)
+/** Opens a workflow (and optionally one run) on the Workflows page, from a chat workflow card. */
+export const OpenWorkflow = createContext<((computerId: string, workflowId: string, runId?: string) => void) | null>(null)
 
 export type AppPage = NativePage | 'settings'
 

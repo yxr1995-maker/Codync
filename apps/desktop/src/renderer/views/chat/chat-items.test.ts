@@ -62,3 +62,30 @@ test('requests in a row in one conversation between bots are one line', () => {
   const entries = [asked('dex'), asked('dex'), asked('owen'), asked('dex')]
   assert.deepEqual(buildChat(entries).flatMap((item) => (item.kind === 'conversation' ? [item.entries.length] : [])), [2, 1, 1])
 })
+
+test('workflow approval and handoff cards stay visible individually in chat', () => {
+  const approval = {
+    id: 'wa-1', seq: ++seq, kind: 'notice', createdAt: 1000,
+    data: {
+      text: 'Workflow · Deploy',
+      notice: 'workflow-approval',
+      workflowId: 'w',
+      runId: 'r1',
+      stepId: 's1',
+      workflowApproval: { workflowId: 'w', workflowTitle: 'Deploy', runId: 'r1', stepId: 's1', question: 'Ship?', status: 'pending' },
+    },
+  } as unknown as Entry
+  const handoff = {
+    id: 'wh-1', seq: ++seq, kind: 'notice', createdAt: 2000,
+    data: {
+      text: 'Workflow · Deploy · Done',
+      notice: 'workflow-handoff',
+      workflowId: 'w',
+      runId: 'r1',
+      workflowHandoff: { workflowId: 'w', workflowTitle: 'Deploy', runId: 'r1', runNumber: 1, status: 'done', output: 'OK' },
+    },
+  } as unknown as Entry
+  assert.deepEqual(showingRoutineRuns([approval, handoff], false), [approval, handoff])
+  const items = buildChat([approval, handoff])
+  assert.equal(items.filter((i) => i.kind === 'entry').length, 2)
+})

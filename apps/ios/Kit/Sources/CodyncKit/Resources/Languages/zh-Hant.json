@@ -3513,5 +3513,8 @@
   "Choose a PNG, JPEG, or WebP image.": "請選擇 PNG、JPEG 或 WebP 圖片。",
   "Group avatar": "群組頭像",
   "PNG, JPEG, or WebP up to 5 MiB.": "支援 PNG、JPEG 或 WebP，最大 5 MiB。",
-  "Your avatar": "我的頭像"
+  "Your avatar": "我的頭像",
+  "Rejected": "已拒絕",
+  "Open workflow": "開啟工作流程",
+  "{count} done": "已完成 {count} 步"
 }

@@ -47,6 +47,10 @@ pub enum NoteKind {
     Network,
     /// A thread's changes would conflict with another thread's (`work::overlap`).
     Overlap,
+    /// Guidance for a workflow step (collaboration rules, truncation warning, path context).
+    Workflow,
+    /// Terminal handoff from a workflow run back to the initiating bot.
+    WorkflowHandoff,
 }
 
 impl NoteKind {
@@ -73,6 +77,8 @@ impl NoteKind {
             Self::BotReplies => "bot_replies",
             Self::Network => "network",
             Self::Overlap => "overlap",
+            Self::Workflow => "workflow",
+            Self::WorkflowHandoff => "workflow_handoff",
         }
     }
 

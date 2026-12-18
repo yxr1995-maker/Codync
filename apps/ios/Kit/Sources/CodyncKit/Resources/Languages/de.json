@@ -3513,5 +3513,8 @@
   "Choose a PNG, JPEG, or WebP image.": "Wähle ein PNG-, JPEG- oder WebP-Bild.",
   "Group avatar": "Gruppenavatar",
   "PNG, JPEG, or WebP up to 5 MiB.": "PNG, JPEG oder WebP bis zu 5 MiB.",
-  "Your avatar": "Dein Avatar"
+  "Your avatar": "Dein Avatar",
+  "Rejected": "Abgelehnt",
+  "Open workflow": "Workflow öffnen",
+  "{count} done": "{count} erledigt"
 }

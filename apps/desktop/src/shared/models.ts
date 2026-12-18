@@ -764,6 +764,41 @@ export interface EntryData {
   /** agent in a group: a member's message about a task it started there, read through `groupTaskOf` (`group-task.ts`);
    * `text` keeps an English fallback. */
   groupTask?: unknown
+  /** notice: workflow step/output/approval/handoff identifier (`workflow` | `workflow-approval` | `workflow-handoff` | `workflow-output`). */
+  notice?: string
+  workflowId?: string
+  workflowTitle?: string
+  stepId?: string
+  /** notice: inline workflow approval card (`workflow-approval`), answered via `decideWorkflowStep`. */
+  workflowApproval?: WorkflowApprovalPayload
+  /** notice: terminal workflow run handoff card (`workflow-handoff`). */
+  workflowHandoff?: WorkflowHandoffPayload
+}
+
+export type WorkflowApprovalStatus = 'pending' | 'approved' | 'rejected' | 'stopped'
+
+export interface WorkflowApprovalPayload {
+  workflowId: string
+  workflowTitle: string
+  runId?: string
+  stepId: string
+  nodeId?: string
+  question: string
+  context?: string
+  status: WorkflowApprovalStatus
+}
+
+export interface WorkflowHandoffPayload {
+  workflowId: string
+  workflowTitle: string
+  runId: string
+  runNumber: number
+  status: 'done' | 'failed' | 'stopped' | string
+  output?: string
+  error?: string
+  durationMs?: number
+  failedStepId?: string
+  failedStepTitle?: string
 }
 
 export interface VerifiedWorkspaceFile {

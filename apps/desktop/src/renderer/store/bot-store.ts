@@ -28,6 +28,7 @@ import { isUnknownMethodError, type HostClient } from '../client/host-client'
 import type { NetworkView } from '@shared/network'
 import type { ConcurrencyStatus } from '@shared/concurrency'
 import type { SkillProposal, WorkflowDraft } from '@shared/distill'
+import { decideWorkflowStep } from '../views/workflows/api'
 import type {
   LoginProfileSyncStatus,
   PushOAuthLoginProfileResult,
@@ -628,6 +629,17 @@ export class BotStore extends BotSync {
     this.answer(entry, option, async (c) => {
       await c.call('respondDecision', { entryId: entry.id, option })
       // The card's own update follows on the events stream; hold the spinner until then.
+      await sleep(2000)
+    })
+  }
+
+  /** Approves or rejects a workflow approval card directly in chat (`decideWorkflowStep`). */
+  decideWorkflowApproval(entry: Entry, approved: boolean) {
+    const stepId = entry.data.workflowApproval?.stepId ?? entry.data.stepId
+    if (!stepId) return
+    this.answer(entry, approved ? 'approve' : 'reject', async (c) => {
+      await decideWorkflowStep(c, stepId, approved)
+      // The host settles the notice entry and run state via events; keep spinner briefly until it arrives.
       await sleep(2000)
     })
   }

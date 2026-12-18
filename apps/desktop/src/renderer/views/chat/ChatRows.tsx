@@ -45,6 +45,8 @@ import { VisualCard } from './VisualCard'
 import { pickCardKey, resolveEntryVisuals, type BubbleVisualCard, type PickSendFn } from './visual-cards'
 import { useSelectedPart, useSelectionAtMenu } from './selected-part'
 import { DecisionCard } from './DecisionCard'
+import { WorkflowApprovalCard } from './WorkflowApprovalCard'
+import { WorkflowHandoffCard } from './WorkflowHandoffCard'
 import { SentText } from './CommandText'
 import { rewindable } from '@shared/rewind'
 import { REWIND_ACTION, rewindItem } from './rewind'
@@ -185,6 +187,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       )
     default:
       if (entry.kind === 'notice' && entry.data.decision) return <div className="chat-row group-start"><LiveDecision entry={entry} /></div>
+      if (entry.kind === 'notice' && entry.data.workflowApproval) return <div className="chat-row group-start"><LiveWorkflowApproval entry={entry} /></div>
+      if (entry.kind === 'notice' && entry.data.workflowHandoff) return <div className="chat-row group-start"><WorkflowHandoffCard entry={entry} /></div>
       if (entry.data.connectionRequest) return <div className="chat-row group-start"><ConnectionRequestCard entry={entry} /></div>
       if (entry.data.newSession) return <div className="chat-row notice"><SessionDivider text={entry.data.text ?? 'New session'} /></div>
       if (entry.data.handoff) return <div className="chat-row notice"><HandoffNotice entry={entry} card={entry.data.handoff} /></div>
@@ -215,6 +219,18 @@ function LiveDecision({ entry }: { entry: Entry }) {
       answering={store.answering.get(entry.id) ?? null}
       respond={(option) => store.decide(entry, option)}
       reply={(text) => store.send(text, entry.botId)}
+    />
+  )
+}
+
+/** Inline workflow approval card in chat synchronized with workflow execution via `decideWorkflowStep`. */
+function LiveWorkflowApproval({ entry }: { entry: Entry }) {
+  const store = useLiveStore()
+  return (
+    <WorkflowApprovalCard
+      entry={entry}
+      answering={store.answering.get(entry.id) ?? null}
+      decide={(approved) => store.decideWorkflowApproval(entry, approved)}
     />
   )
 }

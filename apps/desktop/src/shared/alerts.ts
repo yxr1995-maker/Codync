@@ -32,8 +32,9 @@ export interface HostAlert {
   kind: AlertKind
   title: string
   body: string
-  /** A workflow step's alert: clicking it opens this workflow instead of the bot's chat. */
+  /** A workflow step's alert: clicking it opens this workflow (and run when present) instead of the bot's chat. */
   workflowId?: string
+  runId?: string
   /** A thread's alert (`botId` is the bot whose thread it is, or the hidden box of threads without a bot): clicking it
    * opens the thread on the Threads page. */
   threadId?: string
@@ -48,6 +49,7 @@ export interface DesktopAlert {
   title: string
   body: string
   workflowId?: string
+  runId?: string
   threadId?: string
   rings?: NotificationLevel[]
 }
@@ -60,6 +62,7 @@ export function parseAlert(raw: unknown): HostAlert | null {
   if (!a || typeof a.botId !== 'string' || typeof a.title !== 'string' || !KINDS.includes(a.kind as AlertKind)) return null
   const alert: HostAlert = { botId: a.botId, kind: a.kind as AlertKind, title: a.title, body: typeof a.body === 'string' ? a.body : '' }
   if (typeof a.workflowId === 'string') alert.workflowId = a.workflowId
+  if (typeof a.runId === 'string') alert.runId = a.runId
   if (typeof a.threadId === 'string') alert.threadId = a.threadId
   if (Array.isArray(a.rings)) alert.rings = a.rings
   return alert

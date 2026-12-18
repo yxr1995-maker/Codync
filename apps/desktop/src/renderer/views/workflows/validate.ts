@@ -8,7 +8,7 @@ import {
 const KIND_FIELDS: Record<NodeKind, string[]> = {
   trigger: ['trigger', 'timezone'],
   prompt: ['text'],
-  agent: ['botId', 'task'],
+  agent: ['botId', 'task', 'label'],
   condition: ['op', 'value'],
   approval: ['question'],
   output: ['target', 'botId'],

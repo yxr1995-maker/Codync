@@ -11,4 +11,7 @@ test('an alert shows when its host rings this level, and every one does from a h
   const old = parseAlert({ botId: 'b', kind: 'done', title: 't' })
   assert.equal(alertShows('needed', old?.rings), true)
   assert.equal(alertShows('off', old?.rings), false)
+
+  const wf = parseAlert({ botId: 'b', kind: 'needsInput', title: 'WF', body: 'Approve?', workflowId: 'w1', runId: 'r1' })
+  assert.deepEqual(wf, { botId: 'b', kind: 'needsInput', title: 'WF', body: 'Approve?', workflowId: 'w1', runId: 'r1' })
 })

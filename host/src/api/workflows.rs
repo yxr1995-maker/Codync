@@ -58,13 +58,25 @@ pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<Contr
         "restoreWorkflowVersion" => {
             crate::workflows::restore(&hub.workflows, hub, str_arg(&b, "id")?, str_arg(&b, "versionId")?)?
         }
-        "startWorkflowRun" => crate::workflows::start_run(
-            hub,
-            str_arg(&b, "id")?,
-            str_arg(&b, "requestId")?,
-            b["fromNodeId"].as_str(),
-            b["input"].as_str().unwrap_or(""),
-        )?,
+        "startWorkflowRun" => {
+            let (input, paths, cwd) = crate::workflows::parse_run_args(&b);
+            let initiator = b["initiatorBotId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let ctx = crate::workflows::RunContext {
+                initiator_bot: initiator.clone(),
+                wake_bot: initiator,
+                initiator_cwd: cwd,
+                paths,
+                ..Default::default()
+            };
+            crate::workflows::start_run_with_context(
+                hub,
+                str_arg(&b, "id")?,
+                str_arg(&b, "requestId")?,
+                b["fromNodeId"].as_str(),
+                &input,
+                &ctx,
+            )?
+        }
         "stopWorkflowRun" => hub.workflows.stop_run(hub, str_arg(&b, "runId")?)?,
         "decideWorkflowStep" => hub.workflows.decide(
             hub,

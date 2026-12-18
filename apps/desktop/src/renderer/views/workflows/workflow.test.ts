@@ -11,6 +11,8 @@ import {
   fixedHeight,
   nodeBox,
   nodeTitle,
+  progressLabel,
+  progressOf,
   splitJoinedInputs,
   outlineOf,
   ports,
@@ -123,4 +125,19 @@ test('a card that grows with its fields ignores a stored height', () => {
   assert.equal(nodeBox(note, 400).height, 180)
   const shape = { ...node('s', 'shape'), size: { width: 120, height: 80 } }
   assert.equal(nodeBox(shape, 200).height, 80)
+})
+
+test('progress avoids 0/0, formats script runs, and validates custom agent labels', () => {
+  const tr = (text: string) => text
+  const empty = graph([])
+  assert.equal(progressLabel(progressOf(empty, []), tr), null)
+
+  const scriptedDone = progressOf(empty, [
+    { id: 's1', nodeId: 'call-0', attempt: 1, requestId: 'r1', kind: 'agent', status: 'failed', input: '', passes: 1, truncated: false, title: 'Step 1' },
+    { id: 's2', nodeId: 'call-0', attempt: 2, requestId: 'r2', kind: 'agent', status: 'done', input: '', passes: 1, truncated: false, title: 'Step 1' },
+  ], true)
+  assert.equal(progressLabel(scriptedDone, tr), '1 done')
+
+  const labeled = graph([node('t', 'trigger', { trigger: 'manual' }), node('a', 'agent', { botId: 'b', task: 'Hi', label: 'Reviewer' })], [edge('t', 'a')])
+  assert.equal(validate(labeled), null)
 })

@@ -739,6 +739,9 @@ impl Hub {
         };
         if added {
             self.order_on_message(&entry);
+            if entry.waits_on_user() {
+                self.cards_changed(&entry.bot_id);
+            }
         }
         Ok((entry, added))
     }

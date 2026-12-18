@@ -591,13 +591,60 @@ fn next_run(node: &Node) -> String {
 
 fn progress(run: &serde_json::Value) -> Option<String> {
     let steps = run["steps"].as_array()?;
+    let mut latest: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for step in steps {
+        let key = step["nodeId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .or_else(|| step["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        if let Some(status) = step["status"].as_str() {
+            latest.insert(key, status);
+        }
+    }
+    let done = latest.values().filter(|status| matches!(**status, "done" | "failed" | "skipped" | "stopped")).count();
+    if run["exec"].as_str() == Some("script") {
+        return Some(tr("{count} done").replace("{count}", &done.to_string()));
+    }
     let graph = run["graph"].as_object();
-    let total = graph.and_then(|g| g.get("nodes")).and_then(|n| n.as_array()).map_or(steps.len(), |nodes| {
+    let total = graph.and_then(|g| g.get("nodes")).and_then(|n| n.as_array()).map_or(latest.len(), |nodes| {
         nodes.iter().filter(|n| !matches!(n["kind"].as_str(), Some("text" | "note" | "shape"))).count()
     });
-    let done = steps
-        .iter()
-        .filter(|s| matches!(s["status"].as_str(), Some("done" | "failed" | "skipped" | "stopped")))
-        .count();
-    Some(format!("{done}/{total}"))
+    if total == 0 {
+        return None;
+    }
+    Some(format!("{}/{}", done.min(total), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress;
+    use serde_json::json;
+
+    #[test]
+    fn progress_hides_zero_total_and_handles_script_runs() {
+        let empty = json!({"steps": [], "graph": {"nodes": []}});
+        assert_eq!(progress(&empty), None);
+
+        let script = json!({
+            "exec": "script",
+            "graph": {"nodes": []},
+            "steps": [
+                {"id": "s1", "nodeId": "call-0", "status": "failed"},
+                {"id": "s2", "nodeId": "call-0", "status": "done"},
+                {"id": "s3", "nodeId": "call-1", "status": "running"}
+            ]
+        });
+        assert!(progress(&script).is_some_and(|text| text.contains('1')));
+
+        let retried = json!({
+            "graph": {"nodes": [{"id": "n1", "kind": "agent"}]},
+            "steps": [
+                {"id": "s1", "nodeId": "n1", "status": "failed"},
+                {"id": "s2", "nodeId": "n1", "status": "done"}
+            ]
+        });
+        assert_eq!(progress(&retried).as_deref(), Some("1/1"));
+    }
 }

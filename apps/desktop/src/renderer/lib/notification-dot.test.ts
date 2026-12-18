@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Dot } from '../../shared/dot.ts'
 import type { WorkStatus } from '../../shared/work.ts'
-import { chatsDot, foldedGroupMark, threadMark, threadsDot } from './notification-dot.ts'
+import { chatsDot, foldedGroupMark, threadMark, threadsDot, workflowsDot } from './notification-dot.ts'
 
 type Row = { task: { status: WorkStatus; origin: 'user' | 'bot'; dot: Dot | null }; shown: boolean }
 const mine = (status: WorkStatus, dot: Dot | null = null): Row => ({ task: { status, origin: 'user', dot }, shown: true })
@@ -61,4 +61,9 @@ test("a folded heading with the switch on also takes the highest status of the b
 test('the bots dot: the highest of their chats', () => {
   assert.equal(chatsDot([{ dot: 'unread' }, { dot: null }, { dot: 'needsYou' }]), 'needsYou')
   assert.equal(chatsDot([{ dot: null }]), null)
+})
+
+test('the workflows dot: needsYou only when an active run waits for approval', () => {
+  assert.equal(workflowsDot([{ running: 'running' }, { running: null }]), null)
+  assert.equal(workflowsDot([{ running: 'running' }, { running: 'approval' }]), 'needsYou')
 })
