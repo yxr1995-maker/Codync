@@ -633,7 +633,7 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 let root = crate::chat::files::root(&bot);
                 let name = meta.name.clone();
                 let bytes = tokio::task::spawn_blocking(move || {
-                    let mut bytes = Vec::with_capacity(meta.size as usize);
+                    let mut bytes = Vec::with_capacity(usize::try_from(meta.size)?);
                     while (bytes.len() as u64) < meta.size {
                         let chunk = crate::chat::files::read(&root, &meta, bytes.len() as u64)?;
                         ensure!(!chunk.is_empty(), "shared file is missing or damaged");
@@ -669,10 +669,31 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 json!({"relativePath": name, "kind": "html", "content": content})
             } else if is_docx(&name) {
                 ensure!(bytes.len() <= MAX_PREVIEW_DOCX_BYTES, "DOCX exceeds the preview limit");
-                json!({"relativePath": name, "kind": "docx", "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+                let meta = crate::api::docx_tools::extract_docx_metadata(&bytes).ok();
+                let mut payload = json!({
+                    "relativePath": name,
+                    "kind": "docx",
+                    "encoding": "base64",
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                });
+                if let Some(meta) = meta {
+                    payload["comments"] = json!(meta.comments);
+                    payload["revisions"] = json!(meta.revisions);
+                    payload["paragraphs"] = json!(meta.paragraphs);
+                    payload["placeholders"] = json!(meta.placeholders);
+                }
+                payload
             } else if is_xlsx(&name) || is_xls(&name) {
                 let sheets = if is_xlsx(&name) { parse_xlsx(&bytes)? } else { parse_xls(&bytes)? };
                 json!({"relativePath": name, "kind": "sheet", "sheets": sheets})
+            } else if let Some(mime) = crate::api::workspace::image_mime(&name) {
+                json!({
+                    "relativePath": name,
+                    "kind": "image",
+                    "encoding": "base64",
+                    "mimeType": mime,
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
             } else {
                 bail!("unsupported preview file type")
             }
@@ -849,8 +870,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                     part: obj.get("part").and_then(Value::as_bool).unwrap_or(false),
                 })
             });
+            let mode = b["mode"].as_str();
             let answer =
-                crate::chat::side::ask_read_only(hub, bot, question, &context, &history, quote.as_ref()).await?;
+                crate::chat::side::ask_read_only_mode(hub, bot, question, &context, &history, quote.as_ref(), mode)
+                    .await?;
             json!({"answer": answer})
         }
         // A voice call is on (its audio flows): the lead speaks first.

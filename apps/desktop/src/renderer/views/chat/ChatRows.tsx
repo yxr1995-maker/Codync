@@ -1,7 +1,7 @@
 import { FileDownloadCard, VoiceNotePlayer } from './FileDownloadCard'
 import { ArtifactCard } from '../library/ArtifactCard'
 import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { groupBotReactions, isGroup, isReplyable, isSideAskQuote, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
+import { groupBotReactions, isGroup, isImageName, isReplyable, isSideAskQuote, quoteOf, voiceNoteOf, type Bot, type Entry, type ReplyQuote, type SharedFile } from '@shared/models'
 import {
   detectMcpAppsUiResource,
   evaluateWhen,
@@ -24,6 +24,7 @@ import { useTr } from '../../lib/use-language'
 import { analytics } from '../../store/analytics'
 import { fill } from '@shared/fill'
 import { avatarColor } from '../../lib/theme'
+import { botAccentClass, botAccentStyle, resolveEntrySpeakerBot } from '../../lib/bot-theme'
 import { useStore as useLiveStore, useStoreRef as useStore } from '../../store/context'
 import { QUICK_REACTIONS, type BotStore } from '../../store/bot-store'
 import { AttachmentList } from './Attachments'
@@ -172,7 +173,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
       return (
         <VStack align="flex-start" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
           {chat && isGroup(chat) && groupStart ? <AuthorLabel botId={entry.data.author} /> : null}
-          <AgentBubble entry={entry} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} openPreview={openPreview} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
+          <AgentBubble entry={entry} ownerBotId={chat && !isGroup(chat) ? chat.id : undefined} openTrace={openTrace} reply={reply} sideQuestion={sideQuestion} openArtifact={openArtifact} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} openPreview={openPreview} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <VStack gap={4} className={chat && isGroup(chat) ? 'chat-row-indent' : undefined}>
             <ReactionsRow entry={entry} />
@@ -244,13 +245,14 @@ export function AuthorLabel({ botId, name }: { botId?: string | null; name?: str
   const remote = !bot && botId ? store.remoteMember(botId) : null
   const avatarBot = bot ?? remote?.bot
   return (
-    <HStack gap={8}>
+    <HStack gap={8} className={botAccentClass(avatarBot, '')} style={botAccentStyle(avatarBot)}>
       {avatarBot ? <BotAvatar bot={avatarBot} size={26} animated={false} /> : null}
       <Text
         size="subheadline"
         weight="medium"
         tone="secondary"
-        style={avatarBot ? { color: avatarColor(avatarBot.avatarColor) } : undefined}
+        className={avatarBot ? 'bot-accent-ink' : undefined}
+        style={avatarBot ? { color: `var(--bot-accent-ink, ${avatarColor(avatarBot.avatarColor)})` } : undefined}
       >
         {remote ? remote.name : store.authorName(botId, name)}
       </Text>
@@ -300,13 +302,14 @@ function showMessage(from: HTMLElement, id: string): boolean {
 }
 
 /** A message's text with a right-click menu (with quick reactions on top); `items` gets the text selected in it when the menu opened, for its Copy. */
-export function Bubble({ className, items, reactions, children }: { className: string; items: (selection: string) => MenuItem[]; reactions?: ReactionPick; children: React.ReactNode }) {
+export function Bubble({ className, style, items, reactions, children }: { className: string; style?: React.CSSProperties; items: (selection: string) => MenuItem[]; reactions?: ReactionPick; children: React.ReactNode }) {
   const menu = useContextMenu()
   const selected = useSelectionAtMenu()
   return (
     <>
       <div
         className={className}
+        style={style}
         onPointerDownCapture={selected.keep}
         onContextMenu={(e) => {
           selected.take(e)
@@ -402,7 +405,7 @@ function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
 
 /** `plain` is a message read outside its chat (a reply in a thread): only Copy and a file's own actions, no
  * reactions, Reply or what it did. */
-export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
+export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion, openArtifact, openAttachmentPreview, pluginMenuItems, openPreview, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent, plain = false }: { entry: Entry; ownerBotId?: string; openTrace?: () => void; reply?: () => void; sideQuestion?: () => void; openArtifact?: (artifactId: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[]; openPreview?: (path: string) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void; plain?: boolean }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const voiceNote = voiceNoteOf(entry.data)
@@ -410,6 +413,9 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
     () => resolveEntryVisuals(entry),
     [entry.data.text, entry.data.visuals, entry.data.visualFallbackOnly],
   )
+  const speakerBot = resolveEntrySpeakerBot(store.bots, (id) => store.remoteMember(id), entry, undefined, ownerBotId)
+  const mentionBots = useMemo(() => [...store.bots.values()], [store.bots])
+  const isFileMessage = Boolean(!voiceNote && (entry.data.files?.length || entry.data.artifact || (!displayText && visualCards.length > 0)))
   const reactions = plain ? undefined : reactionPick(store, entry)
   const rest = (): MenuItem[] => [
     ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
@@ -461,7 +467,8 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
       {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} className="bubble-quote agent-quote" jumps /> : null}
       <div className="message-body">
         <Bubble
-          className={!voiceNote && (entry.data.files?.length || entry.data.artifact || (!displayText && visualCards.length > 0)) ? 'file-message' : 'bubble agent'}
+          className={isFileMessage ? 'file-message' : botAccentClass(speakerBot, 'bubble agent')}
+          style={isFileMessage ? undefined : botAccentStyle(speakerBot)}
           reactions={reactions}
           items={(selection) => [
             ...messageCopyItems(store, entry, selection),
@@ -486,7 +493,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
                 entry={entry}
                 file={file}
                 menu={menu}
-                onPreview={openAttachmentPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }) ? previewFile : undefined}
+                onPreview={openAttachmentPreview && (isImageName(file.name) || canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })) ? previewFile : undefined}
               />
             ))}</div>
           ) : groupTask ? (
@@ -498,6 +505,7 @@ export function AgentBubble({ entry, openTrace, reply, sideQuestion, openArtifac
                   text={displayText}
                   findable
                   verifiedFiles={verifiedFiles}
+                  mentionBots={mentionBots}
                   onOpenPreview={openPreview}
                   onOpenVerifiedFile={openPreview ? openVerifiedFile : undefined}
                   onDragVerifiedFile={dragVerifiedFile}

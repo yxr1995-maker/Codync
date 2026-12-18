@@ -19,7 +19,13 @@ import { parseAlert, type HostAlert } from '@shared/alerts'
 import type { AgentModels } from '@shared/agent-models'
 import type { Artifact, ArtifactChunk, LibraryItem } from '@shared/artifacts'
 import type { SideContextLine, SideHistoryTurn, SideQuote } from '@shared/side-ask'
-import type { PreviewContent, PreviewFile } from '@shared/preview'
+import type {
+  DocLayoutCheckResult,
+  DocRevisionRecord,
+  DocTemplateInspectResult,
+  PreviewContent,
+  PreviewFile,
+} from '@shared/preview'
 import type { KanbanBoard } from '@shared/group-kanban'
 import type { GroupMeta } from '@shared/group-meta'
 import { parseCallCue, type CallCue } from '@shared/calls'
@@ -417,6 +423,105 @@ export class HostClient {
     return this.call('previewRaw', { botId, relativePath }, 60_000)
   }
 
+  /** Atomically writes UTF-8 workspace document content and captures a revision baseline. */
+  previewWrite(
+    botId: string,
+    relativePath: string,
+    content: string,
+    options?: { baseSha256?: string; revisionLabel?: string },
+  ): Promise<{ ok: boolean; relativePath: string; sha256: string; bytes: number }> {
+    return this.call('previewWrite', { botId, relativePath, content, ...(options ?? {}) })
+  }
+
+  /** Surgically patches targeted `.docx` paragraphs while preserving styles, headers, footers, and tables. */
+  previewPatchDocx(
+    botId: string,
+    relativePath: string,
+    patches: Array<{ paragraphIndex: number; expectedOldText?: string; newText: string }>,
+    options?: { baseSha256?: string; revisionLabel?: string },
+  ): Promise<PreviewContent> {
+    return this.call('previewPatchDocx', { botId, relativePath, patches, ...(options ?? {}) }, 60_000)
+  }
+
+  /** Lists saved revision baselines for one workspace document. */
+  previewRevisions(botId: string, relativePath: string): Promise<{ relativePath: string; revisions: DocRevisionRecord[] }> {
+    return this.call('previewRevisions', { botId, relativePath })
+  }
+
+  /** Saves a pinned baseline snapshot for one workspace document. */
+  previewRevisionSave(botId: string, relativePath: string, label?: string): Promise<{ ok: boolean; revision: DocRevisionRecord }> {
+    return this.call('previewRevisionSave', { botId, relativePath, ...(label ? { label } : {}) })
+  }
+
+  /** Restores a saved revision snapshot back into the workspace file (text or paragraph-level `.docx`). */
+  previewRevisionRestore(
+    botId: string,
+    relativePath: string,
+    revisionId: string,
+  ): Promise<({ ok: boolean; relativePath: string; content: string; sha256: string } & { kind?: never }) | (PreviewContent & { ok?: boolean })> {
+    return this.call('previewRevisionRestore', { botId, relativePath, revisionId })
+  }
+
+  /** Lists Host-persisted document roles (`draft` / `reference` / `template`) for a bot workspace. */
+  previewRoles(botId: string): Promise<{ roles: Record<string, 'draft' | 'reference' | 'template'> }> {
+    return this.call('previewRoles', { botId })
+  }
+
+  /** Persists a document's workspace role on the Host (enforcing single draft and template lock). */
+  previewSetRole(
+    botId: string,
+    relativePath: string,
+    role: 'draft' | 'reference' | 'template' | null,
+  ): Promise<{ ok: boolean; relativePath: string; roles: Record<string, 'draft' | 'reference' | 'template'> }> {
+    return this.call('previewSetRole', { botId, relativePath, role })
+  }
+
+  /** Imports a user-selected `.docx` template into the bot's workspace and returns its preview payload. */
+  previewImportDocx(botId: string, filename: string, dataBase64: string, relativePath?: string): Promise<PreviewContent> {
+    return this.call('previewImportDocx', { botId, filename, dataBase64, ...(relativePath ? { relativePath } : {}) }, 60_000)
+  }
+
+  /** Inspects placeholders and structural layout of a `.docx` template. */
+  previewTemplateInspect(botId: string, relativePath: string): Promise<DocTemplateInspectResult> {
+    return this.call('previewTemplateInspect', { botId, relativePath })
+  }
+
+  /** Fills placeholders in a `.docx` template preserving styles, headers, footers, and tables. */
+  previewTemplateFill(
+    botId: string,
+    templatePath: string,
+    outputPath: string,
+    values: Record<string, string>,
+  ): Promise<{ ok: boolean; relativePath: string; replacedCount: number; unfilledPlaceholders: string[] }> {
+    return this.call('previewTemplateFill', { botId, templatePath, outputPath, values }, 60_000)
+  }
+
+  /** Runs OOXML structural + LibreOffice pagination layout check on a workspace document. */
+  previewLayoutCheck(botId: string, relativePath: string): Promise<DocLayoutCheckResult> {
+    return this.call('previewLayoutCheck', { botId, relativePath }, 60_000)
+  }
+
+  /** Exports workspace document or Markdown text into a `.docx` binary (base64). */
+  previewExportDocx(params: {
+    botId?: string
+    relativePath?: string
+    content?: string
+    title?: string
+    filename?: string
+  }): Promise<{ filename: string; encoding: 'base64'; data: string }> {
+    return this.call('previewExportDocx', params, 60_000)
+  }
+
+  /** Converts a `.docx` into PDF on host when LibreOffice (`soffice`) is installed. */
+  previewExportPdf(params: {
+    botId?: string
+    relativePath?: string
+    dataBase64?: string
+    filename?: string
+  }): Promise<{ supported: false; reason: string; message?: string } | { supported: true; engine: string; filename: string; encoding: 'base64'; data: string }> {
+    return this.call('previewExportPdf', params, 60_000)
+  }
+
   /** Lists persisted preview annotations for one file in a bot conversation. */
   chatAnnotationsList(botId: string, fileId: string): Promise<{ annotations: Array<Record<string, unknown>> }> {
     return this.call('chat.annotations.list', { botId, fileId })
@@ -785,9 +890,9 @@ export class HostClient {
 
   /** One question beside the chat, asked from a snapshot of the main conversation and this side conversation's
    * answered turns; the host writes no entry. */
-  sideAsk(botId: string, question: string, context: SideContextLine[], history: SideHistoryTurn[], quote?: SideQuote | null) {
+  sideAsk(botId: string, question: string, context: SideContextLine[], history: SideHistoryTurn[], quote?: SideQuote | null, mode?: 'rewrite') {
     // The host may spend a minute opening the agent and up to three more answering; wait as long as it does.
-    return this.call<{ answer: string }>('sideAsk', { botId, question, context, history, ...(quote ? { quote } : {}) }, 240_000)
+    return this.call<{ answer: string }>('sideAsk', { botId, question, context, history, ...(quote ? { quote } : {}), ...(mode ? { mode } : {}) }, 240_000)
   }
 
   /** Bytes per `upload` call: base64 of it stays well under the channel's 1 MiB message. */

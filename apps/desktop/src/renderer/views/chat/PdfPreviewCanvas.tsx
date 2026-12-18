@@ -761,6 +761,30 @@ export function PdfPreviewCanvas({
     setPendingSelection(captured)
   }, [selectionMode, captureTextSelection])
 
+  useEffect(() => {
+    if (!pendingSelection) return
+    const clear = () => setPendingSelection(null)
+    const onSelectionChange = () => {
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !sel.toString().trim()) {
+        clear()
+      }
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.preview-selection-popover')) return
+      clear()
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('blur', clear)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('blur', clear)
+    }
+  }, [pendingSelection])
+
   const handlePointerDown = useCallback((pageNo: number, event: React.PointerEvent<HTMLDivElement>) => {
     if (selectionMode !== 'area' || event.button !== 0) return
     const frame = pageFrameRefs.current.get(pageNo)

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { renderAsync } from 'docx-preview'
-import { decodeBase64Bytes, type PreviewDocxComment } from '@shared/preview'
+import { decodeBase64Bytes, type PreviewDocxComment, type PreviewDocxRevision, type PreviewLayoutIssue } from '@shared/preview'
 import {
   rectPtToPercent,
   rectPxToPt,
@@ -32,7 +32,7 @@ import {
   isSafePreviewHref,
   sanitizePreviewDomContainer,
 } from './preview-stage-utils'
-import './preview-stage.css'
+import { inspectDocxDomPages } from './docx-layout-check'
 
 const PX_TO_PT = 72 / 96
 
@@ -55,11 +55,16 @@ export interface DocxPreviewStageProps {
   relativePath: string
   dataBase64: string
   comments?: PreviewDocxComment[]
+  revisions?: PreviewDocxRevision[]
+  markupMode?: boolean
+  proofMode?: boolean
+  layoutIssues?: readonly PreviewLayoutIssue[]
   commentsOpen?: boolean
   onToggleComments?: () => void
   annotations?: readonly PreviewAnnotation[]
   activeDraftAnchor?: PreviewPageAnchor | null
   focusPage?: number | null
+  focusQuery?: string | null
   zoomMode?: PreviewZoomMode
   zoomPercent?: number
   onZoomPercentChange?: (scale: number) => void
@@ -68,7 +73,10 @@ export interface DocxPreviewStageProps {
   onSearchStatsChange?: (count: number) => void
   onPageCountChange?: (count: number) => void
   onCurrentPageChange?: (page: number) => void
+  onLayoutIssuesChange?: (issues: PreviewLayoutIssue[]) => void
+  onRenderedPrintHtml?: (html: string) => void
   onAnnotateAnchor?: (anchor: PreviewPageAnchor, anchorRectPx?: RectBoxPx) => void
+  onRewriteAnchor?: (anchor: PreviewPageAnchor, anchorRectPx?: RectBoxPx) => void
   onEditAnnotation?: (note: PreviewAnnotation, anchorRectPx: RectBoxPx) => void
 }
 
@@ -84,11 +92,16 @@ export function DocxPreviewStage({
   relativePath,
   dataBase64,
   comments = [],
+  revisions = [],
+  markupMode = true,
+  proofMode = false,
+  layoutIssues = [],
   commentsOpen = false,
   onToggleComments,
   annotations = [],
   activeDraftAnchor = null,
   focusPage = null,
+  focusQuery = null,
   zoomMode = 'fit',
   zoomPercent = 1,
   onZoomPercentChange,
@@ -97,7 +110,10 @@ export function DocxPreviewStage({
   onSearchStatsChange,
   onPageCountChange,
   onCurrentPageChange,
+  onLayoutIssuesChange,
+  onRenderedPrintHtml,
   onAnnotateAnchor,
+  onRewriteAnchor,
   onEditAnnotation,
 }: DocxPreviewStageProps) {
   const tr = useTr()
@@ -127,7 +143,10 @@ export function DocxPreviewStage({
     anchor: PreviewPageAnchor
   } | null>(null)
   const [searchHits, setSearchHits] = useState<SearchHit[]>([])
+  const [proofPlaceholderHits, setProofPlaceholderHits] = useState<SearchHit[]>([])
+  const [anchorHighlightHits, setAnchorHighlightHits] = useState<SearchHit[]>([])
   const activeHitRef = useRef<HTMLDivElement | null>(null)
+  const anchorHitRef = useRef<HTMLDivElement | null>(null)
 
   const effectiveScale = zoomMode === 'fit' ? fitScale : zoomPercent
 
@@ -164,8 +183,8 @@ export function DocxPreviewStage({
           renderFooters: true,
           renderFootnotes: true,
           renderEndnotes: true,
-          renderComments: false,
-          renderChanges: false,
+          renderComments: markupMode,
+          renderChanges: markupMode,
         })
         if (cancelled) return
         sanitizeRenderedDocxDom(styleEl)
@@ -193,6 +212,11 @@ export function DocxPreviewStage({
         setVisibleThumbPages(new Set([1, Math.min(2, pages.length)]))
         onPageCountChange?.(pages.length)
         onCurrentPageChange?.(pages.length > 0 ? 1 : 0)
+        onLayoutIssuesChange?.(inspectDocxDomPages(sections))
+        if (onRenderedPrintHtml) {
+          const printHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:A4;margin:0}body{margin:0;background:#fff;}${styleEl.innerHTML} section.codync-docx{margin:0 auto !important;box-shadow:none !important;page-break-after:always;} section.codync-docx:last-child{page-break-after:auto;} .preview-page-overlay{display:none !important;}</style></head><body>${bodyEl.innerHTML}</body></html>`
+          onRenderedPrintHtml(printHtml)
+        }
         setLoading(false)
       } catch (err) {
         if (cancelled) return
@@ -206,7 +230,7 @@ export function DocxPreviewStage({
       bodyEl.innerHTML = ''
       styleEl.innerHTML = ''
     }
-  }, [dataBase64, onCurrentPageChange, onPageCountChange])
+  }, [dataBase64, markupMode, onCurrentPageChange, onLayoutIssuesChange, onPageCountChange, onRenderedPrintHtml])
 
   // Track viewport width to recompute Fit Width scale cleanly without coordinate drift.
   useEffect(() => {
@@ -300,14 +324,9 @@ export function DocxPreviewStage({
     target.section.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }, [focusPage, renderedPages])
 
-  // Compute keyword search highlight boxes in physical pt coordinates inside each section.
-  useEffect(() => {
-    const q = searchQuery.trim()
-    if (!q || !renderedPages.length) {
-      setSearchHits([])
-      onSearchStatsChange?.(0)
-      return
-    }
+  const collectTextMatchHits = useCallback((needle: string): SearchHit[] => {
+    const q = needle.trim()
+    if (!q || !renderedPages.length) return []
     const hits: SearchHit[] = []
     for (const p of renderedPages) {
       const sectionRect = p.section.getBoundingClientRect()
@@ -345,9 +364,86 @@ export function DocxPreviewStage({
         }
       }
     }
+    return hits
+  }, [renderedPages])
+
+  const jumpToTextOnStage = useCallback((rawText: string) => {
+    const probe = rawText.trim().slice(0, 48)
+    if (!probe) return
+    const hits = collectTextMatchHits(probe)
+    if (hits.length > 0) {
+      setAnchorHighlightHits(hits.slice(0, 8))
+      const firstPage = hits[0]!.page
+      setActivePage(firstPage)
+      onCurrentPageChange?.(firstPage)
+      requestAnimationFrame(() => {
+        anchorHitRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      })
+    }
+  }, [collectTextMatchHits, onCurrentPageChange])
+
+  useEffect(() => {
+    if (!focusQuery || !renderedPages.length) {
+      setAnchorHighlightHits([])
+      return
+    }
+    jumpToTextOnStage(focusQuery)
+  }, [focusQuery, jumpToTextOnStage, renderedPages])
+
+  // Visual proof check: highlight any unfilled template placeholders directly on rendered pages.
+  useEffect(() => {
+    if (!proofMode || !renderedPages.length) {
+      setProofPlaceholderHits([])
+      return
+    }
+    const placeholderRe = /\{\{[^}]+\}\}|【[^【】\r\n]+】|\{[A-Za-z0-9_.\-\u4e00-\u9fff ]{2,48}\}/g
+    const hits: SearchHit[] = []
+    for (const p of renderedPages) {
+      const sectionRect = p.section.getBoundingClientRect()
+      if (sectionRect.width <= 0 || sectionRect.height <= 0) continue
+      const walker = document.createTreeWalker(p.section, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (node.parentElement?.closest('.preview-page-overlay')) return NodeFilter.FILTER_REJECT
+          return node.textContent ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
+        },
+      })
+      let node: Node | null
+      while ((node = walker.nextNode())) {
+        const text = node.textContent ?? ''
+        let match: RegExpExecArray | null
+        placeholderRe.lastIndex = 0
+        while ((match = placeholderRe.exec(text)) !== null) {
+          const domRange = document.createRange()
+          domRange.setStart(node, match.index)
+          domRange.setEnd(node, match.index + match[0].length)
+          for (const cr of domRange.getClientRects()) {
+            if (cr.width <= 0.5 || cr.height <= 0.5) continue
+            hits.push({
+              page: p.page,
+              rectPt: rectPxToPt(
+                {
+                  x: cr.left - sectionRect.left,
+                  y: cr.top - sectionRect.top,
+                  width: cr.width,
+                  height: cr.height,
+                },
+                { width: sectionRect.width, height: sectionRect.height },
+                { width: p.widthPt, height: p.heightPt },
+              ),
+            })
+          }
+        }
+      }
+    }
+    setProofPlaceholderHits(hits)
+  }, [effectiveScale, proofMode, renderedPages])
+
+  // Compute keyword search highlight boxes in physical pt coordinates inside each section.
+  useEffect(() => {
+    const hits = collectTextMatchHits(searchQuery)
     setSearchHits(hits)
     onSearchStatsChange?.(hits.length)
-  }, [searchQuery, renderedPages, effectiveScale, onSearchStatsChange])
+  }, [searchQuery, collectTextMatchHits, effectiveScale, onSearchStatsChange])
 
   useEffect(() => {
     if (!searchHits.length) return
@@ -418,6 +514,33 @@ export function DocxPreviewStage({
     const captured = captureCurrentSelection()
     setPendingSelection(captured)
   }, [captureCurrentSelection])
+
+  useEffect(() => {
+    if (!pendingSelection) return
+    const clear = () => setPendingSelection(null)
+    const onSelectionChange = () => {
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !sel.toString().trim()) {
+        clear()
+        return
+      }
+      const host = bodyRef.current
+      if (!sel.anchorNode || !host || !host.contains(sel.anchorNode)) clear()
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('.preview-selection-popover')) return
+      clear()
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('blur', clear)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('blur', clear)
+    }
+  }, [pendingSelection])
 
   const handleContextMenu = useCallback((event: React.MouseEvent) => {
     const targetEl = event.target as HTMLElement | null
@@ -518,12 +641,13 @@ export function DocxPreviewStage({
   const activeHighlightAnchor = pendingSelection?.anchor ?? activeDraftAnchor
 
   return (
-    <div className="preview-stage-shell">
+    <div className="preview-stage-shell" data-markup-mode={markupMode ? 'on' : 'off'} data-proof-mode={proofMode ? 'on' : 'off'}>
       <div className="preview-stage-body">
         {renderedPages.length > 0 ? (
           <aside ref={thumbRailRef} className="preview-thumb-rail" aria-label="Page thumbnails">
             {renderedPages.map((p) => {
               const isActive = p.page === activePage
+              const hasIssue = layoutIssues.some((issue) => issue.page === p.page)
               const lines = thumbSummaries[p.page]
               return (
                 <button
@@ -534,11 +658,14 @@ export function DocxPreviewStage({
                   }}
                   type="button"
                   data-thumb-page={p.page}
-                  className={isActive ? 'preview-thumb active' : 'preview-thumb'}
+                  className={`${isActive ? 'preview-thumb active' : 'preview-thumb'} ${hasIssue ? 'has-issue' : ''}`}
                   aria-current={isActive ? 'page' : undefined}
                   onClick={() => jumpToPage(p.page)}
                 >
-                  <span className="preview-thumb-num">{p.page}</span>
+                  <span className="preview-thumb-num">
+                    {p.page}
+                    {hasIssue ? <span className="doc-thumb-issue-dot" title={tr('Layout issue')} /> : null}
+                  </span>
                   <span className="preview-thumb-sheet preview-thumb-sheet-docx">
                     {lines && lines.length > 0 ? (
                       lines.map((line, idx) => (
@@ -575,10 +702,10 @@ export function DocxPreviewStage({
           />
         </div>
 
-        {commentsOpen && comments.length > 0 ? (
+        {commentsOpen && (comments.length > 0 || revisions.length > 0) ? (
           <aside className="docx-comments-drawer">
             <div className="docx-comments-drawer-head">
-              <span>{tr('{count} comments').replace('{count}', String(comments.length))}</span>
+              <span>{tr('{count} comments & revisions').replace('{count}', String(comments.length + revisions.length))}</span>
               {onToggleComments ? (
                 <button
                   type="button"
@@ -593,27 +720,87 @@ export function DocxPreviewStage({
             </div>
             <div className="docx-comments-drawer-list">
               {comments.map((comment, idx) => (
-                <div key={`${comment.id}-${idx}`} className="docx-comment-card">
+                <button
+                  key={`c-${comment.id}-${idx}`}
+                  type="button"
+                  className="docx-comment-card docx-comment-clickable"
+                  onClick={() => jumpToTextOnStage(comment.text)}
+                >
                   <span className="docx-comment-author">
-                    {comment.author || `#${idx + 1}`}
+                    {comment.author || `#${idx + 1}`}{comment.date ? ` · ${comment.date.slice(0, 10)}` : ''}
                   </span>
                   <p className="docx-comment-body">{comment.text}</p>
-                </div>
+                </button>
+              ))}
+              {revisions.map((rev, idx) => (
+                <button
+                  key={`r-${rev.id}-${idx}`}
+                  type="button"
+                  className={`docx-comment-card docx-comment-clickable docx-rev-${rev.kind}`}
+                  onClick={() => jumpToTextOnStage(rev.text)}
+                >
+                  <span className="docx-comment-author">
+                    {rev.kind === 'insert' ? tr('Inserted') : tr('Deleted')} · {rev.author || `#${idx + 1}`}
+                    {rev.date ? ` · ${rev.date.slice(0, 10)}` : ''}
+                  </span>
+                  <p className="docx-comment-body">{rev.text}</p>
+                </button>
               ))}
             </div>
           </aside>
         ) : null}
       </div>
 
-      {/* Render annotation & search overlays inside each white paper page via React Portals */}
+      {/* Render annotation, search, proof-check & anchor overlays inside each white paper page via React Portals */}
       {renderedPages.map((p) => {
         const pageAnnotations = docAnnotations.filter((note) => 'page' in note.anchor && note.anchor.page === p.page)
         const pageHits = searchHits
           .map((hit, idx) => ({ hit, idx }))
           .filter(({ hit }) => hit.page === p.page)
+        const pageProofHits = proofPlaceholderHits.filter((hit) => hit.page === p.page)
+        const pageAnchorHits = anchorHighlightHits.filter((hit) => hit.page === p.page)
+        const pageLayoutIssues = proofMode ? layoutIssues.filter((issue) => issue.page === p.page) : []
 
         return createPortal(
           <>
+            {pageLayoutIssues.length > 0 ? (
+              <div className="doc-proof-page-badge" title={pageLayoutIssues.map((i) => i.message).join('\n')}>
+                <Icon name="exclamationmark.triangle" size={11} />
+                <span>{pageLayoutIssues[0]!.message}</span>
+              </div>
+            ) : null}
+            {pageProofHits.map((hit, idx) => {
+              const pct = rectPtToPercent(hit.rectPt, { width: p.widthPt, height: p.heightPt })
+              return (
+                <div
+                  key={`proof-${idx}`}
+                  className="doc-proof-placeholder-hit"
+                  title={tr('Unfilled placeholder')}
+                  style={{
+                    left: `${pct.leftPct}%`,
+                    top: `${pct.topPct}%`,
+                    width: `${pct.widthPct}%`,
+                    height: `${pct.heightPct}%`,
+                  }}
+                />
+              )
+            })}
+            {pageAnchorHits.map((hit, idx) => {
+              const pct = rectPtToPercent(hit.rectPt, { width: p.widthPt, height: p.heightPt })
+              return (
+                <div
+                  key={`anchor-hit-${idx}`}
+                  ref={idx === 0 ? anchorHitRef : undefined}
+                  className="doc-anchor-flash-hit"
+                  style={{
+                    left: `${pct.leftPct}%`,
+                    top: `${pct.topPct}%`,
+                    width: `${pct.widthPct}%`,
+                    height: `${pct.heightPct}%`,
+                  }}
+                />
+              )
+            })}
             {pageHits.map(({ hit, idx }) => {
               const pct = rectPtToPercent(hit.rectPt, { width: p.widthPt, height: p.heightPt })
               const isActive = idx === activeMatchIndex
@@ -721,7 +908,7 @@ export function DocxPreviewStage({
         )
       })}
 
-      {pendingSelection && onAnnotateAnchor ? (
+      {pendingSelection && (onAnnotateAnchor || onRewriteAnchor) ? (
         <PreviewSelectionPopover
           x={pendingSelection.popoverX}
           y={pendingSelection.popoverY}
@@ -730,8 +917,13 @@ export function DocxPreviewStage({
           onAnnotate={() => {
             const picked = pendingSelection
             setPendingSelection(null)
-            onAnnotateAnchor(picked.anchor, computeLiveAnchorRectPx(picked.anchor, picked.anchorRectPx))
+            onAnnotateAnchor?.(picked.anchor, computeLiveAnchorRectPx(picked.anchor, picked.anchorRectPx))
           }}
+          onRewrite={onRewriteAnchor && pendingSelection.anchor.selectedText ? () => {
+            const picked = pendingSelection
+            setPendingSelection(null)
+            onRewriteAnchor(picked.anchor, computeLiveAnchorRectPx(picked.anchor, picked.anchorRectPx))
+          } : undefined}
           onCopy={() => {
             if (pendingSelection.anchor.selectedText) {
               window.codync.app.copy(pendingSelection.anchor.selectedText)
@@ -741,17 +933,23 @@ export function DocxPreviewStage({
         />
       ) : null}
 
-      {contextMenu && onAnnotateAnchor ? (
+      {contextMenu && (onAnnotateAnchor || onRewriteAnchor) ? (
         <PreviewContextMenu
           x={contextMenu.x}
           y={contextMenu.y}
           hasText={Boolean(contextMenu.anchor.selectedText)}
-          onAnnotate={() => onAnnotateAnchor(contextMenu.anchor, computeLiveAnchorRectPx(contextMenu.anchor, {
+          onAnnotate={() => onAnnotateAnchor?.(contextMenu.anchor, computeLiveAnchorRectPx(contextMenu.anchor, {
             left: contextMenu.x - 24,
             top: contextMenu.y - 10,
             right: contextMenu.x + 24,
             bottom: contextMenu.y + 10,
           }))}
+          onRewrite={onRewriteAnchor && contextMenu.anchor.selectedText ? () => onRewriteAnchor(contextMenu.anchor, computeLiveAnchorRectPx(contextMenu.anchor, {
+            left: contextMenu.x - 24,
+            top: contextMenu.y - 10,
+            right: contextMenu.x + 24,
+            bottom: contextMenu.y + 10,
+          })) : undefined}
           onCopy={
             contextMenu.anchor.selectedText
               ? () => window.codync.app.copy(contextMenu.anchor.selectedText ?? '')

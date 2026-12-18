@@ -4,6 +4,7 @@ import type { Entry } from '@shared/models'
 import { BotAvatar } from '../../components/Avatar'
 import { Icon } from '../../components/Icon'
 import { Text } from '../../components/Text'
+import { botAccentClass, botAccentStyle } from '../../lib/bot-theme'
 import { useTr } from '../../lib/use-language'
 import { analytics } from '../../store/analytics'
 import { useStore } from '../../store/context'
@@ -33,7 +34,16 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
       {failed ? <Icon name="exclamationmark.triangle.fill" size={10} color="var(--danger)" /> : null}
       <Text size="footnote">{fill(tr(lead), { count: String(links.length) })}</Text>
       {peerBot ? <BotAvatar bot={peerBot} size={18} animated={false} /> : null}
-      <Text size="footnote" weight="semibold" tone={failed ? 'danger' : 'text'} truncate>{name}</Text>
+      <Text
+        size="footnote"
+        weight="semibold"
+        tone={failed ? 'danger' : 'text'}
+        className={failed || !peerBot ? undefined : botAccentClass(peerBot, 'bot-accent-ink')}
+        style={failed || !peerBot ? undefined : botAccentStyle(peerBot)}
+        truncate
+      >
+        {name}
+      </Text>
       {state ? <Text size="footnote" tone={attention ? 'attention' : 'secondary'}>· {tr(state)}</Text> : null}
       <Icon name="chevron.right" size={10} color="var(--tertiary)" />
     </button>

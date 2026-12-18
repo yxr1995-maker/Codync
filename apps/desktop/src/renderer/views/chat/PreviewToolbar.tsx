@@ -26,6 +26,8 @@ export interface PreviewToolbarProps {
   onSearchStep?: (delta: -1 | 1) => void
   onDownload?: () => void
   onClose?: () => void
+  roleBadge?: React.ReactNode
+  extraControls?: React.ReactNode
 }
 
 function toolbarFileIcon(filename: string): string {
@@ -69,6 +71,8 @@ export function PreviewToolbar({
   onSearchStep,
   onDownload,
   onClose,
+  roleBadge,
+  extraControls,
 }: PreviewToolbarProps) {
   const tr = useTr()
   const [searchOpen, setSearchOpen] = useState(false)
@@ -106,11 +110,13 @@ export function PreviewToolbar({
         <div className="preview-toolbar-left">
           <Icon name={fileIconName ?? toolbarFileIcon(filename)} size={14} color="var(--secondary)" />
           <span className="preview-toolbar-filename" title={filename}>{filename}</span>
+          {roleBadge}
           {chipText ? (
             <span className="preview-toolbar-page preview-tb-optional">{chipText}</span>
           ) : null}
         </div>
         <div className="preview-toolbar-controls">
+          {extraControls}
           {onZoomPercentChange ? (
             <>
               <button
@@ -187,8 +193,8 @@ export function PreviewToolbar({
             <button
               type="button"
               className="preview-tb-btn preview-tb-optional"
-              title="Locate"
-              aria-label="Locate"
+              title={tr('Locate')}
+              aria-label={tr('Locate')}
               onClick={onLocate}
             >
               <LocateTargetIcon />
@@ -305,6 +311,7 @@ export function PreviewSelectionPopover({
   bottomY,
   hasText,
   onAnnotate,
+  onRewrite,
   onCopy,
   onDismiss,
 }: {
@@ -313,10 +320,28 @@ export function PreviewSelectionPopover({
   bottomY?: number
   hasText: boolean
   onAnnotate: () => void
+  onRewrite?: () => void
   onCopy?: () => void
   onDismiss?: () => void
 }) {
   const tr = useTr()
+  const ref = useRef<HTMLDivElement>(null)
+  const [popSize, setPopSize] = useState<{ width: number; height: number }>({ width: 176, height: 30 })
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const sync = () => {
+      const r = el.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0) setPopSize({ width: r.width, height: r.height })
+    }
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [hasText, Boolean(onRewrite), Boolean(onCopy)])
+
   useEffect(() => {
     if (!onDismiss) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -330,17 +355,28 @@ export function PreviewSelectionPopover({
   }, [onDismiss])
 
   const winW = typeof window !== 'undefined' ? window.innerWidth : 1200
+  const winH = typeof window !== 'undefined' ? window.innerHeight : 800
   const toolbarBottom = typeof document !== 'undefined'
     ? document.querySelector('.preview-toolbar')?.getBoundingClientRect().bottom ?? 44
     : 44
-  const aboveMinY = toolbarBottom + 38
-  const flipBelow = typeof bottomY === 'number' && y < aboveMinY
-  const clampedX = Math.max(96, Math.min(winW - 96, x))
+  const panelRect = ref.current?.closest('.preview-panel')?.getBoundingClientRect()
+  const boundLeft = (panelRect?.left ?? 0) + 8
+  const boundRight = (panelRect?.right ?? winW) - 8
+  const boundTop = Math.max(toolbarBottom + 6, (panelRect?.top ?? 0) + 8)
+  const boundBottom = Math.min(winH - 8, (panelRect?.bottom ?? winH) - 8)
+  const halfW = Math.min(popSize.width / 2, Math.max(48, (boundRight - boundLeft) / 2))
+  const minX = boundLeft + halfW
+  const maxX = Math.max(minX, boundRight - halfW)
+  const clampedX = Math.round(Math.max(minX, Math.min(maxX, x)))
+  const minAboveY = boundTop + popSize.height
+  const flipBelow = typeof bottomY === 'number' && y < minAboveY && (bottomY + 8 + popSize.height <= boundBottom || y < boundTop)
+  const rawY = flipBelow ? (bottomY ?? y) + 8 : y
   const clampedY = flipBelow
-    ? Math.max(toolbarBottom + 6, bottomY! + 8)
-    : Math.max(aboveMinY, y)
+    ? Math.round(Math.max(boundTop, Math.min(Math.max(boundTop, boundBottom - popSize.height), rawY)))
+    : Math.round(Math.max(minAboveY, Math.min(boundBottom, rawY)))
   return (
     <div
+      ref={ref}
       className="preview-selection-popover"
       role="toolbar"
       aria-label={tr('Annotation')}
@@ -355,6 +391,9 @@ export function PreviewSelectionPopover({
       >
         {tr('Annotation')}
       </button>
+      {hasText && onRewrite ? (
+        <button type="button" onClick={onRewrite}>{tr('Rewrite')}</button>
+      ) : null}
       {hasText && onCopy ? (
         <button type="button" onClick={onCopy}>{tr('Copy')}</button>
       ) : null}
@@ -367,6 +406,7 @@ export function PreviewContextMenu({
   y,
   hasText,
   onAnnotate,
+  onRewrite,
   onCopy,
   onDismiss,
 }: {
@@ -374,6 +414,7 @@ export function PreviewContextMenu({
   y: number
   hasText: boolean
   onAnnotate: () => void
+  onRewrite?: () => void
   onCopy?: () => void
   onDismiss: () => void
 }) {
@@ -416,6 +457,17 @@ export function PreviewContextMenu({
         <span>{tr('Annotation')}</span>
         <span className="preview-context-shortcut">⇧⌘X</span>
       </button>
+      {hasText && onRewrite ? (
+        <button
+          type="button"
+          onClick={() => {
+            onDismiss()
+            onRewrite()
+          }}
+        >
+          <span>{tr('Rewrite')}</span>
+        </button>
+      ) : null}
       {hasText && onCopy ? (
         <button
           type="button"

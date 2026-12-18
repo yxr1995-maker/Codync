@@ -1,0 +1,297 @@
+.session-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px 16px 24px;
+}
+
+.details-tab > .session-flow {
+  padding: 0 0 24px;
+}
+
+.session-flow-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+
+.session-flow-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-flow-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.session-flow-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--field);
+}
+
+.session-flow-goal {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--field);
+}
+
+.session-flow-goal .value-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-flow-goal .value-row-value {
+  min-width: 0;
+  text-align: right;
+}
+
+.session-flow-filters {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.session-flow .card-section {
+  gap: 8px;
+}
+
+.session-flow .card-section-rows {
+  overflow: hidden;
+}
+
+.session-flow .card-row:has(> .session-flow-node),
+.session-flow .card-row:has(> .session-flow-turn-card) {
+  min-height: 0;
+  padding: 0;
+}
+
+.session-flow-node {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 16px;
+  text-align: left;
+  transition: background-color var(--hover);
+}
+
+button.session-flow-node:hover {
+  background: var(--field);
+}
+
+.session-flow-node-track {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 4px;
+  flex: none;
+}
+
+.session-flow-node-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.session-flow-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-flow-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-flow-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.session-flow-badge.draft {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.session-flow-badge.attention {
+  color: var(--attention);
+}
+
+.session-flow-badge.failed {
+  color: var(--dot-failed);
+}
+
+.session-flow-turn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 16px;
+}
+
+.session-flow-turn-card.has-bot-accent {
+  background: var(--bot-surface-tint, transparent);
+}
+
+.session-flow-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+}
+
+.session-flow-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.session-flow-status-pill.status-needsYou {
+  color: var(--attention);
+}
+
+.session-flow-status-pill.status-failed {
+  color: var(--dot-failed);
+}
+
+.session-flow-bot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bot-pill-bg, var(--field));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.session-flow-plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--field);
+}
+
+.session-flow-plan-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-flow-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-flow-step-wrap {
+  margin-left: calc(var(--flow-depth, 0) * 16px);
+  border-left: 2px solid var(--border);
+  border-radius: var(--radius-xs);
+}
+
+.session-flow-step-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  text-align: left;
+}
+
+.session-flow-step-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+button.session-flow-step-row:hover {
+  background: var(--field);
+}
+
+.session-flow-step-inspector {
+  margin: 2px 8px 4px;
+  padding: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--field);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-flow-step-detail {
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-flow-handoffs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.session-flow-handoff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bot-pill-bg, var(--field));
+}
+
+.session-flow-reply-preview {
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  background: var(--bot-bubble-bg, var(--chat-agent));
+}
+
+.session-flow-empty {
+  padding: 16px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+
+.group-details-mode {
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 12px;
+}

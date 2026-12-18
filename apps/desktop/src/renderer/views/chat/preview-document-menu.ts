@@ -6,7 +6,7 @@ import { collectComposerGallery } from './composer-gallery.ts'
 import type { GalleryItem } from './gallery-items.ts'
 import type { PaneView } from './PanelPane.tsx'
 import { sanitizePreviewError } from './file-preview-snippet.ts'
-import type { PreviewDocument } from './preview-workbench.ts'
+import type { DocumentRole, PreviewDocument } from './preview-workbench.ts'
 import { artifactPreviewTabIcon } from './workbench.ts'
 
 /** Filters a chat's unified gallery items to items that can open directly in the preview workbench. */
@@ -97,10 +97,15 @@ function previewDocumentTitle(document: PreviewDocument): string {
   return document.path.split(/[\\/]/).at(-1) ?? document.path
 }
 
-function previewDocumentDetail(document: PreviewDocument): string | undefined {
-  if (document.source === 'visual') return 'Visual card'
-  if (document.source === 'attachment') return document.attachment?.shared ? 'Shared file' : 'Attachment'
-  return document.path.includes('/') || document.path.includes('\\') ? document.path : undefined
+function previewDocumentDetail(document: PreviewDocument, role?: DocumentRole | null): string | undefined {
+  const roleTag = role === 'draft' ? 'Active Draft' : role === 'reference' ? 'Reference' : undefined
+  const base = document.source === 'visual'
+    ? 'Visual card'
+    : document.source === 'attachment'
+      ? (document.attachment?.shared ? 'Shared file' : 'Attachment')
+      : (document.path.includes('/') || document.path.includes('\\') ? document.path : undefined)
+  if (roleTag && base) return `${roleTag} · ${base}`
+  return roleTag ?? base
 }
 
 function previewDocumentIcon(document: PreviewDocument): string {
@@ -117,6 +122,7 @@ export function buildPreviewDocumentMenuItems(params: {
   loading: boolean
   error: string
   truncated: boolean
+  getRole?: (id: string) => DocumentRole | null
   activateDocument: (id: string) => void
   openDocument: (path: string) => void
   openGalleryItem?: (item: GalleryItem) => void
@@ -131,6 +137,7 @@ export function buildPreviewDocumentMenuItems(params: {
     loading,
     error,
     truncated,
+    getRole,
     activateDocument,
     openDocument,
     openGalleryItem,
@@ -139,7 +146,7 @@ export function buildPreviewDocumentMenuItems(params: {
 
   const openItems: MenuItem[] = documents.map((document, index) => ({
     title: previewDocumentTitle(document),
-    detail: previewDocumentDetail(document),
+    detail: previewDocumentDetail(document, getRole?.(document.id)),
     icon: previewDocumentIcon(document),
     verbatim: true,
     ...(index === 0 ? { heading: 'Open documents' } : {}),

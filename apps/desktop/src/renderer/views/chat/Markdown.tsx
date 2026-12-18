@@ -1,10 +1,13 @@
-import { memo, type DragEvent, type ReactNode } from 'react'
+import { memo, useMemo, type DragEvent, type ReactNode } from 'react'
 import { isWebLink } from '@shared/links'
-import type { VerifiedWorkspaceFile } from '@shared/models'
+import type { Bot, VerifiedWorkspaceFile } from '@shared/models'
 import { parseMarkdown, type Block } from './markdown-blocks.ts'
 import { boldMarkerBesideCode, parseInline, type Inline } from './markdown-inline.ts'
+import { splitInlineBotMentions } from './bot-mentions.ts'
 import { findVerifiedFileForToken } from './drag-out.ts'
 import { FileChip } from './FileChip'
+import { BotAvatar } from '../../components/Avatar'
+import { botAccentStyle } from '../../lib/bot-theme'
 import { openLink, reportMarkdownMarker } from '../../store/analytics'
 import { Hairline } from '../../components/Controls'
 import { HStack, VStack } from '../../components/Stack'
@@ -13,21 +16,42 @@ import './markdown.css'
 
 export interface MarkdownRenderContext {
   verifiedFiles?: readonly VerifiedWorkspaceFile[]
+  mentionBots?: readonly Bot[]
   onOpenPreview?: (target: string) => void
   onOpenVerifiedFile?: (file: VerifiedWorkspaceFile) => void
   onDragVerifiedFile?: (file: VerifiedWorkspaceFile, event: DragEvent<HTMLButtonElement>) => void
 }
 
 /** Inline Markdown (`markdown-inline.ts`): `code` (tinted or verified `<FileChip>`), **bold**, *italic*, ~~strike~~,
- * [links](url) when they open on the web or in mail. */
+ * `@bot` mentions with each bot's icon + accent ink, and [links](url) when they open on the web or in mail. */
 export function inline(text: string, key = 'i', ctx?: MarkdownRenderContext): ReactNode[] {
   const pieces = parseInline(text)
   if (boldMarkerBesideCode(pieces)) reportMarkdownMarker()
   return pieces.map((piece, i) => draw(piece, `${key}${i}`, ctx))
 }
 
+function drawTextWithMentions(text: string, key: string, mentionBots?: readonly Bot[]): ReactNode {
+  if (!mentionBots?.length) return text
+  const segments = splitInlineBotMentions(text, mentionBots)
+  if (segments.length === 1 && segments[0]?.kind === 'text') return text
+  return segments.map((seg, idx) =>
+    seg.kind === 'text' ? (
+      seg.text
+    ) : (
+      <span
+        key={`${key}-m-${idx}`}
+        className="md-bot-mention has-bot-accent"
+        style={botAccentStyle(seg.bot)}
+      >
+        <BotAvatar bot={seg.bot} size={13} animated={false} />
+        <span>{`@${seg.label}`}</span>
+      </span>
+    ),
+  )
+}
+
 function draw(piece: Inline, key: string, ctx?: MarkdownRenderContext): ReactNode {
-  if (typeof piece === 'string') return piece
+  if (typeof piece === 'string') return drawTextWithMentions(piece, key, ctx?.mentionBots)
   if (piece.kind === 'code') {
     const hit = findVerifiedFileForToken(piece.text, ctx?.verifiedFiles)
     if (hit) {
@@ -155,6 +179,7 @@ export const MarkdownText = memo(function MarkdownText({
   text,
   findable = false,
   verifiedFiles,
+  mentionBots,
   onOpenPreview,
   onOpenVerifiedFile,
   onDragVerifiedFile,
@@ -162,14 +187,19 @@ export const MarkdownText = memo(function MarkdownText({
   text: string
   findable?: boolean
   verifiedFiles?: readonly VerifiedWorkspaceFile[]
+  mentionBots?: readonly Bot[]
   onOpenPreview?: (target: string) => void
   onOpenVerifiedFile?: (file: VerifiedWorkspaceFile) => void
   onDragVerifiedFile?: (file: VerifiedWorkspaceFile, event: DragEvent<HTMLButtonElement>) => void
 }) {
   const blocks = parseMarkdown(text)
-  const ctx: MarkdownRenderContext | undefined = (verifiedFiles?.length || onOpenPreview || onOpenVerifiedFile || onDragVerifiedFile)
-    ? { verifiedFiles, onOpenPreview, onOpenVerifiedFile, onDragVerifiedFile }
-    : undefined
+  const ctx = useMemo<MarkdownRenderContext | undefined>(
+    () =>
+      (verifiedFiles?.length || mentionBots?.length || onOpenPreview || onOpenVerifiedFile || onDragVerifiedFile)
+        ? { verifiedFiles, mentionBots, onOpenPreview, onOpenVerifiedFile, onDragVerifiedFile }
+        : undefined,
+    [mentionBots, onDragVerifiedFile, onOpenPreview, onOpenVerifiedFile, verifiedFiles],
+  )
   return (
     <VStack gap={10} shrink className="markdown selectable" data-find-text={findable || undefined}>
       {blocks.map((b, i) => (

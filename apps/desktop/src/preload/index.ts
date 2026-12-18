@@ -159,6 +159,9 @@ const bridge: CodyncBridge = {
   previews: {
     show: (id, pdf) => ipcRenderer.invoke('previews:show', id, pdf),
     hide: (id) => ipcRenderer.invoke('previews:hide', id),
+    saveBytes: (filename, bytes) => ipcRenderer.invoke('previews:saveBytes', filename, bytes),
+    exportPdf: (filename, html) => ipcRenderer.invoke('previews:exportPdf', filename, html),
+    pickDocx: () => ipcRenderer.invoke('previews:pickDocx'),
   },
   artifacts: {
     show: (id, html) => ipcRenderer.invoke('artifacts:show', id, html),

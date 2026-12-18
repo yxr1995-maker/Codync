@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fill } from '@shared/fill'
 import type { ReplyQuote } from '@shared/models'
 import type { SideAskFailure } from '@shared/side-ask'
@@ -6,6 +6,7 @@ import { IconButton, Spinner } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { useTr } from '../../lib/use-language'
 import { ComposerReveal } from './Composer'
+import { MarkdownText } from './Markdown'
 import type { SideAskSession } from './use-side-ask'
 import './side-ask.css'
 
@@ -14,7 +15,7 @@ import './side-ask.css'
  * newest conclusion back into the main composer through the window's back button. In the floating window the window's
  * own bar carries the title and the back action, so the panel keeps only the conversation.
  */
-export function SideAskPanel({ name, contextCount, session, onClose, quote = null, onClearQuote, focusRequest = 0, floating = false }: {
+export function SideAskPanel({ name, contextCount, session, onClose, quote = null, onClearQuote, onOpenPreview, onApplyToDraft, focusRequest = 0, floating = false }: {
   name: string
   contextCount: number
   session: SideAskSession
@@ -22,6 +23,8 @@ export function SideAskPanel({ name, contextCount, session, onClose, quote = nul
   /** The message this question quotes, shown above the box until it is asked or cleared. */
   quote?: ReplyQuote | null
   onClearQuote?: () => void
+  onOpenPreview?: (target: string) => void
+  onApplyToDraft?: (answer: string) => Promise<void>
   /** A rising number asks the box to take the focus (the window opened for a new question). */
   focusRequest?: number
   floating?: boolean
@@ -29,6 +32,9 @@ export function SideAskPanel({ name, contextCount, session, onClose, quote = nul
   const tr = useTr()
   const turns = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
+  const [applyingId, setApplyingId] = useState<string | null>(null)
+  const [appliedId, setAppliedId] = useState<string | null>(null)
+  const [applyError, setApplyError] = useState('')
   const submitting = session.asking
   const disabled = submitting
   useEffect(() => {
@@ -71,7 +77,38 @@ export function SideAskPanel({ name, contextCount, session, onClose, quote = nul
               </div>
             ) : turn.status === 'done' ? (
               <div className="side-ask-bubble answer">
-                <p className="side-ask-text">{turn.answer}</p>
+                <div className="side-ask-text">
+                  <MarkdownText text={turn.answer} onOpenPreview={onOpenPreview} />
+                </div>
+                {onApplyToDraft ? (
+                  <div className="side-ask-apply-row">
+                    <button
+                      type="button"
+                      className="side-ask-apply press"
+                      disabled={applyingId === turn.id}
+                      onClick={() => {
+                        setApplyingId(turn.id)
+                        setApplyError('')
+                        void onApplyToDraft(turn.answer).then(() => {
+                          setAppliedId(turn.id)
+                        }).catch((err: unknown) => {
+                          setApplyError(err instanceof Error ? err.message : String(err))
+                        }).finally(() => {
+                          setApplyingId(null)
+                        })
+                      }}
+                    >
+                      {applyingId === turn.id
+                        ? tr('Applying…')
+                        : appliedId === turn.id
+                          ? tr('Applied to draft')
+                          : tr('Apply to draft')}
+                    </button>
+                    {applyError && applyingId === null ? (
+                      <span className="side-ask-apply-error">{applyError}</span>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : (
               <div className="side-ask-bubble answer error">

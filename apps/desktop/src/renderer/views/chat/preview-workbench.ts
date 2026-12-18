@@ -12,6 +12,9 @@ export interface VisualPreviewTarget {
   card: BubbleVisualCard
 }
 
+/** Whether a document in the conversation workbench is the single Active Draft, a read-only Reference, or a locked Template. */
+export type DocumentRole = 'draft' | 'reference' | 'template'
+
 /** One document shown as a tab in a conversation's preview workbench. */
 export interface PreviewDocument {
   /** Stable file identity: the same path in the same workspace, the same attachment, or the same visual card. */
@@ -23,6 +26,64 @@ export interface PreviewDocument {
   attachment?: AttachmentPreviewTarget
   visual?: VisualPreviewTarget
   focus?: PreviewFocus | null
+  role?: DocumentRole
+}
+
+export function isTemplateWorkspacePath(relativePath: string): boolean {
+  const cleaned = relativePath.trim().replace(/^\.\//, '').replace(/\\/g, '/')
+  return /^templates\//i.test(cleaned)
+}
+
+function isTemplateDocumentId(botId: string, documentId: string): boolean {
+  const prefix = `workspace:${botId}:`
+  return documentId.startsWith(prefix) && isTemplateWorkspacePath(documentId.slice(prefix.length))
+}
+
+export function isDocumentReadOnly(document: PreviewDocument | null | undefined, role: DocumentRole | null): boolean {
+  if (!document) return true
+  if (document.source !== 'workspace') return true
+  if (isTemplateWorkspacePath(document.path)) return true
+  return role === 'reference' || role === 'template'
+}
+
+const ROLE_STORAGE_PREFIX = 'codync.docRoles.v1:'
+
+function safeLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+function loadPersistedRoles(botId: string): Map<string, DocumentRole> {
+  const map = new Map<string, DocumentRole>()
+  const storage = safeLocalStorage()
+  if (!storage) return map
+  try {
+    const raw = storage.getItem(`${ROLE_STORAGE_PREFIX}${botId}`)
+    if (!raw) return map
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    for (const [id, role] of Object.entries(parsed)) {
+      if (role === 'draft' || role === 'reference' || role === 'template') map.set(id, role)
+    }
+  } catch {
+    return map
+  }
+  return map
+}
+
+function savePersistedRoles(botId: string, map: Map<string, DocumentRole>): void {
+  const storage = safeLocalStorage()
+  if (!storage) return
+  try {
+    const obj: Record<string, DocumentRole> = {}
+    for (const [id, role] of map) obj[id] = role
+    storage.setItem(`${ROLE_STORAGE_PREFIX}${botId}`, JSON.stringify(obj))
+  } catch (err) {
+    console.warn('previewWorkbench: failed to persist document roles', err)
+  }
 }
 
 /** A preview tab of the panel, one of as many as are picked (`preview:k3x9`). */
@@ -73,6 +134,130 @@ export class PreviewWorkbench extends Observable {
   readonly modes = new Map<string, WorkbenchMode | null>()
   /** The preview tabs mounted in each bot's panes, separate from the shared, persisted panel layout. */
   readonly panelOverlays = new Map<string, PreviewPaneOverlay[]>()
+  /** Document workspace roles per bot (`draft` unique active draft vs `reference` read-only sources). */
+  readonly roles = new Map<string, Map<string, DocumentRole>>()
+
+  private rolesFor(botId: string): Map<string, DocumentRole> {
+    let map = this.roles.get(botId)
+    if (!map) {
+      map = loadPersistedRoles(botId)
+      this.roles.set(botId, map)
+    }
+    return map
+  }
+
+  documentRole(botId: string, documentId: string): DocumentRole | null {
+    if (isTemplateDocumentId(botId, documentId)) return 'template'
+    return this.rolesFor(botId).get(documentId) ?? null
+  }
+
+  activeDraftId(botId: string): string | null {
+    for (const [id, role] of this.rolesFor(botId)) {
+      if (role === 'draft') return id
+    }
+    return null
+  }
+
+  activeDraftDocument(botId: string): PreviewDocument | null {
+    const id = this.activeDraftId(botId)
+    if (!id) return null
+    const inDocs = this.documentsFor(botId).find((doc) => doc.id === id)
+    if (inDocs) return inDocs
+    for (const doc of this.tabsFor(botId).values()) {
+      if (doc?.id === id) return doc
+    }
+    return null
+  }
+
+  referenceIds(botId: string): string[] {
+    const out: string[] = []
+    for (const [id, role] of this.rolesFor(botId)) {
+      if (role === 'reference') out.push(id)
+    }
+    return out
+  }
+
+  templateIds(botId: string): string[] {
+    const out: string[] = []
+    for (const [id, role] of this.rolesFor(botId)) {
+      if (role === 'template') out.push(id)
+    }
+    return out
+  }
+
+  /** Assigns `draft` (enforcing single active draft per bot), `reference`, `template`, or clears the role. */
+  setDocumentRole(botId: string, documentId: string, role: DocumentRole | null): void {
+    if (isTemplateDocumentId(botId, documentId) && role !== 'template') return
+    const map = this.rolesFor(botId)
+    const prev = map.get(documentId) ?? null
+    if (prev === role) return
+    if (role === 'draft') {
+      for (const [otherId, otherRole] of [...map.entries()]) {
+        if (otherId !== documentId && otherRole === 'draft') {
+          map.delete(otherId)
+        }
+      }
+    }
+    if (role === null) map.delete(documentId)
+    else map.set(documentId, role)
+    savePersistedRoles(botId, map)
+    this.changed()
+  }
+
+  /** Reconciles workspace document roles authoritatively against the Host's role table while keeping `templates/` locked. */
+  hydrateHostRoles(botId: string, hostRoles: Record<string, DocumentRole>): void {
+    const map = this.rolesFor(botId)
+    const workspacePrefix = `workspace:${botId}:`
+    const authoritative = new Map<string, DocumentRole>()
+    for (const [relPath, role] of Object.entries(hostRoles)) {
+      if (role !== 'draft' && role !== 'reference' && role !== 'template') continue
+      const docId = workspaceDocumentId(botId, relPath)
+      const effectiveRole: DocumentRole = isTemplateWorkspacePath(relPath) ? 'template' : role
+      if (effectiveRole === 'draft') {
+        for (const [otherId, otherRole] of [...authoritative.entries()]) {
+          if (otherId !== docId && otherRole === 'draft') authoritative.delete(otherId)
+        }
+      }
+      authoritative.set(docId, effectiveRole)
+    }
+
+    const hostHasDraft = [...authoritative.values()].includes('draft')
+    let changed = false
+    for (const [id, existingRole] of [...map.entries()]) {
+      if (!id.startsWith(workspacePrefix)) {
+        if (hostHasDraft && existingRole === 'draft') {
+          map.delete(id)
+          changed = true
+        }
+        continue
+      }
+      if (isTemplateDocumentId(botId, id)) {
+        if (existingRole !== 'template') {
+          map.set(id, 'template')
+          changed = true
+        }
+        continue
+      }
+      const nextRole = authoritative.get(id)
+      if (nextRole === undefined) {
+        map.delete(id)
+        changed = true
+      } else if (nextRole !== existingRole) {
+        map.set(id, nextRole)
+        changed = true
+      }
+    }
+    for (const [id, role] of authoritative) {
+      if (map.get(id) !== role) {
+        map.set(id, role)
+        changed = true
+      }
+    }
+    if (changed) {
+      savePersistedRoles(botId, map)
+      this.changed()
+    }
+  }
 
   /** The bot's effective panel: the shared layout with this bot's preview tabs and shown-preview overrides applied. */
   layout(botId: string, base: PanelLayout): PanelLayout {

@@ -17,20 +17,88 @@ export interface PreviewSheet {
 export interface PreviewDocxComment {
   id: string
   author: string
+  date?: string
   text: string
+}
+
+/** A tracked insertion or deletion (`w:ins` / `w:del`) recorded in a `.docx`. */
+export interface PreviewDocxRevision {
+  id: string
+  kind: 'insert' | 'delete'
+  author: string
+  date?: string
+  text: string
+}
+
+/** An editable paragraph entry extracted from a `.docx`. */
+export interface PreviewDocxParagraph {
+  index: number
+  text: string
+  style?: string
+  inTable: boolean
+}
+
+/** A structural or rendered pagination warning detected on a document. */
+export interface PreviewLayoutIssue {
+  severity: 'warning' | 'error' | 'info'
+  page?: number
+  code: string
+  message: string
+}
+
+/** A saved baseline/revision snapshot for Redline Diff and restore. */
+export interface DocRevisionRecord {
+  id: string
+  label: string
+  source: string
+  createdAt: number
+  sha256: string
+  bytes: number
+  pinned: boolean
+  text: string
+}
+
+/** Discovered placeholders and structural stats of a `.docx` template. */
+export interface DocTemplateInspectResult {
+  relativePath: string
+  placeholders: string[]
+  paragraphCount: number
+  tableCount: number
+  headerCount: number
+  footerCount: number
+}
+
+/** Layout self-check result from Host (OOXML + optional soffice PDF pass). */
+export interface DocLayoutCheckResult {
+  relativePath: string
+  pageCount: number
+  sofficeUsed: boolean
+  issues: PreviewLayoutIssue[]
 }
 
 /** Host & fallback preview payloads: text is UTF-8, sheets are paged rows, PDF and DOCX pass raw base64 bytes. */
 export type PreviewContent =
-  | { relativePath: string; kind: 'document' | 'sheet' | 'html'; content: string }
+  | { relativePath: string; kind: 'document' | 'sheet' | 'html'; content: string; sha256?: string }
   | { relativePath: string; kind: 'sheet'; sheets: PreviewSheet[] }
   | { relativePath: string; kind: 'pdf'; encoding: 'base64'; data: string }
-  | { relativePath: string; kind: 'docx'; encoding: 'base64'; data: string; comments?: PreviewDocxComment[] }
+  | {
+      relativePath: string
+      kind: 'docx'
+      encoding: 'base64'
+      data: string
+      sha256?: string
+      comments?: PreviewDocxComment[]
+      revisions?: PreviewDocxRevision[]
+      paragraphs?: PreviewDocxParagraph[]
+      placeholders?: string[]
+      layoutIssues?: PreviewLayoutIssue[]
+    }
   | { relativePath: string; kind: 'image'; encoding: 'base64'; data: string; mimeType: string }
 
 /** An anchor carried from a chat message into this preview. */
 export type PreviewFocus =
-  | { relativePath: string; line: number }
+  | { relativePath: string; line: number; query?: string }
+  | { relativePath: string; paragraph: number; query?: string }
   | { relativePath: string; sheet: string; row: number; column: number }
   | {
       relativePath: string
@@ -38,6 +106,7 @@ export type PreviewFocus =
       selectionRectsPt?: Array<{ x: number; y: number; width: number; height: number }>
       pageWidthPt?: number
       pageHeightPt?: number
+      query?: string
     }
   | {
       relativePath: string

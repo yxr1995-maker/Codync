@@ -202,3 +202,49 @@ test('decodeWireAnchor prioritizes page, line, and sheet anchors over quote valu
     { sheet: 'Summary', row: 2, column: 3, header: 'Notes', value: 'visual: foo' },
   )
 })
+
+test('annotationLocation localizes line, cell, page, and visual fallback labels by app language', () => {
+  const cellNote: PreviewAnnotation = {
+    ...lineNote,
+    id: 'a-cell',
+    anchor: { sheet: 'Sheet1', row: 3, column: 4, header: 'Total', value: '100' },
+  }
+  const pageNote: PreviewAnnotation = {
+    ...lineNote,
+    id: 'a-page',
+    anchor: { page: 5, excerpt: 'Clause 5' },
+  }
+  const chartFallbackNote: PreviewAnnotation = {
+    ...lineNote,
+    id: 'a-chart',
+    anchor: { visual: 'chart', target: 'chart', label: '', excerpt: '' },
+  }
+
+  assert.equal(annotationLocation(lineNote), 'Line 12')
+  assert.equal(annotationLocation(lineNote, 'en', 'zh-CN'), 'Line 12')
+  assert.equal(annotationLocation(lineNote, 'zh', 'en-US'), '第 12 行')
+  assert.equal(annotationLocation(lineNote, 'system', 'zh-CN'), '第 12 行')
+  assert.equal(annotationLocation(lineNote, 'system', 'en-US'), 'Line 12')
+  assert.equal(annotationLocation(lineNote, 'de', 'en-US'), 'Zeile 12')
+
+  assert.equal(annotationLocation(cellNote, 'en'), 'Sheet1!Row 3 Col 4')
+  assert.equal(annotationLocation(cellNote, 'zh'), 'Sheet1!3 行 4 列')
+
+  assert.equal(annotationLocation(pageNote, 'en'), 'Page 5')
+  assert.equal(annotationLocation(pageNote, 'zh'), '第 5 页')
+  assert.equal(annotationLocation(pageNote, 'zh-Hant'), '第 5 頁')
+
+  assert.equal(annotationLocation(chartFallbackNote, 'en'), 'Chart')
+  assert.equal(annotationLocation(chartFallbackNote, 'zh'), '图表')
+})
+
+test('parsePreviewAnchor parses paragraph and query source anchors cleanly', () => {
+  assert.deepEqual(
+    parsePreviewAnchor('codync-preview:contracts%2Fmsa.docx?para=5&q=indemnity%20cap'),
+    {
+      relativePath: 'contracts/msa.docx',
+      paragraph: 5,
+      query: 'indemnity cap',
+    },
+  )
+})

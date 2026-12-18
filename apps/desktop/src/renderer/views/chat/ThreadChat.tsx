@@ -177,7 +177,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
         </VStack>
       )
     }
-    if (e.kind === 'agent') return <VStack align="flex-start" gap={4} className={cls}><AgentBubble entry={e} plain openArtifact={openArtifact} /></VStack>
+    if (e.kind === 'agent') return <VStack align="flex-start" gap={4} className={cls}><AgentBubble entry={e} ownerBotId={bot.id} plain openArtifact={openArtifact} /></VStack>
     return <ChatRow entry={e} groupStart={start} chat={bot} />
   }
 

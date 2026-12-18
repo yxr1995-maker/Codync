@@ -1,3 +1,5 @@
+import { systemLanguage, translate, usesChinese, type AppLanguage } from './l10n.ts'
+
 /** Physical rectangle in typographic points (72 pt = 1 in), origin top-left of page. */
 export interface PreviewPtRect {
   x: number
@@ -46,21 +48,31 @@ export function isPreviewVisualKind(value: unknown): value is PreviewVisualKind 
   )
 }
 
-export function visualKindLabel(kind: PreviewVisualKind): string {
-  switch (kind) {
-    case 'compare':
-      return '对比卡'
-    case 'diagram':
-      return '流程图'
-    case 'metrics':
-      return '指标卡'
-    case 'pick':
-      return '选择卡'
-    case 'chart':
-      return '图表'
-    case 'image':
-      return '图片'
-  }
+const VISUAL_KIND_ZH: Record<PreviewVisualKind, string> = {
+  compare: '对比卡',
+  diagram: '流程图',
+  metrics: '指标卡',
+  pick: '选择卡',
+  chart: '图表',
+  image: '图片',
+}
+
+const VISUAL_KIND_EN: Record<PreviewVisualKind, string> = {
+  compare: 'Compare',
+  diagram: 'Diagram',
+  metrics: 'Metrics',
+  pick: 'Pick',
+  chart: 'Chart',
+  image: 'Image',
+}
+
+export function visualKindLabel(
+  kind: PreviewVisualKind,
+  language: AppLanguage = 'en',
+  system: string | boolean = systemLanguage(),
+): string {
+  if (usesChinese(language, system)) return VISUAL_KIND_ZH[kind]
+  return translate(VISUAL_KIND_EN[kind], language, system)
 }
 
 /** Optional in-memory PNG crop attached when reflowing annotations to chat draft. Source files are never mutated. */
@@ -174,12 +186,23 @@ function parseSerializedPtRects(raw: string | null): PreviewPtRect[] | undefined
   return out.length ? out : undefined
 }
 
-export function annotationLocation(annotation: PreviewAnnotation): string {
+export function annotationLocation(
+  annotation: PreviewAnnotation,
+  language: AppLanguage = 'en',
+  system: string | boolean = systemLanguage(),
+): string {
   const anchor = annotation.anchor
-  if ('line' in anchor) return `第 ${anchor.line} 行`
-  if ('sheet' in anchor) return `${anchor.sheet}!${anchor.row} 行 ${anchor.column} 列`
-  if ('visual' in anchor) return anchor.label || visualKindLabel(anchor.visual)
-  return `第 ${anchor.page} 页`
+  const chinese = usesChinese(language, system)
+  if ('line' in anchor) {
+    return chinese ? `第 ${anchor.line} 行` : `${translate('Line', language, system)} ${anchor.line}`
+  }
+  if ('sheet' in anchor) {
+    return chinese
+      ? `${anchor.sheet}!${anchor.row} 行 ${anchor.column} 列`
+      : `${anchor.sheet}!Row ${anchor.row} Col ${anchor.column}`
+  }
+  if ('visual' in anchor) return anchor.label || visualKindLabel(anchor.visual, language, system)
+  return translate('Page {page}', language, system).replace('{page}', String(anchor.page))
 }
 
 export function annotationMarkdown(annotation: PreviewAnnotation, index: number): string {
@@ -188,8 +211,9 @@ export function annotationMarkdown(annotation: PreviewAnnotation, index: number)
   const excerptText = 'excerpt' in anchor && anchor.excerpt ? anchor.excerpt : ''
   const quoteText = selectedText || excerptText
   const excerpt = quoteText ? `「${quoteText}」` : ''
+  const zhLocation = annotationLocation(annotation, 'zh', false)
   let detail = 'sheet' in anchor ? `表头 ${anchor.header}，原值 ${anchor.value}` : excerpt
-  if ('visual' in anchor && quoteText && quoteText.trim() === annotationLocation(annotation).trim()) {
+  if ('visual' in anchor && quoteText && quoteText.trim() === zhLocation.trim()) {
     detail = ''
   }
   if ('page' in anchor) {
@@ -202,7 +226,7 @@ export function annotationMarkdown(annotation: PreviewAnnotation, index: number)
     }
   }
   const screenshotTag = annotation.screenshotPng ? ` [附图 #${index + 1}: ${annotation.screenshotPng.name}]` : ''
-  return `${index + 1}. [批注 ${index + 1}](${anchorHref(annotation)}) \`${annotation.fileName}\` ${annotationLocation(annotation)}${detail ? ` ${detail}` : ''}${screenshotTag}：${annotation.body}`
+  return `${index + 1}. [批注 ${index + 1}](${anchorHref(annotation)}) \`${annotation.fileName}\` ${zhLocation}${detail ? ` ${detail}` : ''}${screenshotTag}：${annotation.body}`
 }
 
 /** A stable, clickable anchor on both sides: the message finds the file and the exact row/cell/page/pt-box/visual target. */
@@ -264,6 +288,8 @@ export function buildAnnotationReflow(existing: string, annotations: readonly Pr
 export function parsePreviewAnchor(href: string): {
   relativePath: string
   line?: number
+  paragraph?: number
+  query?: string
   sheet?: string
   row?: number
   column?: number
@@ -283,6 +309,8 @@ export function parsePreviewAnchor(href: string): {
   }
   const params = new URLSearchParams(match[2])
   const line = Number(params.get('line'))
+  const paragraph = Number(params.get('para'))
+  const query = params.get('q')?.trim() || undefined
   const row = Number(params.get('row'))
   const column = Number(params.get('column'))
   const page = Number(params.get('page'))
@@ -294,6 +322,8 @@ export function parsePreviewAnchor(href: string): {
   return {
     relativePath,
     ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
+    ...(Number.isSafeInteger(paragraph) && paragraph > 0 ? { paragraph } : {}),
+    ...(query ? { query } : {}),
     ...(params.has('sheet') ? { sheet: params.get('sheet') ?? '', row, column } : {}),
     ...(Number.isSafeInteger(page) && page > 0 ? { page } : {}),
     ...(selectionRectsPt ? { selectionRectsPt } : {}),

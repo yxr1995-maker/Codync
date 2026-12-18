@@ -117,7 +117,10 @@ function FileCard({ entry, file, menu, audio, toggle, seek, icon, onPreview }: {
   const store = useStore()
   const cardRef = useRef<HTMLDivElement>(null)
   const stop = useFileStop(entry, file, menu, audio, toggle, seek, onPreview)
-  const previewCard = Boolean(!showsAsImage(file) && !audio && onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }))
+  const canPreview = Boolean(
+    onPreview && (showsAsImage(file) || canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })),
+  )
+  const previewCard = Boolean(!showsAsImage(file) && !audio && canPreview)
   const snippet = useFilePreviewSnippet({
     cardRef,
     cacheKey: `shared:${file.sha256 || file.id}`,
@@ -158,7 +161,7 @@ function FileCard({ entry, file, menu, audio, toggle, seek, icon, onPreview }: {
       ) : (
         <VStack gap={12} aria-hidden>
           {showsAsImage(file) ? <ImageContextMenu source={stop.image} menu={menu} className="file-card-image-menu">
-            <button className="file-card-image" tabIndex={-1} onClick={stop.view}>
+            <button className="file-card-image" tabIndex={-1} onClick={onPreview ? () => onPreview(file) : stop.view}>
               <AttachmentImage source={stop.image} fit="thumbnail" />
             </button>
           </ImageContextMenu> : null}
@@ -192,11 +195,11 @@ function useFileStop(entry: Entry, file: SharedFile, message: MessageMenu, audio
   const download = () => store.fileDownloads.toggle(store.client, entry.id, file)
   // A document opens the preview only when this computer can show it (natively, or through a plugin that claims it),
   // falling back to the built-in FilePreview sheet when preview metadata is stamped.
-  const workbenchPreview = onPreview && canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })
+  const workbenchPreview = onPreview && (showsAsImage(file) || canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name }))
     ? () => onPreview(file)
     : undefined
   const preview = workbenchPreview ?? (file.preview ? () => setPreviewing(true) : undefined)
-  const actions = () => cardActions({ state, audio, toggle, view: showsAsImage(file) ? view : undefined, preview, download })
+  const actions = () => cardActions({ state, audio, toggle, view: showsAsImage(file) ? (workbenchPreview ?? view) : undefined, preview, download })
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return
     const action = cardKeyAction(e, menu.open, seek ? audio : undefined)

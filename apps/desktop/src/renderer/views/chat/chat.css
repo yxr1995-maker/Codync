@@ -276,6 +276,9 @@
 .bubble.agent {
   background: var(--chat-agent);
 }
+.bubble.agent.has-bot-accent {
+  background: var(--bot-bubble-bg);
+}
 .file-message-cards {
   display: grid;
   gap: 6px;

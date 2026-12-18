@@ -485,13 +485,30 @@ export function statusGroupTitle(group: 'needsYou' | StatusGroup, list: 'bots' |
   }
 }
 
-/** A bot's place in Group by status: it or one of its threads needs the user, its chat has something unread, it works
- * (its chat or its box), else idle. The first that holds. */
-export function botStatusGroup(bot: { status: string; outside: OutsideStatus | null; dot: Dot | null; work: WorkTask[] }): BotStatusGroup {
+/** A bot's place in Group by status: it or one of its threads or group chats needs the user, its chat has
+ * something unread, it works (its chat, its box, or its group chats), else idle. The first that holds. */
+export function botStatusGroup(bot: {
+  status: string
+  outside: OutsideStatus | null
+  dot: Dot | null
+  work: WorkTask[]
+  groupChats?: readonly GroupChat[]
+}): BotStatusGroup {
   const status = outsideStatus(bot)
-  if (status === 'needsYou' || bot.dot === 'needsYou' || bot.work.some((t) => t.status === 'needsYou')) return 'needsYou'
+  if (
+    status === 'needsYou'
+    || bot.dot === 'needsYou'
+    || bot.work.some((t) => t.status === 'needsYou')
+    || bot.groupChats?.some((c) => c.status === 'needsYou')
+  ) {
+    return 'needsYou'
+  }
   if (bot.dot === 'unread' || bot.dot === 'failed') return 'unread'
-  return status === 'working' || bot.work.some(isLive) ? 'working' : 'rest'
+  return status === 'working'
+    || bot.work.some(isLive)
+    || bot.groupChats?.some((c) => c.status === 'working')
+    ? 'working'
+    : 'rest'
 }
 
 /** A thread's place in Group by status (below Needs you): a status that doesn't show (`shown`) counts as done. */
@@ -707,17 +724,43 @@ export interface RosterLine {
   text: string
 }
 
-export function rosterLine(bot: { status: string; activity: string; work: WorkTask[] }, tr: Translate): RosterLine | null {
+export function rosterLine(
+  bot: {
+    status: string
+    activity: string
+    work: WorkTask[]
+    groupChats?: readonly GroupChat[]
+    outside?: OutsideStatus | null
+  },
+  tr: Translate,
+): RosterLine | null {
   if (bot.status === 'needsYou') return { kind: 'needsYou', text: tr(bot.activity || 'Needs approval') }
-  if (bot.work.some((t) => t.status === 'needsYou')) return { kind: 'needsYou', text: tr('Needs you') }
+  if (bot.work.some((t) => t.status === 'needsYou') || bot.groupChats?.some((c) => c.status === 'needsYou')) {
+    return { kind: 'needsYou', text: tr('Needs you') }
+  }
   if (bot.status === 'working') return { kind: 'working', text: tr(bot.activity || 'Working…') }
+  const liveGroup = bot.groupChats?.find((c) => c.status === 'working')
+  if (liveGroup) return { kind: 'working', text: groupChatLine(liveGroup, tr) }
   const counts = workCounts(bot.work, tr)
-  return counts ? { kind: 'work', text: counts } : null
+  if (counts) return { kind: 'work', text: counts }
+  if (bot.outside?.status === 'needsYou') return { kind: 'needsYou', text: tr('Needs you') }
+  if (bot.outside?.status === 'working') return { kind: 'working', text: tr('Working…') }
+  return null
 }
 
 /** A bot's line outside the chat window (the tray menu, the notch island), in the roster row's order: it needs the
  * user, what its chat does, how many tasks work and wait, then its last message. Null with none of them. */
-export function summaryLine(bot: { status: string; activity: string; work: WorkTask[]; lastMessage?: string | null }, tr: Translate): string | null {
+export function summaryLine(
+  bot: {
+    status: string
+    activity: string
+    work: WorkTask[]
+    groupChats?: readonly GroupChat[]
+    outside?: OutsideStatus | null
+    lastMessage?: string | null
+  },
+  tr: Translate,
+): string | null {
   if (bot.status === 'needsYou') return tr('Needs your response')
   return rosterLine(bot, tr)?.text ?? bot.lastMessage ?? null
 }

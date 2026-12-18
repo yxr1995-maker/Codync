@@ -226,6 +226,14 @@ run('codesign', ['--verify', '--deep', '--strict', appDir])
 console.log('  ok codesign --verify --deep --strict')
 console.log('[GATE 3] PASS')
 
+const exportApp = process.env.CODYNC_EXPORT_APP?.trim()
+if (exportApp) {
+  rmSync(exportApp, { recursive: true, force: true })
+  mkdirSync(dirname(exportApp), { recursive: true })
+  run('ditto', [appDir, exportApp])
+  console.log(`  ok exported verified app bundle to ${exportApp}`)
+}
+
 const appBytes = (() => {
   let total = 0
   const walk = (dir) => {

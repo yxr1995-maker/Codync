@@ -58,6 +58,7 @@ import { visualAnnotationDraft } from './visual-annotation-draft'
 import { resolveEntryVisuals } from './visual-cards'
 import type { GalleryItem } from './gallery-items'
 import { buildVerifiedFilePreviewTarget } from './drag-out'
+import { applyDocxSelectionReplacement, applyLocalTextRewrite, findMatchingDocxParagraphIndex } from './doc-workbench-utils'
 import { findChatPreviewAttachment } from './preview-panel'
 import {
   extractChatRightPanelSlots,
@@ -280,7 +281,9 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         ...(anchor.pageHeightPt ? { pageHeightPt: anchor.pageHeightPt } : {}),
       }
     }
-    if (anchor.line) return { relativePath, line: anchor.line }
+    if (anchor.paragraph) return { relativePath, paragraph: anchor.paragraph, ...(anchor.query ? { query: anchor.query } : {}) }
+    if (anchor.line) return { relativePath, line: anchor.line, ...(anchor.query ? { query: anchor.query } : {}) }
+    if (anchor.query) return { relativePath, page: 1, query: anchor.query }
     return null
   }
   const openVisual = useCallback((card: BubbleVisualCard, entryId: string, index: number, focus: PreviewFocus | null = null) => {
@@ -381,7 +384,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       void openPluginAttachment(target, { kind: 'plugin', viewer: resolution.viewer })
       return
     }
-    if (resolution.kind === 'native' || anchor || isPreviewableName(target.name)) {
+    if (resolution.kind === 'native' || anchor || isPreviewableName(target.name) || attachmentPreviewKind(target.name) === 'image') {
       openNativeAttachment(target, anchor)
       return
     }
@@ -759,6 +762,8 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       close={() => setWorkbenchMode(null)}
       focusComposer={() => setComposerFocus((value) => value + 1)}
       openPreview={openPreviewPath}
+      onJumpToMessage={jumpToMessage}
+      onSendToSideAsk={(text) => showSideAsk({ id: 'doc-selection', author: 'Document', text, part: true })}
       onComposerDraft={draftText}
       onSendText={store.mismatch ? undefined : sendVisualPick}
       sentPickCards={sentPickCards}
@@ -766,6 +771,60 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
       onOpenGalleryItem={openGalleryItem}
     />
   )
+
+  const activeDraftForSideAsk = workbench.activeDraftDocument(botId)
+  const canApplySideAskToDraft = Boolean(
+    !store.mismatch
+    && activeDraftForSideAsk
+    && activeDraftForSideAsk.source === 'workspace'
+    && workbench.documentRole(botId, activeDraftForSideAsk.id) === 'draft',
+  )
+  const applySideAskToDraft = useCallback(async (answerText: string) => {
+    const draft = workbench.activeDraftDocument(botId)
+    if (!draft || draft.source !== 'workspace') {
+      throw new Error(tr('Set an Active Draft first before applying.'))
+    }
+    const client = await store.ready()
+    const current = await client.previewRead(botId, draft.path)
+    const excerpt = sideQuote?.text?.trim() ?? ''
+    if (current.kind === 'document') {
+      const next = excerpt
+        ? applyLocalTextRewrite({ content: current.content, selectedText: excerpt, replacement: answerText.trim() })
+        : `${current.content.trimEnd()}\n\n${answerText.trim()}\n`
+      if (next === null) {
+        throw new Error(tr('Could not locate selected excerpt in draft.'))
+      }
+      await client.previewWrite(botId, draft.path, next, {
+        ...(current.sha256 ? { baseSha256: current.sha256 } : {}),
+        revisionLabel: 'Side-ask apply',
+      })
+      openPreviewPath(draft.path)
+      window.dispatchEvent(new CustomEvent('codync:preview-reload', { detail: { botId, relativePath: draft.path } }))
+      return
+    }
+    if (current.kind === 'docx') {
+      if (!excerpt) {
+        throw new Error(tr('Select a paragraph excerpt in the .docx draft before applying.'))
+      }
+      const pIdx = findMatchingDocxParagraphIndex(current.paragraphs ?? [], excerpt)
+      if (pIdx === null) {
+        throw new Error(tr('Could not locate selected excerpt in draft.'))
+      }
+      const targetPara = (current.paragraphs ?? []).find((p) => p.index === pIdx)
+      if (!targetPara) throw new Error(tr('Paragraph not found.'))
+      const nextPara = applyDocxSelectionReplacement(targetPara.text, excerpt, answerText.trim())
+      await client.previewPatchDocx(
+        botId,
+        draft.path,
+        [{ paragraphIndex: pIdx, expectedOldText: targetPara.text, newText: nextPara }],
+        { ...(current.sha256 ? { baseSha256: current.sha256 } : {}), revisionLabel: 'Side-ask apply' },
+      )
+      openPreviewPath(draft.path)
+      window.dispatchEvent(new CustomEvent('codync:preview-reload', { detail: { botId, relativePath: draft.path } }))
+      return
+    }
+    throw new Error(tr('Active Draft must be a text or .docx workspace document.'))
+  }, [botId, openPreviewPath, sideQuote?.text, store, tr, workbench])
 
   return (
     <PluginChatHostContext.Provider value={pluginChatHostActions}>
@@ -808,7 +867,7 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
         {/* An update card takes the composer's place, so there's nothing to reply with. */}
         <OpenConversation.Provider value={openConversation}>
           <OpenPanelThread.Provider value={openPanelThread}>
-            <Transcript botId={botId} reveal={reveal} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} onRewind={onRewind} openRoutine={presentRoutine} openAgent={presentAgent} openArtifact={openArtifact} openCall={setCallLine} openAttachmentPreview={openAttachment} openPluginSlot={openRightPanelPlugin} onComposerDraft={draftText} onSendText={store.mismatch ? undefined : sendVisualPick} onExpandVisual={openVisual} sentPickCards={sentPickCards} onMarkPickSent={markPickSent} openPreview={openPreviewPath} onAnnotateVisual={annotateVisual} />
+            <Transcript botId={botId} reveal={reveal} preserveScroll={panelOpen || covered} openTrace={openTrace} onReply={store.mismatch ? undefined : setReplyTo} onSideQuestion={allowSideQuestion ? startSideQuestion : undefined} onRewind={onRewind} openRoutine={presentRoutine} openAgent={presentAgent} openArtifact={openArtifact} openCall={setCallLine} openAttachmentPreview={openAttachment} openPluginSlot={openRightPanelPlugin} onComposerDraft={draftText} onSendText={store.mismatch ? undefined : sendVisualPick} onExpandVisual={openVisual} sentPickCards={sentPickCards} onMarkPickSent={markPickSent} openPreview={openPreviewPath} onAnnotateVisual={annotateVisual} />
           </OpenPanelThread.Provider>
         </OpenConversation.Provider>
         <div className="composer-dock" ref={dock}>
@@ -940,11 +999,13 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
                     <PreviewPanel
                       key={activeDocument?.id ?? previewTabs[0]!.id}
                       botId={botId}
+                      documentId={activeDocument?.id ?? null}
                       initialPath={activeDocument?.source === 'workspace' ? activeDocument.path : null}
                       focus={activeDocument?.focus ?? null}
                       attachment={activeDocument?.attachment ?? null}
                       visual={activeDocument?.visual ?? null}
                       onOpenPreview={openPreviewPath}
+                      onSendToSideAsk={(text) => showSideAsk({ id: 'doc-selection', author: 'Document', text, part: true })}
                       onDraft={draftText}
                       onSend={store.mismatch ? undefined : sendVisualPick}
                       pickSent={activeDocument?.visual ? sentPickCards.has(pickCardKey(activeDocument.visual.entryId, activeDocument.visual.index)) : false}
@@ -1046,6 +1107,8 @@ export const ChatView = memo(function ChatView({ botId }: { botId: string }) {
           onClose={closeSideAsk}
           quote={sideQuote}
           onClearQuote={() => setSideQuote(null)}
+          onOpenPreview={openPreviewPath}
+          onApplyToDraft={canApplySideAskToDraft ? applySideAskToDraft : undefined}
           focusRequest={sideFocus}
         />
       </FloatingSideAskWindow>
@@ -1198,7 +1261,7 @@ export function SideChat({ botId, openArtifact }: { botId: string; openArtifact?
 type Reveal = { taskId: string } | { entryId: string }
 
 /** The chat's messages: every loaded one (`ChatLog`), without what voice calls carried and what waits for the bot. */
-const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: { botId: string; reveal: Reveal | null; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
+const Transcript = memo(function Transcript({ botId, reveal, preserveScroll = false, openTrace, onReply, onSideQuestion, onRewind, openRoutine, openAgent, openArtifact, openCall, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: { botId: string; reveal: Reveal | null; preserveScroll?: boolean; openTrace: () => void; onReply?: (quote: ReplyQuote) => void; onSideQuestion?: (quote: ReplyQuote) => void; onRewind?: (entry: Entry) => void; openRoutine: (id: string | null) => void; openAgent: (botId: string) => void; openArtifact: (artifactId: string) => void; openCall: (lineId: string) => void; openPreview?: (path: string) => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; openPluginSlot?: (slot: PluginUiSlotEntry) => void; onComposerDraft?: (text: string) => void; onSendText?: PickSendFn; onExpandVisual?: (card: BubbleVisualCard, entryId: string, index: number) => void; onAnnotateVisual?: (card: BubbleVisualCard) => void; sentPickCards?: ReadonlySet<string>; onMarkPickSent?: (key: string) => void }) {
   const store = useStore()
   const bot = store.bots.get(botId) ?? null
   const live = !!bot && isWorkingIn(bot, botId) && !store.isOffline
@@ -1237,11 +1300,13 @@ const Transcript = memo(function Transcript({ botId, reveal, openTrace, onReply,
   }, [botId, reveal, store])
   return (
     <ChatLog
+      chatKey={botId}
       items={all}
       fresh={() => chatOf(store.allEntries(botId))}
       canLoadOlder={store.canLoadOlder(botId)}
       loadOlder={() => store.loadOlder(botId)}
       revealed={revealed}
+      preserveScroll={preserveScroll}
       intro={!bot || bot.conversation ? null : isGroup(bot) ? <GroupIntroCard group={bot} /> : <IntroCard bot={bot} />}
       row={(item) => <Row item={item} chat={bot} openTrace={openTrace} onReply={onReply} onSideQuestion={onSideQuestion} onRewind={onRewind} openRoutine={openRoutine} openAgent={openAgent} openArtifact={openArtifact} openCall={openCall} openPreview={openPreview} openAttachmentPreview={openAttachmentPreview} openPluginSlot={openPluginSlot} onComposerDraft={onComposerDraft} onSendText={onSendText} onExpandVisual={onExpandVisual} onAnnotateVisual={onAnnotateVisual} sentPickCards={sentPickCards} onMarkPickSent={onMarkPickSent} />}
       working={bot ? <WorkingTransition bot={bot} visible={live} steps={steps} /> : null}

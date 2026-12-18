@@ -38,7 +38,11 @@ export function AttachmentList({ attachments, botId, menu, onPreview }: { attach
       {attachments.map((file) =>
         isImageName(file.name) ? (
           <ImageContextMenu key={file.id} source={{ file, botId }} menu={menu}>
-            <button className="attachment-image-button" aria-label={file.name} onClick={() => setViewing(file)}>
+            <button
+              className="attachment-image-button"
+              aria-label={file.name}
+              onClick={() => (onPreview ? onPreview(file) : setViewing(file))}
+            >
               <AttachmentImage source={{ file, botId }} fit="thumbnail" />
             </button>
           </ImageContextMenu>

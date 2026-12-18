@@ -1,4 +1,4 @@
-import { encodeBase64Bytes, parseDelimited, type PreviewContent, type PreviewDocxComment, type PreviewSheet } from '../../../shared/preview.ts'
+import { encodeBase64Bytes, parseDelimited, type PreviewContent, type PreviewDocxComment, type PreviewDocxRevision, type PreviewSheet } from '../../../shared/preview.ts'
 import { buildMiniSheetPreview, buildTextSnippet, estimatePdfPageCount, extractDocxTextFromXml, fileFormatBadge, stripHtmlForSnippet, type FileCardSnippet } from './file-preview-snippet.ts'
 
 /** The host's preview caps, mirrored so a fallback read cannot grow past them. */
@@ -103,8 +103,15 @@ export async function attachmentPreviewFromBytes(name: string, bytes: Uint8Array
   }
   if (bytes.length > ATTACHMENT_SHEET_LIMIT) throw new Error('This file is larger than the 16 MB preview limit.')
   if (kind === 'docx') {
-    const comments = await extractDocxComments(bytes)
-    return { relativePath: name, kind: 'docx', encoding: 'base64', data: encodeBase64Bytes(bytes), ...(comments.length ? { comments } : {}) }
+    const { comments, revisions } = await extractDocxCommentsAndRevisions(bytes)
+    return {
+      relativePath: name,
+      kind: 'docx',
+      encoding: 'base64',
+      data: encodeBase64Bytes(bytes),
+      ...(comments.length ? { comments } : {}),
+      ...(revisions.length ? { revisions } : {}),
+    }
   }
   const extension = extensionOf(name)
   if (extension === 'csv' || extension === 'tsv') {
@@ -380,20 +387,45 @@ function commentsOf(xml: string): PreviewDocxComment[] {
   for (const match of xml.matchAll(/<w:comment\b([^>]*)>([\s\S]*?)<\/w:comment>/g)) {
     const attributes = match[1] ?? ''
     const id = attribute(attributes, 'w:id') ?? attribute(attributes, 'id')
+    const date = attribute(attributes, 'w:date')
     const text = paragraphText(match[2] ?? '').trim()
     if (!id || !text) continue
-    comments.push({ id, author: decodeXml(attribute(attributes, 'w:author') ?? ''), text })
+    comments.push({ id, author: decodeXml(attribute(attributes, 'w:author') ?? ''), ...(date ? { date } : {}), text })
     if (comments.length >= DOCX_MAX_COMMENTS) break
   }
   return comments
 }
 
+function revisionsOf(xml: string): PreviewDocxRevision[] {
+  const revisions: Array<{ index: number; item: PreviewDocxRevision }> = []
+  for (const match of xml.matchAll(/<w:ins\b([^>]*)>([\s\S]*?)<\/w:ins>/g)) {
+    const attributes = match[1] ?? ''
+    const id = attribute(attributes, 'w:id') ?? String(match.index ?? revisions.length)
+    const author = decodeXml(attribute(attributes, 'w:author') ?? '')
+    const date = attribute(attributes, 'w:date')
+    const text = paragraphText(match[2] ?? '').trim()
+    if (text) revisions.push({ index: match.index ?? 0, item: { id, kind: 'insert', author, ...(date ? { date } : {}), text } })
+  }
+  for (const match of xml.matchAll(/<w:del\b([^>]*)>([\s\S]*?)<\/w:del>/g)) {
+    const attributes = match[1] ?? ''
+    const id = attribute(attributes, 'w:id') ?? String(match.index ?? revisions.length)
+    const author = decodeXml(attribute(attributes, 'w:author') ?? '')
+    const date = attribute(attributes, 'w:date')
+    const text = decodeXml([...(match[2] ?? '').matchAll(/<w:delText\b[^>]*>([\s\S]*?)<\/w:delText>/g)].map((m) => m[1] ?? '').join('')).trim()
+    if (text) revisions.push({ index: match.index ?? 0, item: { id, kind: 'delete', author, ...(date ? { date } : {}), text } })
+  }
+  revisions.sort((a, b) => a.index - b.index)
+  return revisions.slice(0, DOCX_MAX_COMMENTS).map((entry) => entry.item)
+}
+
 /**
  * Validates that a `.docx` archive is well-formed (and passes the 32 MB uncompressed cap) and extracts
- * `word/comments.xml` for the collapsible comments drawer; the document body itself is rendered directly from raw
- * bytes by `docx-preview` without downgrading paragraphs/tables or injecting inline dots.
+ * `word/comments.xml` plus tracked changes (`w:ins`/`w:del`) for the collapsible comments & revisions drawer.
  */
-export async function extractDocxComments(bytes: Uint8Array): Promise<PreviewDocxComment[]> {
+export async function extractDocxCommentsAndRevisions(bytes: Uint8Array): Promise<{
+  comments: PreviewDocxComment[]
+  revisions: PreviewDocxRevision[]
+}> {
   let files: Map<string, Uint8Array>
   try {
     files = await unzip(bytes)
@@ -404,7 +436,15 @@ export async function extractDocxComments(bytes: Uint8Array): Promise<PreviewDoc
   const document = new TextDecoder().decode(files.get('word/document.xml') ?? new Uint8Array())
   if (!document) throw new Error('This Word document could not be read.')
   const commentsXml = new TextDecoder().decode(files.get('word/comments.xml') ?? new Uint8Array())
-  return commentsXml ? commentsOf(commentsXml) : []
+  return {
+    comments: commentsXml ? commentsOf(commentsXml) : [],
+    revisions: revisionsOf(document),
+  }
+}
+
+export async function extractDocxComments(bytes: Uint8Array): Promise<PreviewDocxComment[]> {
+  const { comments } = await extractDocxCommentsAndRevisions(bytes)
+  return comments
 }
 
 /** Extracts up to `maxParagraphs` readable paragraphs from a `.docx` archive for chat card thumbnails. */

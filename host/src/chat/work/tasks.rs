@@ -1183,16 +1183,20 @@ pub fn outside(hub: &Hub, cfg: &BotConfig, chat: &crate::hub::Runtime) -> (BotSt
     let tasks = load(&hub.store, &cfg.id);
     let open: Vec<&Task> =
         tasks.iter().filter(|i| !i.status.ended() || (i.source.is_bot() && i.report.is_some())).collect();
+    let group_chats = crate::chat::group::chats::working_runtimes(hub, &cfg.id);
+    let group_needs_you = group_chats.iter().any(|(_, rt)| rt.status == BotStatus::NeedsYou);
+    let group_started = group_chats.iter().filter_map(|(_, rt)| rt.started_at).min();
     // No message counts as unread past every rev: only the cards that wait.
     let waits = hub.store.badge(&cfg.id, i64::MAX).waiting > 0;
-    let status = if waits || chat.status == BotStatus::NeedsYou || tasks.iter().any(|i| asks_user(hub, i)) {
-        BotStatus::NeedsYou
-    } else if open.is_empty() {
-        chat.status
-    } else {
-        BotStatus::Working
-    };
-    let began = open.iter().map(|i| i.started_at.unwrap_or(i.created_at)).min();
+    let status =
+        if waits || chat.status == BotStatus::NeedsYou || tasks.iter().any(|i| asks_user(hub, i)) || group_needs_you {
+            BotStatus::NeedsYou
+        } else if open.is_empty() && group_chats.is_empty() {
+            chat.status
+        } else {
+            BotStatus::Working
+        };
+    let began = open.iter().map(|i| i.started_at.unwrap_or(i.created_at)).chain(group_started).min();
     (status, chat.started_at.or(began))
 }
 
@@ -1602,6 +1606,40 @@ mod tests {
         task("stopped", json!({"endedAt": 10}));
         hub.set_runtime(&cfg.id, |r| r.status = BotStatus::Idle);
         assert_eq!(stands(), BotStatus::Idle);
+    }
+
+    #[test]
+    fn outside_follows_active_group_chat_replies_so_idle_direct_chat_never_reads_idle() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-grp-out", "Executor", "/tmp");
+        hub.store.save_bot(&cfg).expect("saved");
+        let group_chat_id = crate::chat::group::chats::id("g-team", &cfg.id);
+        let mut group_chat_cfg = crate::chat::calls::context::tests::bot(&group_chat_id, "Executor", "/tmp");
+        group_chat_cfg.thread_of = Some(cfg.id.clone());
+        hub.store.save_bot(&group_chat_cfg).expect("saved group chat");
+
+        hub.set_runtime(&group_chat_id, |r| {
+            r.status = BotStatus::Working;
+            r.activity = "Replying…".into();
+            r.started_at = Some(42);
+        });
+        let rt = hub.outside_runtime(&cfg);
+        assert_eq!((rt.status, rt.started_at), (BotStatus::Working, Some(42)));
+        let wire = hub.bot_value(&cfg.id).expect("bot wire");
+        assert_eq!((&wire["status"], &wire["outside"]["status"]), (&json!("idle"), &json!("working")));
+
+        hub.set_runtime(&group_chat_id, |r| {
+            r.status = BotStatus::NeedsYou;
+            r.activity = "Needs approval".into();
+        });
+        assert_eq!(hub.outside_runtime(&cfg).status, BotStatus::NeedsYou);
+
+        hub.set_runtime(&group_chat_id, |r| {
+            r.status = BotStatus::Idle;
+            r.activity.clear();
+            r.started_at = None;
+        });
+        assert_eq!(hub.outside_runtime(&cfg).status, BotStatus::Idle);
     }
 
     #[test]

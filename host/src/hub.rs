@@ -627,6 +627,10 @@ impl Hub {
                     push::live_activity_update(self, &lane.chat, &self.group_runtime(&group.config));
                 }
             }
+            // Its member bot's outside status also follows active group-chat replies.
+            if let Some(owner) = self.store.bot(id).ok().flatten().and_then(|row| row.config.thread_of) {
+                self.outside_changed(&owner);
+            }
         } else if before.status != after.status && crate::store::is_side_id(id) {
             // A thread's status is its bot's to what follows the bot from outside its chat.
             if let Some(owner) = self.store.bot(id).ok().flatten().and_then(|row| row.config.thread_of) {
