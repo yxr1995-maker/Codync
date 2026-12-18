@@ -434,7 +434,7 @@ impl Governor {
         &self,
         priority: Priority,
         isolation: &WorkIsolation,
-        configured_max_threads: Option<u8>,
+        _configured_max_threads: Option<u8>,
         extra_planned: usize,
         now: Instant,
     ) -> bool {
@@ -450,12 +450,7 @@ impl Governor {
             return active_p0.saturating_add(extra_planned) == 0
                 || state.active_total.saturating_add(extra_planned) < budget;
         }
-        let configured_limit = configured_max_threads.filter(|&v| v > 0);
-        if configured_limit.is_none() || state.env_override.is_some() {
-            state.active_total.saturating_add(extra_planned) < budget
-        } else {
-            true
-        }
+        state.active_total.saturating_add(extra_planned) < budget
     }
 
     pub fn try_acquire(&self, priority: Priority, isolation: &WorkIsolation) -> Option<GovernorPermit> {

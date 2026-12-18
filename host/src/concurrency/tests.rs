@@ -640,3 +640,43 @@ fn high_pressure_and_backpressure_never_starve_or_throttle_p3_routines() {
     assert!(gov.try_acquire_at(Priority::P3Routine, &WorkIsolation::ReadOnlyOrChat, t0).is_none());
     drop(held);
 }
+
+#[test]
+fn can_dispatch_work_enforces_global_budget_for_positive_max_threads() {
+    let env_guard = TEST_ENV_LOCK.locked();
+    let _g1 = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, None);
+    let _g2 = EnvGuard::set(&env_guard, ENV_GROUP_MAX, None);
+
+    let probe = MockProbe::new(snap(8, 32));
+    let gov = Governor::with_probe(probe, GovernorConfig { honor_env_overrides: true, ..fast_config() });
+    let t0 = Instant::now();
+    let iso = WorkIsolation::GitWorktree;
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        held.push(gov.try_acquire_at(Priority::P1Interactive, &iso, t0).expect("within default 16 cap"));
+    }
+
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, None, 0, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(4), 0, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(20), 0, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(99), 0, t0));
+    assert!(gov.can_dispatch_work_at(Priority::P0Foreground, &iso, Some(4), 0, t0));
+
+    drop(held);
+
+    assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(20), 15, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(20), 16, t0));
+    assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(99), 15, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(99), 16, t0));
+
+    let _env = EnvGuard::set(&env_guard, ENV_GLOBAL_MAX, Some("3"));
+    assert!(gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(5), 2, t0));
+    assert!(!gov.can_dispatch_work_at(Priority::P1Interactive, &iso, Some(5), 3, t0));
+    let mut env_held = Vec::new();
+    for _ in 0..3 {
+        env_held.push(gov.try_acquire_at(Priority::P1Interactive, &iso, t0).expect("within env cap 3"));
+    }
+    assert!(gov.try_acquire_at(Priority::P1Interactive, &iso, t0).is_none());
+    drop(env_held);
+}

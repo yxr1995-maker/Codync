@@ -1043,7 +1043,7 @@ test('Settings holds Instructions and Agent first, Threads at once is Unlimited 
   try {
     botId = await openBot(page, name, 2)
     const details = await openDetails(page, 'Settings')
-    await expect(details.locator('.card-section h3')).toHaveText(['Instructions', 'Agent', 'Profile', 'Workspace', 'Limits', 'Activity', 'Connectors', 'Skills'])
+    await expect(details.locator('.card-section h3')).toHaveText(['Instructions', 'Agent', 'Profile', 'Workspace', 'Limits', 'Activity', 'Plugins', 'Connectors', 'Skills'])
 
     // Threads at once leads the Limits section: a typed number, or Unlimited (null), still there when Settings opens again.
     const limits = details.locator('.card-section', { has: page.locator('h3', { hasText: /^Limits$/ }) })
@@ -1070,17 +1070,10 @@ test('Settings holds Instructions and Agent first, Threads at once is Unlimited 
 
     // The Limits section: every brake off unless turned on, each with the number it holds to once it's on.
     const usage = details.locator('.card-section', { has: page.locator('h3', { hasText: /^Limits$/ }) })
-    const guard = usage.getByRole('switch').filter({ hasText: 'Slow down near usage limit' })
     const pause = usage.getByRole('switch').filter({ hasText: 'Pause bot-to-bot work near usage limit' })
-    await expect(guard).toHaveAttribute('aria-checked', 'false')
     await expect(pause).toHaveAttribute('aria-checked', 'false')
     await expect(usage.getByRole('switch').filter({ hasText: 'Limit bot-to-bot rounds' })).toHaveAttribute('aria-checked', 'false')
     await expect(usage.locator('.value-row', { hasText: 'Starts at' })).toHaveCount(0)
-    await expect.poll(async () => (await botState(page, botId!)).slowNearLimit).toBe(false)
-    await guard.click()
-    await expect.poll(async () => (await botState(page, botId!)).slowNearLimit).toBe(true)
-    await guard.click()
-    await expect.poll(async () => (await botState(page, botId!)).slowNearLimit).toBe(false)
     await pause.click()
     await expect.poll(async () => (await botState(page, botId!)).pauseNearLimit).toBe(true)
     const startsAt = usage.locator('.value-row', { hasText: 'Starts at' })

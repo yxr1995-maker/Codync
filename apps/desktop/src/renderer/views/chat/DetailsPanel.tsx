@@ -49,6 +49,14 @@ import { GroupKanbanPanel } from './GroupKanbanPanel'
 import { hasGroupExtensionViews } from './group-kanban-view'
 import { SessionFlowView } from './SessionFlowView'
 import type { PluginPreviewAnchor } from '../plugin-chat-context'
+import {
+  concurrencyChoiceForMeta,
+  type ConcurrencyChoice,
+  groupConcurrencyOptions,
+  groupConcurrencyOverCap,
+  hostConcurrencyCap,
+  withGroupConcurrencyChoice,
+} from './group-concurrency'
 
 /** A tab of the panel: a view, the side chat, the plan, one of the bot's threads, or a conversation with another bot. */
 export type DetailsTab = PanelView | 'chat' | 'plan' | ThreadTab | ConversationTab
@@ -498,6 +506,8 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
     { id: 'admin', label: 'Admin moderates' },
     { id: 'mention', label: 'Mentions only' },
   ]
+  const concurrencyOptions = groupConcurrencyOptions(hostConcurrencyCap(meta), tr)
+  const overCap = groupConcurrencyOverCap(meta)
   const adminOptions: { id: string; label: string }[] = [
     { id: '', label: 'Unassigned' },
     ...members.map((member) => ({ id: member.id, label: member.name })),
@@ -516,6 +526,16 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
             selection={policy}
             options={policyOptions}
             onChange={(replyPolicy) => update({ ...meta, replyPolicy: replyPolicy as GroupMeta['replyPolicy'] })}
+          />
+        </ValueRow>
+      ) : null}
+      {meta ? (
+        <ValueRow label="Group concurrency limit" detail={overCap ? 'Limited by this computer' : null}>
+          <ChoicePicker
+            fits
+            selection={concurrencyChoiceForMeta(meta)}
+            options={concurrencyOptions}
+            onChange={(choice: ConcurrencyChoice) => update(withGroupConcurrencyChoice(meta, choice))}
           />
         </ValueRow>
       ) : null}
