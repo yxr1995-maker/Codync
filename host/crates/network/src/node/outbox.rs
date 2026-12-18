@@ -190,9 +190,9 @@ pub(super) async fn retry_loop(inner: Weak<Inner>, clock: impl Fn() -> SystemTim
         let looked = clock();
         let Some((notify, wait_for)) = inner.upgrade().map(|i| {
             let trying_busy = trying.as_ref().is_some_and(|asking| !asking.is_finished());
-            let wait = if trying_busy {
-                LOOK_EVERY
-            } else if woke.is_some_and(|at| at.elapsed() < RETRY_EVERY) && i.next_retry_wait() > LOOK_EVERY {
+            let wait = if trying_busy
+                || (woke.is_some_and(|at| at.elapsed() < RETRY_EVERY) && i.next_retry_wait() > LOOK_EVERY)
+            {
                 LOOK_EVERY
             } else {
                 let raw = i.next_retry_wait().min(LOOK_EVERY);

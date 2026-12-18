@@ -102,6 +102,7 @@ pub fn head_rest(store: &Store, cfg: &BotConfig, now: i64) -> Option<rest::Rest>
 /// The model step `step` runs at `now`: its own, unless its own limit is used up on its login (`rest::model_resting`)
 /// while no other step of the chain is on that login, then the first of the agent's next models that isn't
 /// (`Family::next`, Claude Code's). With another step on that login the user's chain says what comes next.
+#[cfg_attr(not(test), expect(dead_code, reason = "test helper; production uses model_for_in"))]
 pub fn model_for(store: &Store, cfg: &BotConfig, step: usize, now: i64) -> Option<String> {
     let (login, backend, own) = (login(cfg, step), backend(cfg, step), model(cfg, step));
     let resting = |m: Option<&str>| rest::model_resting(store, &login, &rest::model_key(backend, m), now).is_some();
@@ -113,12 +114,14 @@ pub fn model_for(store: &Store, cfg: &BotConfig, step: usize, now: i64) -> Optio
 }
 
 /// Whether another step of `cfg`'s chain runs on step `step`'s login.
+#[cfg_attr(not(test), expect(dead_code, reason = "test helper; production uses shares_login_in"))]
 pub fn shares_login(cfg: &BotConfig, step: usize) -> bool {
     let on = login(cfg, step);
     (0..steps(cfg)).any(|s| s != step && login(cfg, s) == on)
 }
 
 /// Step `step`'s rest at `now`: its login's, else the one of the model it runs (`model_for`) on that login.
+#[cfg_attr(not(test), expect(dead_code, reason = "test helper; production uses step_rest_in"))]
 pub fn step_rest(store: &Store, cfg: &BotConfig, step: usize, now: i64) -> Option<rest::Rest> {
     let on = login(cfg, step);
     rest::get(store, &on, now).or_else(|| {

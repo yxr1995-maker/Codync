@@ -3,11 +3,11 @@
 - **验证基线提交**: `7d8ffc8f39b4d2ce781cd7faaf583e56bae10471` (`fix(concurrency): disable automatic concurrency throttling`)
 - **测试隔离环境**: `PATH="$HOME/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin:$PATH"`、`unset CODYNC_HOME CODYNC_BOT`、`ulimit -n 4096`、`CARGO_TARGET_DIR=/tmp/codync-target-fix-concurrency-e2e`、`node tools/temp-home.mjs`
 - **原始大日志位置（脱敏隔离路径，不随仓库提交）**:
-  - 批 1（`fmt` + `work_e2e` `clippy` + 10 组单元模块）: `/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/fix-concurrency-e2e-20261217/batch1-fmt-clippy-units.log`
-  - 批 2（4 组 E2E 全量）: `/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/fix-concurrency-e2e-20261217/batch2-e2e.log`
-  - 批 3（`chat::team` + Desktop 头像单测 + 4 组 E2E `clippy`）: `/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/fix-concurrency-e2e-20261217/batch3-team-desktop-clippy.log`
-  - 批 4（`remote::waiting_tests` 单跑复测 + 串行复核）: `/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/fix-concurrency-e2e-20261217/batch4-team-remote-exact.log`
-  - 批 5（`bin codync-host` `clippy`）: `/Users/earan/.codync/bots/ddb53432-04d3-4c9e-b97c-3716dc9185f1/workspace/logs/fix-concurrency-e2e-20261217/batch5-bin-clippy.log`
+  - 批 1（`fmt` + `work_e2e` `clippy` + 10 组单元模块）: `<bot-workspace>/logs/fix-concurrency-e2e-20261217/batch1-fmt-clippy-units.log`
+  - 批 2（4 组 E2E 全量）: `<bot-workspace>/logs/fix-concurrency-e2e-20261217/batch2-e2e.log`
+  - 批 3（`chat::team` + Desktop 头像单测 + 4 组 E2E `clippy`）: `<bot-workspace>/logs/fix-concurrency-e2e-20261217/batch3-team-desktop-clippy.log`
+  - 批 4（`remote::waiting_tests` 单跑复测 + 串行复核）: `<bot-workspace>/logs/fix-concurrency-e2e-20261217/batch4-team-remote-exact.log`
+  - 批 5（`bin codync-host` `clippy`）: `<bot-workspace>/logs/fix-concurrency-e2e-20261217/batch5-bin-clippy.log`
 
 ---
 

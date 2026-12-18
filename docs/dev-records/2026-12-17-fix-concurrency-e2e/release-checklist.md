@@ -36,7 +36,7 @@
 
 ## 3. 安全红线与审批门禁（合入前必核）
 
-- [x] 未操作脏主 checkout `/Users/earan/Codync-builds/wave23-verify-20261203/repo`（本地旧 `main` 保持 `d0d40c605` 未动）
+- [x] 未操作脏主 checkout `<dirty-local-main-checkout>`（本地旧 `main` 保持 `d0d40c605` 未动）
 - [x] 未推送 GitHub（`origin/main` 保持 `83e8706c4`）、未修改 `~/.codync/codync.db`、未替换 `/Applications/Codync.app`
 - [x] **独立验收官只读验收 PASS**：已复核通过并出具审计报告（基线 `9a93e33662962f3f51cbc2988eab2ce46d3d5b9e`）
 - [x] **用户明确确认本地合并**：已获授权，在干净新 worktree `/tmp/codync-wt-integration-v2640-concurrency-e2e` 以 `--ff-only` 整合至本地分支 `integration/v2640-concurrency-e2e`（合入时工作树 clean）
