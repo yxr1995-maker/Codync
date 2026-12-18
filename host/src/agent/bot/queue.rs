@@ -48,6 +48,7 @@ impl Actor {
             Cmd::TaskReport(report) => self.enqueue(Queued::TaskReport(report), done_tx).await,
             Cmd::WorkflowStep { step_id } => self.enqueue(Queued::WorkflowStep(step_id), done_tx).await,
             Cmd::WorkflowStop { step_id } => self.stop_workflow(&step_id).await,
+            Cmd::WorkflowHandoff { prompt } => self.enqueue(Queued::WorkflowHandoff(prompt), done_tx).await,
             Cmd::Watchdog(stuck) => {
                 // A newer look at the thread stands for one still waiting.
                 self.queue.retain(|q| !matches!(q, Queued::Watchdog(s) if s.thread() == stuck.thread()));
@@ -365,7 +366,9 @@ impl Actor {
                     self.hub.workflows.finish(&self.hub, &step, None, None, true);
                 }
                 // A task's report, and a thread's answer to the bot's question, are news the user still wants.
-                Queued::TaskReport(_) | Queued::TaskAnswer { .. } => self.queue.push_back(queued),
+                Queued::TaskReport(_) | Queued::TaskAnswer { .. } | Queued::WorkflowHandoff(_) => {
+                    self.queue.push_back(queued);
+                }
                 // Its notice keeps the outcome; a host restart doesn't bring back what the user stopped.
                 Queued::BotReply(reply) => crate::chat::team::relayed(&self.hub, std::slice::from_ref(&reply), &[]),
                 Queued::BotRequest(request) => request.cancel(),
@@ -643,6 +646,17 @@ impl Actor {
                         work::ask_chat::taken(&self.hub, question, self.lowered_to());
                     }
                 }
+                Some(Queued::WorkflowHandoff(_)) => {
+                    let Some(Queued::WorkflowHandoff(prompt)) = self.queue.pop_front() else {
+                        unreachable!("front is a workflow handoff")
+                    };
+                    self.host_turn = Some(HostTurn::WorkflowHandoff);
+                    if let Err(e) = self.start_turn(main.clone(), &[], &prompt, false, done_tx).await
+                        && self.start_error(e, done_tx).await
+                    {
+                        break;
+                    }
+                }
                 Some(Queued::Prompt { .. }) => {
                     let Some(Queued::Prompt { text, call }) = self.queue.pop_front() else {
                         unreachable!("front is a prompt")
@@ -788,6 +802,7 @@ impl Actor {
                 Cmd::FollowUp(id) => self.queue.push_back(Queued::FollowUp(id)),
                 Cmd::TaskReport(report) => self.queue.push_back(Queued::TaskReport(report)),
                 Cmd::WorkflowStep { step_id } => self.queue.push_back(Queued::WorkflowStep(step_id)),
+                Cmd::WorkflowHandoff { prompt } => self.queue.push_back(Queued::WorkflowHandoff(prompt)),
                 Cmd::Watchdog(stuck) => {
                     self.queue.retain(|q| !matches!(q, Queued::Watchdog(s) if s.thread() == stuck.thread()));
                     self.queue.push_back(Queued::Watchdog(stuck));
@@ -991,7 +1006,7 @@ impl Actor {
                     work::ask_chat::unheard(&self.hub, &question);
                 }
             }
-            Some(HostTurn::Opening | HostTurn::Watchdog | HostTurn::TaskAnswer) | None => {}
+            Some(HostTurn::Opening | HostTurn::Watchdog | HostTurn::TaskAnswer | HostTurn::WorkflowHandoff) | None => {}
         }
         ended
     }

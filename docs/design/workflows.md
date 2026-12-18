@@ -204,7 +204,7 @@ A script insert freezes `script_text` and `exec = script`, then the gate drops a
 
 ### Stopping, retry, approval
 
-Stop marks the run `stopping` and stops the open step. Retry of a failed step runs it again. For a script run, retry replays after its own write, not under a caller's gate. Accepting an approval copies the input to the output and advances. Rejecting stops the run. A script approval replays after the gate drops. Only a step still in `approval` takes an answer: a late one (a second device, a stale card) changes nothing and re-emits the step event, except that approving an already approved step advances (or replays) its run again, so an approval whose follow-up failed can be sent again.
+Stop marks the run `stopping` and stops the open step. Retry of a failed step runs it again. For a script run, retry replays after its own write, not under a caller's gate. Accepting an approval copies the input to the output and advances. Rejecting stops the run: because rejecting an approval inside a run stops that run, `service.rs` settles its chat approval card status as `stopped` (whereas an approval outside a run settles as `rejected`). Once the run reaches any terminal status (`done`, `failed`, or `stopped`), `finalize_run_handoff` settles open approval cards to `stopped`, posts a `workflow-handoff` notice card into the initiating or owning chat carrying `startedAt`, `endedAt`, and computed `durationMs`, and wakes an async bot initiator when allowed. A script approval replays after the gate drops. Only a step still in `approval` takes an answer: a late one (a second device, a stale card) changes nothing and re-emits the step event, except that approving an already approved step advances (or replays) its run again, so an approval whose follow-up failed can be sent again.
 
 ### Restart
 
@@ -266,11 +266,11 @@ Methods, all `POST /api/<method>`:
 
 Live events are `{"type":"workflow","change":"graph"|"enabled"|"run"|"step"|"deleted","workflowId","runId"}`. They are not in the catch-up list and they have no `rev`. Clients that do not know the type ignore it. Applying one refreshes the workflow. It does not bump the rev cursor.
 
-Analytics, when on, count feature use from `api::dispatch`. They do not include titles, scripts or step text.
+Analytics, when on, count feature use without titles, scripts or step text: host API/runtime actions (`workflow_step_decided` from `decideWorkflowStep` and `workflow_run_handoff` at terminal handoff) plus desktop client events (`workflow_approval_answered` and `workflow_run_opened`) in the [analytics catalog](../reference/analytics-events.md).
 
 ## Desktop canvas
 
-`apps/desktop/src/renderer/views/workflows/`. The canvas is React. Camera, edges and hit tests are pure functions. The add-node menu uses the same light and dark tokens as the rest of the app, not a separate color set for each kind. Note and shape colors stay the six user picks. Fit runs when a workflow is opened. An already-open canvas is not fitted again on an unrelated refresh. The script panel uses the script icon. There is no step sheet on the desktop: a node is edited on the canvas. Creating a workflow there starts from an empty graph.
+`apps/desktop/src/renderer/views/workflows/`. The canvas is React. Camera, edges and hit tests are pure functions. The add-node menu uses the same light and dark tokens as the rest of the app, not a separate color set for each kind. Note and shape colors stay the six user picks. Fit runs when a workflow is opened. An already-open canvas is not fitted again on an unrelated refresh. The script panel uses the script icon. There is no step sheet on the desktop: a node is edited on the canvas. Creating a workflow there starts from an empty graph. Inline chat cards (`WorkflowApprovalCard` and `WorkflowHandoffCard`) reuse `permission-card.css` primitives: numbered `decision-option` rows while pending that collapse to one `request-line` row on settlement, and terminal handoff cards with status, run number, `handoffDurationMs`, and a header `Open workflow` link.
 
 Platform differences go through `window.codync.platform` or the main process.
 

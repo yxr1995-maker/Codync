@@ -71,6 +71,10 @@ tags! {
     TriggerData => "trigger_data",
     /// A workflow step.
     Workflow => "workflow",
+    /// Explicit path and working-directory context for a workflow step.
+    WorkflowContext => "workflow_context",
+    /// Terminal outcome and handoff summary of a workflow run back to the initiating bot.
+    WorkflowHandoff => "workflow_handoff",
     /// Another agent taking over a turn the last one failed.
     Takeover => "takeover",
     /// What the failed agents did before the takeover, inside `Takeover`.

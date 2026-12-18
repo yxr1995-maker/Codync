@@ -94,11 +94,11 @@ pub fn draws(script: &str) -> Result<bool> {
 }
 
 pub fn agent_ids(script: &str) -> Result<Vec<String>> {
-    let agents = parse::check(script, &|_| BotState::Ok)?.agents;
-    if agents.iter().any(String::is_empty) {
+    let checked = parse::check(script, &|_| BotState::Ok)?;
+    if checked.aliased_agent || checked.agents.iter().any(String::is_empty) {
         bail!("this workflow can only call you: name this bot in every agent() call");
     }
-    Ok(agents)
+    Ok(checked.agents)
 }
 
 pub fn prepare(
@@ -204,7 +204,10 @@ fn emit_node(node: &Node, draft: &mut Draft<'_>) {
             let var = fresh(draft.seq);
             let bot = field_str(&node.fields, "botId").unwrap_or("");
             let task = field_str(&node.fields, "task").unwrap_or("");
-            let label = label_of(task);
+            let label = field_str(&node.fields, "label")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| label_of(task), str::to_owned);
             let text = text_expr(node, draft.graph, &draft.vars, draft.params, task);
             draft.lines.push(format!(
                 "const {var} = await agent({}, {text}, {{ label: {} }})",
@@ -281,6 +284,10 @@ fn text_expr(
         return format!("{} + {}", js_str(&format!("{task}\n\n")), all[0]);
     }
     let mut expr = String::new();
+    if !task.is_empty() {
+        expr.push_str(&js_str(&format!("{task}\n\n")));
+        expr.push_str(" + ");
+    }
     for (index, part) in all.iter().enumerate() {
         if index > 0 {
             expr.push_str(" + ");
@@ -525,5 +532,60 @@ mod tests {
         );
         let err = prepare(&script, &graph, "", &|_| BotState::Ok).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("nested"), "{err}");
+    }
+
+    #[test]
+    fn roundtrip_preserves_custom_label_and_multi_input_task_without_order_spiderweb() {
+        let t1 = manual("t1");
+        let a1 = node(
+            "a1".into(),
+            NodeKind::Agent,
+            300.0,
+            40.0,
+            field_map(&[("botId", json!("b1")), ("task", json!("Draft"))]),
+        );
+        let a2 = node(
+            "a2".into(),
+            NodeKind::Agent,
+            300.0,
+            200.0,
+            field_map(&[("botId", json!("b2")), ("task", json!("Review"))]),
+        );
+        let synth = node(
+            "a3".into(),
+            NodeKind::Agent,
+            600.0,
+            120.0,
+            field_map(&[
+                ("botId", json!("b3")),
+                ("task", json!("Synthesize findings")),
+                ("label", json!("Final Synthesizer")),
+            ]),
+        );
+        let original = Graph {
+            nodes: vec![t1, a1, a2, synth],
+            edges: vec![edge("t1", "a1", None), edge("t1", "a2", None), edge("a1", "a3", None), edge("a2", "a3", None)],
+            strokes: Vec::new(),
+        };
+        let generated = generate("Pipe", &original);
+        assert!(generated.contains("label: \"Final Synthesizer\""), "{generated}");
+        assert!(generated.contains("\"Synthesize findings\\n\\n\" + "), "{generated}");
+        assert!(draws(&generated).expect("draws"), "{generated}");
+
+        let base = Graph { nodes: vec![manual("t1")], edges: Vec::new(), strokes: Vec::new() };
+        let parsed = prepare(&generated, &base, "", &|_| BotState::Ok).expect("parsed");
+        let parsed_synth = parsed
+            .graph
+            .nodes
+            .iter()
+            .find(|n| field_str(&n.fields, "botId") == Some("b3"))
+            .expect("synth node present");
+        assert_eq!(parsed_synth.fields.get("task").and_then(Value::as_str), Some("Synthesize findings"));
+        assert_eq!(parsed_synth.fields.get("label").and_then(Value::as_str), Some("Final Synthesizer"));
+        assert!(
+            !parsed.graph.edges.iter().any(|e| e.to == parsed_synth.id && e.id.ends_with(":order")),
+            "data edges to synth must not emit redundant :order edges: {:?}",
+            parsed.graph.edges
+        );
     }
 }

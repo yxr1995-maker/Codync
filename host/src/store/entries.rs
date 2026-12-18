@@ -47,7 +47,8 @@ const OPEN_CARD: &str = "(kind = 'permission' AND json_extract(data, '$.status')
 /// failing.
 pub(super) const WAITING_CARD: &str = "(kind IN ('permission', 'notice') AND CASE WHEN json_valid(data) THEN
   ((json_extract(data, '$.status') = 'pending' AND (kind = 'permission' OR json_extract(data, '$.decision') = 1))
-    OR (kind = 'notice' AND json_extract(data, '$.connectionRequest.status') = 'pending'))
+    OR (kind = 'notice' AND json_extract(data, '$.connectionRequest.status') = 'pending')
+    OR (kind = 'notice' AND json_extract(data, '$.workflowApproval.status') = 'pending'))
   AND json_extract(data, '$.removed') IS NOT 1 END)";
 /// A finished agent message a chat's badge counts until it is read ([`CONTENT_REV`]). The index `entries_unread` holds
 /// only these rows, as `entries_waiting` does [`WAITING_CARD`]'s.
@@ -82,6 +83,7 @@ impl Entry {
                 "notice" => {
                     (self.data["decision"] == true && pending(&self.data["status"]))
                         || pending(&self.data["connectionRequest"]["status"])
+                        || pending(&self.data["workflowApproval"]["status"])
                 }
                 _ => false,
             }

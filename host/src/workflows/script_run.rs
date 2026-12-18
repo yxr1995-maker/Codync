@@ -143,7 +143,9 @@ fn replay_commit(hub: &Hub, run_id: &str, outcome: Result<ReplayBody>) -> Result
     match body {
         ReplayBody::Idle => Ok(()),
         ReplayBody::Failed(error) => {
-            finish(hub, &row, "failed", Some(&error), None)?;
+            let mut effects = Effects { agents: Vec::new(), pushes: Vec::new() };
+            finish(hub, &row, "failed", Some(&error), None, &mut effects)?;
+            run::dispatch_pushes(hub, &effects);
             hub.emit_workflow(
                 json!({"type": "workflow", "change": "run", "workflowId": row.workflow, "runId": run_id}),
             );
@@ -160,23 +162,36 @@ struct RunInfo {
     script: String,
     payload: String,
     status: String,
+    number: i64,
+    started_at: i64,
 }
 
 fn load_run(store: &crate::store::Store, id: &str) -> Result<Option<RunInfo>> {
     store.with_immediate(|tx| {
         let row = tx
             .query_row(
-                "SELECT r.workflow_id, w.title, r.script_text, COALESCE(r.payload, ''), r.status, COALESCE(r.exec, 'graph')
+                "SELECT r.workflow_id, w.title, r.script_text, COALESCE(r.payload, ''), r.status, COALESCE(r.exec, 'graph'), r.number, r.started_at
                  FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id WHERE r.id = ?1",
                 [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((workflow, title, script, payload, status, exec)) = row else { return Ok(None) };
+        let Some((workflow, title, script, payload, status, exec, number, started_at)) = row else { return Ok(None) };
         if exec != "script" {
             return Ok(None);
         }
-        Ok(Some(RunInfo { id: id.to_owned(), workflow, title, script, payload, status }))
+        Ok(Some(RunInfo { id: id.to_owned(), workflow, title, script, payload, status, number, started_at }))
     })
 }
 
@@ -811,8 +826,21 @@ fn apply(hub: &Hub, run: &RunInfo, host: &Host) -> Result<()> {
             effects.agents.push((fresh.bot.clone(), step.clone()));
         }
         if fresh.kind == "approval"
-            && let Some(bot) = anchor(hub, &run.workflow)
+            && fresh.fail.is_none()
+            && let Some(bot) = run::approval_target(hub, &run.workflow, None, Some(&run.script), Some(&run.id))
         {
+            let context = run::approval_context(&fresh.prompt, &run.payload);
+            run::post_approval_card(
+                hub,
+                &bot,
+                &run.workflow,
+                &run.title,
+                Some(&run.id),
+                &step,
+                &node,
+                &fresh.prompt,
+                context.as_deref(),
+            )?;
             effects.pushes.push(Push {
                 bot,
                 title: run.title.clone(),
@@ -834,21 +862,25 @@ fn apply(hub: &Hub, run: &RunInfo, host: &Host) -> Result<()> {
         );
     }
     let failed = host.fatal.clone().or(output_error);
+    let waiting_now = waiting(&hub.store, &run.id)?;
     let busy =
         host.fresh.iter().any(|fresh| fresh.fail.is_none() && (fresh.kind == "agent" || fresh.kind == "approval"))
-            || waiting(&hub.store, &run.id)?;
+            || waiting_now;
     if let Some(message) = failed {
         if busy {
             set_status(hub, &run.id, "running")?;
+            run::enable_async_wake(&hub.store, &run.id);
         } else {
-            finish(hub, run, "failed", Some(&message), None)?;
+            finish(hub, run, "failed", Some(&message), None, &mut effects)?;
         }
     } else if host.fresh.iter().any(|f| f.kind == "approval" && f.fail.is_none()) {
         set_status(hub, &run.id, "approval")?;
-    } else if host.fresh.iter().any(|f| f.kind == "agent" && f.fail.is_none()) || waiting(&hub.store, &run.id)? {
+        run::enable_async_wake(&hub.store, &run.id);
+    } else if host.fresh.iter().any(|f| f.kind == "agent" && f.fail.is_none()) || waiting_now {
         set_status(hub, &run.id, "running")?;
+        run::enable_async_wake(&hub.store, &run.id);
     } else {
-        finish(hub, run, "done", None, host.output.as_deref())?;
+        finish(hub, run, "done", None, host.output.as_deref(), &mut effects)?;
     }
     run::dispatch_agents(hub, &effects);
     run::dispatch_pushes(hub, &effects);
@@ -885,12 +917,9 @@ fn deliver_output(
         hub.add_entry_once(&format!("workflow-output-{step}"), &Lane::main(bot), EntryKind::Notice, turn, &data)?;
         return Ok(());
     }
-    if let Some(anchor) =
-        anchor(hub, &run.workflow).or_else(|| bot.trim().is_empty().then(String::new).filter(|id| !id.is_empty()))
+    if let Some(bot) = run::handoff_target(hub, &run.workflow, None, Some(&run.script), Some(&run.id))
+        .or_else(|| run::eligible_chat_bot(&hub.store, bot.trim()).then(|| bot.trim().to_owned()))
     {
-        let _ = anchor;
-    }
-    if let Some(bot) = anchor(hub, &run.workflow) {
         effects.pushes.push(Push {
             bot,
             title: run.title.clone(),
@@ -902,25 +931,6 @@ fn deliver_output(
         });
     }
     Ok(())
-}
-
-fn anchor(hub: &Hub, workflow: &str) -> Option<String> {
-    let graph = store::load(&hub.store, workflow).ok().flatten().map(|(_, graph)| graph)?;
-    graph
-        .nodes
-        .iter()
-        .find_map(|n| {
-            if n.kind != super::model::NodeKind::Agent {
-                return None;
-            }
-            let bot = super::model::field_str(&n.fields, "botId").unwrap_or("").trim().to_owned();
-            matches!(store::bot_state(&hub.store, &bot), BotState::Ok).then_some(bot)
-        })
-        .or_else(|| lead(hub))
-}
-
-fn lead(hub: &Hub) -> Option<String> {
-    hub.store.bots().ok()?.into_iter().find(|bot| bot.config.lead && !bot.deleted).map(|bot| bot.config.id)
 }
 
 fn replace_notes(hub: &Hub, run_id: &str, notes: &[Note], now: i64) -> Result<()> {
@@ -946,14 +956,66 @@ fn set_status(hub: &Hub, run_id: &str, status: &str) -> Result<()> {
     })
 }
 
-fn finish(hub: &Hub, run: &RunInfo, status: &str, error: Option<&str>, output: Option<&str>) -> Result<()> {
+fn latest_failed_step(store: &crate::store::Store, run_id: &str) -> Option<(String, Option<String>)> {
+    store
+        .with_immediate(|tx| {
+            tx.query_row(
+                "SELECT id, COALESCE(label, ''), node_id FROM workflow_steps
+                 WHERE run_id = ?1 AND status = 'failed'
+                 ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+                [run_id],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let label: String = r.get(1)?;
+                    let node_id: String = r.get(2)?;
+                    let title = if label.trim().is_empty() { Some(node_id) } else { Some(label) };
+                    Ok((id, title))
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .ok()
+        .flatten()
+}
+
+fn finish(
+    hub: &Hub,
+    run: &RunInfo,
+    status: &str,
+    error: Option<&str>,
+    output: Option<&str>,
+    effects: &mut Effects,
+) -> Result<()> {
+    let now = now_ms();
     hub.store.with_immediate(|tx| {
         tx.execute(
             "UPDATE workflow_runs SET status = ?2, error = ?3, output = ?4, ended_at = ?5, updated_at = ?5 WHERE id = ?1",
-            params![run.id, status, error, output, now_ms()],
+            params![run.id, status, error, output, now],
         )?;
         Ok(())
-    })
+    })?;
+    let failed_step = if status == "failed" { latest_failed_step(&hub.store, &run.id) } else { None };
+    let notify_already_queued = effects.pushes.iter().any(|p| !matches!(p.kind, AlertKind::NeedsInput));
+    run::finalize_run_handoff(
+        hub,
+        &run::HandoffInfo {
+            workflow_id: &run.workflow,
+            workflow_title: &run.title,
+            run_id: &run.id,
+            run_number: run.number,
+            status,
+            output,
+            error,
+            started_at: run.started_at,
+            ended_at: now,
+            failed_step_id: failed_step.as_ref().map(|(id, _)| id.as_str()),
+            failed_step_title: failed_step.as_ref().and_then(|(_, title)| title.as_deref()),
+            notify_already_queued,
+        },
+        effects,
+    );
+    Ok(())
 }
 
 fn returned(value: &JsValue, context: &mut Context) -> String {

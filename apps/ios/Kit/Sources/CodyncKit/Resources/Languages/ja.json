@@ -3520,5 +3520,8 @@
   "Choose a PNG, JPEG, or WebP image.": "PNG、JPEG、または WebP 画像を選択してください。",
   "Group avatar": "グループのアバター",
   "PNG, JPEG, or WebP up to 5 MiB.": "PNG、JPEG、または WebP（最大 5 MiB）。",
-  "Your avatar": "自分のアバター"
+  "Your avatar": "自分のアバター",
+  "Rejected": "却下済み",
+  "Open workflow": "ワークフローを開く",
+  "{count} done": "{count} 件完了"
 }

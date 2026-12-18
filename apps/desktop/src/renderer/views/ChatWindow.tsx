@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useListFlip } from '../lib/slide'
 import { alertAnalyticsKind } from '@shared/alerts'
+import type { WorkflowOpenSource } from '@shared/analytics'
 import type { WindowCommand } from '@shared/ipc'
 import { isSSHConnecting, showsChat as shouldShowChat } from '@shared/ssh-startup'
 import { sidebarMinWidth } from '@shared/chat-layout'
@@ -17,7 +18,7 @@ import { NO_BAR_SLOTS, WindowBar, WindowBarSlots } from './WindowBar'
 import { Text } from '../components/Text'
 import { useModels } from '../lib/observable'
 import { prefs, stepTextSize, usePref, DEFAULT_TEXT_SIZE } from '../lib/prefs'
-import { chatsDot, threadsDot } from '../lib/notification-dot'
+import { chatsDot, threadsDot, workflowsDot } from '../lib/notification-dot'
 import { limitSectionName, sectionName } from '../lib/roster-sections'
 import { useApp, StoreContext } from '../store/context'
 import { analytics } from '../store/analytics'
@@ -28,7 +29,7 @@ import type { BotStore } from '../store/bot-store'
 import { useComputerRoster } from '../store/computer-roster'
 import { withOlderThreads } from '../store/older-threads'
 import { BotRoster } from './BotRoster'
-import { NavRail, OpenBot, OpenExtensions, OpenThread, pageIcon, type AppPage } from './NavRail'
+import { NavRail, OpenBot, OpenExtensions, OpenThread, OpenWorkflow, pageIcon, type AppPage } from './NavRail'
 import { ThreadDetail, ThreadList, canStartThread, type ThreadPick } from './ThreadsPage'
 import { botItems, threadItems, workflowItems } from './search-items'
 import { ComputerFilterHeader, computerSelection } from './ComputerFilterHeader'
@@ -85,7 +86,7 @@ function openRef(app: AppModel, key: string) {
 /** The workflow a clicked notification opens, or null when it opens its bot's chat. */
 function alertWorkflow(c: Extract<WindowCommand, { kind: 'openAlert' }>) {
   const ref = parseRef(c.ref)
-  return ref && c.workflowId ? { computerId: ref.computerId, workflowId: c.workflowId } : null
+  return ref && c.workflowId ? { computerId: ref.computerId, workflowId: c.workflowId, ...(c.runId ? { runId: c.runId } : {}) } : null
 }
 
 export function ChatWindow() {
@@ -305,6 +306,7 @@ function ChatSplitView() {
   const railDots = {
     bots: chatsDot(visibleRoster.map((i) => i.bot)),
     threads: threadsDot(threadRoster.flatMap((of) => of.bot.work)),
+    workflows: workflowsDot(stores.flatMap((s) => s.workflows)),
     extensions: stores.some((s) => s.setupNotices.some((n) => n.state === 'failed')) ? 'failed' as const : null,
   }
   /** The thread `threadId` of the bot `ref` names (a key), on the Threads page: a clicked alert of a thread's. Looked
@@ -371,10 +373,11 @@ function ChatSplitView() {
     setWorkflowsOf(computerId)
     setWorkflowFocus({ create: true })
   }
-  const openWorkflows = (computerId: string, workflowId?: string) => {
+  const openWorkflows = (computerId: string, workflowId?: string, runId?: string, from?: WorkflowOpenSource) => {
+    if (workflowId && from) analytics.track({ event: 'workflow_run_opened', from })
     unfoldWorkflows(computerId)
     setWorkflowsOf(computerId)
-    setWorkflowFocus(workflowId ? { id: workflowId } : null)
+    setWorkflowFocus(workflowId ? { id: workflowId, ...(runId ? { runId } : {}) } : null)
     setPage('workflows')
   }
   // A new object each time, so opening the same tab again still turns Extensions to it.
@@ -417,7 +420,7 @@ function ChatSplitView() {
         if (c.kind === 'openBot') setPage('bots')
         if (c.kind === 'openAlert') {
           const workflow = alertWorkflow(c)
-          if (workflow) openWorkflows(workflow.computerId, workflow.workflowId)
+          if (workflow) openWorkflows(workflow.computerId, workflow.workflowId, workflow.runId, 'notification')
           else if (c.threadId) openThread(c.ref, c.threadId)
           else setPage('bots')
         }
@@ -645,6 +648,7 @@ function ChatSplitView() {
     <OpenExtensions.Provider value={openExtensions}>
     <OpenBot.Provider value={openBot}>
     <OpenThread.Provider value={openTask}>
+    <OpenWorkflow.Provider value={openWorkflows}>
     <div className={`split ${context ? 'covered' : ''}`}>
       <WindowBar
         back={step(visits, -1) ? () => travel(-1) : null}
@@ -815,6 +819,7 @@ function ChatSplitView() {
       <Dialog open={errorMessage !== null} title={tr('Something went wrong')} message={errorMessage} actions={[]} cancel="OK" onClose={() => app.clearErrors()} />
       <SignInCodeDialog />
     </div>
+    </OpenWorkflow.Provider>
     </OpenThread.Provider>
     </OpenBot.Provider>
     </OpenExtensions.Provider>

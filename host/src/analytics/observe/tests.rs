@@ -850,3 +850,20 @@ fn a_threads_options_report_what_changed_and_where_it_went() {
     let refused = crate::analytics::Refused::error("read_only", "a plan thread is read only");
     assert_eq!(failed(event, p, &refused).map(|(_, p)| p["error"].clone()), Some(json!("read_only")));
 }
+
+#[test]
+fn workflow_step_decided_omits_step_id_and_captures_outcome_and_refusal() {
+    let b = json!({"stepId": "secret-step-123", "approved": true});
+    let (event, p) = observe(&Caller::Local, "decideWorkflowStep", &b).expect("tracked");
+    assert_eq!(event, Event::WorkflowStepDecided);
+    let ok = Value::Object(answered(event, p.clone(), &json!({})).expect("reported"));
+    assert_eq!(ok, json!({"client": "local", "approved": true, "outcome": "decided"}));
+    assert!(!ok.to_string().contains("secret-step-123"));
+
+    let refused = crate::analytics::Refused::error("not_found", "This step was deleted");
+    let (_, failed_props) = failed(event, p, &refused).expect("reported");
+    assert_eq!(
+        Value::Object(failed_props),
+        json!({"client": "local", "approved": true, "outcome": "failed", "error": "not_found"})
+    );
+}

@@ -7,6 +7,7 @@ import type { Dot } from '@shared/dot'
 import { AnchoredMenu, type MenuItem } from '../components/Menu'
 import { useModel } from '../lib/observable'
 import type { BotRef } from '../lib/bot-ref'
+import type { WorkflowOpenSource } from '@shared/analytics'
 import { useTr } from '../lib/use-language'
 import { useAccount } from '../store/account'
 import { useApp } from '../store/context'
@@ -26,6 +27,8 @@ export const OpenBot = createContext<((ref: BotRef) => void) | null>(null)
 /** Opens a task's thread on the Threads page, from deep in a view (a plan's links, a `Planning · …` notice whose thread
  * the chat's panel can't show). */
 export const OpenThread = createContext<((ref: BotRef, taskId: string) => Promise<boolean>) | null>(null)
+/** Opens a workflow (and optionally one run) on the Workflows page, from a chat workflow card. */
+export const OpenWorkflow = createContext<((computerId: string, workflowId: string, runId?: string, from?: WorkflowOpenSource) => void) | null>(null)
 
 export type AppPage = NativePage | 'settings'
 

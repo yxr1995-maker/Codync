@@ -374,6 +374,17 @@ pub enum Reported {
         reason: PlanReason,
         at: PlanPickedAt,
     },
+    /// A workflow approval card was answered from a chat row (`approved`, `outcome`, and `error` on failure).
+    WorkflowApprovalAnswered {
+        approved: bool,
+        outcome: WorkflowApprovalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WorkflowApprovalFailure>,
+    },
+    /// A workflow or run was opened from a chat card, desktop alert, or the run history list (`from`).
+    WorkflowRunOpened {
+        from: WorkflowOpenSource,
+    },
 }
 
 // Value lists. A value a newer client adds arrives as `other` instead of being refused.
@@ -698,6 +709,14 @@ pub enum Screen {
     AllWork,
     /// A thread's Usage, from its header's plan usage ring.
     ThreadUsage,
+    Workflows,
+    Workflow,
+    #[serde(rename = "workflowRun")]
+    WorkflowRun,
+    #[serde(rename = "workflowEditor")]
+    WorkflowEditor,
+    #[serde(rename = "workflowStep")]
+    WorkflowStep,
     #[serde(other)]
     Other,
 }
@@ -1101,6 +1120,39 @@ pub enum ClaimFailure {
     Other,
 }
 
+/// How answering a workflow approval card in chat ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowApprovalOutcome {
+    Answered,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+/// Why answering a workflow approval card in chat failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowApprovalFailure {
+    NotFound,
+    Refused,
+    Network,
+    #[serde(other)]
+    Other,
+}
+
+/// Where a workflow or run was opened from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowOpenSource {
+    ApprovalCard,
+    HandoffCard,
+    Notification,
+    History,
+    #[serde(other)]
+    Other,
+}
+
 impl Track {
     /// The body to send for `event`, as `app` (what the terminal UI posts).
     pub fn body(app: App, event: Reported) -> Value {
@@ -1401,6 +1453,21 @@ mod tests {
                 json!({"event": "reach_account_answered", "app": "desktop", "outcome": "failed", "error": "refused"}),
                 Event::ReachAccountAnswered,
             ),
+            (
+                json!({"event": "workflow_approval_answered", "app": "desktop", "approved": true, "outcome": "answered"}),
+                Event::WorkflowApprovalAnswered,
+            ),
+            (
+                json!({"event": "workflow_approval_answered", "app": "desktop", "approved": false, "outcome": "failed", "error": "not_found"}),
+                Event::WorkflowApprovalAnswered,
+            ),
+            (
+                json!({"event": "workflow_run_opened", "app": "desktop", "from": "approval_card"}),
+                Event::WorkflowRunOpened,
+            ),
+            (json!({"event": "screen_viewed", "app": "desktop", "screen": "workflows"}), Event::ScreenViewed),
+            (json!({"event": "screen_viewed", "app": "desktop", "screen": "workflowEditor"}), Event::ScreenViewed),
+            (json!({"event": "screen_viewed", "app": "desktop", "screen": "workflowRun"}), Event::ScreenViewed),
         ];
         for (body, event) in cases {
             let mut expected = body.clone();

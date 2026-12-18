@@ -4,6 +4,7 @@
 
 import { topDot, type Dot } from '../../shared/dot.ts'
 import type { WorkTask } from '../../shared/work.ts'
+import type { WorkflowSummary } from '../views/workflows/workflow.ts'
 
 /** A thread row's mark at its end: one of the dots (`failedSeen`: the coral dimmed, a failure already looked at),
  * working, waiting, or nothing (done, seen). */
@@ -60,3 +61,7 @@ export function foldedGroupMark<R extends Row>(rows: R[]): { mark: ThreadMark; f
 
 /** The Bots rail entry's dot, a folded section's or a folded computer's: the highest of their bots' chats. */
 export const chatsDot = (bots: Iterable<{ dot: Dot | null }>): Dot | null => topDot([...bots].map((b) => b.dot))
+
+/** The Workflows rail entry's dot: amber while any workflow run waits for user approval. */
+export const workflowsDot = (workflows: Iterable<Pick<WorkflowSummary, 'running'>>): Dot | null =>
+  topDot([...workflows].map((w) => (w.running === 'approval' ? 'needsYou' : null)))

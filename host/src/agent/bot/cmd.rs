@@ -33,6 +33,10 @@ pub enum Cmd {
     WorkflowStop {
         step_id: String,
     },
+    /// A workflow run started by this bot ended: hand off its outcome in the bot's chat.
+    WorkflowHandoff {
+        prompt: String,
+    },
     /// One of the bot's tasks looks stuck (`chat::work::watch`): a turn in its chat to look at it.
     Watchdog(crate::chat::work::Stuck),
     /// A thread answered the bot's question (`tell_thread`'s `reply`), or asks the bot something (`ask_chat`): a turn
@@ -199,6 +203,7 @@ pub(super) enum Queued {
     FollowUp(String),
     TaskReport(crate::chat::work::Report),
     WorkflowStep(String),
+    WorkflowHandoff(String),
     Watchdog(crate::chat::work::Stuck),
     TaskAnswer {
         prompt: String,
@@ -242,13 +247,16 @@ pub(super) enum HostTurn {
     /// A thread's answer to the bot's question (`tell_thread`'s `reply`), or a thread's question (`ask_chat`)
     /// (`Cmd::TaskAnswer`): the bot acts on it, which alerts like a reply. A restart doesn't resume it.
     TaskAnswer,
+    /// A bot-initiated workflow run settled (`Cmd::WorkflowHandoff`): the initiating bot tells the user or moves on.
+    /// A restart doesn't resume it because the persistent handoff notice card is already in the chat.
+    WorkflowHandoff,
 }
 
 impl HostTurn {
     /// Whether a host restart in the middle of it resumes it.
     pub(super) fn resumed(self) -> bool {
         match self {
-            Self::Opening | Self::TaskReport | Self::Watchdog | Self::TaskAnswer => false,
+            Self::Opening | Self::TaskReport | Self::Watchdog | Self::TaskAnswer | Self::WorkflowHandoff => false,
             Self::FollowUp => true,
         }
     }
@@ -257,14 +265,14 @@ impl HostTurn {
     pub(super) fn alerts(self) -> bool {
         match self {
             Self::Opening => false,
-            Self::FollowUp | Self::TaskReport | Self::Watchdog | Self::TaskAnswer => true,
+            Self::FollowUp | Self::TaskReport | Self::Watchdog | Self::TaskAnswer | Self::WorkflowHandoff => true,
         }
     }
 
     /// What `turn_finished` reports as its source.
     pub(super) fn source(self) -> TurnSource {
         match self {
-            Self::Opening | Self::TaskReport | Self::TaskAnswer => TurnSource::Host,
+            Self::Opening | Self::TaskReport | Self::TaskAnswer | Self::WorkflowHandoff => TurnSource::Host,
             Self::FollowUp => TurnSource::FollowUp,
             Self::Watchdog => TurnSource::Watchdog,
         }

@@ -3520,5 +3520,8 @@
   "Choose a PNG, JPEG, or WebP image.": "PNG, JPEG 또는 WebP 이미지를 선택하세요.",
   "Group avatar": "그룹 아바타",
   "PNG, JPEG, or WebP up to 5 MiB.": "PNG, JPEG 또는 WebP, 최대 5 MiB.",
-  "Your avatar": "내 아바타"
+  "Your avatar": "내 아바타",
+  "Rejected": "거절됨",
+  "Open workflow": "워크플로 열기",
+  "{count} done": "{count}개 완료"
 }

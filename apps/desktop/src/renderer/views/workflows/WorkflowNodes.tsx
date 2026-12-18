@@ -67,7 +67,7 @@ export function WorkflowNodes({ graph, selected, steps, readOnly, now, onEdit, o
             <div className="workflow-label">
               {mine != null ? <Text size="caption" weight="semibold" mono>{mine}</Text> : null}
               <Icon name={kind?.icon ?? 'circle'} size={12} />
-              <Text size="caption" weight="semibold">{tr(kind?.title ?? node.kind)}</Text>
+              <Text size="caption" weight="semibold">{(node.kind === 'agent' && fieldString(node.fields, 'label').trim()) || tr(kind?.title ?? node.kind)}</Text>
               {parents ? <Text className="workflow-parent" size="caption" mono tone="tertiary">{parents}</Text> : null}
             </div>
             <WorkflowFields node={node} readOnly={readOnly || node.locked} onChange={onEdit} />

@@ -298,6 +298,10 @@ fn alert_event(
     }
     if let Some(link) = link {
         alert["workflowId"] = link.workflow.clone().into();
+        if let Some(run) = &link.run {
+            alert["runId"] = run.clone().into();
+        }
+        alert["stepId"] = link.step.clone().into();
     }
     json!({"type": "alert", "alert": alert})
 }

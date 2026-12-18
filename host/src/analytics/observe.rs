@@ -328,6 +328,10 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
         "deleteRoutine" => Event::RoutineDeleted,
         "runRoutine" => Event::RoutineRun,
         "retryRoutineRun" => Event::RoutineRetried,
+        "decideWorkflowStep" => {
+            p.insert("approved".into(), (b["approved"] == true).into());
+            Event::WorkflowStepDecided
+        }
         "continueChain" => Event::ChainContinued,
         // ✕ on a waiting follow-up; the bot's own cancel and its Stop report from `routines::follow_up`.
         "cancelFollowUp" => {
@@ -726,6 +730,9 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
         Event::PluginLifecycle if p.get("action").and_then(Value::as_str) == Some("installed") => {
             p.insert("enabled".into(), (answer["plugin"]["enabled"] == true).into());
         }
+        Event::WorkflowStepDecided => {
+            p.insert("outcome".into(), "decided".into());
+        }
         _ => {}
     }
     Some(p)
@@ -773,6 +780,7 @@ pub fn failed(event: Event, mut p: Map<String, Value>, error: &anyhow::Error) ->
         | Event::ThreadOptionsSet
         | Event::ThreadRenamed
         | Event::ArtifactPublished
+        | Event::WorkflowStepDecided
         | Event::TeamManaged => Some(refused(event, p, crate::analytics::category(error))),
         Event::SettingChanged if p.get("setting").and_then(Value::as_str) == Some(VOICE_SERVER) => {
             Some(refused(event, p, crate::analytics::category(error)))

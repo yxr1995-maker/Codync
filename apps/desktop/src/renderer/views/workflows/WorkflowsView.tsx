@@ -9,7 +9,7 @@ import { useModel } from '../../lib/observable'
 import { prefs, usePref } from '../../lib/prefs'
 import { WindowBarSlots } from '../WindowBar'
 import { useTr } from '../../lib/use-language'
-import { useScreenViewed } from '../../store/analytics'
+import { analytics, useScreenViewed } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { createWorkflow, deleteWorkflow, fetchWorkflow, fetchWorkflowRun, renameWorkflow, restoreWorkflowVersion, retryWorkflowStep, runWorkflowStep, saveWorkflowGraph, saveWorkflowScript, setWorkflowEnabled, startWorkflowRun, stopWorkflowRun, stopWorkflowStep, decideWorkflowStep, workflowRuns, workflowVersion, workflowVersions } from './api'
 import { UndoStack } from './history'
@@ -31,7 +31,7 @@ const CANVAS_MIN = 320
 type Phase = 'begin' | 'change' | 'end' | 'text'
 
 /** What the page's list asks the canvas for: a workflow to show, or a new one. A new object each time, so asking again counts. */
-export type WorkflowFocus = { id: string } | { create: true }
+export type WorkflowFocus = { id: string; runId?: string } | { create: true }
 
 /**
  * One computer's workflow on the canvas. `focus`: what the list asked for, done once (`onFocused` lets it go);
@@ -84,6 +84,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
   const inflight = useRef<Promise<FlushResult> | null>(null)
   const previewRef = useRef<WorkflowVersion | null>(null)
   const runIdRef = useRef<string | null>(null)
+  const pendingRunRef = useRef<string | null>(focus && 'id' in focus ? focus.runId ?? null : null)
   const followRef = useRef(true)
   graphRef.current = graph
   const bar = useContext(WindowBarSlots)
@@ -110,7 +111,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
     if (!focus) return
     onFocused()
     if ('create' in focus) void create()
-    else open(focus.id)
+    else open(focus.id, focus.runId)
   }, [focus])
 
   useEffect(() => onShown(selected), [selected])
@@ -174,6 +175,12 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
         if (cancel) return
         setRuns(page.runs)
         setHasMore(page.hasMore)
+        const targetRunId = pendingRunRef.current
+        pendingRunRef.current = null
+        if (targetRunId) {
+          await showRun(targetRunId)
+          return
+        }
         const open = page.runs.find((run) => run.status === 'running' || run.status === 'approval' || run.status === 'stopping')
         if (open) {
           const { run } = await fetchWorkflowRun(client, open.id)
@@ -322,12 +329,18 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
     }
   }
 
-  const open = (id: string) => {
+  const open = (id: string, runId?: string) => {
     const previous = selected
+    pendingRunRef.current = runId ?? null
     void (async () => {
       if (previous && previous !== id && (await settle()) === 'failed') return
       hold.current = false
       setNotice(null)
+      if (previous === id && runId) {
+        pendingRunRef.current = null
+        await showRun(runId)
+        return
+      }
       setSelected(id)
     })()
   }
@@ -350,6 +363,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
         hasMore={hasMore}
         followLive={viewed === null}
         viewing={viewed}
+        outcomeRun={viewed && !followRef.current ? viewed : !live ? liveRun : null}
         versions={versions}
         previewId={previewId}
         previewLabel={versionLabelText}
@@ -368,7 +382,10 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
         onRun={() => void run()}
         onStop={() => void stop()}
         onLatest={() => { followRef.current = true; runIdRef.current = null; setViewed(null); sync(selected, dirtyRef.current) }}
-        onRunOpen={(id) => void showRun(id)}
+        onRunOpen={(id) => {
+          analytics.track({ event: 'workflow_run_opened', from: 'history' })
+          void showRun(id)
+        }}
         onOlder={() => void older()}
         onLoadVersions={() => void loadVersions()}
         onPreview={(version) => void preview(version)}
@@ -660,6 +677,6 @@ function runTone(status: string): 'text' | 'added' | 'danger' | 'attention' | 's
 
 function upsertRun(current: RunSummary[], run: RunSummary): RunSummary[] {
   const next = current.filter((item) => item.id !== run.id)
-  next.push({ id: run.id, number: run.number, source: run.source, status: run.status, startedAt: run.startedAt, endedAt: run.endedAt, error: run.error })
+  next.push({ id: run.id, number: run.number, source: run.source, status: run.status, startedAt: run.startedAt, endedAt: run.endedAt, error: run.error, output: run.output })
   return next.sort((a, b) => b.number - a.number)
 }

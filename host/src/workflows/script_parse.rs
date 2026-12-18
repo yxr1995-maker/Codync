@@ -36,6 +36,8 @@ pub struct Checked {
     pub kind: Kind,
     /// Bot ids named by `agent()`. An empty id is a call whose bot is not a string literal.
     pub agents: Vec<String>,
+    /// `true` when `agent` appeared outside a direct `agent(...)` call (e.g. `const run = agent`).
+    pub aliased_agent: bool,
 }
 
 pub struct Step {
@@ -137,7 +139,8 @@ fn parse_checked(script: &str) -> Result<Checked> {
     let module = parser
         .parse_module(&boa_ast::scope::Scope::new_global(), &mut interner)
         .map_err(|_| anyhow::anyhow!("This script couldn't be read"))?;
-    let mut forbidden = Forbid { interner: &interner, declared: HashSet::new(), agents: Vec::new() };
+    let mut forbidden =
+        Forbid { interner: &interner, declared: HashSet::new(), agents: Vec::new(), aliased_agent: false };
     forbidden.module(&module)?;
     for (_, schema) in &forbidden.agents {
         if let Some(schema) = schema {
@@ -155,7 +158,7 @@ fn parse_checked(script: &str) -> Result<Checked> {
         None => Kind::Dynamic,
     };
     let agents = forbidden.agents.into_iter().map(|(bot, _)| bot).collect();
-    Ok(Checked { meta, kind, agents })
+    Ok(Checked { meta, kind, agents, aliased_agent: forbidden.aliased_agent })
 }
 
 /// Bracket depth outside strings and comments. The recursive parser never sees a deeper tree.
@@ -315,6 +318,7 @@ struct Forbid<'a> {
     interner: &'a Interner,
     declared: HashSet<String>,
     agents: Vec<(String, Option<Value>)>,
+    aliased_agent: bool,
 }
 
 impl Forbid<'_> {
@@ -587,9 +591,11 @@ impl Forbid<'_> {
     }
 
     fn call(&mut self, call: &Call) -> Result<()> {
+        let mut direct_agent = false;
         if let Expression::Identifier(id) = call.function() {
             let name = self.text(id.sym());
             if name == "agent" {
+                direct_agent = true;
                 let bot = call.args().first().and_then(|arg| string_lit(arg, self.interner)).unwrap_or_default();
                 let schema = call.args().get(2).and_then(|arg| object_schema(arg, self.interner));
                 self.agents.push((bot, schema));
@@ -598,7 +604,9 @@ impl Forbid<'_> {
                 bail!("This script uses \"{name}\", which isn't available");
             }
         }
-        self.expr(call.function())?;
+        if !direct_agent {
+            self.expr(call.function())?;
+        }
         for arg in call.args() {
             self.expr(arg)?;
         }
@@ -609,6 +617,9 @@ impl Forbid<'_> {
         let name = self.text(id.sym());
         if FORBIDDEN.contains(&name.as_str()) || name == "workflow" || name == "budget" {
             bail!("This script uses \"{name}\", which isn't available");
+        }
+        if name == "agent" {
+            self.aliased_agent = true;
         }
         if self.declared.contains(&name) || ALLOWED.contains(&name.as_str()) {
             return Ok(());
@@ -826,19 +837,18 @@ fn static_const(
     if call.args().get(2).is_some_and(|arg| !label_only(arg, interner)) {
         return false;
     }
+    let label = call.args().get(2).and_then(|arg| object_label(arg, interner)).filter(|s| !s.trim().is_empty());
     let mut inputs = text_in;
     if let Some(branch) = branch {
         inputs.push(Input::Branch(branch));
     }
     let task = task_of(&inputs);
+    let mut fields = field_map(&[("botId", json_str(&bot)), ("task", json_str(&task))]);
+    if let Some(label) = label {
+        fields.insert("label".into(), json_str(&label));
+    }
     record(
-        Step {
-            hint,
-            kind: NodeKind::Agent,
-            fields: field_map(&[("botId", json_str(&bot)), ("task", json_str(&task))]),
-            name: Some(name.to_owned()),
-            inputs,
-        },
+        Step { hint, kind: NodeKind::Agent, fields, name: Some(name.to_owned()), inputs },
         &mut walk.steps,
         gates,
         order,
@@ -852,6 +862,28 @@ struct Order {
     /// A condition branch produced an effect. A later step cannot wait for both sides.
     alt: bool,
     effects: u32,
+}
+
+/// Whether `target` (directly or transitively) already depends on `ancestor` in `steps`.
+fn step_depends_on(steps: &[Step], target: &str, ancestor: &str, seen: &mut HashSet<String>) -> bool {
+    if !seen.insert(target.to_owned()) {
+        return false;
+    }
+    let Some(step) = steps.iter().find(|s| s.name.as_deref() == Some(target)) else {
+        return false;
+    };
+    step.inputs.iter().any(|input| match input {
+        Input::Var(name) | Input::Wait(name) => name == ancestor || step_depends_on(steps, name, ancestor, seen),
+        Input::Args | Input::Branch(_) => false,
+    })
+}
+
+fn inputs_reach(steps: &[Step], inputs: &[Input], ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    inputs.iter().any(|input| match input {
+        Input::Var(name) | Input::Wait(name) => name == ancestor || step_depends_on(steps, name, ancestor, &mut seen),
+        Input::Args | Input::Branch(_) => false,
+    })
 }
 
 /// An awaited step waits for the awaited step before it. A condition's two sides stay
@@ -868,7 +900,7 @@ fn record(mut step: Step, steps: &mut Vec<Step>, gates: &mut Vec<String>, order:
             step.name = Some(format!("::step{}", steps.len()));
         }
         if let Some(name) = order.prev.clone()
-            && !step.inputs.iter().any(|input| matches!(input, Input::Var(got) | Input::Wait(got) if got == &name))
+            && !inputs_reach(steps, &step.inputs, &name)
         {
             step.inputs.insert(0, Input::Wait(name));
         }
@@ -884,7 +916,7 @@ fn record(mut step: Step, steps: &mut Vec<Step>, gates: &mut Vec<String>, order:
         if own.as_deref() == Some(gate.as_str()) {
             continue;
         }
-        if !step.inputs.iter().any(|input| matches!(input, Input::Var(name) | Input::Wait(name) if name == gate)) {
+        if !inputs_reach(steps, &step.inputs, gate) {
             step.inputs.push(Input::Wait(gate.clone()));
         }
     }
@@ -945,27 +977,46 @@ fn text_input(expr: &Expression, interner: &Interner, names: &HashSet<String>) -
 }
 
 fn fan_in(expr: &Expression, interner: &Interner, names: &HashSet<String>) -> Option<Vec<Input>> {
-    let mut flat = Vec::new();
-    flatten_plus(expr, &mut flat);
+    enum FlatPart<'a> {
+        Str(String),
+        Expr(&'a Expression),
+    }
+
+    let mut raw = Vec::new();
+    flatten_plus(expr, &mut raw);
+    let mut flat: Vec<FlatPart<'_>> = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(s) = string_lit(item, interner) {
+            if let Some(FlatPart::Str(prev)) = flat.last_mut() {
+                prev.push_str(&s);
+            } else {
+                flat.push(FlatPart::Str(s));
+            }
+        } else {
+            flat.push(FlatPart::Expr(item));
+        }
+    }
     if flat.len() < 4 || !flat.len().is_multiple_of(2) {
         return None;
     }
     let mut inputs = Vec::new();
-    let mut index = 1;
     let mut i = 0;
+    let mut index = 1;
     while i < flat.len() {
-        let literal = string_lit(flat[i], interner)?;
-        let expected = if index == 1 { format!("Input {index}:\n") } else { format!("\n\nInput {index}:\n") };
-        if literal != expected {
+        let FlatPart::Str(literal) = &flat[i] else { return None };
+        if index == 1 {
+            let prefix = literal.strip_suffix("Input 1:\n")?;
+            if !prefix.is_empty() {
+                inputs.push(Input::Var(format!("__task__{prefix}")));
+            }
+        } else if literal != &format!("\n\nInput {index}:\n") {
             return None;
         }
         i += 1;
-        if i >= flat.len() {
-            return None;
-        }
-        if is_args(flat[i], interner) {
+        let FlatPart::Expr(node_expr) = flat[i] else { return None };
+        if is_args(node_expr, interner) {
             inputs.push(Input::Args);
-        } else if let Expression::Identifier(id) = flat[i] {
+        } else if let Expression::Identifier(id) = node_expr {
             let name = text(interner, id.sym());
             if !names.contains(&name) {
                 return None;
@@ -1010,8 +1061,20 @@ fn label_only(expr: &Expression, interner: &Interner) -> bool {
     if props.len() != 1 {
         return false;
     }
-    let PropertyDefinition::Property(key, _) = &props[0] else { return false };
+    let PropertyDefinition::Property(key, value) = &props[0] else { return false };
     key.literal().and_then(|sym| interner.resolve_expect(sym).utf8()) == Some("label")
+        && string_lit(value, interner).is_some()
+}
+
+fn object_label(expr: &Expression, interner: &Interner) -> Option<String> {
+    let Expression::ObjectLiteral(object) = expr else { return None };
+    for prop in object.properties() {
+        let PropertyDefinition::Property(key, value) = prop else { continue };
+        if key.literal().and_then(|sym| interner.resolve_expect(sym).utf8()) == Some("label") {
+            return string_lit(value, interner);
+        }
+    }
+    None
 }
 
 fn static_effect(

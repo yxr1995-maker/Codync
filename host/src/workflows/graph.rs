@@ -163,7 +163,7 @@ fn check_fields(node: &Node, bots: &impl Fn(&str) -> BotState) -> Result<()> {
     let allowed: &[&str] = match node.kind {
         NodeKind::Trigger => &["trigger", "timezone"],
         NodeKind::Prompt => &["text"],
-        NodeKind::Agent => &["botId", "task"],
+        NodeKind::Agent => &["botId", "task", "label"],
         NodeKind::Condition => &["op", "value"],
         NodeKind::Approval => &["question"],
         NodeKind::Output => &["target", "botId"],

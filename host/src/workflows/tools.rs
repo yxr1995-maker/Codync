@@ -12,14 +12,14 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-pub const INSTRUCTIONS: &str = "Workflows you created on this computer are graphs you can also read and rewrite as a script. list_workflows and read_workflow show only yours. save_workflow and run_workflow wait for the user to allow them, and a new workflow starts enabled. Every agent() call names your own bot; an empty or another bot's id is refused. For another bot's workflow, ask that bot with message_bot. Use list_workflows and read_workflow before changing one. save_workflow sends the whole script and the revision you read; a conflict means someone else saved first, so read it again. A save changes the next run, not the one already going. Do not put webhook secrets in the script. In a thread the user opened beside one workflow to build it, these tools work on that workflow only: read_workflow without an id reads it and lists the bots on this computer, and its agent() calls may name any of those bots. Keep the script one the canvas can draw: the shape read_workflow gives, one `// @node` line and one `await agent(botId, text, { label })` per step, a step's task at the start of its text (\"Task\\n\\n\" + step1); save_workflow refuses any other. Save once the user has said what to change.";
+pub const INSTRUCTIONS: &str = "Workflows you created on this computer are graphs you can also read and rewrite as a script. list_workflows and read_workflow show only yours. save_workflow and run_workflow wait for the user to allow them, and a new workflow starts enabled unless `draft: true` is passed (disabled drafts may reference other bots and stay disabled until enabled by the user). Without `draft: true`, every agent() call names your own bot; an empty or another bot's id is refused. When executing workflow steps, let the workflow engine invoke subsequent steps rather than messaging downstream workflow bots with message_bot. Use list_workflows and read_workflow before changing one. save_workflow sends the whole script and the revision you read; a conflict means someone else saved first, so read it again. A save changes the next run, not the one already going. Do not put webhook secrets in the script. In a thread the user opened beside one workflow to build it, these tools work on that workflow only: read_workflow without an id reads it and lists the bots on this computer, and its agent() calls may name any of those bots. Keep the script one the canvas can draw: the shape read_workflow gives, one `// @node` line and one `await agent(botId, text, { label })` per step, a step's task at the start of its text (\"Task\\n\\n\" + step1); save_workflow refuses any other. Save once the user has said what to change.";
 
 pub fn tools() -> Value {
     json!([
         {"name":"list_workflows","description":"List this bot's workflows.","inputSchema":{"type":"object","properties":{}}},
         {"name":"read_workflow","description":"Read one of this bot's workflows, including its script and revision.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
         {"name":"save_workflow","description":"Replace one of this bot's scripts, after the user allows it. Send baseRevision from read_workflow. Omit id to create one.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"baseRevision":{"type":"integer"},"script":{"type":"string"},"title":{"type":"string"},"draft":{"type":"boolean","description":"Save as a disabled draft workflow (enabled=false). Drafts may reference other valid bots on this computer and remain disabled until explicitly enabled."},"triggers":{"type":"array","items":{"type":"object"},"description":"The workflow's triggers, each {\"id\":\"t1\",\"kind\":\"trigger\",\"at\":{\"x\":80,\"y\":80},\"fields\":{\"trigger\":\"manual\"}} (\"schedule\" or \"webhook\" in the place of \"manual\"); left out, they stay as they are"}},"required":["script"]}},
-        {"name":"run_workflow","description":"Start one of this bot's workflows, after the user allows it. Fails when one run is already open.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"input":{"type":"string"}},"required":["id"]}}
+        {"name":"run_workflow","description":"Start one of this bot's workflows, after the user allows it. Fails when one run is already open.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"input":{"type":"string","description":"Task text or initial payload passed to the workflow run."},"paths":{"type":"array","items":{"type":"string"},"description":"Optional target repository/file paths to carry into every workflow step's context."},"cwd":{"type":"string","description":"Optional working directory path to carry into workflow step context."}},"required":["id"]}}
     ])
 }
 
@@ -89,6 +89,7 @@ async fn bound(
             workflows.save_script(hub, workflow, base, Some(script), triggers.as_ref())
         }
         "run_workflow" => {
+            ensure_enabled_for_tool_run(hub, workflow, None)?;
             confirm(
                 hub,
                 thread,
@@ -97,7 +98,8 @@ async fn bound(
                     .into(),
             )
             .await?;
-            super::start_run(hub, workflow, &Uuid::new_v4().to_string(), None, args["input"].as_str().unwrap_or(""))
+            let (input, ctx) = run_args_and_context(hub, thread, args);
+            super::start_run_with_context(hub, workflow, &Uuid::new_v4().to_string(), None, &input, &ctx)
         }
         _ => bail!("unknown workflow tool"),
     }
@@ -220,6 +222,7 @@ async fn owned(workflows: &Workflows, hub: &Arc<Hub>, bot: &str, name: &str, arg
         "run_workflow" => {
             let id = required(args, "id")?;
             require_owner(hub, bot, id)?;
+            ensure_enabled_for_tool_run(hub, id, Some(bot))?;
             let title =
                 store::load(&hub.store, id)?.map(|(summary, _)| summary["title"].as_str().unwrap_or(id).to_owned());
             let title = title.unwrap_or_else(|| id.to_owned());
@@ -231,7 +234,8 @@ async fn owned(workflows: &Workflows, hub: &Arc<Hub>, bot: &str, name: &str, arg
                     .into(),
             )
             .await?;
-            super::start_run(hub, id, &Uuid::new_v4().to_string(), None, args["input"].as_str().unwrap_or(""))
+            let (input, ctx) = run_args_and_context(hub, bot, args);
+            super::start_run_with_context(hub, id, &Uuid::new_v4().to_string(), None, &input, &ctx)
         }
         _ => bail!("unknown workflow tool"),
     }
@@ -290,6 +294,128 @@ fn triggers_of(args: &Value) -> Result<Option<Graph>> {
     Ok(Some(Graph { nodes, edges: Vec::new(), strokes: Vec::new() }))
 }
 
+/// Normalizes `input` (plain string, `{"input": ...}` JSON wrapper, object, or `task`/`prompt`/`message` fallback)
+/// along with optional `paths` / `path` and `cwd` metadata across bot tool, API RPC, and MCP callers.
+pub fn parse_run_args(args: &Value) -> (String, Vec<String>, Option<String>) {
+    let mut paths = Vec::new();
+    let mut cwd = non_empty_str(&args["cwd"]).map(str::to_owned);
+    collect_paths_from_value(args, &mut paths);
+
+    let input_val = &args["input"];
+    let input = match input_val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{')
+                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+            {
+                let nested = Value::Object(map);
+                collect_paths_from_value(&nested, &mut paths);
+                if cwd.is_none() {
+                    cwd = non_empty_str(&nested["cwd"]).map(str::to_owned);
+                }
+                if is_input_wrapper(&nested) {
+                    stringified_field(&nested["input"]).unwrap_or_default()
+                } else {
+                    s.clone()
+                }
+            } else {
+                s.clone()
+            }
+        }
+        Value::Object(_) => {
+            collect_paths_from_value(input_val, &mut paths);
+            if cwd.is_none() {
+                cwd = non_empty_str(&input_val["cwd"]).map(str::to_owned);
+            }
+            if is_input_wrapper(input_val) {
+                stringified_field(&input_val["input"]).unwrap_or_default()
+            } else {
+                input_val.to_string()
+            }
+        }
+        Value::Null => ["task", "prompt", "message"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(stringified_field))
+            .unwrap_or_default(),
+        other => other.to_string(),
+    };
+    (input, paths, cwd)
+}
+
+fn non_empty_str(val: &Value) -> Option<&str> {
+    val.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn stringified_field(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn is_input_wrapper(val: &Value) -> bool {
+    let Some(map) = val.as_object() else { return false };
+    map.contains_key("input") && map.keys().all(|k| matches!(k.as_str(), "input" | "paths" | "path" | "cwd"))
+}
+
+fn push_unique_path(paths: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !paths.iter().any(|existing| existing == trimmed) {
+        paths.push(trimmed.to_owned());
+    }
+}
+
+fn collect_paths_from_value(val: &Value, paths: &mut Vec<String>) {
+    if let Some(arr) = val["paths"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_unique_path(paths, s);
+            }
+        }
+    }
+    if let Some(single) = val["path"].as_str() {
+        push_unique_path(paths, single);
+    }
+}
+
+fn run_args_and_context(hub: &Hub, caller: &str, args: &Value) -> (String, super::RunContext) {
+    let (input, paths, arg_cwd) = parse_run_args(args);
+    let cfg = hub.store.bot(caller).ok().flatten().map(|b| b.config);
+    let initiator_bot = cfg.as_ref().and_then(|c| c.thread_of.as_deref()).unwrap_or(caller).to_owned();
+    let wake_thread = cfg.as_ref().filter(|c| c.is_thread()).map(|c| c.id.clone());
+    let initiator_cwd = arg_cwd.or_else(|| cfg.as_ref().map(|c| c.cwd.trim().to_owned()).filter(|s| !s.is_empty()));
+    let ctx = super::RunContext {
+        initiator_bot: Some(initiator_bot.clone()),
+        wake_bot: Some(initiator_bot),
+        wake_thread,
+        initiator_cwd,
+        paths,
+        from_bot_tool: true,
+        allow_async_wake: false,
+    };
+    (input, ctx)
+}
+
+fn ensure_enabled_for_tool_run(hub: &Hub, workflow: &str, caller_owner: Option<&str>) -> Result<()> {
+    let Some((summary, _graph)) = store::load(&hub.store, workflow)? else {
+        bail!("workflow not found");
+    };
+    if summary["enabled"].as_bool().unwrap_or(false) {
+        return Ok(());
+    }
+    let Some(bot) = caller_owner else {
+        return Ok(());
+    };
+    let script = summary["script"].as_str().unwrap_or("");
+    let cross_bot =
+        !script.is_empty() && super::script::agent_ids(script).map_or(true, |ids| ids.iter().any(|id| id != bot));
+    if cross_bot {
+        bail!("Enable this draft workflow before running it");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,7 +427,7 @@ mod tests {
             Value::Object(map) => {
                 if map.get("type").and_then(Value::as_str) == Some("array") {
                     assert!(
-                        map.get("items").is_some_and(|items| items.is_object()),
+                        map.get("items").is_some_and(Value::is_object),
                         "{path} is an array without a schema in `items`: {value}"
                     );
                 }
@@ -447,5 +573,51 @@ mod tests {
         let (summary, graph) = store::load(&hub.store, id).expect("load").expect("row");
         assert_eq!(summary["enabled"], json!(false));
         assert!(graph.nodes.iter().any(|n| super::super::model::field_str(&n.fields, "botId") == Some("qa")));
+    }
+
+    #[test]
+    fn parse_run_args_preserves_objects_wrapped_json_paths_and_fallbacks() {
+        assert_eq!(parse_run_args(&json!({"input": "Plain request"})), ("Plain request".into(), vec![], None));
+
+        let wrapped = json!({
+            "input": "{\"input\":\"Check auth\",\"paths\":[\"/repo/auth.rs\",\"/repo/lib.rs\"],\"cwd\":\"/repo\"}"
+        });
+        assert_eq!(
+            parse_run_args(&wrapped),
+            ("Check auth".into(), vec!["/repo/auth.rs".into(), "/repo/lib.rs".into()], Some("/repo".into()))
+        );
+
+        let obj = json!({
+            "input": {"repo": "/repo", "goal": "audit"},
+            "paths": ["/repo/main.rs"],
+            "path": "/repo/main.rs"
+        });
+        let (parsed_input, parsed_paths, _) = parse_run_args(&obj);
+        let reparsed: Value = serde_json::from_str(&parsed_input).expect("object serialized, not dropped");
+        assert_eq!(reparsed["goal"], "audit");
+        assert_eq!(parsed_paths, vec!["/repo/main.rs".to_owned()]);
+
+        let fallback = json!({"task": "Run checks", "path": "/repo/tests.rs", "cwd": "/repo"});
+        assert_eq!(
+            parse_run_args(&fallback),
+            ("Run checks".into(), vec!["/repo/tests.rs".into()], Some("/repo".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_run_workflow_rejects_disabled_cross_bot_draft() {
+        let hub = hub();
+        bot(&hub, json!({"id": "dev", "name": "Dev", "backend": "claude", "cwd": "/tmp"}));
+        bot(&hub, json!({"id": "qa", "name": "QA", "backend": "claude", "cwd": "/tmp"}));
+        let script = "export const meta = {\n  name: \"Cross Draft\",\n  description: \"\"\n}\n\nexport default async function ({ agent }) {\n  return await agent(\"qa\", \"Verify\", { label: \"Verify\" })\n}\n";
+        let created = hub
+            .workflows
+            .create_draft(&hub, "Cross Draft", None, Some(script), None, Some("dev"))
+            .expect("draft created");
+        let id = created["workflow"]["id"].as_str().expect("id");
+        let err = call(&hub.workflows, &hub, "dev", "run_workflow", &json!({"id": id, "input": "go"}))
+            .await
+            .expect_err("disabled cross-bot draft should be rejected before running");
+        assert!(err.to_string().contains("Enable this draft workflow"), "{err}");
     }
 }

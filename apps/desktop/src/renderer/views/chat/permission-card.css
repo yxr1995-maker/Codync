@@ -202,6 +202,16 @@ button.decision-option:hover:not(:disabled),
   min-width: 0;
   font-size: var(--text-body);
 }
+.workflow-card-header {
+  min-width: 0;
+}
+.workflow-card-context {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workflow-handoff-body-wrap {
+  min-width: 0;
+}
 
 .code-box {
   background: var(--code-background);

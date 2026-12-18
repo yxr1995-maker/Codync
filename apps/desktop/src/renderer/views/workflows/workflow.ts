@@ -96,6 +96,7 @@ export interface RunSummary {
   startedAt: number
   endedAt?: number | null
   error?: string | null
+  output?: string | null
 }
 
 export interface WorkflowStep {
@@ -365,12 +366,21 @@ export function latestStepByNode(steps: WorkflowStep[]) {
   return byNode
 }
 
-export function progressOf(graph: Graph, steps: Iterable<WorkflowStep>) {
-  const total = runnableNodes(graph).length
+export function progressOf(graph: Graph, steps: Iterable<WorkflowStep>, scripted = false) {
   const settled = new Set(['done', 'failed', 'skipped', 'stopped'])
   let done = 0
   for (const step of latestStepByNode([...steps]).values()) if (settled.has(step.status)) done += 1
-  return { done, total }
+  if (scripted) return { done, total: 0, scripted: true }
+  const total = runnableNodes(graph).length
+  return { done: Math.min(done, total), total, scripted: false }
+}
+
+/** Formats run progress cleanly, omitting empty `0/0` graphs and showing `{count} done` for script runs. */
+export function progressLabel(progress: { done: number; total: number; scripted: boolean } | null, tr: (text: string) => string): string | null {
+  if (!progress) return null
+  if (progress.scripted) return progress.done > 0 ? tr('{count} done').replaceAll('{count}', String(progress.done)) : null
+  if (progress.total <= 0) return null
+  return `${progress.done}/${progress.total}`
 }
 
 export function runClock(startedAt: number, endedAt: number | null | undefined, now = Date.now()) {
@@ -382,6 +392,26 @@ export function runClock(startedAt: number, endedAt: number | null | undefined, 
   if (minutes < 60) return rest ? `${minutes}m ${rest}s` : `${minutes}m`
   const hours = Math.floor(minutes / 60)
   return `${hours}h ${minutes % 60}m`
+}
+
+/**
+ * Resolves a workflow handoff card's elapsed duration in milliseconds, preferring an explicit
+ * non-negative `durationMs` and falling back to `endedAt - startedAt` when both are positive.
+ */
+export function handoffDurationMs(
+  handoff: { durationMs?: number; startedAt?: number; endedAt?: number },
+): number | null {
+  if (typeof handoff.durationMs === 'number' && Number.isFinite(handoff.durationMs) && handoff.durationMs >= 0) {
+    return handoff.durationMs
+  }
+  const { startedAt, endedAt } = handoff
+  if (
+    typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0
+    && typeof endedAt === 'number' && Number.isFinite(endedAt) && endedAt > 0
+  ) {
+    return Math.max(0, endedAt - startedAt)
+  }
+  return null
 }
 
 /** A time today, otherwise a short date. */

@@ -65,7 +65,7 @@ draw what the host says. A card is in one of three states: **waiting**, **answer
 |---|---|---|---|
 | Choice (`request_decision`) | No: it asks and goes on, or ends its turn | A press, or any message the user writes where it waits (a number, an option or their own words); in a bot's chat a thread's card takes a press only, a message written in the thread, or the chat answering it on the user's word (`answer_thread` `forUser`) | The bot asks again, Stop, a `/command`, its thread's task ends, a host restart |
 | The agent's own question | Yes | A press, or a typed option or number (own words too when the agent takes them) | Any other message, its turn ends, the agent cancels it, a host restart |
-| Approval (a tool, Manage the team, a dev server, a workflow) | Yes | A press only; typing doesn't answer it | Its turn ends, Stop, a host restart; Codync's own also after 270 s unanswered |
+| Approval (a tool, Manage the team, a dev server, a workflow) | Yes | A press only; typing doesn't answer it | Its turn ends, Stop, a host restart; Codync's own also after 270 s unanswered; workflow approvals in chat also settle when decided from Workflows or another client, clearing `railDots.workflows` bidirectionally |
 | Plan start | No: the plan thread's turn ended | A press, the option typed, or `/start` | Any other message (the user wants changes), a new plan version, the plan is stopped, a host restart (the agent may ask again) |
 | Open a plan thread? | No | A press only | A host restart |
 | Agent sign-in | The turn failed; the messages wait on the card | Signing in (anywhere), or Cancel | Never by itself, and a restart keeps it |

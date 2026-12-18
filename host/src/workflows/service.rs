@@ -155,6 +155,7 @@ impl Workflows {
         if let Some(run_id) = run::open_run(&hub.store, id)? {
             let _ = stop_locked(hub, &run_id);
         }
+        run::settle_workflow_pending_approvals(hub, id, "stopped");
         store::remove(&hub.store, id)?;
         self.changed();
         emit(hub, "deleted", id, &json!({}));
@@ -355,10 +356,30 @@ fn decide_locked(hub: &Hub, step_id: &str, approved: bool) -> Result<Option<Stri
         }
         Ok(Some((run_id, workflow, status)))
     })?;
-    let Some((run_id, workflow, status)) = placed else { bail!("This step was deleted") };
+    let Some((run_id, workflow, status)) = placed else {
+        return Err(crate::analytics::Refused::error("not_found", "This step was deleted"));
+    };
     // Only a step still waiting takes an answer: a late one (a second device, a stale card) changes nothing, except
     // that approving an approved step moves its run on again, so an approval whose follow-up failed can be resent.
     let waiting = status == Some(StepStatus::Approval);
+    if waiting {
+        let card_status = if approved {
+            "approved"
+        } else if run_id.is_some() {
+            "stopped"
+        } else {
+            "rejected"
+        };
+        run::settle_approval_card(hub, step_id, card_status);
+    } else if let Some(done_status) = status.and_then(|s| match s {
+        StepStatus::Done => Some("approved"),
+        StepStatus::Stopped => Some("stopped"),
+        StepStatus::Failed => Some("rejected"),
+        _ => None,
+    }) {
+        // Reconcile stale chat cards when a step was already settled from canvas/TUI.
+        run::settle_approval_card(hub, step_id, done_status);
+    }
     if !waiting || run_id.is_none() {
         run::emit_step(hub, &workflow, run_id.as_deref(), step_id);
     }
@@ -505,10 +526,23 @@ pub fn restore(workflows: &Workflows, hub: &Hub, id: &str, version: &str) -> Res
     }
 }
 
-/// Starts a run by hand (the app, a tool, a team).
+/// Starts a run by hand (test helper without extra caller context).
+#[cfg(test)]
 pub fn start_run(hub: &Hub, id: &str, request: &str, from: Option<&str>, input: &str) -> Result<Value> {
-    // `run::start` takes the gate itself and drops it before a script replay.
-    let detail = run::start(hub, id, request, from, super::model::RunSource::Manual, input, None)?;
+    start_run_with_context(hub, id, request, from, input, &run::RunContext::default())
+}
+
+/// Starts a run while attaching caller context (initiating bot/thread, cwd, explicit paths).
+pub fn start_run_with_context(
+    hub: &Hub,
+    id: &str,
+    request: &str,
+    from: Option<&str>,
+    input: &str,
+    ctx: &run::RunContext,
+) -> Result<Value> {
+    // `run::start_with_context` takes the gate itself and drops it before a script replay.
+    let detail = run::start_with_context(hub, id, request, from, super::model::RunSource::Manual, input, None, ctx)?;
     emit_run(hub, id, detail["run"]["id"].as_str().unwrap_or(""));
     Ok(detail)
 }

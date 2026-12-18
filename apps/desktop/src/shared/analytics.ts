@@ -68,6 +68,25 @@ export type VoiceFailure = 'none' | 'microphone' | 'connection' | 'provider'
 
 /** What came of a window whose page crashed: it loaded again, or crashed too often and stays down. */
 export type WindowRecoveryOutcome = 'reloaded' | 'gave_up'
+
+/** How answering a workflow approval card in chat ended. */
+export type WorkflowApprovalOutcome = 'answered' | 'failed'
+/** Why answering a workflow approval card in chat failed. */
+export type WorkflowApprovalFailure = 'not_found' | 'refused' | 'network' | 'other'
+/** Where a workflow or run was opened from. */
+export type WorkflowOpenSource = 'approval_card' | 'handoff_card' | 'notification' | 'history'
+
+/** Classifies a failed `decideWorkflowStep` call without recording private details. */
+export function workflowApprovalFailure(error: unknown): WorkflowApprovalFailure {
+  if (error && typeof error === 'object') {
+    const status = 'status' in error && typeof error.status === 'number' ? error.status : null
+    const message = 'message' in error && typeof error.message === 'string' ? error.message : ''
+    if (status === 404 || /deleted|not found/i.test(message)) return 'not_found'
+    if (status === 0 || /reach|network|timeout|offline|abort/i.test(message)) return 'network'
+    if (status !== null && status >= 400 && status < 500) return 'refused'
+  }
+  return 'other'
+}
 /** How the ask before Reach from anywhere turns on ended. */
 export type ReachOutcome = 'added' | 'own_relay' | 'cancelled' | 'failed'
 /** Why a computer couldn't be added to the account: the cloud couldn't be reached, it refused, or the host failed. */
@@ -189,6 +208,10 @@ export type AnalyticsEvent =
   | { event: 'channel_version_refused'; needs: 'host' | 'app' }
   /** A bot's change waited over 5 s for the window to take it in (once per run): the window can't keep up, or hung. */
   | { event: 'window_fell_behind'; seconds: number }
+  /** A workflow approval card was answered from chat (`decideWorkflowStep`). */
+  | { event: 'workflow_approval_answered'; approved: boolean; outcome: WorkflowApprovalOutcome; error?: WorkflowApprovalFailure }
+  /** A workflow or run was opened from a chat card, desktop alert, or the run history menu. */
+  | { event: 'workflow_run_opened'; from: WorkflowOpenSource }
 
 /** `track`'s body: the event with its properties, from the desktop app. */
 export const trackBody = (event: AnalyticsEvent) => ({ ...event, app: 'desktop' as const })

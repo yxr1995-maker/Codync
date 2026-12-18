@@ -7,9 +7,9 @@ import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { WorkflowTip } from './WorkflowTip'
 import { WorkflowTitleMenu } from './WorkflowTitleMenu'
-import { progressOf, runClock, runWhen, type Graph, type RunSummary, type WorkflowStep, type WorkflowVersion } from './workflow'
+import { progressLabel, progressOf, runClock, runStatusLabel, runWhen, type Graph, type RunSummary, type WorkflowStep, type WorkflowVersion } from './workflow'
 
-export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore, followLive, viewing, versions, previewId, previewLabel, pinned, notice, scripted, canUndo, canRedo, onUndo, onRedo, onRename, onDuplicate, onDelete, onPin, onEnabled, onRun, onStop, onLatest, onRunOpen, onOlder, onLoadVersions, onPreview, onShowCurrent, onRestore, onScript, onShowHistory }: {
+export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore, followLive, viewing, outcomeRun, versions, previewId, previewLabel, pinned, notice, scripted, canUndo, canRedo, onUndo, onRedo, onRename, onDuplicate, onDelete, onPin, onEnabled, onRun, onStop, onLatest, onRunOpen, onOlder, onLoadVersions, onPreview, onShowCurrent, onRestore, onScript, onShowHistory }: {
   title: string
   enabled: boolean
   graph: Graph | null
@@ -19,6 +19,7 @@ export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore,
   hasMore: boolean
   followLive: boolean
   viewing: RunSummary | null
+  outcomeRun?: RunSummary | null
   versions: WorkflowVersion[]
   previewId: string | null
   previewLabel: string | null
@@ -49,7 +50,8 @@ export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore,
   const historyButton = useRef<HTMLButtonElement>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const tr = useTr()
-  const progress = graph ? progressOf(graph, steps) : null
+  const progress = graph ? progressOf(graph, steps, scripted) : null
+  const progressText = progressLabel(progress, tr)
   const history = (): MenuItem[] => [
     { title: 'Latest results', selected: followLive, action: onLatest },
     ...runs.map((run) => ({
@@ -90,7 +92,7 @@ export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore,
             <IconButton className="workflow-script-button" title="Script" systemTip={false} icon="chevron.left.forwardslash.chevron.right" size={34} iconSize={22} onClick={onScript} />
           </WorkflowTip>
         ) : null}
-        {progress && progress.total > 0 && !previewLabel && (live || (viewing && !followLive)) ? <Text size="caption" tone="secondary" tabular>{progress.done}/{progress.total}</Text> : null}
+        {progressText && !previewLabel && (live || (viewing && !followLive)) ? <Text size="caption" tone="secondary" tabular>{progressText}</Text> : null}
         <HStack grow />
         {viewing && !followLive ? (
           <span className="workflow-viewing">
@@ -124,6 +126,18 @@ export function WorkflowHud({ title, enabled, graph, steps, live, runs, hasMore,
           <Text size="caption" tone="secondary">{tr(notice)}</Text>
         </HStack>
       ) : null}
+      {!notice && !previewLabel && outcomeRun && (outcomeRun.status === 'done' || outcomeRun.status === 'failed' || outcomeRun.status === 'stopped') ? (
+        <HStack gap={8} className="workflow-banner workflow-run-outcome" data-run-status={outcomeRun.status}>
+          <Text size="caption" weight="semibold" tone={outcomeRun.status === 'failed' ? 'danger' : outcomeRun.status === 'done' ? 'added' : 'secondary'}>
+            {tr('Run {number}').replaceAll('{number}', String(outcomeRun.number))} · {tr(runStatusLabel(outcomeRun.status))}
+          </Text>
+          {outcomeRun.error || outcomeRun.output ? (
+            <Text size="caption" tone={outcomeRun.error ? 'danger' : 'secondary'} truncate grow className="selectable">
+              {outcomeRun.error || outcomeRun.output}
+            </Text>
+          ) : null}
+        </HStack>
+      ) : null}
       {scripted && !previewLabel ? (
         <HStack gap={8} className="workflow-banner">
           <Text size="caption" grow>{tr('This workflow decides its steps when it runs.')}</Text>
@@ -148,5 +162,6 @@ function runWhenLabel(startedAt: number, tr: (text: string) => string) {
 function runDetail(run: RunSummary, tr: (text: string) => string) {
   const seconds = Math.max(0, (run.endedAt ?? Date.now()) - run.startedAt) / 1000
   const duration = seconds < 60 ? tr('{seconds} s').replaceAll('{seconds}', seconds.toFixed(3)) : runClock(run.startedAt, run.endedAt)
-  return `${runWhenLabel(run.startedAt, tr)} · ${duration}`
+  const status = runStatusLabel(run.status)
+  return status ? `${runWhenLabel(run.startedAt, tr)} · ${tr(status)} · ${duration}` : `${runWhenLabel(run.startedAt, tr)} · ${duration}`
 }

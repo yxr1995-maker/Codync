@@ -54,9 +54,10 @@ pub async fn run_workflow(hub: &Arc<Hub>, me: &Caller<'_>, args: &Value) -> Resu
     // A workflow runs on no one bot: the rows naming any agent must say Allow too.
     owner_work("workflow_run", me.ceiling_in(None))?;
     let id = text(args, "workflowId")?.to_owned();
-    let input = args["input"].as_str().unwrap_or_default().to_owned();
+    let (input, paths, cwd) = crate::workflows::parse_run_args(args);
     let (run, replayed) = calls::once_blocking(hub, me, "workflow_run", args, move |hub| {
-        crate::workflows::start_run(hub, &id, &uuid::Uuid::new_v4().to_string(), None, &input)
+        let ctx = crate::workflows::RunContext { initiator_cwd: cwd, paths, ..Default::default() };
+        crate::workflows::start_run_with_context(hub, &id, &uuid::Uuid::new_v4().to_string(), None, &input, &ctx)
     })
     .await?;
     Ok(json!({"run": run, "replayed": replayed}))
