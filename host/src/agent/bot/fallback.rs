@@ -1033,6 +1033,14 @@ impl Actor {
         }
     }
 
+    /// Returns an idle bot from a fallback step to Step 0 after Step 0's primary agent, login or model changed, unless
+    /// an unannounced move down the chain is still pending (`tell_moved`).
+    pub(super) async fn return_after_primary_change(&mut self) {
+        if self.relay.moved.is_none() {
+            self.switch_back().await;
+        }
+    }
+
     /// After a settings change: forgets parked sessions of agents whose step changed or left the chain, and moves an
     /// idle bot off an agent it no longer uses.
     pub(super) async fn settle_chain(&mut self, old: &BotConfig) {

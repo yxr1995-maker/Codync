@@ -209,17 +209,15 @@ impl Actor {
                     || old.login_profile != self.base.login_profile
                     || old.model != self.base.model
                     || old.model_options != self.base.model_options;
-                // On its own agent — or when the user explicitly changes primary agent/login/model/options — take
-                // the new Step 0 immediately (clearing any fallback step via `settle_chain` -> `mark_step`).
-                // Otherwise, while on a fallback, keep that agent until `settle_chain` moves it off one it no longer uses.
-                let mut cfg = if on_step0 || primary_changed {
+                // On its own agent, take the new Step 0; while on a fallback, keep running it here so
+                // `switched_by_user` doesn't mistake returning to Step 0 for a manual switch, then switch back
+                // cleanly below if the primary agent/login/model changed.
+                let mut cfg = if on_step0 {
                     crate::agent::fallback::effective_in(&self.hub.store, &self.base, 0)
                 } else {
                     super::fallback::running_in(&self.hub.store, &self.base, &self.cfg)
                 };
-                if !primary_changed {
-                    super::fallback::keep_settled_model_in(&self.hub.store, &old, &self.base, &self.cfg, &mut cfg);
-                }
+                super::fallback::keep_settled_model_in(&self.hub.store, &old, &self.base, &self.cfg, &mut cfg);
                 // The harness reads its own memory's switch when it starts: an agent that can resume its session
                 // restarts into it, one that can't starts afresh.
                 let memory_changed = own_memory::kept(&cfg) != own_memory::kept(&self.cfg);
@@ -314,6 +312,9 @@ impl Actor {
                     self.restart_before_turn = true;
                 }
                 self.settle_chain(&old).await;
+                if !on_step0 && primary_changed {
+                    self.return_after_primary_change().await;
+                }
             }
             Cmd::Shutdown => return false,
         }
@@ -2107,6 +2108,50 @@ for line in sys.stdin:
         assert!(actor.cfg.model_options.is_empty(), "stale fallback model_options must not leak");
         assert_eq!(hub.store.kv_get("fallback.on.b-reconf"), None, "stale fallback.on key must be deleted");
         assert!(hub.runtime("b-reconf").agent_step.is_none(), "runtime agent_step cleared back to step 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_primary_model_while_on_fallback_posts_back_notice_not_manual_handoff() {
+        let dir = std::env::temp_dir().join(format!("codync-reconfig-back-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("codync.db")).unwrap();
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+        let hub = crate::hub::Hub::new(store, "test-host".into(), identity, "tok".into(), 0);
+
+        let initial: crate::store::BotConfig = serde_json::from_value(json!({
+            "id": "b-reconf-back",
+            "name": "Relay",
+            "backend": "custom",
+            "command": "true",
+            "fallbacks": [{"backend": "codex", "command": "true"}]
+        }))
+        .unwrap();
+        hub.store.save_bot(&initial).unwrap();
+
+        let mut actor = super::super::fallback::tests::actor_with(initial.clone(), hub.clone());
+        actor.switch_to(1).await;
+        actor.set_session(None, Some("standin-s1"));
+
+        let mut updated = initial.clone();
+        updated.model = Some("bigger".into());
+        hub.store.save_bot(&updated).unwrap();
+
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        assert!(actor.on_cmd(Cmd::Reconfigure(Box::new(updated)), &done_tx).await);
+
+        let entries = hub.store.history("b-reconf-back", i64::MAX, 20).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.data["agentSwitch"]["back"] == true && e.data["text"] == "Back on Custom command."),
+            "expected Back on notice, got: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.data["agentSwitch"]["manual"] == true),
+            "must not emit manual Context handoff pending notice: {entries:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
