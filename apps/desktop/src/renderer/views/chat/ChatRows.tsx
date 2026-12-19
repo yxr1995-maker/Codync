@@ -462,7 +462,13 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
   }
   const groupTask = groupTaskOf(entry.data.groupTask)
   return (
-    <div className="message agent" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
+    <div
+      className="message agent"
+      data-author={entry.data.author ?? entry.botId}
+      title={fullDate.format(entry.createdAt)}
+      onMouseEnter={() => setHovering(true)}
+      onMouseLeave={() => setHovering(false)}
+    >
       {/* The message the bot answers (`reply_to`), above its bubble. */}
       {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} className="bubble-quote agent-quote" jumps /> : null}
       <div className="message-body">

@@ -411,8 +411,8 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     await expect(page.locator('.bubble.agent .md-bot-mention.has-bot-accent').first()).toBeVisible()
 
     // Verify per-bot colored reply bubbles have distinct computed backgrounds matching their avatar colors.
-    const crewBubble = page.locator('.bubble.agent.has-bot-accent', { hasText: /reply: / }).last()
-    const scoutBubble = page.locator('.bubble.agent.has-bot-accent', { hasText: 'Please coordinate with' }).last()
+    const crewBubble = page.locator(`.message.agent[data-author="${crew.id}"] .bubble.agent`).last()
+    const scoutBubble = page.locator(`.message.agent[data-author="${scout.id}"] .bubble.agent`).last()
     const crewBubbleBg = await crewBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     const scoutBubbleBg = await scoutBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     expect(crewBubbleBg).not.toBe(scoutBubbleBg)
