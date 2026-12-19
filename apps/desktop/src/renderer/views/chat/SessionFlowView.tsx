@@ -267,7 +267,7 @@ export function SessionFlowView({
               <span className="session-flow-badge">{tr('Routine')}</span>
             ) : task.sourceKind === 'kanban' ? (
               <span className="session-flow-badge">{tr('Kanban')}</span>
-            ) : task.sourceLabel ? (
+            ) : task.sourceLabel && task.sourceLabel !== task.botName ? (
               <span className="session-flow-badge">{task.sourceLabel}</span>
             ) : null}
             {task.context && task.contextPercent !== null ? (
@@ -277,7 +277,7 @@ export function SessionFlowView({
             ) : null}
           </div>
         </div>
-        {interactive ? <Icon name="chevron.right" size={10} color="var(--tertiary)" /> : null}
+        {!hasDetails && interactive ? <Icon name="chevron.right" size={10} color="var(--tertiary)" /> : null}
       </>
     )
     return (

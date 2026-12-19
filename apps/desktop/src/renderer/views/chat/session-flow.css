@@ -56,6 +56,19 @@
 .session-flow-filters {
   display: flex;
   justify-content: flex-start;
+  min-width: 0;
+}
+
+.session-flow-filters .segmented {
+  width: 100%;
+  min-width: 0;
+}
+
+.session-flow-filters .segmented-option {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding-inline: 4px;
+  font-size: var(--text-caption);
 }
 
 .session-flow .card-section {

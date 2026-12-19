@@ -33,8 +33,16 @@
 - `cd host && cargo test api::workspace::tests` → 17 passed，3138 filtered out（1.32s）。
 - `cd host && cargo clippy --all-targets --message-format=short -- -D warnings` → exit 101，均为无关既有基线诊断（如 `src/agent/fallback/pool.rs:389`、`src/api/bots.rs:1210`、`src/chat/work/liveness.rs:388`、`tests/turns_e2e.rs:207` 等）；日志中 `workspace.rs` 匹配 0 条，本分支唯一 Host 改动文件 `host/src/api/workspace.rs` 无诊断。
 
+## 返工验收（2026-12-19）
+
+- 返工仅修改 `apps/desktop/src/renderer/views/chat/SessionFlowView.tsx` 与 `apps/desktop/src/renderer/views/chat/session-flow.css`：任务详情行不再重复绘制正文 chevron；`sourceLabel === botName` 时省略重复来源徽章；筛选栏压缩为可收缩的六项同列布局，420px 面板不再裁切 `Done`。
+- `node ../../tools/temp-home.mjs node --import ../../tools/temp-home-guard.mjs --test --experimental-strip-types src/renderer/views/chat/session-flow.test.ts` → 5 tests，5 pass，0 fail；日志：`/private/tmp/codync-logs-20261219/tasks-tab-ui-fixes/rework-session-flow.test.log`。
+- `npm run typecheck` → exit 0；`npm run lint` → exit 0；`npm run build` → exit 0；`npm test` → 1539 tests，1539 pass，0 fail；日志分别为 `rework-typecheck.log`、`rework-lint.log`、`rework-build.log`、`rework-npm-test.log`，均在 `/private/tmp/codync-logs-20261219/tasks-tab-ui-fixes/`。
+- `CODYNC_E2E_SHOTS_DIR=/private/tmp/codync-logs-20261219/tasks-tab-ui-fixes npx playwright test -c e2e/playwright.config.ts e2e/doc-workbench-visual-session.spec.ts --output /private/tmp/codync-logs-20261219/tasks-tab-ui-fixes/rework-playwright-output-3 --reporter=line` → 5 passed，0 failed；日志：`rework-playwright-3.log`。重新生成并实看 `e2e-05-group-session-map.png`、`e2e-05b-group-session-map-dark.png`、`e2e-05c-group-session-map-narrow.png`：六项 `All / Active / Needs you / Failed / Stopped / Done` 完整可见，详情任务仅保留一个 chevron，重复来源标签消失。
+- 首次从 worktree 根目录执行 `npm run typecheck`、`npm run lint` 及定向测试失败，原因是根目录无 `package.json` 且相对工具路径解析为 `/private/tools/temp-home.mjs`；未将该失败误记为代码失败。正确工作目录下的命令见上。
+
 ## 未运行项及原因
 
-- 全量 E2E 套件与其余 Playwright specs 未运行：仅运行与改动直接相关的 workbench/visual-session 与预览/链接回归批次；其余失败项见上，均为既有陈旧断言。
-- iOS / Android / TUI 未构建测试：不是缺失核对，而是本分支改动为 Desktop 专属预览/任务/Markdown UI 与仅被 Desktop 调用的 Host `list_files` 预览排序；对应客户端无等价组件与调用方，无需改动。
+- Host `cargo fmt` / 定向 Host 测试 / `cargo clippy` 未重跑：返工未修改 Host；原验收证据保留在上文，返工不越界扩展范围。
+- iOS / Android / TUI 未构建测试：本返工只涉及 Desktop 任务详情与筛选布局；对应客户端无等价 `SessionFlowView` 实现。
 - 打包 / 替换 App / 提 PR / push / merge / DB Schema：按任务红线禁止，未运行（`SCHEMA=18` 未改，版本保持 `2.64.3`）。
