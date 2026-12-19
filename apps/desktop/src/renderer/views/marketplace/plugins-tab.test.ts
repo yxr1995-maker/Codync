@@ -5,6 +5,7 @@ import { EXTENSION_SECTIONS, type ExtensionSection } from './market-models.ts'
 
 const marketplace = readFileSync(new URL('./MarketplaceView.tsx', import.meta.url), 'utf8')
 const panel = readFileSync(new URL('./PluginsPanel.tsx', import.meta.url), 'utf8')
+const styles = readFileSync(new URL('./marketplace.css', import.meta.url), 'utf8')
 const settings = readFileSync(new URL('../settings/SettingsView.tsx', import.meta.url), 'utf8')
 const link = readFileSync(new URL('../settings/PluginSettingsLink.tsx', import.meta.url), 'utf8')
 const bot = readFileSync(new URL('../bots/BotEditorView.tsx', import.meta.url), 'utf8')
@@ -38,6 +39,10 @@ test('bot settings puts plugins above connectors and skills with grouped skills'
   assert.match(bot, /connectorSource\(id, assignments\)/)
   assert.match(bot, /bot-skill-fold/)
   assert.match(bot, /standaloneSkills\.map\(skillRow\)/)
+})
+
+test('plugin action rows keep the full-width shared switch from consuming the copy column', () => {
+  assert.match(styles, /\.market-plugin-row\s*>\s*\.switch\s*\{[^}]*width:\s*auto/)
 })
 
 test('shared plugin fields stay optional for older hosts', () => {
