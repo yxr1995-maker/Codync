@@ -1,6 +1,6 @@
 import { useContext } from 'react'
 import { fill } from '@shared/fill'
-import type { Bot, Entry } from '@shared/models'
+import type { Entry } from '@shared/models'
 import { BotAvatar } from '../../components/Avatar'
 import { Icon } from '../../components/Icon'
 import { Text } from '../../components/Text'
@@ -9,17 +9,8 @@ import { useTr } from '../../lib/use-language'
 import { analytics } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { OpenConversation } from './DetailsPanel'
+import { conversationPeer } from './conversation-peer'
 import { conversationSummary } from './conversation-state'
-
-/**
- * A conversation's other side when it isn't one of this computer's bots: its stored peer id can be a remote
- * `name@computer` address. Resolve local and remote bots alike so the row still gets the same common avatar.
- */
-function conversationPeer(store: ReturnType<typeof useStore>, peerId: string): Bot | null {
-  const local = store.bots.get(peerId)
-  if (local) return local
-  return store.remoteMember(peerId)?.bot ?? null
-}
 
 /** The compact chat line for requests between this bot and another: who, never what. Opens their conversation. */
 export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
