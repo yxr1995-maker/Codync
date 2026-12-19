@@ -513,16 +513,23 @@
   border-radius: var(--radius-m);
   animation: chat-jump-pulse 1.8s var(--ease-out) both;
 }
-/* A member's task line in a group (`GroupTaskMessage`): it opens the task's thread. */
+/* A member's task line in a group (`GroupTaskMessage`): a quiet secondary timeline row, outside the bubble, that
+ * opens the task's thread. */
 .group-task-line {
   display: block;
+  width: fit-content;
   max-width: 100%;
-  text-align: start;
+  margin: 6px 0;
+  padding: 4px 6px;
+  background: transparent;
+  border: 0;
   border-radius: var(--radius-xs);
-  transition: opacity var(--hover);
+  color: var(--secondary);
+  text-align: start;
+  transition: background-color var(--hover);
 }
 .group-task-line:hover {
-  opacity: 0.7;
+  background: rgba(var(--text-rgb), 0.06);
 }
 
 /* Requests between bots in a bot's chat, as one centered line: opens their conversation. */

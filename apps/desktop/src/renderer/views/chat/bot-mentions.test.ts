@@ -8,8 +8,10 @@ const engineer = normalizeBot({ id: 'b1', name: 'Engineer', avatarColor: 'orange
 const engineerPro = normalizeBot({ id: 'b2', name: 'EngineerPro', avatarColor: 'blue' })
 const auditor = normalizeBot({ id: 'b3', name: '审计官', avatarColor: 'green' })
 const qa = normalizeBot({ id: 'b4', name: 'QA', avatarColor: 'red' })
+const codync = normalizeBot({ id: 'b5', name: 'Codync', avatarColor: 'violet' })
+const productEngineer = normalizeBot({ id: 'b6', name: '工程执行官', avatarColor: 'cyan' })
 const group = normalizeBot({ id: 'g1', kind: 'group', name: 'Team', members: ['b1', 'b2'] })
-const bots = [engineer, engineerPro, auditor, qa, group]
+const bots = [engineer, engineerPro, auditor, qa, codync, productEngineer, group]
 
 const show = (text: string) =>
   splitInlineBotMentions(text, bots).map((seg) => (seg.kind === 'text' ? seg.text : `${seg.at ? '@' : ''}${seg.label}`))
@@ -52,4 +54,10 @@ test('an @name keeps its @, and a group is never a badge', () => {
   assert.deepEqual(show('Ask @EngineerPro and @Engineer, then ping @审计官。mail a@Engineer.com @src/foo.ts @Team'), [
     'Ask ', '@EngineerPro', ' and ', '@Engineer', ', then ping ', '@审计官', '。mail a@Engineer.com @src/foo.ts @Team',
   ])
+})
+
+test('the bare product word is prose, while @Codync and unique bot names still badge', () => {
+  assert.deepEqual(show('Codync 自己的设计语言'), ['Codync 自己的设计语言'])
+  assert.deepEqual(show('Ask @Codync about it'), ['Ask ', '@Codync', ' about it'])
+  assert.deepEqual(show('请 工程执行官 看看'), ['请 ', '工程执行官', ' 看看'])
 })

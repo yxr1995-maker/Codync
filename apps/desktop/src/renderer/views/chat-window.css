@@ -335,6 +335,11 @@
   height: 40px;
 }
 
+.bot-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 /* Quiet single-line Node Badge on non-local / remote bots: neutral field fill, zero border/dots/capsules. */
 .bot-node-badge {
   display: inline-flex;
@@ -344,22 +349,20 @@
   border-radius: var(--radius-xs);
   background: var(--field);
   max-width: 120px;
-  min-width: 0;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   font-size: var(--text-caption);
   line-height: 1.1;
+  white-space: nowrap;
 }
-.bot-node-badge-host {
+.bot-node-badge-host,
+.bot-node-badge-network {
   color: var(--secondary);
   font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .bot-node-badge-network {
   color: var(--tertiary);
-  flex: none;
-  white-space: nowrap;
+  font-weight: 400;
 }
 
 /* Remote Codync Network bots section in the roster (edit / delete without opening an SSH store). */

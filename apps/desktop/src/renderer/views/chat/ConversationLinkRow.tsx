@@ -11,6 +11,25 @@ import { useStore } from '../../store/context'
 import { OpenConversation } from './DetailsPanel'
 import { conversationSummary } from './conversation-state'
 
+/**
+ * A conversation's other side when it isn't one of this computer's bots: its stored peer id can be a remote
+ * `name@computer` address, or only a name when the host hasn't sent the address (older hosts). Either way the row
+ * keeps the same avatar fallback and can still open the conversation.
+ */
+function conversationPeer(store: ReturnType<typeof useStore>, id: string, fallbackName: string, members: string[] = []) {
+  const known = members.find((member) => member !== id && store.bots.has(member)) ?? members.find((member) => member !== id)
+  if (known) {
+    const local = store.bots.get(known)
+    if (local) return local
+    const remote = store.remoteMember(known)
+    if (remote) return remote.bot
+  }
+  const remote = store.remoteMember(id)
+  if (remote) return remote.bot
+  // The host sends `{ id, name }` for remote peers; fall back to that name when the id isn't a network address.
+  return store.authorName(id, fallbackName) === fallbackName ? null : store.authorName(id, fallbackName)
+}
+
 /** The compact chat line for requests between this bot and another: who, never what. Opens their conversation. */
 export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
   const tr = useTr()
@@ -19,8 +38,8 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
   const links = entries.map((e) => e.data.conversation!)
   const { id, name } = links.at(-1)!
   const conversation = store.bots.get(id)
-  const peer = conversation?.members.find((member) => member !== entries[0]!.botId)
-  const peerBot = peer ? store.bots.get(peer) : undefined
+  const peer = conversationPeer(store, id, name, conversation?.members)
+  const peerBot = typeof peer === 'object' ? peer : null
   const { lead, state, attention, failed } = conversationSummary(links, conversation)
   return (
     <button
@@ -28,7 +47,9 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
       title={tr('Open conversation')}
       onClick={() => {
         analytics.track({ event: 'conversation_opened', from: 'row', found: !!conversation })
-        if (conversation) open(conversation.id)
+        // The conversation group can be absent from a store whose peer is on another computer: its id still routes
+        // through the existing cross-bot conversation opener.
+        open(id)
       }}
     >
       {failed ? <Icon name="exclamationmark.triangle.fill" size={10} color="var(--danger)" /> : null}

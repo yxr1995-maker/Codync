@@ -37,6 +37,9 @@ function candidatesOf(bots: readonly Bot[]): Candidate[] {
   return out.sort((a, b) => b.lower.length - a.lower.length)
 }
 
+/** The product itself is not one of the user's bots, even when a bot happens to carry its name. */
+const PRODUCT_WORDS = new Set(['codync'])
+
 function escape(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
 }
@@ -88,6 +91,8 @@ export function splitInlineBotMentions(text: string, bots: readonly Bot[]): BotM
       if (next === '.' && ASCII_WORD.test(last) && ASCII_WORD.test(text[nameEnd + 1] ?? '')) continue
       if (ASCII_WORD.test(next) && ASCII_WORD.test(last)) continue
     }
+    // The product word in prose is not a bot mention; an explicit `@Codync` still is.
+    if (!at && PRODUCT_WORDS.has(match[2].toLowerCase())) continue
     // A short name written without `@` is a badge only between spaces or punctuation, never glued to the words
     // around it: a CJK sentence has no spaces, where a short name would otherwise turn up inside ordinary words.
     if (!at && match[2].length <= SHORT && (WORD.test(before ?? ' ') || WORD.test(next ?? ' '))) continue

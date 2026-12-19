@@ -27,9 +27,9 @@ export function GroupTaskMessage({ task }: { task: GroupTask }) {
     go()
   })
   const line = (
-    <HStack gap={6} align="baseline">
-      <Icon name="checklist" size={11} />
-      <Text weight="medium">{head}</Text>
+    <HStack gap={6} align="baseline" className="group-task-line-content">
+      <Icon name="checklist" size={11} color="var(--secondary)" />
+      <Text size="footnote" tone="secondary" weight="medium">{head}</Text>
     </HStack>
   )
   return (
