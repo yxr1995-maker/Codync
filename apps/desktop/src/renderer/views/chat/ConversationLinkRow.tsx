@@ -1,6 +1,6 @@
 import { useContext } from 'react'
 import { fill } from '@shared/fill'
-import type { Entry } from '@shared/models'
+import type { Bot, Entry } from '@shared/models'
 import { BotAvatar } from '../../components/Avatar'
 import { Icon } from '../../components/Icon'
 import { Text } from '../../components/Text'
@@ -13,21 +13,12 @@ import { conversationSummary } from './conversation-state'
 
 /**
  * A conversation's other side when it isn't one of this computer's bots: its stored peer id can be a remote
- * `name@computer` address, or only a name when the host hasn't sent the address (older hosts). Either way the row
- * keeps the same avatar fallback and can still open the conversation.
+ * `name@computer` address. Resolve local and remote bots alike so the row still gets the same common avatar.
  */
-function conversationPeer(store: ReturnType<typeof useStore>, id: string, fallbackName: string, members: string[] = []) {
-  const known = members.find((member) => member !== id && store.bots.has(member)) ?? members.find((member) => member !== id)
-  if (known) {
-    const local = store.bots.get(known)
-    if (local) return local
-    const remote = store.remoteMember(known)
-    if (remote) return remote.bot
-  }
-  const remote = store.remoteMember(id)
-  if (remote) return remote.bot
-  // The host sends `{ id, name }` for remote peers; fall back to that name when the id isn't a network address.
-  return store.authorName(id, fallbackName) === fallbackName ? null : store.authorName(id, fallbackName)
+function conversationPeer(store: ReturnType<typeof useStore>, peerId: string): Bot | null {
+  const local = store.bots.get(peerId)
+  if (local) return local
+  return store.remoteMember(peerId)?.bot ?? null
 }
 
 /** The compact chat line for requests between this bot and another: who, never what. Opens their conversation. */
@@ -38,8 +29,8 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
   const links = entries.map((e) => e.data.conversation!)
   const { id, name } = links.at(-1)!
   const conversation = store.bots.get(id)
-  const peer = conversationPeer(store, id, name, conversation?.members)
-  const peerBot = typeof peer === 'object' ? peer : null
+  const peerId = conversation?.members.find((member) => member !== entries[0]!.botId)
+  const peerBot = peerId ? conversationPeer(store, peerId) : null
   const { lead, state, attention, failed } = conversationSummary(links, conversation)
   return (
     <button

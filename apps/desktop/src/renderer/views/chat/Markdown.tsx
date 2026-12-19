@@ -44,7 +44,7 @@ function drawTextWithMentions(text: string, key: string, mentionBots?: readonly 
         style={botAccentStyle(seg.bot)}
       >
         <BotAvatar bot={seg.bot} size={13} animated={false} />
-        <span>{seg.at ? `@${seg.label}` : seg.label}</span>
+        <span>{seg.label}</span>
       </span>
     ),
   )
