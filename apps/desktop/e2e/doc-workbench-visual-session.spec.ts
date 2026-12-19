@@ -396,8 +396,12 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     })
 
     await page.locator('.roster-row', { hasText: groupName }).click()
+    // Each member's own reply is a bubble of its own: the task line below sits outside the bubble, so it carries none.
+    await api(page, 'send', { botId: group.id, text: `@Crew_${stamp} say hello` })
+    await expect(page.locator('.bubble.agent.has-bot-accent', { hasText: /reply: / }).last()).toBeVisible({ timeout: 25_000 })
     await api(page, 'send', { botId: group.id, text: `@Crew_${stamp}\nADD Review_${stamp}|HOLD:working` })
     await expect(page.locator('.chat-scroll, main').first().getByText(`Started: Review_${stamp}`)).toBeVisible({ timeout: 25_000 })
+    await expect(page.locator('.message.agent', { hasText: `Started: Review_${stamp}` }).locator('.bubble')).toHaveCount(0)
 
     // Also get a second bot reply with a different avatar color so we verify distinct bubble accents in both themes.
     await api(page, 'send', { botId: group.id, text: `@Scout_${stamp} Please coordinate with @Crew_${stamp}` })
@@ -407,7 +411,7 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     await expect(page.locator('.bubble.agent .md-bot-mention.has-bot-accent').first()).toBeVisible()
 
     // Verify per-bot colored reply bubbles have distinct computed backgrounds matching their avatar colors.
-    const crewBubble = page.locator('.bubble.agent.has-bot-accent', { hasText: `Started: Review_${stamp}` }).first()
+    const crewBubble = page.locator('.bubble.agent.has-bot-accent', { hasText: /reply: / }).last()
     const scoutBubble = page.locator('.bubble.agent.has-bot-accent', { hasText: 'Please coordinate with' }).last()
     const crewBubbleBg = await crewBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
     const scoutBubbleBg = await scoutBubble.evaluate((el) => getComputedStyle(el).backgroundColor)
