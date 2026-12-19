@@ -65,6 +65,14 @@ fn setup_hub() -> (Arc<Hub>, TempDirGuard) {
     (hub, dir)
 }
 
+fn skills_only() -> DistillOptions {
+    DistillOptions { targets: vec![DistillTarget::Skill], ..DistillOptions::default() }
+}
+
+fn workflows_only() -> DistillOptions {
+    DistillOptions { targets: vec![DistillTarget::Workflow], ..DistillOptions::default() }
+}
+
 fn step(id: &str, tool: &str, tool_kind: &str, title: &str, input: &str, outcome: StepOutcome) -> TraceStep {
     TraceStep {
         id: id.into(),
@@ -81,7 +89,7 @@ fn step(id: &str, tool: &str, tool_kind: &str, title: &str, input: &str, outcome
 }
 
 #[test]
-fn trigger_gates_enforce_done_and_complexity_or_repeat() {
+fn trigger_gates_need_done_work_that_succeeded_more_than_once() {
     let policy = TriggerPolicy::default();
 
     // 1. Failed / Stopped / Running never trigger, even with many steps and rework.
@@ -120,7 +128,7 @@ fn trigger_gates_enforce_done_and_complexity_or_repeat() {
     assert!(!d_qa.triggered);
     assert_eq!(d_qa.skip_reason, Some(SkipReason::SimpleConversation));
 
-    // 3. Single read-only tool on 1st run does not meet threshold.
+    // 3. Work that only read, searched or thought has no procedure to keep, however often it happens.
     let single_read = Trajectory {
         task_id: "t-read-1".into(),
         bot_id: "bot-a".into(),
@@ -132,9 +140,10 @@ fn trigger_gates_enforce_done_and_complexity_or_repeat() {
     };
     let d_single = evaluate_trigger(&single_read, 0, &policy);
     assert!(!d_single.triggered);
-    assert_eq!(d_single.skip_reason, Some(SkipReason::BelowThreshold));
+    assert_eq!(d_single.skip_reason, Some(SkipReason::NothingToKeep));
+    assert!(!evaluate_trigger(&single_read, 3, &policy).triggered, "reading is not a procedure, however often");
 
-    // 4. Multi-step execution triggers.
+    // 4. Multi-step execution is offered on its second success, not its first.
     let multi = Trajectory {
         task_id: "t-multi".into(),
         bot_id: "bot-a".into(),
@@ -149,11 +158,14 @@ fn trigger_gates_enforce_done_and_complexity_or_repeat() {
         ],
         ..Trajectory::default()
     };
-    let d_multi = evaluate_trigger(&multi, 0, &policy);
+    let d_multi_first = evaluate_trigger(&multi, 0, &policy);
+    assert!(!d_multi_first.triggered, "one task says nothing about what the user will want again");
+    assert_eq!(d_multi_first.skip_reason, Some(SkipReason::BelowThreshold));
+    let d_multi = evaluate_trigger(&multi, 1, &policy);
     assert!(d_multi.triggered);
-    assert!(matches!(d_multi.reasons.as_slice(), [TriggerReason::MultiStepToolExecution { .. }]));
+    assert!(matches!(d_multi.reasons.as_slice(), [TriggerReason::RepeatedPattern { occurrences: 2 }]));
 
-    // 5. Rework recovery triggers even with 2 succeeded + 1 failed step.
+    // 5. Recovered rework counts too, but still only on the second success.
     let rework = Trajectory {
         task_id: "t-rework".into(),
         bot_id: "bot-a".into(),
@@ -167,23 +179,22 @@ fn trigger_gates_enforce_done_and_complexity_or_repeat() {
         ],
         ..Trajectory::default()
     };
-    let d_rework = evaluate_trigger(&rework, 0, &policy);
-    assert!(d_rework.triggered);
-    assert!(d_rework.reasons.iter().any(|r| matches!(r, TriggerReason::ReworkRecovery { .. })));
+    assert_eq!(evaluate_trigger(&rework, 0, &policy).skip_reason, Some(SkipReason::BelowThreshold));
+    assert!(evaluate_trigger(&rework, 1, &policy).triggered);
 
-    // 6. Pattern repetition via Hub/KV: 1st skips, re-running same task stays un-triggered, 2nd distinct task triggers.
+    // 6. Pattern repetition via Hub/KV: 1st skips, re-running same taskId stays un-triggered, 2nd distinct task triggers.
     let (hub, _dir) = setup_hub();
     let opts = DistillOptions::default();
-    let r1 = distill_trajectory(&hub, &single_read, &opts).expect("first run");
+    let r1 = distill_trajectory(&hub, &multi, &opts).expect("first run");
     assert!(!r1.triggered);
     assert_eq!(r1.pattern_occurrences, 1);
 
-    let r1_again = distill_trajectory(&hub, &single_read, &opts).expect("idempotent repeat same taskId");
+    let r1_again = distill_trajectory(&hub, &multi, &opts).expect("idempotent repeat same taskId");
     assert!(!r1_again.triggered);
     assert_eq!(r1_again.pattern_occurrences, 1);
 
-    let mut second_run = single_read;
-    second_run.task_id = "t-read-2".into();
+    let mut second_run = multi;
+    second_run.task_id = "t-multi-2".into();
     let r2 = distill_trajectory(&hub, &second_run, &opts).expect("second distinct run");
     assert!(r2.triggered);
     assert_eq!(r2.pattern_occurrences, 2);
@@ -242,7 +253,7 @@ fn skill_dedup_selects_update_existing_for_english_and_chinese_and_create_new_ot
         ],
         ..Trajectory::default()
     };
-    let decision = evaluate_trigger(&traj, 0, &TriggerPolicy::default());
+    let decision = evaluate_trigger(&traj, 1, &TriggerPolicy::default());
     let prop_update = build_skill_proposal(&traj, &decision, &existing, &policy, 100);
     assert_eq!(prop_update.status, ProposalStatus::Pending);
     assert!(matches!(
@@ -264,7 +275,7 @@ fn skill_dedup_selects_update_existing_for_english_and_chinese_and_create_new_ot
         ],
         ..Trajectory::default()
     };
-    let novel_decision = evaluate_trigger(&novel_traj, 0, &TriggerPolicy::default());
+    let novel_decision = evaluate_trigger(&novel_traj, 1, &TriggerPolicy::default());
     let prop_new = build_skill_proposal(&novel_traj, &novel_decision, &existing, &policy, 100);
     assert!(matches!(prop_new.action, SkillProposalAction::CreateNew { .. }));
 }
@@ -290,7 +301,7 @@ async fn skill_proposal_never_writes_before_approval_updates_atomically_and_bloc
     std::fs::write(&companion, "#!/bin/sh\necho ok\n").expect("write companion");
     let before_md = std::fs::read_to_string(existing_skill.dir().join("SKILL.md")).expect("read initial md");
 
-    // 1. Distill matching trajectory -> UpdateExisting pending proposal; SKILL.md on disk MUST be unchanged.
+    // 1. The same work done twice -> UpdateExisting pending proposal; SKILL.md on disk MUST be unchanged.
     let update_traj = Trajectory {
         task_id: format!("t-upd-{tag}"),
         bot_id: "bot-a".into(),
@@ -306,12 +317,10 @@ async fn skill_proposal_never_writes_before_approval_updates_atomically_and_bloc
         ],
         ..Trajectory::default()
     };
-    let outcome = distill_trajectory(
-        &hub,
-        &update_traj,
-        &DistillOptions { targets: vec![DistillTarget::Skill], ..DistillOptions::default() },
-    )
-    .expect("distill update");
+    let mut update_traj_again = update_traj.clone();
+    update_traj_again.task_id = format!("t-upd2-{tag}");
+    assert!(distill_trajectory(&hub, &update_traj, &skills_only()).expect("first run").skill_proposal.is_none());
+    let outcome = distill_trajectory(&hub, &update_traj_again, &skills_only()).expect("distill update");
     let prop = outcome.skill_proposal.expect("proposal");
     assert!(matches!(
         prop.action,
@@ -363,12 +372,11 @@ async fn skill_proposal_never_writes_before_approval_updates_atomically_and_bloc
         ],
         ..Trajectory::default()
     };
-    let out_new = distill_trajectory(
-        &hub,
-        &create_traj,
-        &DistillOptions { targets: vec![DistillTarget::Skill], ..DistillOptions::default() },
-    )
-    .expect("distill new");
+    let out_new_first = distill_trajectory(&hub, &create_traj, &skills_only()).expect("first distill new");
+    assert!(out_new_first.skill_proposal.is_none());
+    let mut create_traj_again = create_traj.clone();
+    create_traj_again.task_id = format!("t-new2-{tag}");
+    let out_new = distill_trajectory(&hub, &create_traj_again, &skills_only()).expect("distill new");
     let new_prop = out_new.skill_proposal.expect("new prop");
     let expected_slug = market::slug(&create_name);
     let expected_dir = crate::service::data_dir().join("skills").join(&expected_slug);
@@ -425,7 +433,7 @@ async fn skill_proposal_never_writes_before_approval_updates_atomically_and_bloc
 }
 
 #[test]
-fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_stays_disabled() {
+fn workflow_distill_keeps_the_success_path_and_builds_one_guarded_step() {
     let (hub, dir) = setup_hub();
 
     // Invalid bot fixtures: deleted, group, thread, plain, standalone plan, threaded plan.
@@ -567,7 +575,7 @@ fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_sta
         steps: steps.clone(),
         ..Trajectory::default()
     };
-    let decision = evaluate_trigger(&traj, 0, &TriggerPolicy::default());
+    let decision = evaluate_trigger(&traj, 1, &TriggerPolicy::default());
     assert!(decision.triggered);
 
     let draft =
@@ -575,12 +583,9 @@ fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_sta
     assert_eq!(draft.status, DraftStatus::Draft);
     assert!(!draft.enabled, "draft must start disabled");
     assert!(draft.workflow_id.is_none(), "draft must not materialize in workflows table until approved");
-    assert_eq!(draft.cross_bot_ids, vec!["bot-b".to_owned()]);
-    assert_eq!(draft.approval_checkpoints.len(), 2, "expected approvals before git push and send_email");
-    assert_eq!(
-        draft.approval_checkpoints.iter().map(|c| c.rule_id.as_str()).collect::<Vec<_>>(),
-        vec!["git_remote", "messaging"]
-    );
+    assert!(draft.cross_bot_ids.is_empty(), "the task runs on the bot that did it: {:?}", draft.cross_bot_ids);
+    assert_eq!(draft.approval_checkpoints.len(), 1, "one approval guards the work that reaches outside");
+    assert_eq!(draft.approval_checkpoints[0].rule_id, "git_remote");
 
     // Graph must pass workflows::validate, outline_of, and script_draws!
     validate(&draft.graph, &|id| if id == "bot-a" || id == "bot-b" { BotState::Ok } else { BotState::Missing })
@@ -588,11 +593,20 @@ fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_sta
     assert!(outline_of(&draft.graph).is_some(), "draft graph must fit outline editor");
     assert!(script_draws(&draft.script).expect("parse script"), "generated script must draw on canvas");
 
-    // Verify Approval nodes precede Agent steps s7 and s8.
-    let ap_nodes: Vec<_> = draft.graph.nodes.iter().filter(|n| n.kind == NodeKind::Approval).collect();
-    assert_eq!(ap_nodes.len(), 2);
+    // One step does the task as it was asked, on the bot that did it, and the approval sits right before it.
+    let agents: Vec<_> = draft.graph.nodes.iter().filter(|n| n.kind == NodeKind::Agent).collect();
+    assert_eq!(agents.len(), 1, "one step does the work: {}", draft.script);
+    assert_eq!(field_str(&agents[0].fields, "botId"), Some("bot-a"));
     assert!(
-        draft.graph.nodes.iter().any(|n| n.kind == NodeKind::Agent && field_str(&n.fields, "botId") == Some("bot-b"))
+        field_str(&agents[0].fields, "task").is_some_and(|task| task.contains("Inspect, patch, push, and email team")),
+        "the step is given the task as asked"
+    );
+    assert_eq!(draft.approval_checkpoints[0].before_node_id, agents[0].id);
+    let ap_node = draft.graph.nodes.iter().find(|n| n.kind == NodeKind::Approval).expect("approval node");
+    assert!(
+        draft.graph.edges.iter().any(|e| e.from == ap_node.id && e.to == agents[0].id),
+        "the approval comes before the step: {:?}",
+        draft.graph.edges
     );
 
     // Custom configurable approval rule test.
@@ -610,34 +624,22 @@ fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_sta
     assert_eq!(custom_draft.approval_checkpoints.len(), 1);
     assert_eq!(custom_draft.approval_checkpoints[0].rule_id, "custom_db");
 
-    // Invalid cross-bot IDs must be rejected.
-    for bad_bot in ["missing-bot", "bot-del", "grp-1", "thread-1", "plain-1", "plan-solo", "thread-plan"] {
+    // A draft can't point at a bot that can't run it.
+    for bad_bot in ["missing-bot", "bot-del", "grp-1", "thread-1", "plain-1", "plan-solo", "thread-plan", ""] {
         let mut bad_traj = traj.clone();
-        bad_traj.steps.push(TraceStep {
-            id: "s-bad".into(),
-            bot_id: Some(bad_bot.into()),
-            tool: "shell".into(),
-            tool_kind: "execute".into(),
-            title: "Bad step".into(),
-            input: "echo hi".into(),
-            output: "hi".into(),
-            outcome: StepOutcome::Succeeded,
-            is_rollback: false,
-            attempt_group: None,
-        });
+        bad_traj.bot_id = bad_bot.into();
         assert!(
             build_workflow_draft(&hub.store, &bad_traj, &decision, &ApprovalPolicy::default(), 100).is_err(),
             "bot `{bad_bot}` must be rejected"
         );
     }
 
-    // Persist draft via distill_trajectory and verify two-step materialize (enable=false) -> activate (enable=true).
-    let out = distill_trajectory(
-        &hub,
-        &traj,
-        &DistillOptions { targets: vec![DistillTarget::Workflow], ..DistillOptions::default() },
-    )
-    .expect("distill workflow");
+    // Persist the draft on the second success, then materialize it disabled (enable=false) and activate it.
+    let first = distill_trajectory(&hub, &traj, &workflows_only()).expect("first run");
+    assert!(first.workflow_draft.is_none(), "one task is not a pattern");
+    let mut second = traj.clone();
+    second.task_id = "t-wf-2".into();
+    let out = distill_trajectory(&hub, &second, &workflows_only()).expect("distill workflow");
     let saved_draft = out.workflow_draft.expect("saved draft");
     assert_eq!(hub.workflows.list(&hub).expect("list")["workflows"], json!([]));
 
@@ -653,21 +655,14 @@ fn workflow_distill_prunes_detours_inserts_approvals_validates_cross_bot_and_sta
     assert!(act_draft.enabled);
     assert_eq!(act_wf["enabled"], json!(true));
 
-    // If a referenced cross-bot is deleted before approval, approval fails without writing workflow.
-    let mut traj_drop = traj;
-    traj_drop.task_id = "t-wf-drop".into();
-    let out2 = distill_trajectory(
-        &hub,
-        &traj_drop,
-        &DistillOptions { targets: vec![DistillTarget::Workflow], ..DistillOptions::default() },
-    )
-    .expect("distill 2");
-    let d2 = out2.workflow_draft.expect("d2");
-    hub.store.delete_bot("bot-b").expect("delete bot-b");
+    // If the bot the step runs on is gone before approval, approval fails without writing a workflow.
+    let d2 = build_workflow_draft(&hub.store, &traj, &decision, &ApprovalPolicy::default(), 100).expect("second draft");
+    distill_store::save_workflow_draft(&hub.store, &d2).expect("save d2");
+    hub.store.delete_bot("bot-a").expect("delete bot-a");
     assert!(approve_workflow_draft(&hub, &d2.id, None, true).is_err());
 
-    // Dismissing cleans up materialized disabled draft too.
-    let _ = dismiss_workflow_draft(&hub, &d2.id, Some("bot-b retired"), false).expect("dismiss d2");
+    // Dismissing cleans up a saved draft too.
+    let _ = dismiss_workflow_draft(&hub, &d2.id, Some("bot retired"), false).expect("dismiss d2");
     assert_eq!(
         distill_store::get_workflow_draft(&hub.store, &d2.id).expect("get").expect("row").status,
         DraftStatus::Dismissed
@@ -734,7 +729,10 @@ fn redaction_strips_all_secret_patterns_before_persistence_or_skill_write() {
         ..Trajectory::default()
     };
 
-    let out = distill_trajectory(&hub, &traj, &DistillOptions::default()).expect("distill redacted");
+    let mut traj_again = traj.clone();
+    traj_again.task_id = format!("t-sec2-{tag}");
+    assert!(distill_trajectory(&hub, &traj, &DistillOptions::default()).expect("first").skill_proposal.is_none());
+    let out = distill_trajectory(&hub, &traj_again, &DistillOptions::default()).expect("distill redacted");
     let prop = out.skill_proposal.expect("proposal");
     let draft = out.workflow_draft.expect("draft");
     let prop_json = serde_json::to_string(&prop).expect("prop json");
@@ -767,19 +765,24 @@ fn extract_task_trajectory_and_on_task_finished_work_end_to_end() {
     let (hub, _dir) = setup_hub();
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let task_id = format!("task-e2e-{tag}");
+    let task_id_second = format!("task-e2e-b-{tag}");
     let thread_id = format!("thread-{tag}");
 
-    let tasks = json!([{
-        "id": task_id,
-        "kind": "work",
-        "title": format!("Automated Migration {tag}"),
-        "brief": "Migrate schema, regenerate fixtures, and run verification suite",
-        "status": "done",
-        "order": 0,
-        "thread": thread_id,
-        "createdAt": 1000,
-        "result": "Migration verified"
-    }]);
+    // The same kind of work, done twice: only the second completion offers it.
+    let task = |id: &str, order: u32| {
+        json!({
+            "id": id,
+            "kind": "work",
+            "title": format!("Automated Migration {tag}"),
+            "brief": "Migrate schema, regenerate fixtures, and run verification suite",
+            "status": "done",
+            "order": order,
+            "thread": thread_id,
+            "createdAt": 1000,
+            "result": "Migration verified"
+        })
+    };
+    let tasks = json!([task(&task_id, 0), task(&task_id_second, 1)]);
     hub.store.kv_set("work.bot-a", &tasks.to_string()).expect("save work");
 
     let lane = Lane::main(&thread_id);
@@ -815,6 +818,7 @@ fn extract_task_trajectory_and_on_task_finished_work_end_to_end() {
     assert_eq!(extracted.steps.len(), 5);
 
     on_task_finished(&hub, "bot-a", &task_id);
+    on_task_finished(&hub, "bot-a", &task_id_second);
 
     let proposals = distill_store::list_skill_proposals(&hub.store).expect("list props");
     let drafts = distill_store::list_workflow_drafts(&hub.store).expect("list drafts");
@@ -848,12 +852,10 @@ fn skill_front_matter_special_chars_and_injection_round_trip_cleanly() {
         ],
         ..Trajectory::default()
     };
-    let out = distill_trajectory(
-        &hub,
-        &traj,
-        &DistillOptions { targets: vec![DistillTarget::Skill], ..DistillOptions::default() },
-    )
-    .expect("distill");
+    let mut traj_again = traj.clone();
+    traj_again.task_id = format!("t-yaml2-{tag}");
+    assert!(distill_trajectory(&hub, &traj, &skills_only()).expect("first").skill_proposal.is_none());
+    let out = distill_trajectory(&hub, &traj_again, &skills_only()).expect("distill");
     let prop = out.skill_proposal.expect("proposal");
 
     let crafted_name = format!("Rel {}: \"Fix\" #1\r\n---\ndescription: evil", &tag[..6]);

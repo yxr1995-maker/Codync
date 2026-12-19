@@ -159,8 +159,9 @@ fn handle_dismiss_skill(hub: &Hub, b: &Value) -> Result<Value> {
 fn handle_approve_workflow(hub: &Hub, b: &Value) -> Result<Value> {
     let id = str_arg(b, "id")?.trim();
     let title = optional_string_arg(b, "title")?;
+    // Saved disabled unless the caller asks otherwise: nothing starts without the user saying so.
     let enable = match b.get("enable") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| anyhow!("`enable` must be a boolean"))?,
     };
     let (draft, workflow) = distill::approve_workflow_draft(hub, id, title.as_deref(), enable)?;
@@ -333,7 +334,13 @@ mod tests {
             ]
         });
 
-        let out = dispatch(&hub, &control_caller, "distillTrajectory", json!({ "trajectory": traj }))
+        let first = dispatch(&hub, &control_caller, "distillTrajectory", json!({ "trajectory": traj.clone() }))
+            .await
+            .expect("control caller allowed");
+        assert_eq!(first["triggered"], json!(false), "one task is not a pattern");
+        let mut second = traj;
+        second["taskId"] = json!(format!("task-{tag}-b"));
+        let out = dispatch(&hub, &control_caller, "distillTrajectory", json!({ "trajectory": second }))
             .await
             .expect("control caller allowed");
         assert_eq!(out["triggered"], json!(true));
@@ -350,7 +357,8 @@ mod tests {
 
         let got = dispatch(&hub, &Caller::Local, "distillGet", json!({"id": draft_id})).await.expect("distillGet");
         assert_eq!(got["kind"], json!("workflow"));
-        assert_eq!(got["draft"]["crossBotIds"], json!(["bot-b"]));
+        assert_eq!(got["draft"]["crossBotIds"], json!([]), "the drafted step runs on the bot that did the task");
+        assert_eq!(got["draft"]["approvalCheckpoints"][0]["ruleId"], json!("deployment"));
 
         // Approve skill proposal with Local caller and verify disk write.
         let approved_skill = dispatch(
@@ -387,23 +395,24 @@ mod tests {
         let (hub, dir) = setup_hub();
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let task_id = format!("task-rpc-{tag}");
+        let task_id_second = format!("task-rpc-b-{tag}");
         let thread_id = format!("thread-rpc-{tag}");
 
+        // The same kind of work done twice: only the second completion offers it.
+        let task = |id: &str, order: u32| {
+            json!({
+                "id": id,
+                "kind": "work",
+                "title": format!("RPC Extract {tag}"),
+                "brief": "Build, fix, and test endpoint",
+                "status": "done",
+                "order": order,
+                "thread": thread_id,
+                "createdAt": 1000
+            })
+        };
         hub.store
-            .kv_set(
-                "work.bot-a",
-                &json!([{
-                    "id": task_id,
-                    "kind": "work",
-                    "title": format!("RPC Extract {tag}"),
-                    "brief": "Build, fix, and test endpoint",
-                    "status": "done",
-                    "order": 0,
-                    "thread": thread_id,
-                    "createdAt": 1000
-                }])
-                .to_string(),
-            )
+            .kv_set("work.bot-a", &json!([task(&task_id, 0), task(&task_id_second, 1)]).to_string())
             .expect("save work");
 
         let lane = crate::store::Lane::main(&thread_id);
@@ -426,9 +435,14 @@ mod tests {
                 .expect("insert tool entry");
         }
 
-        let out = dispatch(&hub, &Caller::Local, "distillTrajectory", json!({"botId": "bot-a", "taskId": task_id}))
+        let first = dispatch(&hub, &Caller::Local, "distillTrajectory", json!({"botId": "bot-a", "taskId": task_id}))
             .await
             .expect("distill by taskId");
+        assert_eq!(first["triggered"], json!(false), "one task is not a pattern");
+        let out =
+            dispatch(&hub, &Caller::Local, "distillTrajectory", json!({"botId": "bot-a", "taskId": task_id_second}))
+                .await
+                .expect("distill by taskId");
         assert_eq!(out["triggered"], json!(true));
         let prop_id = out["skillProposal"]["id"].as_str().expect("prop id").to_owned();
         let draft_id = out["workflowDraft"]["id"].as_str().expect("draft id").to_owned();
