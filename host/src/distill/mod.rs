@@ -9,6 +9,8 @@ pub mod trigger;
 pub mod workflow_distill;
 
 #[cfg(test)]
+mod quality_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::hub::Hub;
@@ -18,13 +20,15 @@ use crate::workflows::BotState;
 use anyhow::{Result, anyhow, bail, ensure};
 use model::{
     DistillOptions, DistillOutcome, DistillTarget, DraftStatus, ProposalStatus, SkillProposal, SkillProposalAction,
-    TaskOutcome, Trajectory, WorkflowDraft,
+    SkipReason, TaskOutcome, Trajectory, WorkflowDraft,
 };
 use redact::{sanitize_markdown, sanitize_single_line, validate_node_id, validate_record_id};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Evaluates a completed trajectory and persists pending Skill proposals / disabled Workflow drafts.
+/// Evaluates a completed task and keeps a pending Skill proposal and a disabled Workflow draft for it. A task
+/// is offered only when it succeeded and the same kind of work has succeeded before (`model::TriggerPolicy`),
+/// and not when the user dismissed a suggestion for it.
 ///
 /// Never modifies formal `SKILL.md` files and never activates a workflow.
 pub fn distill_trajectory(hub: &Hub, trajectory: &Trajectory, options: &DistillOptions) -> Result<DistillOutcome> {
@@ -48,14 +52,32 @@ pub fn distill_trajectory(hub: &Hub, trajectory: &Trajectory, options: &DistillO
         });
     }
 
-    let wants_skill = options.targets.contains(&DistillTarget::Skill);
-    let wants_workflow = options.targets.contains(&DistillTarget::Workflow);
+    // Asking for suggestions again is how a pattern the user once dismissed is reopened: after a forced
+    // distill, the next time the work succeeds it is offered as if never dismissed.
+    if options.force {
+        store::allow_pattern_again(&hub.store, &fingerprint)?;
+    }
+    // The user's earlier answer stands until then.
+    let dismissed = store::dismissed_for(&hub.store, &fingerprint)?;
+    let wants_skill = options.targets.contains(&DistillTarget::Skill) && (options.force || !dismissed.skill);
+    let wants_workflow = options.targets.contains(&DistillTarget::Workflow) && (options.force || !dismissed.workflow);
+    if !options.targets.is_empty() && !wants_skill && !wants_workflow {
+        return Ok(DistillOutcome {
+            triggered: true,
+            reasons: decision.reasons,
+            skip_reason: Some(SkipReason::Dismissed),
+            pattern_fingerprint: decision.pattern_fingerprint,
+            pattern_occurrences: decision.pattern_occurrences,
+            skill_proposal: None,
+            workflow_draft: None,
+        });
+    }
 
     let skill_proposal = if wants_skill {
         let existing = if options.force {
             None
         } else {
-            store::find_pending_skill_proposal_by_task(&hub.store, &trajectory.task_id)?
+            store::find_pending_skill_proposal_for_pattern(&hub.store, &fingerprint)?
         };
         if let Some(found) = existing {
             Some(found)
@@ -72,11 +94,8 @@ pub fn distill_trajectory(hub: &Hub, trajectory: &Trajectory, options: &DistillO
     };
 
     let workflow_draft = if wants_workflow {
-        let existing = if options.force {
-            None
-        } else {
-            store::find_open_workflow_draft_by_task(&hub.store, &trajectory.task_id)?
-        };
+        let existing =
+            if options.force { None } else { store::find_open_workflow_draft_for_pattern(&hub.store, &fingerprint)? };
         if let Some(found) = existing {
             Some(found)
         } else {
@@ -201,6 +220,9 @@ pub fn approve_skill_proposal(
     Ok((proposal, skill.public()))
 }
 
+/// The user says no to a suggested skill. That skill stops waiting, and no skill is suggested again for this
+/// same kind of work until the user asks for it again ([`store::allow_pattern_again`]). Other kinds of work
+/// are not affected. The answer is kept whether the proposal is kept as dismissed or deleted (`delete`).
 pub fn dismiss_skill_proposal(
     hub: &Hub,
     id: &str,
@@ -210,6 +232,11 @@ pub fn dismiss_skill_proposal(
     validate_record_id(id)?;
     let mut proposal = store::get_skill_proposal(&hub.store, id)?.ok_or_else(|| anyhow!("skill proposal not found"))?;
     ensure!(proposal.status != ProposalStatus::Applied, "applied skill proposal cannot be dismissed");
+    store::mark_dismissed(
+        &hub.store,
+        &proposal.pattern_fingerprint,
+        store::Dismissed { skill: true, workflow: false },
+    )?;
     if delete {
         store::delete_skill_proposal(&hub.store, id)?;
         emit_distill_event(hub, "skillProposalDismissed", id, None);
@@ -294,6 +321,7 @@ pub fn dismiss_workflow_draft(
     if draft.status == DraftStatus::Activated {
         bail!("activated workflow draft cannot be dismissed");
     }
+    store::mark_dismissed(&hub.store, &draft.pattern_fingerprint, store::Dismissed { skill: false, workflow: true })?;
     if let Some(wf_id) = draft.workflow_id.take() {
         let _ = hub.workflows.remove(hub, &wf_id);
     }

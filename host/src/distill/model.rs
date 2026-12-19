@@ -54,6 +54,11 @@ pub struct Trajectory {
     pub tags: Vec<String>,
 }
 
+/// When work is offered as a skill or a workflow: only when the same kind of work succeeded
+/// `min_repeatCount` times (distinct tasks; a task delivered twice counts once). Work that failed, stopped or is
+/// still running is never counted. The three older fields (`minToolSteps`, `minSubstantiveSteps`, `minReworkSteps`)
+/// once let one long or messy task be offered on its own; they are still read so an older caller's options load,
+/// and change nothing.
 #[expect(clippy::struct_field_names, reason = "trigger policy threshold fields share the min_ prefix on the wire")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -66,10 +71,19 @@ pub struct TriggerPolicy {
 
 impl Default for TriggerPolicy {
     fn default() -> Self {
-        Self { min_tool_steps: 4, min_substantive_steps: 2, min_rework_steps: 1, min_repeat_count: 2 }
+        Self { min_tool_steps: 0, min_substantive_steps: 0, min_rework_steps: 0, min_repeat_count: 2 }
     }
 }
 
+impl TriggerPolicy {
+    /// How many times the same kind of work must have succeeded before it is offered.
+    pub fn min_repeat_count(&self) -> u32 {
+        self.min_repeat_count.max(2)
+    }
+}
+
+/// Why work was offered. Only [`TriggerReason::RepeatedPattern`] is produced now; the other two are kept so
+/// suggestions saved by an older host still load, and show what they were offered for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TriggerReason {
@@ -84,9 +98,16 @@ pub enum TriggerReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SkipReason {
+    /// The task failed, was stopped or is still running.
     NotDone,
+    /// The task made no tool calls: a question and an answer, with nothing to write up.
     SimpleConversation,
+    /// The task only read, searched or thought: there is no procedure in it to keep.
+    NothingToKeep,
+    /// The work succeeded and has steps, but this is not yet the second time it did.
     BelowThreshold,
+    /// The user dismissed a suggestion for this kind of work, and hasn't asked for it again.
+    Dismissed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

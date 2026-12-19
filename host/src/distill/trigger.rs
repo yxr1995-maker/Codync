@@ -8,7 +8,6 @@ use crate::store::{EntryKind, Store};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 const ROLLBACK_PATTERNS: [&str; 10] = [
@@ -48,49 +47,32 @@ pub fn is_rollback_step(step: &TraceStep) -> bool {
     ROLLBACK_PATTERNS.iter().any(|pat| hay.contains(pat))
 }
 
-pub fn is_substantive_step(step: &TraceStep) -> bool {
-    if step.outcome != StepOutcome::Succeeded || is_rollback_step(step) {
-        return false;
-    }
+/// Whether the step only looked something up. What such a step carried is what it read, not what it did.
+pub fn is_read_only_step(step: &TraceStep) -> bool {
     let kind = step.tool_kind.trim().to_ascii_lowercase();
     if !kind.is_empty() && kind != "other" {
-        return !READ_ONLY_KINDS.contains(&kind.as_str());
+        return READ_ONLY_KINDS.contains(&kind.as_str());
     }
     let tool = step.tool.trim().to_ascii_lowercase();
     let title = step.title.trim().to_ascii_lowercase();
     if !tool.is_empty() && READ_ONLY_TOOLS.contains(&tool.as_str()) {
-        return false;
+        return true;
     }
-    if tool.is_empty() && READ_ONLY_TOOLS.iter().any(|ro| title.starts_with(ro)) {
-        return false;
-    }
-    true
+    tool.is_empty() && READ_ONLY_TOOLS.iter().any(|ro| title.starts_with(ro))
 }
 
-/// Computes a deterministic pattern fingerprint across task intent tokens and tool sequence,
-/// ignoring ephemeral numbers/UUIDs so repeated runs converge on the same key.
+pub fn is_substantive_step(step: &TraceStep) -> bool {
+    step.outcome == StepOutcome::Succeeded && !is_rollback_step(step) && !is_read_only_step(step)
+}
+
+/// What kind of work a task is: the words of its title and brief, without the tools the bot used. Two tasks are
+/// the same kind of work when the user asked for the same thing, whoever did it and however it was done, so the
+/// tools are left out: the same report sent with `mail` one week and `sendmail` the next is one pattern. A date
+/// or version written as plain numbers in the title doesn't split a pattern either ([`tokenize`] drops those).
 pub fn pattern_fingerprint(trajectory: &Trajectory) -> String {
-    let text_tokens = tokenize(&format!("{} {}", trajectory.title, trajectory.brief));
-    let mut tool_tokens = BTreeSet::new();
-    for step in &trajectory.steps {
-        let normalized = step.tool.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
-            let kind = step.tool_kind.trim().to_ascii_lowercase();
-            if !kind.is_empty() {
-                tool_tokens.insert(kind);
-            }
-        } else {
-            tool_tokens.insert(normalized);
-        }
-    }
     let mut hasher = Sha256::new();
-    for token in text_tokens.into_iter().take(24) {
+    for token in tokenize(&format!("{} {}", trajectory.title, trajectory.brief)).into_iter().take(64) {
         hasher.update(token.as_bytes());
-        hasher.update(b"\x1f");
-    }
-    hasher.update(b"\x1e");
-    for tool in tool_tokens.into_iter().take(16) {
-        hasher.update(tool.as_bytes());
         hasher.update(b"\x1f");
     }
     let digest = hasher.finalize();
@@ -105,66 +87,51 @@ pub fn count_tool_steps(steps: &[TraceStep]) -> usize {
     steps.iter().filter(|s| !s.tool.trim().is_empty() || !s.title.trim().is_empty()).count()
 }
 
-/// Evaluates whether a trajectory crosses distillation gates.
+/// Whether the task is work that could be written up as a procedure: it did something, not only read, search
+/// or think. A task that only looked things up has no steps to keep.
+fn did_something(trajectory: &Trajectory) -> bool {
+    trajectory.steps.iter().any(is_substantive_step)
+}
+
+/// A decision not to offer the work: why, and how many times it succeeded.
+fn skipped(fingerprint: &str, skip_reason: SkipReason, successes: u32) -> TriggerDecision {
+    TriggerDecision {
+        triggered: false,
+        reasons: Vec::new(),
+        skip_reason: Some(skip_reason),
+        pattern_fingerprint: fingerprint.to_owned(),
+        pattern_occurrences: successes,
+    }
+}
+
+/// Whether work of this kind is offered: it succeeded, it did something, and it is at least the
+/// `minRepeatCount`th time it succeeded.
 ///
-/// Hard gates:
-/// 1. Only `TaskOutcome::Done` may trigger; failed/stopped/running tasks never trigger.
-/// 2. Pure Q&A with zero tool calls never triggers regardless of repetition.
-/// 3. Otherwise triggers if multi-step execution, rework recovery, or pattern repeat meets `policy`.
-pub fn evaluate_trigger(trajectory: &Trajectory, prior_pattern_count: u32, policy: &TriggerPolicy) -> TriggerDecision {
+/// Work that failed, was stopped or is still running is never offered, and never counts as one of the times.
+/// A task that only read, searched or thought is not offered either, however often it happens: there is no
+/// procedure in it to keep.
+pub fn evaluate_trigger(trajectory: &Trajectory, prior_successes: u32, policy: &TriggerPolicy) -> TriggerDecision {
     let fingerprint = pattern_fingerprint(trajectory);
-    let occurrences = prior_pattern_count.saturating_add(1);
 
     if trajectory.outcome != TaskOutcome::Done {
-        return TriggerDecision {
-            triggered: false,
-            reasons: Vec::new(),
-            skip_reason: Some(SkipReason::NotDone),
-            pattern_fingerprint: fingerprint,
-            pattern_occurrences: prior_pattern_count,
-        };
+        return skipped(&fingerprint, SkipReason::NotDone, prior_successes);
     }
-
     if count_tool_steps(&trajectory.steps) == 0 {
-        return TriggerDecision {
-            triggered: false,
-            reasons: Vec::new(),
-            skip_reason: Some(SkipReason::SimpleConversation),
-            pattern_fingerprint: fingerprint,
-            pattern_occurrences: occurrences,
-        };
+        return skipped(&fingerprint, SkipReason::SimpleConversation, prior_successes);
     }
-
-    let succeeded_steps =
-        trajectory.steps.iter().filter(|s| s.outcome == StepOutcome::Succeeded && !is_rollback_step(s)).count();
-    let substantive_steps = trajectory.steps.iter().filter(|s| is_substantive_step(s)).count();
-    let rework_steps = trajectory
-        .steps
-        .iter()
-        .filter(|s| {
-            matches!(s.outcome, StepOutcome::Failed | StepOutcome::Retried | StepOutcome::RolledBack)
-                || is_rollback_step(s)
-        })
-        .count();
-
-    let mut reasons = Vec::new();
-    if succeeded_steps >= policy.min_tool_steps && substantive_steps >= policy.min_substantive_steps {
-        reasons.push(TriggerReason::MultiStepToolExecution { succeeded_steps, substantive_steps });
+    let successes = prior_successes.saturating_add(1);
+    if !did_something(trajectory) {
+        return skipped(&fingerprint, SkipReason::NothingToKeep, successes);
     }
-    if rework_steps >= policy.min_rework_steps && succeeded_steps >= 2 {
-        reasons.push(TriggerReason::ReworkRecovery { rework_steps, succeeded_steps });
+    if successes < policy.min_repeat_count() {
+        return skipped(&fingerprint, SkipReason::BelowThreshold, successes);
     }
-    if occurrences >= policy.min_repeat_count && succeeded_steps >= 1 {
-        reasons.push(TriggerReason::RepeatedPattern { occurrences });
-    }
-
-    let triggered = !reasons.is_empty();
     TriggerDecision {
-        triggered,
-        reasons,
-        skip_reason: (!triggered).then_some(SkipReason::BelowThreshold),
+        triggered: true,
+        reasons: vec![TriggerReason::RepeatedPattern { occurrences: successes }],
+        skip_reason: None,
         pattern_fingerprint: fingerprint,
-        pattern_occurrences: occurrences,
+        pattern_occurrences: successes,
     }
 }
 

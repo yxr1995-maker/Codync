@@ -264,44 +264,124 @@ fn derive_skill_name(trajectory: &Trajectory) -> String {
     if name.is_empty() { "Distilled workflow skill".to_owned() } else { name }
 }
 
-fn derive_skill_description(trajectory: &Trajectory) -> String {
-    let goal = if trajectory.brief.trim().is_empty() { trajectory.title.as_str() } else { trajectory.brief.as_str() };
-    let tools: BTreeSet<String> = trajectory
-        .steps
-        .iter()
-        .filter(|s| s.outcome == StepOutcome::Succeeded && !is_rollback_step(s))
-        .map(|s| if s.tool.is_empty() { s.tool_kind.clone() } else { s.tool.clone() })
-        .filter(|t| !t.is_empty())
-        .collect();
-    let tool_hint = if tools.is_empty() {
-        String::new()
-    } else {
-        format!(" Tools: {}.", tools.into_iter().take(6).collect::<Vec<_>>().join(", "))
-    };
-    let desc = sanitize_single_line(&format!("Use when handling: {goal}.{tool_hint}"), 1024);
-    if desc.is_empty() { "Reusable procedure distilled from a completed task.".to_owned() } else { desc }
+/// The language the task was written in, which the skill is written in too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tongue {
+    English,
+    Chinese,
 }
 
+impl Tongue {
+    /// Chinese when the task's own words are mostly Chinese characters.
+    fn of(text: &str) -> Self {
+        let cjk = text.chars().filter(|c| is_cjk(*c)).count();
+        let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+        if cjk > latin { Self::Chinese } else { Self::English }
+    }
+
+    /// The English or the Chinese wording, whichever the task is in.
+    fn pick(self, english: &'static str, chinese: &'static str) -> &'static str {
+        match self {
+            Self::English => english,
+            Self::Chinese => chinese,
+        }
+    }
+}
+
+/// The description says when to use the skill, in the words of the work itself: what was asked for. It is what
+/// a bot reads to decide whether to open the skill, so it names the job and nothing else — not the tools that
+/// happened to be used, and not a fixed phrase in front of every task.
+fn derive_skill_description(trajectory: &Trajectory) -> String {
+    let goal = if trajectory.brief.trim().is_empty() { trajectory.title.trim() } else { trajectory.brief.trim() };
+    let tongue = Tongue::of(&format!("{} {}", trajectory.title, trajectory.brief));
+    let (lead, fallback) = match tongue {
+        Tongue::English => ("When asked to ", "For work like this task, done the way it was done here."),
+        Tongue::Chinese => ("当用户要求", "按本任务的做法完成同类工作。"),
+    };
+    let desc = sanitize_single_line(&format!("{lead}{goal}"), 1024);
+    if desc.is_empty() { fallback.to_owned() } else { desc }
+}
+
+/// A file, address or other thing the work took as input: named in the brief, or read by a step.
+fn derive_inputs(trajectory: &Trajectory) -> Vec<String> {
+    let mut inputs: Vec<String> = Vec::new();
+    let add = |text: &str, out: &mut Vec<String>| {
+        let text = sanitize_single_line(text, 120);
+        if !text.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&text)) && out.len() < 6 {
+            out.push(text);
+        }
+    };
+    // What the steps that only read took in, first: a path or an address is what the work needs.
+    for step in &trajectory.steps {
+        if step.outcome == StepOutcome::Succeeded && step.tool_kind.trim().eq_ignore_ascii_case("read") {
+            add(&step.input, &mut inputs);
+        }
+    }
+    // Then a name with an extension that the brief mentions (`data.csv`, `report.pdf`).
+    for word in trajectory.brief.split_whitespace() {
+        let is_name = word.rsplit_once('.').is_some_and(|(_, ext)| {
+            let len = ext.chars().count();
+            (1..=5).contains(&len) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        if is_name {
+            add(
+                word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '/' && c != '-' && c != '_'),
+                &mut inputs,
+            );
+        }
+    }
+    inputs
+}
+
+/// The skill's instructions: when to use it, what it needs, what to do in order, what went wrong on the way,
+/// and how to tell it worked. Each part comes from the task itself — the brief, the steps that succeeded and
+/// the commands they ran, the ones that failed, and the result the user was left with — so a skill never
+/// claims a step or a check that didn't happen.
 fn derive_skill_instructions(trajectory: &Trajectory) -> String {
     let (kept, _) = prune_success_path(&trajectory.steps);
+    let tongue = Tongue::of(&format!("{} {}", trajectory.title, trajectory.brief));
     let mut out = String::new();
-    let _ = writeln!(out, "## When to Use\n{}", sanitize_single_line(&trajectory.brief, 400));
-    out.push_str("\n## Converged Steps\n");
-    if kept.is_empty() {
-        out.push_str("1. Follow the verified task procedure and validate outputs before completion.\n");
-    } else {
-        for (idx, step) in kept.iter().enumerate() {
-            let label = if step.title.is_empty() { step.tool.as_str() } else { step.title.as_str() };
-            let detail = if step.input.is_empty() {
-                String::new()
-            } else {
-                format!(" (`{}`)", sanitize_single_line(&step.input, 160))
-            };
-            let _ = writeln!(out, "{}. **{}**{}", idx + 1, sanitize_single_line(label, 120), detail);
+    let _ = writeln!(
+        out,
+        "{}\n{}",
+        tongue.pick("## When to use", "## 使用时机"),
+        sanitize_single_line(&trajectory.brief, 400)
+    );
+
+    let inputs = derive_inputs(trajectory);
+    if !inputs.is_empty() {
+        let _ = writeln!(out, "\n{}", tongue.pick("## You need", "## 准备"));
+        for input in &inputs {
+            let _ = writeln!(out, "- {input}");
         }
     }
 
-    let pitfalls: Vec<String> = trajectory
+    out.push('\n');
+    out.push_str(tongue.pick("## Steps", "## 步骤"));
+    out.push('\n');
+    if kept.is_empty() {
+        out.push_str(tongue.pick(
+            "1. Do the work as the task asks, and check the result before reporting it done.",
+            "1. 按任务要求完成工作，并在报告完成前检查结果。",
+        ));
+        out.push('\n');
+    } else {
+        for (idx, step) in kept.iter().enumerate() {
+            let goal = if step.title.is_empty() { step.tool.as_str() } else { step.title.as_str() };
+            let goal = sanitize_single_line(goal, 120);
+            // The command that worked is kept as the way this was done, beside what it was for.
+            let input = sanitize_single_line(&step.input, 200);
+            let line = if input.is_empty() {
+                format!("{}. {}", idx + 1, goal)
+            } else {
+                format!("{}. {} For example: `{}`", idx + 1, goal, input)
+            };
+            out.push_str(&sanitize_markdown(&line, 600));
+            out.push('\n');
+        }
+    }
+
+    let went_wrong: Vec<String> = trajectory
         .steps
         .iter()
         .filter(|s| {
@@ -310,23 +390,33 @@ fn derive_skill_instructions(trajectory: &Trajectory) -> String {
         })
         .map(|s| {
             let what = sanitize_single_line(if s.title.is_empty() { &s.tool } else { &s.title }, 120);
+            let how = sanitize_single_line(&s.input, 160);
             let why = sanitize_single_line(&s.output, 160);
-            if why.is_empty() {
-                format!("- Avoid failing/reworked step: {what}")
-            } else {
-                format!("- Avoid pitfall in `{what}`: {why}")
+            let mut line = format!("- {what}");
+            if !how.is_empty() {
+                let _ = write!(line, " (`{how}`)");
             }
+            if !why.is_empty() {
+                let _ = write!(line, ": {why}");
+            }
+            line
         })
         .collect();
-    if !pitfalls.is_empty() {
-        out.push_str("\n## Pitfalls & Guardrails\n");
-        for line in pitfalls.into_iter().take(8) {
-            out.push_str(&line);
+    if !went_wrong.is_empty() {
+        let _ = writeln!(out, "\n{}", tongue.pick("## Watch out", "## 注意"));
+        for line in went_wrong.into_iter().take(8) {
+            out.push_str(&sanitize_markdown(&line, 600));
             out.push('\n');
         }
     }
+
     if !trajectory.result.trim().is_empty() {
-        let _ = writeln!(out, "\n## Verification\n{}", sanitize_single_line(&trajectory.result, 300));
+        let _ = writeln!(
+            out,
+            "\n{}\n{}",
+            tongue.pick("## Check", "## 检查"),
+            sanitize_single_line(&trajectory.result, 300)
+        );
     }
     sanitize_markdown(&out, 60 * 1024)
 }
