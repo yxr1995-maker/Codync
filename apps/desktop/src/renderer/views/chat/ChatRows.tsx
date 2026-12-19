@@ -414,7 +414,7 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
     [entry.data.text, entry.data.visuals, entry.data.visualFallbackOnly],
   )
   const speakerBot = resolveEntrySpeakerBot(store.bots, (id) => store.remoteMember(id), entry, undefined, ownerBotId)
-  const mentionBots = useMemo(() => [...store.bots.values()], [store.bots])
+  const mentionBots = useMemo(() => store.roster.filter((candidate) => !candidate.plain), [store.roster])
   const isFileMessage = Boolean(!voiceNote && (entry.data.files?.length || entry.data.artifact || (!displayText && visualCards.length > 0)))
   const reactions = plain ? undefined : reactionPick(store, entry)
   const rest = (): MenuItem[] => [

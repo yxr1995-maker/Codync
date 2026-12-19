@@ -220,6 +220,7 @@ export function InlineAppFrame({
       style={{ height: frameHeight }}
       aria-label={tr('Interactive preview')}
     >
+      {/* Its own bar above the viewport: the iframe and its resting guard never cover the button. */}
       {onExpand ? (
         <div className="inline-app-frame-actions">
           <IconButton
@@ -277,7 +278,6 @@ export function InlineAppFrame({
             <SandboxedHtmlFrame
               html={source.html}
               title={title}
-              height={frameHeight}
               onLeave={source.onLeave}
             />
           )}

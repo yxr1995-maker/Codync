@@ -29,6 +29,20 @@ const libraryCssSource = readFileSync(new URL('./library/library.css', import.me
 const inlineCssSource = readFileSync(new URL('./inline-app-frame.css', import.meta.url), 'utf8')
 const chatCssSource = readFileSync(new URL('./chat/chat.css', import.meta.url), 'utf8')
 
+test('the expand action bar sits outside the iframe viewport', () => {
+  const actionsBlock = inlineCssSource.match(/\.inline-app-frame-actions\s*\{[^}]*\}/)?.[0] ?? ''
+  assert.match(actionsBlock, /flex:\s*none/)
+  assert.doesNotMatch(actionsBlock, /position:\s*absolute/)
+  const guardBlock = inlineCssSource.match(/\.inline-app-frame-guard\s*\{[^}]*\}/)?.[0] ?? ''
+  assert.match(guardBlock, /position:\s*absolute/)
+
+  // The bar is rendered before (and so outside) the viewport that holds the iframe and its interaction guard.
+  const actionsAt = inlineAppFrameSource.indexOf('inline-app-frame-actions')
+  const viewportAt = inlineAppFrameSource.indexOf('inline-app-frame-viewport')
+  const guardAt = inlineAppFrameSource.indexOf('inline-app-frame-guard')
+  assert.ok(actionsAt > 0 && viewportAt > actionsAt && guardAt > viewportAt)
+})
+
 test('clampInlineFrameHeight enforces default 320px, [240, 520] bounds, and 4px grid rounding', () => {
   assert.equal(DEFAULT_INLINE_FRAME_HEIGHT, 320)
   assert.equal(MIN_INLINE_FRAME_HEIGHT, 240)

@@ -2,6 +2,8 @@
 
 .inline-app-frame {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 320px;
   min-height: 240px;
@@ -13,8 +15,9 @@
 
 .inline-app-frame-viewport {
   position: relative;
+  flex: 1;
+  min-height: 0;
   width: 100%;
-  height: 100%;
   outline: none;
 }
 
@@ -48,6 +51,10 @@
   height: 100%;
 }
 
+.inline-app-frame-viewport .sandboxed-frame-outer {
+  min-height: 0;
+}
+
 /* Captures wheel passthrough to the chat transcript before pointerdown/focus activates canvas interaction. */
 .inline-app-frame-guard {
   position: absolute;
@@ -58,20 +65,19 @@
   cursor: pointer;
 }
 
+/* The expand button sits in its own bar above the canvas, never over the iframe or its interaction guard. */
 .inline-app-frame-actions {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
   display: flex;
+  flex: none;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
+  padding: 4px;
 }
 
 .inline-app-frame-expand {
   background: var(--frosted);
   color: var(--secondary);
-  backdrop-filter: blur(8px);
 }
 
 .inline-app-frame-expand:hover:not(:disabled) {
@@ -86,8 +92,16 @@
   justify-content: center;
   gap: 8px;
   width: 100%;
-  height: 100%;
   padding: 16px;
   background: var(--surface);
   text-align: center;
+}
+
+.inline-app-frame-state {
+  height: 100%;
+}
+
+.inline-app-frame-paused {
+  flex: 1;
+  min-height: 0;
 }

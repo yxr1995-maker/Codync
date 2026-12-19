@@ -30,8 +30,8 @@ export function inline(text: string, key = 'i', ctx?: MarkdownRenderContext): Re
   return pieces.map((piece, i) => draw(piece, `${key}${i}`, ctx))
 }
 
-function drawTextWithMentions(text: string, key: string, mentionBots?: readonly Bot[]): ReactNode {
-  if (!mentionBots?.length) return text
+function drawTextWithMentions(text: string, key: string, mentionBots?: readonly Bot[], allowMentions = true): ReactNode {
+  if (!allowMentions || !mentionBots?.length) return text
   const segments = splitInlineBotMentions(text, mentionBots)
   if (segments.length === 1 && segments[0]?.kind === 'text') return text
   return segments.map((seg, idx) =>
@@ -44,14 +44,14 @@ function drawTextWithMentions(text: string, key: string, mentionBots?: readonly 
         style={botAccentStyle(seg.bot)}
       >
         <BotAvatar bot={seg.bot} size={13} animated={false} />
-        <span>{`@${seg.label}`}</span>
+        <span>{seg.at ? `@${seg.label}` : seg.label}</span>
       </span>
     ),
   )
 }
 
-function draw(piece: Inline, key: string, ctx?: MarkdownRenderContext): ReactNode {
-  if (typeof piece === 'string') return drawTextWithMentions(piece, key, ctx?.mentionBots)
+function draw(piece: Inline, key: string, ctx?: MarkdownRenderContext, allowMentions = true): ReactNode {
+  if (typeof piece === 'string') return drawTextWithMentions(piece, key, ctx?.mentionBots, allowMentions)
   if (piece.kind === 'code') {
     const hit = findVerifiedFileForToken(piece.text, ctx?.verifiedFiles)
     if (hit) {
@@ -71,7 +71,7 @@ function draw(piece: Inline, key: string, ctx?: MarkdownRenderContext): ReactNod
       </code>
     )
   }
-  const children = piece.children.map((child, i) => draw(child, `${key}-${i}`, ctx))
+  const children = piece.children.map((child, i) => draw(child, `${key}-${i}`, ctx, piece.kind !== 'link' && allowMentions))
   switch (piece.kind) {
     case 'strong':
       return (
