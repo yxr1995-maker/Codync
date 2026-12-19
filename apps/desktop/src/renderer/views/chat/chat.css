@@ -519,8 +519,8 @@
   display: block;
   width: fit-content;
   max-width: 100%;
-  margin: 6px 0;
-  padding: 4px 6px;
+  margin: 8px 0;
+  padding: 4px 8px;
   background: transparent;
   border: 0;
   border-radius: var(--radius-xs);
@@ -529,7 +529,7 @@
   transition: background-color var(--hover);
 }
 .group-task-line:hover {
-  background: rgba(var(--text-rgb), 0.06);
+  background: var(--field);
 }
 
 /* Requests between bots in a bot's chat, as one centered line: opens their conversation. */
