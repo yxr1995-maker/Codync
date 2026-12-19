@@ -88,8 +88,9 @@ pub fn count_tool_steps(steps: &[TraceStep]) -> usize {
 }
 
 /// Whether the task is work that could be written up as a procedure: it did something, not only read, search
-/// or think. A task that only looked things up has no steps to keep.
-fn did_something(trajectory: &Trajectory) -> bool {
+/// or think. A task that only looked things up has no steps to keep, and is not one of the times its kind of
+/// work succeeded ([`super::distill_trajectory`]).
+pub fn did_something(trajectory: &Trajectory) -> bool {
     trajectory.steps.iter().any(is_substantive_step)
 }
 
@@ -119,10 +120,10 @@ pub fn evaluate_trigger(trajectory: &Trajectory, prior_successes: u32, policy: &
     if count_tool_steps(&trajectory.steps) == 0 {
         return skipped(&fingerprint, SkipReason::SimpleConversation, prior_successes);
     }
-    let successes = prior_successes.saturating_add(1);
     if !did_something(trajectory) {
-        return skipped(&fingerprint, SkipReason::NothingToKeep, successes);
+        return skipped(&fingerprint, SkipReason::NothingToKeep, prior_successes);
     }
+    let successes = prior_successes.saturating_add(1);
     if successes < policy.min_repeat_count() {
         return skipped(&fingerprint, SkipReason::BelowThreshold, successes);
     }

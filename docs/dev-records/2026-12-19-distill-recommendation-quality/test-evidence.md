@@ -59,3 +59,65 @@
 
 - 本记录与 `dev-log.md` 仅含仓库相对路径、命令、退出码与计数；不含个人主目录路径、Bot UUID、密钥或邮件地址。
 - 原始日志留在仓库外；其中环境失败行可能含本机绝对路径，不进入提交。
+
+## 7. 独立验收后的计数缺陷修复
+
+- 起点：`041dcc8b8cbfbc2a7ffda4e1a3ede47e537fc124`（工作区干净）。
+- 缺陷：`distill_trajectory` 的模式计数入口只看 `Done` 和工具步骤，不要求做过实事。只读成功一次 + 实质动作成功一次时，只读任务先被写入模式索引，第二次即触发推荐。
+- 先写回归测试、后改实现。修复前命令：`cd host && cargo test --bin codync-host distill::quality_tests` → **FAILED. 26 passed; 3 failed; 0 ignored**，退出码 **101**（日志 `01-before-fix-quality_tests.log`）。三条失败：只读后一次实质成功仍触发；实质成功后只读把计数从 1 加到 2；只读反复执行仍被计入。
+- 实现：`host/src/distill/mod.rs` 计数入口复用 `trigger::did_something`；`host/src/distill/trigger.rs` 让只读轨迹返回未加 1 的已有成功数；`host/src/distill/store.rs` 新增只读的 `prior_success_count`，按与 `record_pattern_and_prior_count` 相同的口径排除本次 `taskId`。`host/src/distill/quality_tests.rs` 增加 5 个用例（25 → 30）。
+- 过程中的探针：已计数的任务以只读形式再次上报时，`pattern_occurrences` 报 2、应为 1（`06-probe-counted-task-as-lookup.log`，退出码 101）；改为排除本次 `taskId` 后通过。
+- 最终命令与结果（均在 `cd host` 下执行）：
+  - `cargo test --bin codync-host distill::quality_tests` → **ok. 30 passed; 0 failed**，退出码 **0**（`08-final-quality_tests.log`）。
+  - `cargo test --bin codync-host distill` → **ok. 39 passed; 0 failed**，退出码 **0**（`09-final-distill-all.log`）。
+  - `cargo fmt --check` → 退出码 **0**，无输出（`05-cargo-fmt-check.log`）。
+  - `cargo clippy --bin codync-host -- -D warnings` → 退出码 **101**（`07-clippy.log`）。诊断全部位于本分支未改动的既有文件；输出中 `distill` 命中 **0** 次。
+- 未运行：Desktop / iOS / Android / TUI 构建与测试、Playwright / Maestro E2E、版本 bump、打包、push、PR、合并、PostHog 事件与看板（宿主事件枚举及事件参考文档中 `distill` 均为 0 命中，环境无 PostHog 凭据；本次按范围约束不新增事件种类）。
+- 原始日志留在仓库外 `/private/tmp/codync-distill-count-evidence-20261219/`；未清理任何待确认 Skill 提案或 Workflow 草稿。
+
+### 7.1 提交前复核（固定工具链）
+
+- 工具链更正：本记录开头和第 3 节、第 7 节的 clippy 结果都出自本机默认的 Homebrew `rustc 1.97.1`。它排在 PATH 最前，会忽略 `host/rust-toolchain.toml` 固定的 `1.99.0`，不是 CI 使用的工具链。把 rustup 的代理放到 PATH 最前后，从 `host/` 运行得到的是 `rustc 1.99.0`、`clippy 0.1.99`。
+- 归因更正：此前把 clippy 的红项归因于“本机 1.97.1 的新 lint”不成立。固定工具链 `1.99.0` 上同一条命令同样为红。
+- 复核对象：起点 `041dcc8b8cbfbc2a7ffda4e1a3ede47e537fc124` 加上本次 7 个文件的工作区改动（+166 / −8），复核前后 `git diff` 的 sha256 一致。
+- 固定工具链下的命令与结果（均在 `cd host` 下执行，日志在仓库外 `/private/tmp/codync-distill-count-recheck-20261219/`）：
+
+  | 命令 | 结果 | 退出码 | 日志 |
+  | --- | --- | --- | --- |
+  | `cargo fmt --check` | 通过，无输出 | **0** | `p1-fmt.log` |
+  | `cargo test --bin codync-host distill::quality_tests` | **ok. 30 passed; 0 failed; 0 ignored** | **0** | `p4-quality_tests.log` |
+  | `cargo test --bin codync-host distill` | **ok. 39 passed; 0 failed; 0 ignored** | **0** | `p5-distill.log` |
+  | `cargo clippy --bin codync-host -- -D warnings` | **失败**，35 条诊断，`distill` 命中 0 次 | **101** | `p2-clippy-bin.log` |
+
+- 默认工具链（Homebrew 1.97.1）下的对照：`cargo fmt --check` 退出码 0；`distill::quality_tests` 30 passed，退出码 0（`h2-quality_tests.log`）；`distill` 39 passed，退出码 0（`h3-distill.log`）；`cargo clippy --bin codync-host -- -D warnings` 退出码 101，39 条诊断，`distill` 命中 0 次（`h4-clippy-bin.log`）。
+- CI 使用的 `cargo clippy --workspace --all-targets -- -D warnings` 在固定工具链上同样为红（退出码 101，`p3-clippy-ci.log`），它在第一个出错的目标 `tests/group_workspace_proxy_e2e.rs` 处就停下，没有完整跑完，其条数不作依据。
+
+#### clippy 门禁未满足
+
+- **状态：未满足。** `cargo clippy --bin codync-host -- -D warnings` 在固定工具链上退出码 101。
+- **原因在基线，不在本次改动。** 35 条诊断分布在 18 个文件里，逐个核对过：这 18 个文件在本分支上的内容与基线 `78e92d3b0` 的 blob 完全相同，本分支自基线以来没有改过其中任何一个；lint 配置（`host/Cargo.toml`、`host/clippy.toml`、`host/rust-toolchain.toml`、`host/Cargo.lock`）也与基线相同。`host/src/distill/` 下 0 条。
+- **与 `upstream/dev`（`969eab9e7`）的关系：不相同。** 这 18 个文件里 11 个在 upstream 不存在，7 个与 upstream 的版本不同，都是本 fork 自有或较旧的内容。所以这个红项是 fork 基线相对固定工具链已有的问题。
+- **依据的范围：** 以上由“被标记的文件与配置都和基线相同”推出；没有单独在基线 `78e92d3b0` 上跑过 clippy。
+- **处理：** 修这些诊断要改十几个与推荐无关的文件，不在本次范围内，是否处理由合并方决定。
+
+  | 文件（`host/` 下） | 诊断数 | 与 `upstream/dev` 比 |
+  | --- | --- | --- |
+  | `src/chat/visuals.rs` | 4 | upstream 无此文件 |
+  | `src/agent/bot/fallback.rs` | 4 | 内容不同 |
+  | `src/plugins/bridge.rs` | 6 | upstream 无此文件 |
+  | `src/chat/group.rs` | 3 | 内容不同 |
+  | `src/agent/fallback/mod.rs` | 2 | 内容不同 |
+  | `src/plugins/compat.rs` | 2 | upstream 无此文件 |
+  | `src/agent/profile_sync.rs` | 2 | upstream 无此文件 |
+  | `src/chat/manage/groups.rs` | 2 | upstream 无此文件 |
+  | `src/agent/bot/queue.rs` | 1 | 内容不同 |
+  | `src/agent/bot/mod.rs` | 1 | 内容不同 |
+  | `src/plugins/ui.rs` | 1 | upstream 无此文件 |
+  | `src/plugins/supervisor.rs` | 1 | upstream 无此文件 |
+  | `src/plugins/rpc.rs` | 1 | upstream 无此文件 |
+  | `src/network/remote_share.rs` | 1 | upstream 无此文件 |
+  | `src/chat/group/rooms.rs` | 1 | 内容不同 |
+  | `src/agent/fallback/pool.rs` | 1 | upstream 无此文件 |
+  | `src/agent/bot/updates.rs` | 1 | 内容不同 |
+  | `src/plugins/mod.rs` | 1 | upstream 无此文件 |
+  | 合计 | 35 | 11 个 upstream 无，7 个内容不同 |

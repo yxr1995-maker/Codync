@@ -4,8 +4,8 @@
 //! skill is updated rather than duplicated, failed work leaves nothing) are kept here too.
 
 use super::model::{
-    ApprovalPolicy, DedupPolicy, DistillOptions, DraftStatus, ProposalStatus, SkillProposalAction, StepOutcome,
-    TaskOutcome, TraceStep, Trajectory, TriggerReason,
+    ApprovalPolicy, DedupPolicy, DistillOptions, DraftStatus, ProposalStatus, SkillProposalAction, SkipReason,
+    StepOutcome, TaskOutcome, TraceStep, Trajectory, TriggerReason,
 };
 use super::skill_dedup::build_skill_proposal;
 use super::store as distill_store;
@@ -177,6 +177,106 @@ fn a_failed_run_in_between_does_not_reset_or_double_the_count() {
     assert!(!failed.triggered);
     let second = distill_trajectory(&hub, &weekly_report("t2", TaskOutcome::Done), &both()).expect("second");
     assert!(second.triggered, "the second success is still the second success");
+}
+
+/// Only work that did something counts as one of the times: a task that only read, searched or thought is not
+/// a success of this kind of work, whatever it says about the user asking for it again.
+fn looking_up(task: &str, outcome: TaskOutcome) -> Trajectory {
+    Trajectory {
+        task_id: task.into(),
+        bot_id: "bot-a".into(),
+        title: "Send the weekly report".into(),
+        brief: "Build the weekly report from the numbers in data.csv and mail it to the team".into(),
+        result: if outcome == TaskOutcome::Done { "The numbers are in data.csv".into() } else { String::new() },
+        outcome,
+        steps: vec![
+            step("1", "read_file", "read", "Read data", "data.csv", StepOutcome::Succeeded),
+            step("2", "grep", "search", "Find the mail address", "team@example.com", StepOutcome::Succeeded),
+        ],
+        tags: Vec::new(),
+    }
+}
+
+/// One time the work only looked things up and one time it did something is still one time it worked: the
+/// lookup is not a success of this kind of work, and does not bring the suggestion closer.
+#[test]
+fn a_lookup_followed_by_one_success_does_not_recommend() {
+    let (hub, _dir) = setup_hub();
+    let lookup = distill_trajectory(&hub, &looking_up("t1", TaskOutcome::Done), &both()).expect("lookup");
+    assert!(!lookup.triggered, "{:?}", lookup.reasons);
+    let once = distill_trajectory(&hub, &weekly_report("t2", TaskOutcome::Done), &both()).expect("done once");
+    assert!(
+        !once.triggered,
+        "a lookup is not a time the work succeeded, so this is the first success: {:?}",
+        once.reasons
+    );
+    assert_eq!(once.skip_reason, Some(SkipReason::BelowThreshold));
+    assert_eq!(once.pattern_occurrences, 1, "only the task that did something is counted");
+    assert!(once.skill_proposal.is_none() && once.workflow_draft.is_none());
+    assert!(distill_store::list_skill_proposals(&hub.store).expect("list").is_empty());
+    assert!(distill_store::list_workflow_drafts(&hub.store).expect("list").is_empty());
+
+    let twice = distill_trajectory(&hub, &weekly_report("t3", TaskOutcome::Done), &both()).expect("done twice");
+    assert!(twice.triggered, "two successes are a repeat: {:?}", twice.reasons);
+    assert_eq!(twice.pattern_occurrences, 2);
+}
+
+/// The order makes no difference: the work done once, then looked up, is still one success.
+#[test]
+fn a_success_followed_by_a_lookup_does_not_recommend() {
+    let (hub, _dir) = setup_hub();
+    distill_trajectory(&hub, &weekly_report("t1", TaskOutcome::Done), &both()).expect("done once");
+    let lookup = distill_trajectory(&hub, &looking_up("t2", TaskOutcome::Done), &both()).expect("lookup");
+    assert!(!lookup.triggered, "{:?}", lookup.reasons);
+    assert_eq!(lookup.skip_reason, Some(SkipReason::NothingToKeep));
+    assert_eq!(lookup.pattern_occurrences, 1, "a lookup does not add to the successes");
+
+    let twice = distill_trajectory(&hub, &weekly_report("t3", TaskOutcome::Done), &both()).expect("done twice");
+    assert!(twice.triggered, "the lookup changed nothing: {:?}", twice.reasons);
+    assert_eq!(twice.pattern_occurrences, 2);
+}
+
+/// Work that only ever looks things up is never offered, however many times it runs.
+#[test]
+fn work_that_only_ever_looks_up_is_never_offered() {
+    let (hub, _dir) = setup_hub();
+    for task in ["t1", "t2", "t3"] {
+        let out = distill_trajectory(&hub, &looking_up(task, TaskOutcome::Done), &both()).expect("lookup");
+        assert!(!out.triggered, "there is no procedure in looking things up: {:?}", out.reasons);
+        assert_eq!(out.skip_reason, Some(SkipReason::NothingToKeep));
+        assert_eq!(out.pattern_occurrences, 0, "nothing succeeded that could be counted");
+    }
+}
+
+/// Reporting a task that already counts, this time as a lookup, says how many others count: it does not
+/// count itself twice over, and does not take itself back out.
+#[test]
+fn a_counted_task_reported_again_as_a_lookup_keeps_the_count_of_the_others() {
+    let (hub, _dir) = setup_hub();
+    distill_trajectory(&hub, &weekly_report("t1", TaskOutcome::Done), &both()).expect("done once");
+    distill_trajectory(&hub, &weekly_report("t2", TaskOutcome::Done), &both()).expect("done twice");
+    let again = distill_trajectory(&hub, &looking_up("t1", TaskOutcome::Done), &both()).expect("reported again");
+    assert!(!again.triggered, "{:?}", again.reasons);
+    assert_eq!(again.skip_reason, Some(SkipReason::NothingToKeep));
+    assert_eq!(again.pattern_occurrences, 1, "one other task counts, this one is the task being reported");
+}
+
+/// A failed or stopped task is not one of the times either: two successes are still needed after one.
+#[test]
+fn a_failed_or_stopped_task_is_not_one_of_the_times() {
+    let (hub, _dir) = setup_hub();
+    for outcome in [TaskOutcome::Failed, TaskOutcome::Stopped] {
+        let out = distill_trajectory(&hub, &weekly_report("t-bad", outcome), &both()).expect("not done");
+        assert!(!out.triggered, "{outcome:?} must not recommend");
+        assert_eq!(out.skip_reason, Some(SkipReason::NotDone));
+    }
+    distill_trajectory(&hub, &weekly_report("t1", TaskOutcome::Done), &both()).expect("first success");
+    let failed_after_one =
+        distill_trajectory(&hub, &weekly_report("t-bad-2", TaskOutcome::Failed), &both()).expect("failed after one");
+    assert_eq!(failed_after_one.pattern_occurrences, 1, "a failure says how many succeeded, and adds none");
+    let second = distill_trajectory(&hub, &weekly_report("t2", TaskOutcome::Done), &both()).expect("second success");
+    assert!(second.triggered, "two successes are a repeat: {:?}", second.reasons);
+    assert_eq!(second.pattern_occurrences, 2, "the failed and the stopped task are not counted");
 }
 
 // ---- What is offered says what it is for and how to tell it worked ----

@@ -34,10 +34,15 @@ use std::sync::Arc;
 pub fn distill_trajectory(hub: &Hub, trajectory: &Trajectory, options: &DistillOptions) -> Result<DistillOutcome> {
     let now = now_ms();
     let fingerprint = trigger::pattern_fingerprint(trajectory);
-    let prior_count = if trajectory.outcome == TaskOutcome::Done && trigger::count_tool_steps(&trajectory.steps) > 0 {
+    // Only a task that did something counts as one of the times this kind of work succeeded: one that only
+    // read, searched or thought is recorded nowhere, so it never brings a suggestion closer.
+    let prior_count = if trajectory.outcome == TaskOutcome::Done
+        && trigger::count_tool_steps(&trajectory.steps) > 0
+        && trigger::did_something(trajectory)
+    {
         store::record_pattern_and_prior_count(&hub.store, &fingerprint, &trajectory.task_id, now)?
     } else {
-        0
+        store::prior_success_count(&hub.store, &fingerprint, &trajectory.task_id)?
     };
     let decision = trigger::evaluate_trigger(trajectory, prior_count, &options.trigger_policy);
     if !decision.triggered {

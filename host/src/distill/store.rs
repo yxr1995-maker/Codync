@@ -83,6 +83,19 @@ pub fn record_pattern_and_prior_count(store: &Store, fingerprint: &str, task_id:
     })
 }
 
+/// How many other distinct tasks that did something this kind of work succeeded in, for a task that is not
+/// one of the times (it failed, was stopped, or only looked things up). It adds nothing to the count, and is
+/// left out of it when it was counted before: the answer is of the others, as
+/// [`record_pattern_and_prior_count`] gives for a task that counts.
+pub fn prior_success_count(store: &Store, fingerprint: &str, task_id: &str) -> Result<u32> {
+    let prior = store
+        .with_immediate(read_index)?
+        .entries
+        .get(fingerprint)
+        .map_or(0, |entry| entry.task_ids.iter().filter(|id| id.as_str() != task_id).count());
+    Ok(u32::try_from(prior).unwrap_or(u32::MAX))
+}
+
 /// What the user has dismissed for this kind of work. A pattern never dismissed, or one whose record was
 /// removed to make room, reads as nothing dismissed.
 pub fn dismissed_for(store: &Store, fingerprint: &str) -> Result<Dismissed> {

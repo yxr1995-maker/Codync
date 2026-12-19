@@ -55,3 +55,12 @@
 
 - 临时审计 worktree 与探针测试已删除，未进入本分支。
 - 未改 App 源、DB schema、用户已有 Skill/Workflow、生产配置；未 push / PR / 合并 / 打包。
+
+## 独立验收后的计数缺陷修复（起点 `041dcc8b8`）
+
+- 根因：模式计数的写入入口在 `distill_trajectory` 里，只判断任务 `Done` 且有工具步骤；`did_something` 只在后面的 `evaluate_trigger` 里挡推荐。于是只读成功任务先写进 `distill:patterns`，下一次实质动作成功时 prior 已为 1，直接满足两次门槛。一次只读 + 一次实质动作就能触发推荐。
+- 改法：把 `did_something` 前置到计数入口，只有成功、有工具步骤、且至少有一个成功的非只读非回滚步骤的任务才记录；其余任务（失败、停止、只读）不写入模式索引。返回的成功数由只读的 `prior_success_count` 给出，口径与 `record_pattern_and_prior_count` 一致，按本次 `taskId` 排除自身。
+- 连带修正：只读轨迹不该把自身算作一次成功，`evaluate_trigger` 对 `NothingToKeep` 返回传入的已有成功数，不再加 1。触发判断没有变化；`pattern_occurrences` 现在不虚报。
+- 回归测试：只读 + 实质各一次不触发；两次实质才触发；只读反复不触发；失败 / 停止不计数；已计数的任务以只读形式重报不重复计数。红色与绿色的命令、计数和退出码见 `test-evidence.md` 第 7 节。
+- 未扩张范围：没有加 UI 的 force re-open 按钮，没有清理既有的待确认 Skill 提案 / Workflow 草稿；数据原样保留。
+- 提交前在固定工具链 `1.99.0` 上复核：`fmt`、`distill::quality_tests`（30 passed）和 `distill`（39 passed）通过；`clippy --bin codync-host -- -D warnings` 未通过，35 条诊断都在本分支未改动的 18 个基线文件里，`distill` 下 0 条，交由合并方决定。此前把这些红项归因于本机 Homebrew `1.97.1` 工具链的说法不成立，已更正；详见 `test-evidence.md` 第 7.1 节。

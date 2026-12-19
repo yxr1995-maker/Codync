@@ -57,3 +57,20 @@
 - 桌面端尚无“重新推荐”按钮（需改 App，超出本任务“不改 App”约束）。
 - 模式索引上限 500 条，最早的拒绝记录可能被淘汰后重新出现；上限是既有设计，本次未改。
 - 旧版本宿主生成的待确认项与新指纹不互通（见回滚副作用）；如需清理，合并后可另行做一次历史记录整理。
+
+## 8. 计数缺陷修复后的增量（`041dcc8b8`）
+
+- [x] 提交前在固定工具链 `1.99.0`（`host/rust-toolchain.toml`）上复核：`cd host && cargo fmt --check` → 退出码 0；`cargo test --bin codync-host distill::quality_tests` → 30 passed，退出码 0；`cargo test --bin codync-host distill` → 39 passed，退出码 0。详细命令与日志见 `test-evidence.md` 第 7.1 节。
+- [ ] **clippy 门禁未满足**：`cd host && cargo clippy --bin codync-host -- -D warnings` 在固定工具链上退出码 101，35 条诊断全部位于本分支未改动的 18 个文件（内容与基线 `78e92d3b0` 逐个相同），`host/src/distill/` 下 0 条。原因是基线既有问题，不是本次改动引入；是否处理由合并方决定。文件清单与依据见 `test-evidence.md` 的“clippy 门禁未满足”。
+- [x] 未改 App 源、DB schema、生产配置、用户已有 Skill / Workflow；未清理 200 条待确认 Skill 提案和 200 条 Workflow 草稿，数据原样保留。
+- [x] 未加 UI 的 force re-open 按钮：重新开启仍只有宿主 RPC `distillTrajectory` 的 `force: true` 入口。
+- [x] 未 push、未建 PR、未合并、未打包、未换包。
+- [ ] 待独立验收官复验这次缺陷修复（本轮仅按验收反馈修正）。
+- [ ] 用户 / 主 bot 授权后，合并方需补 patch 版本 bump。
+- [ ] PostHog：宿主事件枚举与事件参考文档中没有 distill 事件，`observe` 里也没有 `distillTrajectory` 的映射，本机无 PostHog 凭据；按本任务范围未新增事件、未建 *Bug fixes* 看板洞察。合并方按 `docs/features/analytics.md` 的 bug 修复要求补齐。
+
+## 9. 回滚点（当前）
+
+- 计数修复已提交在 `041dcc8b8` 之上（提交号以分支 `git log` 为准）。只撤销计数修复：`git revert <该提交>`，或在本分支上 `git reset --hard 041dcc8b8cbfbc2a7ffda4e1a3ede47e537fc124`（会丢弃工作区未提交的改动）。
+- 若连前一次修复一起回滚，回到 `78e92d3b09f4500345eb9d92f9f1a74c0a1c4a45`（见第 6 节）。
+- 计数修复不改存储结构：`prior_success_count` 只读；失败 / 只读任务不再写入 `distill:patterns`，旧宿主读到多一条任务 ID 也照常加载。
