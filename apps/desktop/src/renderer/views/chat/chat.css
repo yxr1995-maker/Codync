@@ -514,7 +514,10 @@
   animation: chat-jump-pulse 1.8s var(--ease-out) both;
 }
 /* A member's task line in a group (`GroupTaskMessage`): a quiet secondary timeline row, outside the bubble, that
- * opens the task's thread. */
+ * opens the task's thread. Its wrapper only carries the message's right-click menu, so it adds no box of its own. */
+.group-task-message {
+  display: contents;
+}
 .group-task-line {
   display: block;
   width: fit-content;

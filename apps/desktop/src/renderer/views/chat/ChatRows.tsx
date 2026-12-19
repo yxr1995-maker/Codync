@@ -426,6 +426,16 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
   // A voice note's player keeps the message's Copy (its text), as on the phones.
   const menu: MessageMenu = { items: rest, reactions }
   const download = (file: SharedFile) => downloadItem(store.fileDownloads.states.get(file.id), () => store.fileDownloads.toggle(store.client, entry.id, file))
+  // The message's right-click items: its Copy, then what it can do. Its bubble and its task line (which stands outside
+  // the bubble) open the same menu, so right-clicking either still offers Reply and Show what it did.
+  const menuItems = (selection: string): MenuItem[] => [
+    ...messageCopyItems(store, entry, selection),
+    ...(voiceNote ? [download(voiceNote)] : []),
+    ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+    ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
+    ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
+    ...(pluginMenuItems?.() ?? []),
+  ]
   const previewFile = (file: SharedFile) => {
     openAttachmentPreview?.({
       botId: entry.botId,
@@ -477,14 +487,7 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
             className={isFileMessage ? 'file-message' : botAccentClass(speakerBot, 'bubble agent')}
             style={isFileMessage ? undefined : botAccentStyle(speakerBot)}
             reactions={reactions}
-            items={(selection) => [
-              ...messageCopyItems(store, entry, selection),
-              ...(voiceNote ? [download(voiceNote)] : []),
-              ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
-              ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
-              ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
-              ...(pluginMenuItems?.() ?? []),
-            ]}
+            items={menuItems}
           >
             {entry.data.artifact ? (
               <ArtifactCard botId={entry.botId} card={entry.data.artifact} open={() => openArtifact?.(entry.data.artifact!.id)} />
@@ -553,7 +556,11 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
             )}
           </Bubble>
         )}
-        {groupTask ? <GroupTaskMessage task={groupTask} /> : null}
+        {groupTask ? (
+          <Bubble className="group-task-message" reactions={reactions} items={menuItems}>
+            <GroupTaskMessage task={groupTask} />
+          </Bubble>
+        ) : null}
         <PluginMessageCard entry={entry} />
         {reactions ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} /> : null}
       </div>

@@ -77,12 +77,17 @@ test('walk item 1: the task status line is a secondary row outside the bubble, a
     await page.keyboard.press('Escape')
     await expect(page.getByRole('menu')).toHaveCount(0)
 
-    // Right-click on the status line: the bubble's menu lived on the bubble, so none is expected here.
+    // Right-click on the status line opens the message's own menu, as the bubble it moved out of did: Reply and
+    // Show what it did must survive the move.
     await line.click({ button: 'right' })
-    await frames(page, 2)
-    const lineMenuCount = await page.getByRole('menu').count()
-    note(`item 1: right-click on the status line opened ${lineMenuCount} Codync menu(s)`)
+    const lineMenu = page.getByRole('menu')
+    await expect(lineMenu).toBeVisible()
+    const lineMenuItems = await lineMenu.getByRole('menuitem').allTextContents()
+    note(`item 1: right-click on the status line opened menu items: ${JSON.stringify(lineMenuItems)}`)
+    expect(lineMenuItems).toContain('Reply')
+    expect(lineMenuItems).toContain('Show what it did')
     await page.keyboard.press('Escape')
+    await expect(page.getByRole('menu')).toHaveCount(0)
 
     // Right-click on an ordinary bubble still opens the menu with Reply / Show what it did.
     const bubble = page.locator('.message.agent .bubble.agent').last()
