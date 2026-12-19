@@ -1,3 +1,4 @@
+/* The Tasks tab: a quiet summary, task rows with their own detail, peer relations, and execution steps. */
 .session-flow {
   display: flex;
   flex-direction: column;
@@ -13,9 +14,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 16px;
-  border-radius: var(--radius-l);
-  background: var(--surface);
+  padding: 4px 0 16px;
+  border-bottom: 1px solid var(--border);
 }
 
 .session-flow-summary-head {
@@ -27,7 +27,7 @@
 
 .session-flow-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -35,18 +35,12 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 12px;
-  border-radius: var(--radius-s);
-  background: var(--field);
 }
 
 .session-flow-goal {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--radius-s);
-  background: var(--field);
 }
 
 .session-flow-goal .value-row {
@@ -73,9 +67,22 @@
 }
 
 .session-flow .card-row:has(> .session-flow-node),
-.session-flow .card-row:has(> .session-flow-turn-card) {
+.session-flow .card-row:has(> .session-flow-turn-card),
+.session-flow .card-row:has(> .session-flow-task-wrap),
+.session-flow .card-row:has(> .session-flow-routines) {
   min-height: 0;
   padding: 0;
+}
+
+.session-flow-task-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.session-flow-task-row > .session-flow-node {
+  flex: 1;
+  min-width: 0;
 }
 
 .session-flow-node {
@@ -83,12 +90,29 @@
   align-items: flex-start;
   gap: 12px;
   width: 100%;
-  padding: 12px 16px;
+  padding: 8px 8px;
+  border-radius: var(--radius-s);
   text-align: left;
   transition: background-color var(--hover);
 }
 
 button.session-flow-node:hover {
+  background: var(--field);
+}
+
+.session-flow-task-toggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-s);
+  transition: background-color var(--hover);
+}
+
+.session-flow-task-toggle:hover {
   background: var(--field);
 }
 
@@ -126,24 +150,73 @@ button.session-flow-node:hover {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--field);
   font-size: var(--text-caption);
   color: var(--secondary);
 }
 
-.session-flow-badge.draft {
-  color: var(--text);
-  font-weight: 500;
+.session-flow-context {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.session-flow-badge.attention {
-  color: var(--attention);
+.session-flow-task-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 8px 12px 32px;
 }
 
-.session-flow-badge.failed {
-  color: var(--dot-failed);
+.session-flow-task-folder {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.session-flow-context-line {
+  font-variant-numeric: tabular-nums;
+}
+
+.session-flow-task-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-flow-task-doc {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+  text-align: left;
+  transition: background-color var(--hover);
+}
+
+button.session-flow-task-doc:hover {
+  background: var(--field);
+}
+
+.session-flow-routines {
+  margin-top: 4px;
+}
+
+.session-flow-routine-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 8px;
+  border-radius: var(--radius-s);
+  text-align: left;
+  transition: background-color var(--hover);
+}
+
+.session-flow-routine-toggle:hover {
+  background: var(--field);
 }
 
 .session-flow-turn-card {
@@ -151,7 +224,7 @@ button.session-flow-node:hover {
   flex-direction: column;
   gap: 8px;
   width: 100%;
-  padding: 12px 16px;
+  padding: 12px 8px;
 }
 
 .session-flow-turn-card.has-bot-accent {
@@ -170,11 +243,8 @@ button.session-flow-node:hover {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--field);
   color: var(--secondary);
-  font-size: 11px;
+  font-size: var(--text-caption);
   font-weight: 500;
 }
 
@@ -193,7 +263,7 @@ button.session-flow-node:hover {
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   background: var(--bot-pill-bg, var(--field));
-  font-size: 11px;
+  font-size: var(--text-caption);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -221,7 +291,7 @@ button.session-flow-node:hover {
 
 .session-flow-step-wrap {
   margin-left: calc(var(--flow-depth, 0) * 16px);
-  border-left: 2px solid var(--border);
+  border-left: 1px solid var(--border);
   border-radius: var(--radius-xs);
 }
 
@@ -247,7 +317,7 @@ button.session-flow-step-row:hover {
 }
 
 .session-flow-step-inspector {
-  margin: 2px 8px 4px;
+  margin: 4px 8px 8px;
   padding: 8px;
   border-radius: var(--radius-xs);
   background: var(--field);

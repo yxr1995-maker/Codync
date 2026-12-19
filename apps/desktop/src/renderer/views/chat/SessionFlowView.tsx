@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { parseKanbanBoard, type KanbanBoard } from '@shared/group-kanban'
 import { isGroup, type Bot } from '@shared/models'
-import type { PreviewFile } from '@shared/preview'
 import { compactCount } from '@shared/compact-count'
 import { BotAvatar } from '../../components/Avatar'
 import { CardSection, ProgressBar, SegmentedChoice, ValueRow } from '../../components/Controls'
@@ -12,12 +11,12 @@ import { ThinkingOrb } from '../../components/ThinkingOrb'
 import { botAccentClass, botAccentStyle } from '../../lib/bot-theme'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
-import { usePreviewWorkbench } from './preview-workbench'
 import { WORK_MARK, WorkDot, type WorkMark } from './WorkMark'
+import { contextLine } from '@shared/work'
 import {
   buildSessionFlow,
   matchesSessionFilter,
-  type SessionFlowContextNode,
+  type SessionFlowDocumentNode,
   type SessionFlowFilter,
   type SessionFlowPeerNode,
   type SessionFlowStepNode,
@@ -41,34 +40,16 @@ function stepMark(status: SessionFlowStepNode['status']): WorkMark {
   return 'waiting'
 }
 
-function contextIcon(kind: SessionFlowContextNode['kind']): string {
-  switch (kind) {
-    case 'draft':
-      return 'pencil'
-    case 'reference':
-      return 'book.closed'
-    case 'template':
-      return 'lock'
-    case 'artifact':
-      return 'chart.bar.doc.horizontal'
-    default:
-      return 'doc.text'
-  }
+function documentIcon(kind: SessionFlowDocumentNode['kind']): string {
+  if (kind === 'artifact') return 'chart.bar.doc.horizontal'
+  if (kind === 'template') return 'lock'
+  return 'doc.text'
 }
 
-function contextRoleBadge(item: SessionFlowContextNode, tr: (s: string) => string): string {
-  switch (item.kind) {
-    case 'draft':
-      return tr('Active Draft')
-    case 'reference':
-      return tr('Read-only')
-    case 'template':
-      return tr('Locked template')
-    case 'artifact':
-      return tr('Artifacts')
-    default:
-      return tr('Files')
-  }
+function documentBadge(kind: SessionFlowDocumentNode['kind'], tr: (s: string) => string): string {
+  if (kind === 'artifact') return tr('Artifacts')
+  if (kind === 'template') return tr('Locked template')
+  return tr('Files')
 }
 
 function formatDurationMs(ms: number): string {
@@ -120,12 +101,12 @@ export function SessionFlowView({
 }) {
   const tr = useTr()
   const store = useStore()
-  const preview = usePreviewWorkbench()
   const [filter, setFilter] = useState<SessionFlowFilter>('all')
   const [expandedSteps, setExpandedSteps] = useState<ReadonlySet<string>>(() => new Set())
+  const [expandedTasks, setExpandedTasks] = useState<ReadonlySet<string>>(() => new Set())
+  const [showRoutines, setShowRoutines] = useState(false)
   const [showAllTurns, setShowAllTurns] = useState(false)
   const [kanban, setKanban] = useState<KanbanBoard | null>(null)
-  const [workspaceFiles, setWorkspaceFiles] = useState<readonly PreviewFile[]>([])
   const group = isGroup(bot)
 
   const toggleStepExpanded = (id: string) => {
@@ -137,34 +118,26 @@ export function SessionFlowView({
     })
   }
 
+  const toggleTaskExpanded = (id: string) => {
+    setExpandedTasks((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
   useEffect(() => {
     setFilter('all')
     setExpandedSteps(new Set())
+    setExpandedTasks(new Set())
+    setShowRoutines(false)
     setShowAllTurns(false)
-    setWorkspaceFiles([])
-    let active = true
-    void store
-      .ready()
-      .then(async (client) => {
-        const [rolesRes, filesRes] = await Promise.allSettled([
-          client.previewRoles(bot.id),
-          client.previewFiles(bot.id),
-        ])
-        if (!active) return
-        if (rolesRes.status === 'fulfilled' && rolesRes.value?.roles) {
-          preview.hydrateHostRoles(bot.id, rolesRes.value.roles)
-        }
-        if (filesRes.status === 'fulfilled' && Array.isArray(filesRes.value?.files)) {
-          setWorkspaceFiles(filesRes.value.files)
-        }
-      })
-      .catch(() => undefined)
     if (!group) {
       setKanban(null)
-      return () => {
-        active = false
-      }
+      return
     }
+    let active = true
     void store
       .ready()
       .then((client) => client.groupKanbanGet(bot.id))
@@ -179,7 +152,7 @@ export function SessionFlowView({
     return () => {
       active = false
     }
-  }, [bot.id, group, preview, store])
+  }, [bot.id, group, store])
 
   const entries = store.allEntries(bot.id)
   const members = useMemo(() => (group ? store.members(bot) : []), [bot, group, store])
@@ -187,21 +160,6 @@ export function SessionFlowView({
     () => (group ? [] : store.conversations.filter((c) => c.members.includes(bot.id))),
     [bot.id, group, store.conversations],
   )
-  const workbenchDocs = preview.documentsFor(bot.id)
-  const activeDocId = preview.activeDocument(bot.id)?.id ?? null
-  const roleSignature = [...(preview.roles.get(bot.id)?.entries() ?? [])]
-    .map(([id, role]) => `${id}=${role}`)
-    .sort()
-    .join('|')
-  const roleMap = useMemo(() => {
-    const map = new Map(preview.roles.get(bot.id) ?? [])
-    for (const doc of workbenchDocs) {
-      const role = preview.documentRole(bot.id, doc.id)
-      if (role) map.set(doc.id, role)
-    }
-    return map
-  }, [bot.id, preview, roleSignature, workbenchDocs])
-
   const model = useMemo(
     () =>
       buildSessionFlow({
@@ -211,22 +169,18 @@ export function SessionFlowView({
         members,
         allBots: store.bots,
         artifacts: store.artifacts.byId,
-        workbench: {
-          documents: workbenchDocs,
-          activeId: activeDocId,
-          roles: roleMap,
-        },
         kanban,
-        workspaceFiles,
         maxTurns: showAllTurns ? 48 : undefined,
       }),
-    [activeDocId, bot, conversations, entries, kanban, members, roleMap, showAllTurns, store.artifacts.byId, store.bots, workbenchDocs, workspaceFiles],
+    [bot, conversations, entries, kanban, members, showAllTurns, store.artifacts.byId, store.bots],
   )
 
   const filteredTasks = useMemo(
     () => model.tasks.filter((task) => matchesSessionFilter(task.status, filter)),
     [filter, model.tasks],
   )
+  const mainTasks = filteredTasks.filter((task) => task.sourceKind !== 'routine')
+  const routineTasks = filteredTasks.filter((task) => task.sourceKind === 'routine')
 
   const handleTaskActivate = (node: SessionFlowTaskNode) => {
     if (node.hasThread && node.taskId) {
@@ -257,7 +211,7 @@ export function SessionFlowView({
     if (peer.entryId && onJumpToMessage) onJumpToMessage(peer.entryId)
   }
 
-  const handleContextActivate = (item: SessionFlowContextNode) => {
+  const handleDocumentActivate = (item: SessionFlowDocumentNode) => {
     if (item.kind === 'artifact' && item.artifactId) {
       openArtifact(item.artifactId)
       return
@@ -274,20 +228,146 @@ export function SessionFlowView({
     if (item.entryId && onJumpToMessage) onJumpToMessage(item.entryId)
   }
 
+  const renderTask = (task: SessionFlowTaskNode) => {
+    const interactive = Boolean(
+      (task.hasThread && task.taskId)
+      || (task.needsCard && task.taskId)
+      || (task.entryId && onJumpToMessage)
+      || (task.botId !== bot.id && openBot),
+    )
+    const hasDetails = task.documents.length > 0 || Boolean(task.folderLabel) || task.context !== null
+    const detailsOpen = expandedTasks.has(task.id)
+    const body = (
+      <>
+        <div className="session-flow-node-track">
+          <WorkDot mark={WORK_MARK[task.status]} />
+        </div>
+        <div className="session-flow-node-body">
+          <div className="session-flow-node-top">
+            <Text size="body" weight="medium" tone="text" truncate grow>{task.title}</Text>
+            {task.durationMs !== null ? (
+              <Text size="caption2" tone="tertiary" tabular>{formatDurationMs(task.durationMs)}</Text>
+            ) : null}
+          </div>
+          {task.detail ? (
+            <Text size="caption" tone={task.status === 'needsYou' ? 'attention' : 'secondary'} truncate>
+              {tr(task.detail)}
+            </Text>
+          ) : null}
+          <div className="session-flow-meta-row">
+            {task.botName ? (
+              <span
+                className={botAccentClass(task.botColor, 'session-flow-badge session-flow-bot-pill bot-accent-ink')}
+                style={botAccentStyle(task.botColor)}
+              >
+                {task.botName}
+              </span>
+            ) : null}
+            {task.sourceKind === 'routine' ? (
+              <span className="session-flow-badge">{tr('Routine')}</span>
+            ) : task.sourceKind === 'kanban' ? (
+              <span className="session-flow-badge">{tr('Kanban')}</span>
+            ) : task.sourceLabel ? (
+              <span className="session-flow-badge">{task.sourceLabel}</span>
+            ) : null}
+            {task.context && task.contextPercent !== null ? (
+              <span className="session-flow-context" title={contextLine(task.context, tr)}>
+                {`${tr('Context')} ${task.contextPercent}%`}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        {interactive ? <Icon name="chevron.right" size={10} color="var(--tertiary)" /> : null}
+      </>
+    )
+    return (
+      <div key={task.id} className="session-flow-task-wrap">
+        <div className="session-flow-task-row">
+          {interactive ? (
+            <button
+              type="button"
+              className="session-flow-node press"
+              onClick={() => handleTaskActivate(task)}
+            >
+              {body}
+            </button>
+          ) : (
+            <div className="session-flow-node">{body}</div>
+          )}
+          {hasDetails ? (
+            <button
+              type="button"
+              className="session-flow-task-toggle press"
+              title={tr('Details')}
+              aria-label={tr('Details')}
+              aria-expanded={detailsOpen}
+              onClick={() => toggleTaskExpanded(task.id)}
+            >
+              <Icon name={detailsOpen ? 'chevron.down' : 'chevron.right'} size={10} color="var(--tertiary)" />
+            </button>
+          ) : null}
+        </div>
+        {detailsOpen && hasDetails ? (
+          <div className="session-flow-task-detail" data-testid="session-flow-task-detail">
+            {task.folderLabel ? (
+              <div className="session-flow-task-folder">
+                <Icon name="folder" size={11} color="var(--secondary)" />
+                <Text size="caption" tone="secondary" truncate>{task.folderLabel}</Text>
+              </div>
+            ) : null}
+            {task.context ? (
+              <Text size="caption" tone="secondary" className="session-flow-context-line">
+                {contextLine(task.context, tr)}
+              </Text>
+            ) : null}
+            {task.documents.length > 0 ? (
+              <div className="session-flow-task-docs">
+                {task.documents.map((doc) => {
+                  const docInteractive = Boolean(
+                    (doc.kind === 'artifact' && doc.artifactId) || openPreview || (doc.entryId && onJumpToMessage),
+                  )
+                  const docContent = (
+                    <>
+                      <Icon name={documentIcon(doc.kind)} size={12} color="var(--secondary)" />
+                      <Text size="caption" weight="medium" tone="text" truncate grow>{doc.title}</Text>
+                      <span className="session-flow-badge">{documentBadge(doc.kind, tr)}</span>
+                    </>
+                  )
+                  return docInteractive ? (
+                    <button
+                      key={doc.id}
+                      type="button"
+                      className="session-flow-task-doc press"
+                      title={doc.kind === 'artifact' ? tr('Open artifact') : tr('Open in workbench')}
+                      onClick={() => handleDocumentActivate(doc)}
+                    >
+                      {docContent}
+                    </button>
+                  ) : (
+                    <div key={doc.id} className="session-flow-task-doc">{docContent}</div>
+                  )
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
   const { summary } = model
   const empty =
     model.tasks.length === 0
     && model.peers.length === 0
     && model.turns.length === 0
-    && model.contexts.length === 0
 
   return (
     <div className="session-flow" data-testid="session-flow-view">
       <div className="session-flow-summary">
         <div className="session-flow-summary-head">
           <HStack gap={8} align="center">
-            <Icon name="flowchart" size={14} color="var(--secondary)" />
-            <Text size="body" weight="semibold" tone="text">{tr('Session map')}</Text>
+            <Icon name="checklist" size={14} color="var(--secondary)" />
+            <Text size="body" weight="semibold" tone="text">{tr('Tasks')}</Text>
             <span className={`session-flow-status-pill status-${summary.botStatus}`} data-testid="session-flow-bot-status">
               {summary.botStatus === 'working' ? (
                 <ThinkingOrb size={12} color="var(--secondary)" />
@@ -320,21 +400,27 @@ export function SessionFlowView({
         ) : null}
 
         <div className="session-flow-stats">
-          <div className="session-flow-stat">
+          <div className="session-flow-stat" data-testid="session-flow-stat-active">
             <Text size="caption2" tone="tertiary">{tr('Active')}</Text>
             <Text size="headline" weight="semibold" tone="text" tabular>{summary.activeCount}</Text>
           </div>
-          <div className="session-flow-stat">
+          <div className="session-flow-stat" data-testid="session-flow-stat-needsYou">
             <Text size="caption2" tone="tertiary">{tr('Needs you')}</Text>
             <Text size="headline" weight="semibold" tone={summary.needsYouCount > 0 ? 'attention' : 'text'} tabular>
               {summary.needsYouCount}
             </Text>
           </div>
-          <div className="session-flow-stat">
-            <Text size="caption2" tone="tertiary">{tr('Queued')}</Text>
-            <Text size="headline" weight="semibold" tone="text" tabular>{summary.queuedCount}</Text>
+          <div className="session-flow-stat" data-testid="session-flow-stat-failed">
+            <Text size="caption2" tone="tertiary">{tr('Failed')}</Text>
+            <Text size="headline" weight="semibold" tone={summary.failedCount > 0 ? 'danger' : 'text'} tabular>
+              {summary.failedCount}
+            </Text>
           </div>
-          <div className="session-flow-stat">
+          <div className="session-flow-stat" data-testid="session-flow-stat-stopped">
+            <Text size="caption2" tone="tertiary">{tr('Stopped')}</Text>
+            <Text size="headline" weight="semibold" tone="text" tabular>{summary.stoppedCount}</Text>
+          </div>
+          <div className="session-flow-stat" data-testid="session-flow-stat-done">
             <Text size="caption2" tone="tertiary">{tr('Done')}</Text>
             <Text size="headline" weight="semibold" tone="text" tabular>{summary.doneCount}</Text>
           </div>
@@ -347,7 +433,7 @@ export function SessionFlowView({
         {summary.groupGoal ? (
           <div className="session-flow-goal">
             <Icon name="checklist" size={12} color="var(--secondary)" />
-            <ValueRow label="Group goal">
+            <ValueRow label={tr('Group goal')}>
               <Text size="caption" tone="text" lines={2}>{summary.groupGoal}</Text>
             </ValueRow>
           </div>
@@ -360,7 +446,9 @@ export function SessionFlowView({
               options={[
                 { id: 'all', label: 'All' },
                 { id: 'active', label: 'Active' },
-                { id: 'attention', label: 'Attention' },
+                { id: 'needsYou', label: 'Needs you' },
+                { id: 'failed', label: 'Failed' },
+                { id: 'stopped', label: 'Stopped' },
                 { id: 'done', label: 'Done' },
               ]}
               onChange={setFilter}
@@ -380,76 +468,30 @@ export function SessionFlowView({
       {filteredTasks.length > 0 ? (
         <div data-testid="session-flow-tasks">
           <CardSection
-            title="Tasks"
+            title={tr('Tasks')}
             accessory={<Text size="caption" tone="tertiary" tabular>{filteredTasks.length}</Text>}
           >
-            {filteredTasks.map((task) => {
-              const interactive = Boolean(
-                (task.hasThread && task.taskId)
-                || (task.needsCard && task.taskId)
-                || (task.entryId && onJumpToMessage)
-                || (task.botId !== bot.id && openBot),
-              )
-              const body = (
-                <>
-                  <div className="session-flow-node-track">
-                    <WorkDot mark={WORK_MARK[task.status]} />
-                  </div>
-                  <div className="session-flow-node-body">
-                    <div className="session-flow-node-top">
-                      <Text size="body" weight="medium" tone="text" truncate grow>{task.title}</Text>
-                      {task.durationMs !== null ? (
-                        <Text size="caption2" tone="tertiary" tabular>{formatDurationMs(task.durationMs)}</Text>
-                      ) : null}
-                    </div>
-                    {task.detail ? (
-                      <Text size="caption" tone={task.status === 'needsYou' ? 'attention' : 'secondary'} truncate>
-                        {tr(task.detail)}
-                      </Text>
-                    ) : null}
-                    <div className="session-flow-meta-row">
-                      {task.botName ? (
-                        <span
-                          className={botAccentClass(task.botColor, 'session-flow-badge session-flow-bot-pill bot-accent-ink')}
-                          style={botAccentStyle(task.botColor)}
-                        >
-                          {task.botName}
-                        </span>
-                      ) : null}
-                      {task.sourceKind === 'routine' ? (
-                        <span className="session-flow-badge">{tr('Routine')}</span>
-                      ) : task.sourceKind === 'kanban' ? (
-                        <span className="session-flow-badge">{tr('Kanban')}</span>
-                      ) : task.sourceLabel ? (
-                        <span className="session-flow-badge">{task.sourceLabel}</span>
-                      ) : null}
-                      {task.folderLabel ? <span className="session-flow-badge">{task.folderLabel}</span> : null}
-                      {task.contextPercent !== null ? (
-                        <span className="session-flow-badge">{`${task.contextPercent}%`}</span>
-                      ) : null}
-                    </div>
-                  </div>
-                  {interactive ? <Icon name="chevron.right" size={10} color="var(--tertiary)" /> : null}
-                </>
-              )
-              return interactive ? (
+            {mainTasks.map(renderTask)}
+            {routineTasks.length > 0 ? (
+              <div className="session-flow-routines">
                 <button
-                  key={task.id}
                   type="button"
-                  className="session-flow-node press"
-                  onClick={() => handleTaskActivate(task)}
+                  className="session-flow-routine-toggle press"
+                  aria-expanded={showRoutines}
+                  onClick={() => setShowRoutines((prev) => !prev)}
                 >
-                  {body}
+                  <Icon name={showRoutines ? 'chevron.down' : 'chevron.right'} size={10} color="var(--tertiary)" />
+                  <Text size="caption" weight="medium" tone="secondary" grow>
+                    {`${tr('Routine')} (${routineTasks.length})`}
+                  </Text>
                 </button>
-              ) : (
-                <div key={task.id} className="session-flow-node">
-                  {body}
-                </div>
-              )
-            })}
+                {showRoutines ? routineTasks.map(renderTask) : null}
+              </div>
+            ) : null}
           </CardSection>
         </div>
       ) : null}
+
 
       {model.peers.length > 0 ? (
         <div data-testid="session-flow-peers">
@@ -522,53 +564,6 @@ export function SessionFlowView({
                   className={botAccentClass(peer.botColor, 'session-flow-node')}
                   style={botAccentStyle(peer.botColor)}
                 >
-                  {content}
-                </div>
-              )
-            })}
-          </CardSection>
-        </div>
-      ) : null}
-
-      {model.contexts.length > 0 ? (
-        <div data-testid="session-flow-context">
-          <CardSection
-            title="Document context"
-            accessory={<Text size="caption" tone="tertiary" tabular>{model.contexts.length}</Text>}
-          >
-            {model.contexts.map((item) => {
-              const interactive = Boolean(
-                (item.kind === 'artifact' && item.artifactId)
-                || openPreview
-                || (item.entryId && onJumpToMessage),
-              )
-              const content = (
-                <>
-                  <div className="session-flow-node-track">
-                    <Icon name={contextIcon(item.kind)} size={13} color="var(--secondary)" />
-                  </div>
-                  <div className="session-flow-node-body">
-                    <div className="session-flow-node-top">
-                      <Text size="body" weight="medium" tone="text" truncate grow>{item.title}</Text>
-                      <span className={`session-flow-badge ${item.kind}`}>{contextRoleBadge(item, tr)}</span>
-                    </div>
-                    <Text size="caption" tone="secondary" truncate>{item.path}</Text>
-                  </div>
-                  {interactive ? <Icon name="arrow.up.right.square" size={12} color="var(--tertiary)" /> : null}
-                </>
-              )
-              return interactive ? (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="session-flow-node press"
-                  title={item.kind === 'artifact' ? tr('Open artifact') : tr('Open in workbench')}
-                  onClick={() => handleContextActivate(item)}
-                >
-                  {content}
-                </button>
-              ) : (
-                <div key={item.id} className="session-flow-node">
                   {content}
                 </div>
               )

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { normalizeBot, type Bot, type Entry } from '../../../shared/models.ts'
 import type { Artifact } from '../../../shared/artifacts.ts'
@@ -150,6 +151,7 @@ test('buildSessionFlow aggregates tasks, nested subagents, peer conversations, a
       data: {
         final: true,
         text: 'Updated draft',
+        task: 't1',
         artifact: { id: 'art-1', title: 'Redline Summary', updatedAt: 500 },
         verifiedFiles: [{ raw: 'drafts/brief.md#L4', relativePath: 'drafts/brief.md', name: 'brief.md', kind: 'md', size: 120, line: 4 }],
       },
@@ -158,12 +160,6 @@ test('buildSessionFlow aggregates tasks, nested subagents, peer conversations, a
 
   const artifacts = new Map<string, Artifact>([
     ['art-1', { id: 'art-1', botId: 'b1', title: 'Redline Summary v2', size: 320, sha256: 'abc', createdAt: 400, updatedAt: 600 }],
-  ])
-
-  const roles = new Map<string, 'draft' | 'reference' | 'template'>([
-    ['workspace:b1:drafts/brief.md', 'draft'],
-    ['workspace:b1:refs/memo.md', 'reference'],
-    ['workspace:b1:templates/notice.docx', 'template'],
   ])
 
   const model = buildSessionFlow({
@@ -177,19 +173,20 @@ test('buildSessionFlow aggregates tasks, nested subagents, peer conversations, a
       ['g1', groupBot],
     ]),
     artifacts,
-    workbench: {
-      documents: [{ id: 'workspace:b1:drafts/brief.md', source: 'workspace', path: 'drafts/brief.md' }],
-      activeId: 'workspace:b1:drafts/brief.md',
-      roles,
-    },
   })
 
   assert.equal(model.isGroup, false)
   assert.equal(model.summary.totalTasks, 2)
   assert.equal(model.summary.activeCount, 1)
   assert.equal(model.summary.doneCount, 1)
+  assert.equal(model.summary.failedCount, 0)
+  assert.equal(model.summary.stoppedCount, 0)
+  assert.equal(
+    model.summary.activeCount + model.summary.needsYouCount + model.summary.failedCount + model.summary.stoppedCount + model.summary.doneCount,
+    model.summary.totalTasks,
+  )
   assert.equal(model.summary.progressPercent, 50)
-  assert.equal(model.summary.activeDraftPath, 'drafts/brief.md')
+  assert.equal('contexts' in model, false, 'Tasks tab never exposes a top-level document or artifact list')
 
   assert.equal(model.tasks[0]?.contextPercent, 40)
   assert.equal(model.tasks[0]?.folderLabel, 'feat/brief')
@@ -212,18 +209,22 @@ test('buildSessionFlow aggregates tasks, nested subagents, peer conversations, a
   )
 
   assert.deepEqual(
-    model.contexts.map((c) => [c.kind, c.title, c.isActive]),
+    model.tasks[0]?.documents.map((d) => [d.kind, d.title, d.line]),
     [
-      ['draft', 'brief.md', true],
-      ['reference', 'memo.md', false],
-      ['template', 'notice.docx', false],
-      ['artifact', 'Redline Summary v2', false],
+      ['artifact', 'Redline Summary v2', null],
+      ['file', 'brief.md', 4],
     ],
+    'artifacts and verified files belong to the task that produced them',
   )
+  assert.deepEqual(model.tasks[1]?.documents, [])
 
   assert.equal(matchesSessionFilter('working', 'active'), true)
-  assert.equal(matchesSessionFilter('needsYou', 'attention'), true)
+  assert.equal(matchesSessionFilter('waiting', 'active'), true)
+  assert.equal(matchesSessionFilter('needsYou', 'needsYou'), true)
+  assert.equal(matchesSessionFilter('failed', 'failed'), true)
+  assert.equal(matchesSessionFilter('stopped', 'stopped'), true)
   assert.equal(matchesSessionFilter('done', 'done'), true)
+  assert.equal(matchesSessionFilter('stopped', 'done'), false)
   assert.equal(matchesSessionFilter('done', 'active'), false)
 })
 
@@ -284,15 +285,18 @@ test('buildSessionFlow merges group member tasks, kanban checklist progress, and
       ['g1', group],
     ]),
     artifacts: new Map(),
-    workbench: { documents: [], activeId: null, roles: new Map() },
     kanban,
   })
 
   assert.equal(model.isGroup, true)
   assert.equal(model.summary.groupGoal, 'Ship notice docx')
   assert.equal(model.summary.needsYouCount, 1)
-  assert.equal(model.summary.queuedCount, 1)
+  assert.equal(model.summary.activeCount, 1, 'waiting tasks count as active in stats and filter alike')
   assert.equal(model.summary.progressPercent, 25)
+  assert.equal(
+    model.summary.activeCount + model.summary.needsYouCount + model.summary.failedCount + model.summary.stoppedCount + model.summary.doneCount,
+    model.summary.totalTasks,
+  )
   assert.equal(model.tasks[0]?.botName, 'Drafter')
   assert.equal(model.tasks[0]?.needsCard, true)
   assert.equal(model.tasks[1]?.sourceKind, 'kanban')
@@ -364,7 +368,6 @@ test('buildSessionFlow keeps group-chat active members non-idle and preserves sp
       ['room-1', room],
     ]),
     artifacts: new Map(),
-    workbench: { documents: [], activeId: null, roles: new Map() },
   })
 
   assert.equal(model.summary.botStatus, 'working')
@@ -381,38 +384,110 @@ test('buildSessionFlow keeps group-chat active members non-idle and preserves sp
   assert.equal(model.turns[0]?.steps[0]?.subagentModel, 'sonnet')
 })
 
-test('buildSessionFlow surfaces workspace templates, images, and role-assigned docs before Preview opens', () => {
-  const bot = makeBot({ id: 'doc-bot', name: 'Drafter' })
+test('buildSessionFlow keeps artifacts inside their task, counts every status symmetrically, and exposes routine source tasks', () => {
+  const bot = makeBot({
+    id: 'doc-bot',
+    name: 'Drafter',
+    work: [
+      makeTask({ id: 't-working', title: 'Draft plan', status: 'working', thread: 'th-work' }),
+      makeTask({ id: 't-waiting', title: 'Queued review', status: 'waiting' }),
+      makeTask({ id: 't-needs', title: 'Confirm contract', status: 'needsYou' }),
+      makeTask({ id: 't-failed', title: 'Export PDF', status: 'failed', result: 'soffice failed' }),
+      makeTask({ id: 't-stopped', title: 'Stopped pass', status: 'stopped', result: 'cancelled by user' }),
+      makeTask({ id: 't-done', title: 'Publish brief', status: 'done' }),
+      makeTask({
+        id: 't-routine',
+        title: 'Morning digest',
+        status: 'done',
+        source: { kind: 'routine', id: 'routine-1' },
+      }),
+    ],
+  })
+  const entries: Entry[] = [
+    makeEntry({
+      id: 'task-entry',
+      botId: 'doc-bot',
+      kind: 'agent',
+      turn: 1,
+      data: {
+        task: 't-done',
+        artifact: { id: 'art-done', title: 'Final brief', updatedAt: 500 },
+        verifiedFiles: [{ raw: 'briefs/final.md', relativePath: 'briefs/final.md', name: 'final.md', kind: 'md', size: 120 }],
+      },
+    }),
+    makeEntry({
+      id: 'thread-entry',
+      botId: 'doc-bot',
+      kind: 'agent',
+      turn: 2,
+      data: {
+        thread: { id: 'th-work', title: 'Draft plan' },
+        task: 't-working',
+        artifact: { id: 'art-work', title: 'Draft plan', updatedAt: 700 },
+      },
+    }),
+  ]
+  const artifacts = new Map<string, Artifact>([
+    ['art-done', { id: 'art-done', botId: 'doc-bot', title: 'Final brief v2', size: 320, sha256: 'abc', createdAt: 400, updatedAt: 600 }],
+  ])
   const model = buildSessionFlow({
     bot,
-    entries: [],
+    entries,
     conversations: [],
     members: [],
     allBots: new Map([['doc-bot', bot]]),
-    artifacts: new Map(),
-    workbench: {
-      documents: [],
-      activeId: null,
-      roles: new Map([
-        ['workspace:doc-bot:draft-plan.md', 'draft'],
-        ['workspace:doc-bot:ref-checklist.md', 'reference'],
-      ]),
-    },
-    workspaceFiles: [
-      { name: 'draft-plan.md', relativePath: 'draft-plan.md', kind: 'document', size: 120 },
-      { name: 'ref-checklist.md', relativePath: 'ref-checklist.md', kind: 'document', size: 80 },
-      { name: 'contract.docx', relativePath: 'templates/contract.docx', kind: 'docx', size: 500 },
-      { name: 'wireframe.png', relativePath: 'shots/wireframe.png', kind: 'image', size: 240 },
-    ],
+    artifacts,
   })
 
-  assert.deepEqual(
-    model.contexts.map((c) => [c.path, c.kind, c.role]),
-    [
-      ['draft-plan.md', 'draft', 'draft'],
-      ['ref-checklist.md', 'reference', 'reference'],
-      ['templates/contract.docx', 'template', 'template'],
-      ['shots/wireframe.png', 'file', null],
-    ],
+  assert.equal(model.summary.totalTasks, 7)
+  assert.equal(model.summary.activeCount, 2)
+  assert.equal(model.summary.needsYouCount, 1)
+  assert.equal(model.summary.failedCount, 1)
+  assert.equal(model.summary.stoppedCount, 1)
+  assert.equal(model.summary.doneCount, 2)
+  assert.equal(
+    model.summary.activeCount + model.summary.needsYouCount + model.summary.failedCount + model.summary.stoppedCount + model.summary.doneCount,
+    model.summary.totalTasks,
+    'every task lands in exactly one status bucket',
   )
+  const expectedByFilter = {
+    all: 7,
+    active: model.summary.activeCount,
+    needsYou: model.summary.needsYouCount,
+    failed: model.summary.failedCount,
+    stopped: model.summary.stoppedCount,
+    done: model.summary.doneCount,
+  } as const
+  for (const [filter, expected] of Object.entries(expectedByFilter)) {
+    assert.equal(
+      model.tasks.filter((task) => matchesSessionFilter(task.status, filter as keyof typeof expectedByFilter)).length,
+      expected,
+      `filter ${filter} matches its stat count`,
+    )
+  }
+
+  assert.equal('contexts' in model, false)
+  const byId = new Map(model.tasks.map((task) => [task.taskId, task]))
+  assert.deepEqual(byId.get('t-done')?.documents.map((d) => [d.kind, d.title, d.artifactId]), [
+    ['artifact', 'Final brief v2', 'art-done'],
+    ['file', 'final.md', null],
+  ])
+  assert.deepEqual(byId.get('t-working')?.documents.map((d) => [d.kind, d.artifactId]), [['artifact', 'art-work']])
+  assert.deepEqual(byId.get('t-failed')?.documents, [])
+  assert.equal(model.tasks.filter((task) => task.sourceKind === 'routine').length, 1)
+})
+
+test('Tasks tab has no top-level document list while task detail and thread tabs own artifacts', () => {
+  const view = readFileSync(new URL('./SessionFlowView.tsx', import.meta.url), 'utf8')
+  const thread = readFileSync(new URL('./ThreadChat.tsx', import.meta.url), 'utf8')
+  const details = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(view, /previewFiles|previewRoles|model\.contexts|Document context/)
+  assert.match(view, /data-testid="session-flow-task-detail"/)
+  assert.match(view, /handleDocumentActivate/)
+  assert.match(view, /tr\('Tasks'\)/)
+  assert.match(view, /contextLine\(task\.context, tr\)/)
+  assert.match(view, /const \[showRoutines, setShowRoutines\] = useState\(false\)/)
+  assert.match(thread, /openArtifact=\{openArtifact\}/)
+  assert.match(details, /\{ id: 'flow', label: 'Tasks' \}/)
 })

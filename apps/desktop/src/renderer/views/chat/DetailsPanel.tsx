@@ -260,7 +260,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
                   selection={groupView}
                   options={[
                     { id: 'overview', label: 'Overview' },
-                    { id: 'flow', label: 'Session map' },
+                    { id: 'flow', label: 'Tasks' },
                   ]}
                   onChange={setGroupView}
                 />

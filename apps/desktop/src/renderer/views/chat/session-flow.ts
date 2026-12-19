@@ -12,14 +12,13 @@ import {
   phaseWords,
   waitText,
   whereLine,
+  type WorkContext,
   type WorkStatus,
   type WorkTask,
 } from '../../../shared/work.ts'
-import type { PreviewFile } from '../../../shared/preview.ts'
-import type { DocumentRole, PreviewDocument } from './preview-workbench.ts'
 import { nestedSteps, runningTurn, traceTurns } from './trace-turns.ts'
 
-export type SessionFlowFilter = 'all' | 'active' | 'attention' | 'done'
+export type SessionFlowFilter = 'all' | 'active' | 'needsYou' | 'failed' | 'stopped' | 'done'
 
 export type SessionTaskSourceKind = 'user' | 'routine' | 'request' | 'plan' | 'kanban' | 'group'
 
@@ -35,7 +34,10 @@ export interface SessionFlowTaskNode {
   sourceKind: SessionTaskSourceKind
   sourceLabel: string | null
   folderLabel: string | null
+  context: WorkContext | null
   contextPercent: number | null
+  /** Artifacts and files this task produced or verified; never listed at the top level. */
+  documents: SessionFlowDocumentNode[]
   hasThread: boolean
   planVersion: number | null
   needsCard: boolean
@@ -100,31 +102,27 @@ export interface SessionFlowTurnNode {
   steps: SessionFlowStepNode[]
 }
 
-export interface SessionFlowContextNode {
+export interface SessionFlowDocumentNode {
   id: string
-  kind: 'draft' | 'reference' | 'template' | 'artifact' | 'file'
+  kind: 'artifact' | 'file' | 'template'
   title: string
   path: string
-  role: DocumentRole | null
-  isOpen: boolean
-  isActive: boolean
   artifactId: string | null
-  entryId: string | null
+  entryId: string
   line: number | null
   paragraph: number | null
 }
 
 export interface SessionFlowSummary {
   totalTasks: number
+  /** working + waiting: the Active filter's total. */
   activeCount: number
   needsYouCount: number
-  queuedCount: number
-  doneCount: number
   failedCount: number
+  stoppedCount: number
+  doneCount: number
   stepCount: number
   peerCount: number
-  contextCount: number
-  activeDraftPath: string | null
   groupGoal: string | null
   progressPercent: number | null
   botStatus: 'working' | 'needsYou' | 'failed' | 'idle'
@@ -140,7 +138,6 @@ export interface SessionFlowModel {
   tasks: SessionFlowTaskNode[]
   peers: SessionFlowPeerNode[]
   turns: SessionFlowTurnNode[]
-  contexts: SessionFlowContextNode[]
 }
 
 export interface SessionFlowInput {
@@ -150,25 +147,12 @@ export interface SessionFlowInput {
   members: readonly Bot[]
   allBots: ReadonlyMap<string, Bot>
   artifacts: ReadonlyMap<string, Artifact>
-  workbench: {
-    documents: readonly PreviewDocument[]
-    activeId: string | null
-    roles: ReadonlyMap<string, DocumentRole>
-  }
   kanban?: KanbanBoard | null
-  workspaceFiles?: readonly PreviewFile[]
   maxTurns?: number
 }
 
 const MAX_DEFAULT_TURNS = 8
 const noopTr = (s: string) => s
-
-function workspacePathFromDocId(botId: string, docId: string): string | null {
-  const prefix = `workspace:${botId}:`
-  if (!docId.startsWith(prefix)) return null
-  const path = docId.slice(prefix.length)
-  return path || null
-}
 
 function isTemplatePath(relativePath: string): boolean {
   return /^templates\//i.test(relativePath.trim().replace(/^\.\//, '').replace(/\\/g, '/'))
@@ -312,17 +296,69 @@ function normalizeStatusToPeer(status: string | undefined): SessionFlowPeerNode[
 }
 
 export function matchesSessionFilter(status: WorkStatus, filter: SessionFlowFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'active') return status === 'working' || status === 'waiting'
-  if (filter === 'attention') return status === 'needsYou' || status === 'failed'
-  return status === 'done' || status === 'stopped'
+  switch (filter) {
+    case 'all':
+      return true
+    case 'active':
+      return status === 'working' || status === 'waiting'
+    case 'needsYou':
+      return status === 'needsYou'
+    case 'failed':
+      return status === 'failed'
+    case 'stopped':
+      return status === 'stopped'
+    case 'done':
+      return status === 'done'
+  }
 }
 
 export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
-  const { bot, entries, conversations, members, allBots, artifacts, workbench, kanban, workspaceFiles } = input
+  const { bot, entries, conversations, members, allBots, artifacts, kanban } = input
   const group = isGroup(bot)
   const tasks: SessionFlowTaskNode[] = []
   const seenTaskKeys = new Set<string>()
+  const reversedEntries = [...entries].reverse()
+
+  const documentsForTask = (taskId: string | null, threadId?: string | null): SessionFlowDocumentNode[] => {
+    if (!taskId) return []
+    const docs: SessionFlowDocumentNode[] = []
+    const seenArtifacts = new Set<string>()
+    const seenFiles = new Set<string>()
+    for (const entry of reversedEntries) {
+      const thread = entry.data.thread
+      if (entry.data.task !== taskId && (!threadId || thread?.id !== threadId)) continue
+      const art = entry.data.artifact
+      if (art && !seenArtifacts.has(art.id)) {
+        seenArtifacts.add(art.id)
+        const latest = artifacts.get(art.id) ?? art
+        docs.push({
+          id: `artifact:${art.id}`,
+          kind: 'artifact',
+          title: latest.title || 'Artifact',
+          path: latest.title || art.id,
+          artifactId: art.id,
+          entryId: entry.id,
+          line: null,
+          paragraph: null,
+        })
+      }
+      for (const vf of entry.data.verifiedFiles ?? []) {
+        if (seenFiles.has(vf.relativePath)) continue
+        seenFiles.add(vf.relativePath)
+        docs.push({
+          id: `vfile:${vf.relativePath}`,
+          kind: isTemplatePath(vf.relativePath) ? 'template' : 'file',
+          title: vf.name || leafName(vf.relativePath) || vf.relativePath,
+          path: vf.relativePath,
+          artifactId: null,
+          entryId: entry.id,
+          line: vf.line ?? null,
+          paragraph: vf.paragraph ?? null,
+        })
+      }
+    }
+    return docs
+  }
 
   if (!group) {
     for (const task of bot.work) {
@@ -344,7 +380,9 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         sourceKind: src.kind,
         sourceLabel: src.label,
         folderLabel: taskFolderLabel(task),
+        context: task.context ?? null,
         contextPercent: task.context ? contextPercent(task.context) : null,
+        documents: documentsForTask(task.id, task.thread),
         hasThread: Boolean(task.thread),
         planVersion: task.planDoc?.version ?? null,
         needsCard: asksInChat(task),
@@ -381,7 +419,9 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         sourceKind: 'group',
         sourceLabel: owner?.name ?? null,
         folderLabel: liveWork ? taskFolderLabel(liveWork) : null,
+        context: liveWork?.context ?? null,
         contextPercent: liveWork?.context ? contextPercent(liveWork.context) : null,
+        documents: documentsForTask(gt.task, liveWork?.thread),
         hasThread: Boolean(liveWork?.thread),
         planVersion: liveWork?.planDoc?.version ?? null,
         needsCard: liveWork ? asksInChat(liveWork) : false,
@@ -409,7 +449,9 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
         sourceKind: 'kanban',
         sourceLabel: 'Kanban',
         folderLabel: null,
+        context: null,
         contextPercent: null,
+        documents: documentsForTask(kt.id),
         hasThread: false,
         planVersion: null,
         needsCard: false,
@@ -612,133 +654,11 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     }
   })
 
-  // Document Workbench roles, Artifacts, and verified files bound to this session.
-  const contexts: SessionFlowContextNode[] = []
-  const seenDocIds = new Set<string>()
-  const openDocById = new Map(workbench.documents.map((doc) => [doc.id, doc]))
-  const roleOrder: Record<DocumentRole, number> = { draft: 0, reference: 1, template: 2 }
-
-  const roleEntries = [...workbench.roles.entries()]
-    .map(([docId, role]) => {
-      const openDoc = openDocById.get(docId)
-      const relPath = openDoc?.path ?? workspacePathFromDocId(bot.id, docId)
-      if (!relPath) return null
-      const effectiveRole: DocumentRole = isTemplatePath(relPath) ? 'template' : role
-      return { docId, relPath, role: effectiveRole, openDoc }
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null)
-    .sort((a, b) => roleOrder[a.role] - roleOrder[b.role] || a.relPath.localeCompare(b.relPath))
-
-  let activeDraftPath: string | null = null
-  for (const item of roleEntries) {
-    if (item.role === 'draft' && !activeDraftPath) activeDraftPath = item.relPath
-    seenDocIds.add(item.docId)
-    contexts.push({
-      id: item.docId,
-      kind: item.role,
-      title: leafName(item.relPath) ?? item.relPath,
-      path: item.relPath,
-      role: item.role,
-      isOpen: Boolean(item.openDoc),
-      isActive: item.docId === workbench.activeId,
-      artifactId: null,
-      entryId: null,
-      line: item.openDoc?.focus && 'line' in item.openDoc.focus ? item.openDoc.focus.line : null,
-      paragraph: item.openDoc?.focus && 'paragraph' in item.openDoc.focus ? item.openDoc.focus.paragraph : null,
-    })
-  }
-
-  for (const doc of workbench.documents) {
-    if (seenDocIds.has(doc.id)) continue
-    seenDocIds.add(doc.id)
-    const effectiveRole: DocumentRole | null = doc.source === 'workspace' && isTemplatePath(doc.path)
-      ? 'template'
-      : (doc.role ?? null)
-    contexts.push({
-      id: doc.id,
-      kind: effectiveRole ?? 'file',
-      title: leafName(doc.path) ?? doc.path,
-      path: doc.path,
-      role: effectiveRole,
-      isOpen: true,
-      isActive: doc.id === workbench.activeId,
-      artifactId: null,
-      entryId: null,
-      line: doc.focus && 'line' in doc.focus ? doc.focus.line : null,
-      paragraph: doc.focus && 'paragraph' in doc.focus ? doc.focus.paragraph : null,
-    })
-  }
-
-  const seenArtifacts = new Set<string>()
-  const seenFiles = new Set<string>()
-  for (const entry of [...entries].reverse()) {
-    const art = entry.data.artifact
-    if (art && !seenArtifacts.has(art.id)) {
-      seenArtifacts.add(art.id)
-      const latest = artifacts.get(art.id) ?? art
-      contexts.push({
-        id: `artifact:${art.id}`,
-        kind: 'artifact',
-        title: latest.title || 'Artifact',
-        path: latest.title || art.id,
-        role: null,
-        isOpen: false,
-        isActive: false,
-        artifactId: art.id,
-        entryId: entry.id,
-        line: null,
-        paragraph: null,
-      })
-    }
-    for (const vf of entry.data.verifiedFiles ?? []) {
-      const docId = `workspace:${bot.id}:${vf.relativePath}`
-      if (seenDocIds.has(docId) || seenFiles.has(vf.relativePath)) continue
-      seenFiles.add(vf.relativePath)
-      contexts.push({
-        id: `vfile:${vf.relativePath}`,
-        kind: isTemplatePath(vf.relativePath) ? 'template' : 'file',
-        title: vf.name || leafName(vf.relativePath) || vf.relativePath,
-        path: vf.relativePath,
-        role: isTemplatePath(vf.relativePath) ? 'template' : null,
-        isOpen: false,
-        isActive: false,
-        artifactId: null,
-        entryId: entry.id,
-        line: vf.line ?? null,
-        paragraph: vf.paragraph ?? null,
-      })
-    }
-  }
-
-  let extraWorkspaceCount = 0
-  for (const wf of workspaceFiles ?? []) {
-    const docId = `workspace:${bot.id}:${wf.relativePath}`
-    if (seenDocIds.has(docId) || seenFiles.has(wf.relativePath)) continue
-    const template = isTemplatePath(wf.relativePath)
-    const important = template || wf.kind === 'image'
-    if (!important && extraWorkspaceCount >= 4) continue
-    if (!important) extraWorkspaceCount += 1
-    seenFiles.add(wf.relativePath)
-    contexts.push({
-      id: `wsfile:${wf.relativePath}`,
-      kind: template ? 'template' : 'file',
-      title: wf.name || leafName(wf.relativePath) || wf.relativePath,
-      path: wf.relativePath,
-      role: template ? 'template' : null,
-      isOpen: false,
-      isActive: false,
-      artifactId: null,
-      entryId: null,
-      line: null,
-      paragraph: null,
-    })
-  }
-
-  const activeCount = tasks.filter((t) => t.status === 'working').length
+  const activeCount = tasks.filter((t) => t.status === 'working' || t.status === 'waiting').length
   const needsYouCount = tasks.filter((t) => t.status === 'needsYou').length
-  const queuedCount = tasks.filter((t) => t.status === 'waiting').length
+  const failedCount = tasks.filter((t) => t.status === 'failed').length
+  const stoppedCount = tasks.filter((t) => t.status === 'stopped').length
   const doneCount = tasks.filter((t) => t.status === 'done').length
-  const failedCount = tasks.filter((t) => t.status === 'failed' || t.status === 'stopped').length
   const completedChecklist = kanban?.checklist.filter((c) => c.done).length ?? 0
   const totalChecklist = kanban?.checklist.length ?? 0
   const denom = tasks.length + totalChecklist
@@ -750,13 +670,11 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
       totalTasks: tasks.length,
       activeCount,
       needsYouCount,
-      queuedCount,
-      doneCount,
       failedCount,
+      stoppedCount,
+      doneCount,
       stepCount: totalSteps,
       peerCount: peers.length,
-      contextCount: contexts.length,
-      activeDraftPath,
       groupGoal: kanban?.goal.trim() || null,
       progressPercent,
       botStatus,
@@ -768,6 +686,5 @@ export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
     tasks,
     peers,
     turns,
-    contexts,
   }
 }
