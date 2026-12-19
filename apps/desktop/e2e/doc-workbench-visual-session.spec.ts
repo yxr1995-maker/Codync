@@ -197,7 +197,8 @@ test('Doc Workbench: edit, diff restore, paged preview, draft/reference isolatio
     const panel = await openDetails(page, 'Preview')
     const preview = panel.locator('.preview-panel')
 
-    // Pick draft-brief.md and set role -> Active Draft
+    // Pick draft-brief.md from the folded workspace files and set role -> Active Draft
+    await preview.locator('.preview-picker-toggle').click()
     await preview.locator('.preview-file-choice', { hasText: 'draft-brief.md' }).click()
     await expect(preview.locator('.preview-toolbar-filename')).toHaveText('draft-brief.md')
 
@@ -323,7 +324,7 @@ test('Visual Session MVP (1:1 bot): aggregates subagent trace steps, bot color t
     await api(page, 'send', { botId, text: 'go' })
     await expect(page.locator('.message.agent', { hasText: 'Both subagents are done.' }).last()).toBeVisible({ timeout: 25_000 })
 
-    const panel = await openDetails(page, 'Session map')
+    const panel = await openDetails(page, 'Tasks')
     const flow = panel.locator('[data-testid="session-flow-view"]')
     await expect(flow).toBeVisible()
     await expect(flow.getByTestId('session-flow-bot-status')).toBeVisible()
@@ -334,15 +335,19 @@ test('Visual Session MVP (1:1 bot): aggregates subagent trace steps, bot color t
     await expect(steps).toContainText('Subagent:')
     await expect(steps.locator('.session-flow-turn-card.has-bot-accent').first()).toBeVisible()
 
-    const ctx = flow.locator('[data-testid="session-flow-context"]')
-    await expect(ctx).toContainText('draft-plan.md')
-    await expect(ctx).toContainText('Active Draft')
-    await expect(ctx).toContainText('ref-checklist.md')
-    await expect(ctx).toContainText('Read-only')
+    // The tasks tab shows the symmetric status stats; documents and draft/reference roles stay out of its top level.
+    await expect(flow.locator('.session-flow-stats .session-flow-stat')).toHaveCount(5)
+    await expect(flow.locator('[data-testid="session-flow-context"]')).toHaveCount(0)
+    await expect(flow.locator('.doc-context-rail')).toHaveCount(0)
     await page.screenshot({ path: `${shotsDir}/e2e-02-session-map-1on1.png` })
 
-    await ctx.getByRole('button', { name: /draft-plan\.md/ }).click()
-    await expect(sidePanel(page).locator('.preview-panel .preview-toolbar-filename')).toHaveText('draft-plan.md', { timeout: 10_000 })
+    // Workspace files stay folded in the preview picker until expanded; the draft opens from there.
+    const previewPanel = await openDetails(page, 'Preview')
+    const preview = previewPanel.locator('.preview-panel')
+    await expect(preview.locator('.preview-picker-toggle')).toBeVisible({ timeout: 10_000 })
+    await preview.locator('.preview-picker-toggle').click()
+    await preview.locator('.preview-file-choice', { hasText: 'draft-plan.md' }).click()
+    await expect(preview.locator('.preview-toolbar-filename')).toHaveText('draft-plan.md', { timeout: 10_000 })
   } finally {
     await page.keyboard.press('Escape').catch(() => undefined)
     await restore()
@@ -355,6 +360,7 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
   test.setTimeout(120_000)
   const shotsDir = resolveShotsDir()
   const { browser, page } = await attach()
+  const cdp = await page.context().newCDPSession(page)
   const restore = await withPrefs(page, {
     listHidden: false,
     detailsPanelWidth: 540,
@@ -421,8 +427,8 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     if (!(await details.isVisible())) await page.locator('.title-pill').click()
     await expect(details.locator('.group-details-flow')).toBeVisible()
 
-    // Switch Group Details SegmentedChoice -> Session map
-    await details.getByRole('tab', { name: 'Session map', exact: true }).click()
+    // Switch Group Details SegmentedChoice -> Tasks
+    await details.getByRole('tab', { name: 'Tasks', exact: true }).click()
 
     const flow = details.locator('[data-testid="session-flow-view"]')
     await expect(flow).toBeVisible()
@@ -437,11 +443,25 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     await expect(flow.locator('[data-testid="session-flow-tasks"]')).toContainText('Draft contract body')
     await expect(flow.locator('[data-testid="session-flow-tasks"]')).toContainText(`Review_${stamp}`)
     await page.screenshot({ path: `${shotsDir}/e2e-05-group-session-map.png` })
+    const panelToken = () => page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--panel').trim())
+    const lightPanel = await panelToken()
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await expect.poll(panelToken).not.toBe(lightPanel)
+    await frames(page, 2)
+    await page.screenshot({ path: `${shotsDir}/e2e-05b-group-session-map-dark.png` })
+    await page.emulateMedia({ colorScheme: 'light' })
+    await expect.poll(panelToken).toBe(lightPanel)
+    await frames(page, 2)
+    await setViewport(cdp, 920, 640)
+    await frames(page, 2)
+    await page.screenshot({ path: `${shotsDir}/e2e-05c-group-session-map-narrow.png` })
+    await cdp.send('Emulation.clearDeviceMetricsOverride')
 
     // Switch back to Overview and confirm group overview & limits container remain intact
     await details.getByRole('tab', { name: 'Overview', exact: true }).click()
     await expect(details.locator('.group-details-flow')).toBeVisible()
   } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => undefined)
     await page.emulateMedia({ colorScheme: null }).catch(() => undefined)
     await page.keyboard.press('Escape').catch(() => undefined)
     await restore()
@@ -563,6 +583,7 @@ test('Selection-only compact annotation popover: plain clicks do not trigger, se
     await page.locator('.roster-row', { hasText: 'AnnotGuard' }).click()
     const panel = await openDetails(page, 'Preview')
     const preview = panel.locator('.preview-panel')
+    await preview.locator('.preview-picker-toggle').click()
     await preview.locator('.preview-file-choice', { hasText: 'notes.md' }).click()
     await expect(preview.locator('.preview-document')).toBeVisible({ timeout: 10_000 })
 
