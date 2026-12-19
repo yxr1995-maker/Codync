@@ -5,8 +5,10 @@ export const MAX_BROWSER_TEXT_LEN = 1024
 export const MAX_BROWSER_PASTE_LEN = 65_536
 export const MAX_BROWSER_KEY_LEN = 64
 export const MAX_BROWSER_FRAME_DATA_LEN = 4 * 1024 * 1024
-export const MIN_BROWSER_VIEWPORT = 200
-export const MAX_BROWSER_VIEWPORT = 4096
+export const MIN_BROWSER_VIEWPORT_WIDTH = 320
+export const MAX_BROWSER_VIEWPORT_WIDTH = 1280
+export const MIN_BROWSER_VIEWPORT_HEIGHT = 240
+export const MAX_BROWSER_VIEWPORT_HEIGHT = 800
 export const DEFAULT_BROWSER_VIEWPORT: BrowserViewport = { width: 1280, height: 800 }
 /** Minimum interval between consecutive remote mouse move RPCs (50 req/s cap, strictly under 60 req/s). */
 export const MOUSE_MOVE_MIN_INTERVAL_MS = 20
@@ -406,8 +408,8 @@ export function clampBrowserViewport(width: number, height: number): BrowserView
     return { ...DEFAULT_BROWSER_VIEWPORT }
   }
   return {
-    width: Math.min(MAX_BROWSER_VIEWPORT, Math.max(MIN_BROWSER_VIEWPORT, Math.round(width))),
-    height: Math.min(MAX_BROWSER_VIEWPORT, Math.max(MIN_BROWSER_VIEWPORT, Math.round(height))),
+    width: Math.min(MAX_BROWSER_VIEWPORT_WIDTH, Math.max(MIN_BROWSER_VIEWPORT_WIDTH, Math.round(width))),
+    height: Math.min(MAX_BROWSER_VIEWPORT_HEIGHT, Math.max(MIN_BROWSER_VIEWPORT_HEIGHT, Math.round(height))),
   }
 }
 
@@ -518,18 +520,11 @@ export function createMoveRateGate(minIntervalMs = MOUSE_MOVE_MIN_INTERVAL_MS): 
   }
 }
 
-export function resolveBrowserMode(input: {
+export function usesIsolatedBrowser(input: {
   isLocalComputer: boolean
-  hasDevServers: boolean
-  hasSavedLocalUrl: boolean
-  remoteAvailable: boolean
-  remoteRunning: boolean
-  userChoice: 'remote' | 'local' | null
-}): 'remote' | 'local' {
-  if (!input.remoteAvailable) return 'local'
-  if (input.userChoice !== null) return input.userChoice
-  if (!input.isLocalComputer) return 'remote'
-  if (input.remoteRunning) return 'remote'
-  if (input.hasDevServers || input.hasSavedLocalUrl) return 'local'
-  return 'remote'
+  hasCloudPlacement: boolean
+  cloudDevice: boolean
+  hasRemoteBotAddress: boolean
+}): boolean {
+  return !input.isLocalComputer || input.hasCloudPlacement || input.cloudDevice || input.hasRemoteBotAddress
 }

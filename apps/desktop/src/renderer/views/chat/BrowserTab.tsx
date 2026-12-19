@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { resolveBrowserMode, type BrowserStatusResponse } from '@shared/bot-browser'
+import { usesIsolatedBrowser, type BrowserStatusResponse } from '@shared/bot-browser'
 import { devServerAddress } from '@shared/dev-servers'
 import { isGroup, type Bot } from '@shared/models'
 import { previewAddress } from '@shared/panel-layout'
-import { IconButton, SegmentedChoice, Spinner } from '../../components/Controls'
+import { IconButton, Spinner } from '../../components/Controls'
 import { Text } from '../../components/Text'
 import { useTr } from '../../lib/use-language'
 import { analytics, useScreenViewed } from '../../store/analytics'
@@ -19,16 +19,11 @@ type RemoteProbe =
   | { kind: 'available'; status: BrowserStatusResponse }
   | { kind: 'unavailable' }
 
-const MODE_OPTIONS: { id: 'remote' | 'local'; label: string }[] = [
-  { id: 'remote', label: 'Isolated browser' },
-  { id: 'local', label: 'Local preview' },
-]
-
 /**
- * A web page beside the chat: probes whether the host supports an isolated remote browser and,
- * when available, renders the Canvas stream + takeover UI (with a single switch back to local dev-server
- * preview when relevant). Falls back silently to the local sandboxed `<iframe>` on older hosts or when
- * Chromium is unavailable.
+ * A web page beside the chat. Which kind follows where the bot runs: a bot on another computer (a cloud computer, or
+ * one reached over the network) gets the isolated browser the host streams, and a bot on this computer gets the local
+ * preview only. There is no switch: the host's answer decides within that (no isolated browser on an older host or
+ * without Chromium: the local preview, silently).
  */
 // ponytail: a frame, so a site that refuses to be framed stays blank (Open in browser shows it); a view of its own
 // in the main process when that matters.
@@ -52,9 +47,11 @@ export function BrowserTab({ bot, tab }: { bot: Bot; tab: string }) {
     scope: scopeKey,
     state: { kind: 'pending' },
   })
-  const [userChoice, setUserChoice] = useState<{ scope: string; mode: 'remote' | 'local' | null }>({
-    scope: scopeKey,
-    mode: null,
+  const isolatedBrowser = usesIsolatedBrowser({
+    isLocalComputer,
+    hasCloudPlacement: Boolean(store.computer.cloud || store.cloudHosting),
+    cloudDevice: store.hello?.device === 'cloud',
+    hasRemoteBotAddress: Boolean(store.remoteMember(bot.id)),
   })
 
   useScreenViewed('bot_browser')
@@ -62,7 +59,7 @@ export function BrowserTab({ bot, tab }: { bot: Bot; tab: string }) {
   useEffect(() => {
     const seq = ++probeSeqRef.current
     const client = store.client
-    if (groupBot || !online || !client) {
+    if (groupBot || !online || !client || !isolatedBrowser) {
       setProbe({ scope: scopeKey, state: { kind: 'unavailable' } })
       return
     }
@@ -86,7 +83,7 @@ export function BrowserTab({ bot, tab }: { bot: Bot; tab: string }) {
       cancelled = true
       probeSeqRef.current += 1
     }
-  }, [scopeKey, store.client, online, bot.id, groupBot])
+  }, [scopeKey, store.client, online, bot.id, groupBot, isolatedBrowser])
 
   const handleUnavailable = useCallback(() => {
     setProbe({ scope: scopeKey, state: { kind: 'unavailable' } })
@@ -109,22 +106,13 @@ export function BrowserTab({ bot, tab }: { bot: Bot; tab: string }) {
   })
 
   const currentProbe = probe.scope === scopeKey ? probe.state : { kind: 'pending' as const }
-  const activeChoice = userChoice.scope === scopeKey ? userChoice.mode : null
   const remoteAvailable = currentProbe.kind === 'available'
-  const remoteRunning = currentProbe.kind === 'available' && currentProbe.status.running
 
-  const mode = resolveBrowserMode({
-    isLocalComputer,
-    hasDevServers: servers.length > 0,
-    hasSavedLocalUrl: Boolean(address),
-    remoteAvailable,
-    remoteRunning,
-    userChoice: activeChoice,
-  })
+  // A bot on this computer never gets the isolated browser, so its probe's answer is not waited for.
+  const pending = currentProbe.kind === 'pending' && isolatedBrowser
+  const mode = isolatedBrowser && remoteAvailable ? 'remote' : 'local'
 
-  const showModeSwitch = remoteAvailable && (isLocalComputer || servers.length > 0 || Boolean(address))
-
-  if (currentProbe.kind === 'pending') {
+  if (pending) {
     return (
       <div className="browser-tab">
         <div className="browser-empty">
@@ -136,16 +124,6 @@ export function BrowserTab({ bot, tab }: { bot: Bot; tab: string }) {
 
   return (
     <div className="browser-tab">
-      {showModeSwitch ? (
-        <div className="browser-mode-bar">
-          <SegmentedChoice
-            selection={mode}
-            options={MODE_OPTIONS}
-            onChange={(next) => setUserChoice({ scope: scopeKey, mode: next })}
-          />
-        </div>
-      ) : null}
-
       {remoteAvailable && mode === 'remote' ? (
         <RemoteBrowserView
           key={scopeKey}

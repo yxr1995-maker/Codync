@@ -63,13 +63,6 @@
   padding: 0 10px 2px;
 }
 
-.browser-mode-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  padding: 0 12px 8px;
-}
-
 .remote-browser {
   flex: 1;
   min-height: 0;

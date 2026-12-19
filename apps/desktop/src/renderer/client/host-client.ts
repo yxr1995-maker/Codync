@@ -70,6 +70,7 @@ import {
 import type { WorkflowSummary } from '../views/workflows/workflow'
 import {
   isValidBrowserSessionId,
+  clampBrowserViewport,
   parseBrowserCloseResponse,
   parseBrowserFrameAckResponse,
   parseBrowserInputResponse,
@@ -743,10 +744,9 @@ export class HostClient {
 
   /** Opens or attaches to an isolated remote browser session for `botId`. */
   async browserOpen(params: BrowserOpenParams): Promise<BrowserOpenResponse | null> {
-    const body: Record<string, unknown> = { botId: params.botId }
+    const viewport = clampBrowserViewport(params.width ?? 1280, params.height ?? 800)
+    const body: Record<string, unknown> = { botId: params.botId, width: viewport.width, height: viewport.height }
     if (params.url !== undefined) body.url = params.url
-    if (params.width !== undefined) body.width = params.width
-    if (params.height !== undefined) body.height = params.height
     return parseBrowserOpenResponse(await this.call<unknown>('browserOpen', body, 60_000))
   }
 
@@ -765,7 +765,12 @@ export class HostClient {
 
   /** Resizes the isolated remote browser viewport. */
   async browserResize(sessionId: string, width: number, height: number): Promise<BrowserResizeResponse | null> {
-    return parseBrowserResizeResponse(await this.call<unknown>('browserResize', { sessionId, width, height }, 10_000))
+    const viewport = clampBrowserViewport(width, height)
+    return parseBrowserResizeResponse(await this.call<unknown>(
+      'browserResize',
+      { sessionId, width: viewport.width, height: viewport.height },
+      10_000,
+    ))
   }
 
   /** Acknowledges receipt/rendering of a frame sequence number for backend flow control. */

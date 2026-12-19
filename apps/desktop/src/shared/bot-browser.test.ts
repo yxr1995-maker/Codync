@@ -26,7 +26,7 @@ import {
   parseBrowserStreamEvent,
   parseBrowserStreamLine,
   parseBrowserTakeoverResponse,
-  resolveBrowserMode,
+  usesIsolatedBrowser,
   sanitizeBrowserPasteInput,
   sanitizeBrowserTextInput,
 } from './bot-browser.ts'
@@ -241,7 +241,8 @@ test('URL validation enforces http/https/about:blank, auto-upgrades bare domains
 })
 
 test('viewport clamping and letterboxed canvas coordinate mapping clamp cleanly to [0, w] x [0, h]', () => {
-  assert.deepEqual(clampBrowserViewport(100, 8000), { width: 200, height: 4096 })
+  assert.deepEqual(clampBrowserViewport(100, 8000), { width: 320, height: 800 })
+  assert.deepEqual(clampBrowserViewport(1280, 100), { width: 1280, height: 240 })
   assert.deepEqual(clampBrowserViewport(NaN, 800), DEFAULT_BROWSER_VIEWPORT)
 
   const rect = { left: 100, top: 50, width: 1000, height: 1000 }
@@ -310,51 +311,12 @@ test('keyboard mapping adapts screen-input.ts keys and filters out plain charact
   )
 })
 
-test('resolveBrowserMode prefers remote on remote bots, respects local dev-servers, and falls back when unavailable', () => {
-  assert.equal(
-    resolveBrowserMode({
-      isLocalComputer: false,
-      hasDevServers: true,
-      hasSavedLocalUrl: true,
-      remoteAvailable: false,
-      remoteRunning: false,
-      userChoice: 'remote',
-    }),
-    'local',
-  )
-  assert.equal(
-    resolveBrowserMode({
-      isLocalComputer: false,
-      hasDevServers: true,
-      hasSavedLocalUrl: false,
-      remoteAvailable: true,
-      remoteRunning: false,
-      userChoice: null,
-    }),
-    'remote',
-  )
-  assert.equal(
-    resolveBrowserMode({
-      isLocalComputer: true,
-      hasDevServers: true,
-      hasSavedLocalUrl: false,
-      remoteAvailable: true,
-      remoteRunning: false,
-      userChoice: null,
-    }),
-    'local',
-  )
-  assert.equal(
-    resolveBrowserMode({
-      isLocalComputer: true,
-      hasDevServers: true,
-      hasSavedLocalUrl: false,
-      remoteAvailable: true,
-      remoteRunning: true,
-      userChoice: null,
-    }),
-    'remote',
-  )
+test('usesIsolatedBrowser selects cloud and remote bots without a user mode switch', () => {
+  assert.equal(usesIsolatedBrowser({ isLocalComputer: false, hasCloudPlacement: false, cloudDevice: false, hasRemoteBotAddress: false }), true)
+  assert.equal(usesIsolatedBrowser({ isLocalComputer: true, hasCloudPlacement: true, cloudDevice: false, hasRemoteBotAddress: false }), true)
+  assert.equal(usesIsolatedBrowser({ isLocalComputer: true, hasCloudPlacement: false, cloudDevice: true, hasRemoteBotAddress: false }), true)
+  assert.equal(usesIsolatedBrowser({ isLocalComputer: true, hasCloudPlacement: false, cloudDevice: false, hasRemoteBotAddress: true }), true)
+  assert.equal(usesIsolatedBrowser({ isLocalComputer: true, hasCloudPlacement: false, cloudDevice: false, hasRemoteBotAddress: false }), false)
 })
 
 test('HostClient browser RPCs and browserStream enforce frozen contract and degrade cleanly on 404', async () => {
@@ -415,12 +377,15 @@ test('HostClient browser RPCs and browserStream enforce frozen contract and degr
     state: 'idle',
   })
   assert.equal((await client.browserOpen({ botId: 'bot-1', width: 1280, height: 800 }))?.sessionId, 'sess-9')
+  // The host refuses a height outside 240..=800 and a width outside 320..=1280: each request is clamped before it goes.
+  assert.equal((await client.browserOpen({ botId: 'bot-1', width: 4096, height: 900 }))?.sessionId, 'sess-9')
   assert.deepEqual(await client.browserNavigate({ sessionId: 'sess-9', url: 'https://example.com/next' }), {
     url: 'https://example.com/next',
     title: 'Next',
   })
   assert.deepEqual(await client.browserInput('sess-9', { type: 'mouse', kind: 'down', x: 10, y: 20, button: 'left', clickCount: 1 }), {})
   assert.deepEqual(await client.browserResize('sess-9', 1024, 768), { viewport: { width: 1024, height: 768 } })
+  assert.deepEqual(await client.browserResize('sess-9', 10, 100), { viewport: { width: 1024, height: 768 } })
   assert.deepEqual(await client.browserFrameAck('sess-9', 1), {})
   assert.deepEqual(await client.browserTakeover({ botId: 'bot-1', sessionId: 'sess-9', on: true }), {
     state: 'humanTakeover',
@@ -432,9 +397,11 @@ test('HostClient browser RPCs and browserStream enforce frozen contract and degr
     [
       ['browserStatus', { botId: 'bot-1' }],
       ['browserOpen', { botId: 'bot-1', width: 1280, height: 800 }],
+      ['browserOpen', { botId: 'bot-1', width: 1280, height: 800 }],
       ['browserNavigate', { sessionId: 'sess-9', url: 'https://example.com/next' }],
       ['browserInput', { sessionId: 'sess-9', event: { type: 'mouse', kind: 'down', x: 10, y: 20, button: 'left', clickCount: 1 } }],
       ['browserResize', { sessionId: 'sess-9', width: 1024, height: 768 }],
+      ['browserResize', { sessionId: 'sess-9', width: 320, height: 240 }],
       ['browserFrameAck', { sessionId: 'sess-9', seq: 1 }],
       ['browserTakeover', { botId: 'bot-1', sessionId: 'sess-9', on: true }],
       ['browserClose', { sessionId: 'sess-9', stopBrowser: true }],
