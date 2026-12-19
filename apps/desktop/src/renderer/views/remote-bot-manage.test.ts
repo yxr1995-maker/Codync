@@ -412,7 +412,7 @@ test('the roster name shrinks before the host badge, which is whole and keeps it
   const css = readFileSync(new URL('./chat-window.css', import.meta.url), 'utf8')
   const nameBlock = css.slice(css.indexOf('.bot-row-name {'))
   const badgeBlock = css.slice(css.indexOf('.bot-node-badge {'))
-  const hostBlock = badgeBlock.slice(badgeBlock.indexOf('.bot-node-badge-host {'))
+  const hostBlock = badgeBlock.slice(badgeBlock.indexOf('.bot-node-badge-host, '))
   assert.match(nameBlock, /\.bot-row-name\s*\{[^}]*flex:\s*1 1 auto/s)
   assert.match(nameBlock, /\.bot-row-name\s*\{[^}]*min-width:\s*0/s)
   assert.match(badgeBlock, /\.bot-node-badge\s*\{[^}]*flex:\s*0 0 auto/s)

@@ -4,8 +4,7 @@ import { mentionToken } from './mentions.ts'
 
 export type BotMentionSegment =
   | { kind: 'text'; text: string }
-  /** `at`: the text had `@` before the name, which the badge does not show. */
-  | { kind: 'mention'; label: string; at: boolean; bot: Bot }
+  | { kind: 'mention'; label: string; bot: Bot }
 
 interface Candidate {
   bot: Bot
@@ -23,7 +22,8 @@ function candidatesOf(bots: readonly Bot[]): Candidate[] {
   for (const bot of bots) {
     const name = bot.name.trim()
     if (bot.kind === 'group' || !name) continue
-    const names = [name]
+    const duplicate = bots.some((other) => other.id !== bot.id && other.kind !== 'group' && other.name.trim().toLowerCase() === name.toLowerCase())
+    const names: string[] = duplicate ? [] : [name]
     // A bot on another computer is also named by its address, `name@computer`.
     const remote = parseRemoteAddress(bot.id)
     if (remote) names.push(`${name}@${remote.computer}${remote.network ? `.${remote.network}` : ''}`)
@@ -86,7 +86,7 @@ export function splitInlineBotMentions(text: string, bots: readonly Bot[]): BotM
     if (match.index > cursor) segments.push({ kind: 'text', text: text.slice(cursor, match.index) })
     const candidate = candidates.find((c) => c.lower === match[1].toLowerCase())
     if (!candidate) continue
-    segments.push({ kind: 'mention', label: text.slice(nameStart, nameEnd), at: true, bot: candidate.bot })
+    segments.push({ kind: 'mention', label: text.slice(nameStart, nameEnd), bot: candidate.bot })
     cursor = nameEnd
   }
   if (cursor === 0) return [{ kind: 'text', text }]

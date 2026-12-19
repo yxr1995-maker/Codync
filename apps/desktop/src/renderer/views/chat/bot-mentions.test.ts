@@ -11,8 +11,10 @@ const qa = normalizeBot({ id: 'b4', name: 'QA', avatarColor: 'red' })
 const codync = normalizeBot({ id: 'b5', name: 'Codync', avatarColor: 'violet' })
 const productEngineer = normalizeBot({ id: 'b6', name: '工程执行官', avatarColor: 'cyan' })
 const remoteResearcher = normalizeBot({ id: 'researcher@oracle-sj-node', name: '云端调研执行官', avatarColor: 'green' })
+const duplicateRemote = normalizeBot({ id: 'engineer@oracle-sj-node', name: 'Engineer', avatarColor: 'cyan' })
+const duplicateLocal = normalizeBot({ id: 'local-engineer', name: 'Engineer', avatarColor: 'red' })
 const group = normalizeBot({ id: 'g1', kind: 'group', name: 'Team', members: ['b1', 'b2'] })
-const bots = [engineer, engineerPro, auditor, qa, codync, productEngineer, remoteResearcher, group]
+const bots = [engineer, engineerPro, auditor, qa, codync, productEngineer, remoteResearcher, duplicateRemote, duplicateLocal, group]
 
 // How a badge reads: its label without the `@` the text had (which the badge does not show).
 const show = (text: string) =>
@@ -26,10 +28,16 @@ test('a name written without @ stays ordinary text, the product name included', 
 })
 
 test('an explicit @name is a badge, and the longer name wins when one begins another', () => {
-  assert.deepEqual(show('Ask @EngineerPro and @Engineer, then ping @审计官'), ['Ask ', '[EngineerPro]', ' and ', '[Engineer]', ', then ping ', '[审计官]'])
+  assert.deepEqual(show('Ask @EngineerPro, then ping @审计官'), ['Ask ', '[EngineerPro]', ', then ping ', '[审计官]'])
   assert.deepEqual(show('@Codync 是主助理'), ['[Codync]', ' 是主助理'])
   assert.deepEqual(show('派给 @工程执行官'), ['派给 ', '[工程执行官]'])
   assert.deepEqual(show('请 @QA 复核'), ['请 ', '[QA]', ' 复核'])
+})
+
+test('a name two bots share is not a badge: only the remote address names that bot', () => {
+  // `Engineer` is both a bot here and one on another computer.
+  assert.deepEqual(show('Ask @Engineer about it'), ['Ask @Engineer about it'])
+  assert.deepEqual(show('Ask @Engineer@oracle-sj-node about it'), ['Ask ', '[Engineer@oracle-sj-node]', ' about it'])
 })
 
 test('a remote bot is badged by its name and computer, and an email address beside it is left as text', () => {
