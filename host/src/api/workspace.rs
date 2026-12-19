@@ -34,6 +34,7 @@ pub(super) const MAX_PREVIEW_DOCX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PREVIEW_RAW_BYTES: usize = 90 * 1024 * 1024;
 const MAX_PREVIEW_FILES: usize = 200;
 const MAX_ALL_WORKSPACE_FILES: usize = 500;
+const MAX_WORKSPACE_WALK_ENTRIES: usize = 20_000;
 const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREVIEW_SHEETS: usize = 32;
 const MAX_PREVIEW_ROWS: usize = 500;
@@ -260,25 +261,55 @@ fn is_ignored_workspace_dir(name: &str) -> bool {
     matches!(name, "node_modules" | "target" | "dist" | "build" | "out" | "__pycache__")
 }
 
-fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
-    let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
-    let prefix = body["prefix"].as_str().unwrap_or("");
-    let include_all = body["includeAll"].as_bool().unwrap_or(false);
-    let parts = parse_workspace_rel_parts(prefix, true)?;
-    let root = resolve_preview_workspace_root(hub, bot_id)?;
-    let start = resolve_existing_workspace_path(&root, &parts)?;
-    if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
-        return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
-    }
-    let limit = if include_all { MAX_ALL_WORKSPACE_FILES } else { MAX_PREVIEW_FILES };
-    let mut truncated = false;
-    let mut files = Vec::new();
-    let mut dirs = VecDeque::from([(start, parts, 0_usize)]);
+/// Repository housekeeping docs are listed only after real workspace files so they never crowd the preview.
+fn is_repo_meta_doc(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(upper.as_str(), "AGENTS.MD" | "CLAUDE.MD" | "CODE_OF_CONDUCT.MD" | "CONTRIBUTING.MD" | "SECURITY.MD")
+        || upper.starts_with("LICENSE")
+}
+
+/// Nested repositories (submodules, vendored checkouts, worktrees) are not this workspace's own files.
+fn is_nested_repo_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
+fn modified_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos())
+}
+
+#[derive(Debug)]
+struct WorkspaceFileCandidate {
+    name: String,
+    relative_path: String,
+    kind: &'static str,
+    size: u64,
+    modified: u128,
+    depth: usize,
+    repo_meta: bool,
+}
+
+/// Walks a workspace (bounded by `max_entries`) and returns every previewable file, unfiltered by any output limit.
+fn collect_workspace_files(
+    start: &Path,
+    include_all: bool,
+    max_entries: usize,
+) -> std::io::Result<(Vec<WorkspaceFileCandidate>, bool)> {
+    let mut candidates = Vec::new();
+    let mut dirs = VecDeque::from([(start.to_path_buf(), Vec::<String>::new(), 0_usize)]);
+    let mut visited = 0_usize;
+    let mut cut_off = false;
     'walk: while let Some((dir, parent, depth)) = dirs.pop_front() {
-        let mut entries: Vec<_> =
-            std::fs::read_dir(&dir).map_err(|e| BridgeError::Internal(e.into()))?.flatten().collect();
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
+            if visited >= max_entries {
+                cut_off = true;
+                break 'walk;
+            }
+            visited += 1;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
@@ -291,7 +322,8 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
             let mut rel = parent.clone();
             rel.push(name.clone());
             if meta.is_dir() {
-                if is_ignored_workspace_dir(&name) {
+                // The preview list stays inside this workspace; the full includeAll scan (Composer @) keeps nested checkouts.
+                if is_ignored_workspace_dir(&name) || (!include_all && is_nested_repo_dir(&entry_path)) {
                     continue;
                 }
                 if depth < 3 {
@@ -307,26 +339,63 @@ fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError
                     preview_kind(&name)
                 };
                 if let Some(kind) = kind {
-                    if files.len() >= limit {
-                        truncated = true;
-                        break 'walk;
-                    }
-                    files.push(json!({
-                        "name": name,
-                        "relativePath": rel.join("/"),
-                        "kind": kind,
-                        "size": meta.len(),
-                    }));
+                    let repo_meta = is_repo_meta_doc(&name);
+                    candidates.push(WorkspaceFileCandidate {
+                        name,
+                        relative_path: rel.join("/"),
+                        kind,
+                        size: meta.len(),
+                        modified: modified_nanos(&meta),
+                        depth: rel.len(),
+                        repo_meta,
+                    });
                 }
             }
         }
     }
-    files.sort_by(|left, right| {
-        left["name"]
-            .as_str()
-            .cmp(&right["name"].as_str())
-            .then_with(|| left["relativePath"].as_str().cmp(&right["relativePath"].as_str()))
-    });
+    Ok((candidates, cut_off))
+}
+
+fn list_files(hub: &Hub, body: &Value) -> std::result::Result<Value, BridgeError> {
+    let bot_id = str_arg(body, "botId").map_err(|_| BridgeError::BadRequest("`botId` is required".into()))?;
+    let prefix = body["prefix"].as_str().unwrap_or("");
+    let include_all = body["includeAll"].as_bool().unwrap_or(false);
+    let parts = parse_workspace_rel_parts(prefix, true)?;
+    let root = resolve_preview_workspace_root(hub, bot_id)?;
+    let start = resolve_existing_workspace_path(&root, &parts)?;
+    if !std::fs::symlink_metadata(&start).map_err(|e| BridgeError::Internal(e.into()))?.is_dir() {
+        return Err(BridgeError::BadRequest("workspace prefix is not a directory".into()));
+    }
+    let limit = if include_all { MAX_ALL_WORKSPACE_FILES } else { MAX_PREVIEW_FILES };
+    let (mut candidates, cut_off) = collect_workspace_files(&start, include_all, MAX_WORKSPACE_WALK_ENTRIES)
+        .map_err(|e| BridgeError::Internal(e.into()))?;
+    if include_all {
+        // Keep the full-workspace listing (Composer @, Library) stable and unfiltered.
+        candidates.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    } else {
+        // Collect first, then rank before truncating: real files before repository meta docs, workspace-root files first,
+        // then most recently modified, then path. Deterministic ties keep listings stable.
+        candidates.sort_by(|left, right| {
+            left.repo_meta
+                .cmp(&right.repo_meta)
+                .then_with(|| left.depth.cmp(&right.depth))
+                .then_with(|| right.modified.cmp(&left.modified))
+                .then_with(|| left.relative_path.cmp(&right.relative_path))
+        });
+    }
+    let truncated = cut_off || candidates.len() > limit;
+    candidates.truncate(limit);
+    let files = candidates
+        .into_iter()
+        .map(|file| {
+            json!({
+                "name": file.name,
+                "relativePath": file.relative_path,
+                "kind": file.kind,
+                "size": file.size,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({ "files": files, "truncated": truncated }))
 }
 
@@ -1533,7 +1602,13 @@ mod tests {
         let all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
         let all_files = all["files"].as_array().unwrap();
         let all_paths: Vec<&str> = all_files.iter().filter_map(|f| f["relativePath"].as_str()).collect();
-        assert_eq!(all_paths, ["README.md", "config.yaml", "assets/logo.png", "src/main.rs", "package.json"]);
+        let mut sorted_all_paths = all_paths.clone();
+        sorted_all_paths.sort_unstable();
+        assert_eq!(sorted_all_paths, ["README.md", "assets/logo.png", "config.yaml", "package.json", "src/main.rs"]);
+        // Workspace-root files rank ahead of nested files regardless of write order.
+        assert!(
+            all_paths.iter().position(|p| *p == "README.md") < all_paths.iter().position(|p| *p == "assets/logo.png")
+        );
         assert_eq!(all_files.iter().find(|f| f["relativePath"] == "assets/logo.png").unwrap()["kind"], "image");
         assert_eq!(all_files.iter().find(|f| f["relativePath"] == "package.json").unwrap()["kind"], "code");
 
@@ -1607,6 +1682,136 @@ mod tests {
         let all_paths: Vec<&str> =
             all["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
         assert_eq!(all_paths, ["README.md", "docs/guide.md"]);
+    }
+
+    fn set_mtime(path: &Path, seconds: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn preview_files_skip_nested_repos_demote_meta_docs_and_rank_recent_root_files() {
+        let fixture = Fixture::new("repo_hygiene");
+        std::fs::create_dir_all(fixture.workspace.join(".git")).unwrap();
+        std::fs::write(fixture.workspace.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("docs")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("vendor/repo/.git")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("vendor/worktree")).unwrap();
+        std::fs::create_dir_all(fixture.workspace.join("vendor/plain")).unwrap();
+
+        // The workspace root is itself a git checkout: its own files still list.
+        for name in
+            ["AGENTS.md", "CLAUDE.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE", "LICENSE.md", "SECURITY.md"]
+        {
+            std::fs::write(fixture.workspace.join(name), "meta").unwrap();
+        }
+        std::fs::write(fixture.workspace.join("old-root.md"), "old").unwrap();
+        std::fs::write(fixture.workspace.join("newer.md"), "new").unwrap();
+        std::fs::write(fixture.workspace.join("docs/guide.md"), "guide").unwrap();
+        std::fs::write(fixture.workspace.join("docs/fresh.md"), "fresh nested").unwrap();
+        std::fs::write(fixture.workspace.join("vendor/plain/visible.md"), "plain").unwrap();
+        // Nested git repositories (directory or file `.git`) are skipped from the preview listing.
+        std::fs::write(fixture.workspace.join("vendor/repo/.git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::write(fixture.workspace.join("vendor/repo/README.md"), "nested repo").unwrap();
+        std::fs::write(fixture.workspace.join("vendor/worktree/.git"), "gitdir: ../../.git/worktrees/wt").unwrap();
+        std::fs::write(fixture.workspace.join("vendor/worktree/notes.md"), "nested worktree").unwrap();
+
+        set_mtime(&fixture.workspace.join("old-root.md"), 100);
+        set_mtime(&fixture.workspace.join("newer.md"), 300);
+        set_mtime(&fixture.workspace.join("docs/guide.md"), 200);
+        set_mtime(&fixture.workspace.join("docs/fresh.md"), 9_999_999_999);
+        set_mtime(&fixture.workspace.join("vendor/plain/visible.md"), 400);
+        set_mtime(&fixture.workspace.join("AGENTS.md"), 9_999_999_999);
+        set_mtime(&fixture.workspace.join("CLAUDE.md"), 9_999_999_999);
+
+        let preview = list_files(&fixture.hub, &json!({"botId": "b1"})).unwrap();
+        let paths: Vec<&str> =
+            preview["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+
+        assert!(!paths.contains(&"vendor/repo/README.md"));
+        assert!(!paths.contains(&"vendor/worktree/notes.md"));
+        assert!(paths.contains(&"vendor/plain/visible.md"));
+        // Root files outrank nested files even when nested is newer; mtime breaks ties within the same depth.
+        let root_real: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                !p.contains('/')
+                    && !matches!(
+                        *p,
+                        "AGENTS.md"
+                            | "CLAUDE.md"
+                            | "CODE_OF_CONDUCT.md"
+                            | "CONTRIBUTING.md"
+                            | "LICENSE"
+                            | "LICENSE.md"
+                            | "SECURITY.md"
+                    )
+            })
+            .collect();
+        assert_eq!(root_real, ["newer.md", "old-root.md"]);
+        assert!(paths.iter().position(|p| *p == "newer.md") < paths.iter().position(|p| *p == "docs/fresh.md"));
+        assert!(paths.iter().position(|p| *p == "docs/fresh.md") < paths.iter().position(|p| *p == "docs/guide.md"));
+        // Repository housekeeping docs are demoted behind every real file, regardless of mtime.
+        let first_meta = paths
+            .iter()
+            .position(|p| {
+                matches!(
+                    *p,
+                    "AGENTS.md"
+                        | "CLAUDE.md"
+                        | "CODE_OF_CONDUCT.md"
+                        | "CONTRIBUTING.md"
+                        | "LICENSE"
+                        | "LICENSE.md"
+                        | "SECURITY.md"
+                )
+            })
+            .unwrap();
+        let last_real = paths
+            .iter()
+            .rposition(|p| {
+                !matches!(
+                    *p,
+                    "AGENTS.md"
+                        | "CLAUDE.md"
+                        | "CODE_OF_CONDUCT.md"
+                        | "CONTRIBUTING.md"
+                        | "LICENSE"
+                        | "LICENSE.md"
+                        | "SECURITY.md"
+                )
+            })
+            .unwrap();
+        assert!(last_real < first_meta);
+        assert_eq!(paths.len(), 5 + 6);
+
+        // The full includeAll scan (Composer @) still sees nested checkouts and is not preview-filtered.
+        let all = list_files(&fixture.hub, &json!({"botId": "b1", "includeAll": true})).unwrap();
+        let all_paths: Vec<&str> =
+            all["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+        assert!(all_paths.contains(&"vendor/repo/README.md"));
+        assert!(all_paths.contains(&"vendor/worktree/notes.md"));
+        assert!(all_paths.contains(&"AGENTS.md"));
+    }
+
+    #[test]
+    fn workspace_walk_stops_at_entry_cap_and_reports_truncation() {
+        let fixture = Fixture::new("walk_cap");
+        for i in 0..8 {
+            std::fs::write(fixture.workspace.join(format!("file-{i}.md")), "x").unwrap();
+        }
+        let (candidates, cut_off) = collect_workspace_files(&fixture.workspace, true, 5).unwrap();
+        assert_eq!(candidates.len(), 5);
+        assert!(cut_off);
+
+        let (all_candidates, all_cut_off) =
+            collect_workspace_files(&fixture.workspace, true, MAX_WORKSPACE_WALK_ENTRIES).unwrap();
+        assert_eq!(all_candidates.len(), 8);
+        assert!(!all_cut_off);
     }
 
     #[test]

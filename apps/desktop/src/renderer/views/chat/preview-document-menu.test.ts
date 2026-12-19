@@ -77,7 +77,7 @@ test('collectPreviewGalleryItems collects images, previewable attachments, share
   assert.equal(galleryItemDetail(items[5]!), 'docs/plan.md:10')
 })
 
-test('buildPreviewDocumentMenuItems groups sections, deduplicates open documents and workspace files, and preserves truncation/error notices', () => {
+test('buildPreviewDocumentMenuItems lists conversation files first, folds workspace files into a secondary submenu, and deduplicates open documents', () => {
   const galleryItems = collectPreviewGalleryItems(sampleEntries, 'bot-1')
   const openDocWorkspace: PreviewDocument = {
     id: workspaceDocumentId('bot-1', 'docs/plan.md'),
@@ -135,17 +135,23 @@ test('buildPreviewDocumentMenuItems groups sections, deduplicates open documents
   assert.equal(menu[1]?.selected, true)
   assert.equal(menu[1]?.title, 'Engine Choice')
 
-  // Workspace files: docs/plan.md is deduped because it's already open; src/index.ts & README.md remain + truncated notice
-  const wsHeadingIdx = menu.findIndex((item) => item.heading === 'Workspace files')
-  assert.ok(wsHeadingIdx > 0)
-  const wsTitles = menu.slice(wsHeadingIdx, wsHeadingIdx + 3).map((item) => item.title)
-  assert.deepEqual(wsTitles, ['index.ts', 'readme.md', 'Showing first {count} previewable files.'])
-
-  // Chat gallery: Engine Choice (open), spec.pdf (open), docs/plan.md (open), src/index.ts (in workspace) are all deduped!
+  // Chat gallery comes before workspace files: already-open items are deduped, conversation verified files stay here.
   const galleryHeadingIdx = menu.findIndex((item) => item.heading === 'Chat gallery')
-  assert.ok(galleryHeadingIdx > wsHeadingIdx)
-  const galleryRows = menu.slice(galleryHeadingIdx, -1)
-  assert.deepEqual(galleryRows.map((item) => item.title), ['architecture.png', 'report.docx', 'diagram.svg'])
+  assert.ok(galleryHeadingIdx > 0)
+  const workspaceIdx = menu.findIndex((item) => item.title === 'Workspace files')
+  assert.ok(workspaceIdx > galleryHeadingIdx)
+  const galleryRows = menu.slice(galleryHeadingIdx, workspaceIdx)
+  assert.deepEqual(
+    galleryRows.map((item) => item.title),
+    ['architecture.png', 'report.docx', 'diagram.svg', 'index.ts'],
+  )
+
+  // Workspace files are folded into a secondary submenu; plan.md is an open document and index.ts is in the chat gallery.
+  const workspaceRow = menu[workspaceIdx]!
+  assert.equal(workspaceRow.divider, true)
+  assert.equal(workspaceRow.submenu?.map((item) => item.title).join(','), 'readme.md,Showing first {count} previewable files.')
+  assert.equal(workspaceRow.action, undefined)
+  assert.equal(menu.some((item) => item.title === 'readme.md'), false, 'workspace files are not top-level rows')
 
   // Clicking a chat gallery item invokes onOpenGalleryItem with that item.
   galleryRows[0]!.action?.()
@@ -195,9 +201,10 @@ test('buildPreviewDocumentMenuItems preserves workspace error banner when worksp
     openView: () => {},
   })
 
-  assert.equal(menu[0]?.disabled, true)
-  assert.match(menu[0]!.title, /workspace unavailable/)
-  assert.equal(menu[1]?.heading, 'Chat gallery')
+  assert.equal(menu[0]?.heading, 'Chat gallery')
+  const errorRow = menu.find((item) => item.disabled && /workspace unavailable/.test(item.title))
+  assert.ok(errorRow, 'workspace error notice expected')
+  assert.ok(menu.indexOf(errorRow) > menu.findIndex((item) => item.heading === 'Chat gallery'))
 })
 
 test('PreviewDocumentMenu.tsx integrates collectPreviewGalleryItems and ChatView passes entries & onOpenGalleryItem', () => {
@@ -206,4 +213,18 @@ test('PreviewDocumentMenu.tsx integrates collectPreviewGalleryItems and ChatView
   assert.match(menuSrc, /collectPreviewGalleryItems/)
   assert.match(menuSrc, /buildPreviewDocumentMenuItems/)
   assert.match(chatSrc, /<PreviewDocumentMenu[\s\S]*entries=\{chatEntries\}[\s\S]*onOpenGalleryItem=\{openGalleryItem\}/)
+})
+
+test('PreviewPanel picker lists conversation files first, folds workspace files by default, and never auto-opens the first workspace file', () => {
+  const previewSrc = readFileSync(new URL('./PreviewPanel.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(previewSrc, /result\.files\[0\]/)
+  assert.doesNotMatch(previewSrc, /setActivePath\(\(current\) => current \?\?/)
+  assert.doesNotMatch(previewSrc, /setActivePath\(result\.files/)
+  assert.match(previewSrc, /const \[workspaceExpanded, setWorkspaceExpanded\] = useState\(false\)/)
+  assert.match(previewSrc, /aria-expanded=\{workspaceExpanded\}/)
+  assert.match(previewSrc, /preview-picker-toggle/)
+  const galleryIdx = previewSrc.indexOf("preview-picker-section\">{tr('Chat gallery')}")
+  const workspaceToggleIdx = previewSrc.indexOf('preview-picker-toggle')
+  assert.ok(galleryIdx > 0 && workspaceToggleIdx > galleryIdx, 'Chat gallery renders before the folded workspace files section')
+  assert.match(previewSrc, /\{workspaceExpanded \? \(/)
 })

@@ -40,7 +40,7 @@ import { VisualCard } from './VisualCard'
 import { attachmentPreviewFromBytes, attachmentPreviewKind, loadAttachmentPreview } from './attachment-preview'
 import { canonicalAnnotationFileId } from './drag-out.ts'
 import type { GalleryItem } from './gallery-items'
-import { collectPreviewGalleryItems, galleryItemDetail, isGalleryItemAlreadyListed } from './preview-document-menu'
+import { collectPreviewGalleryItems, galleryItemDetail } from './preview-document-menu'
 import {
   attachmentDocumentId,
   isDocumentReadOnly,
@@ -166,6 +166,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const screenshotsRef = useRef(new Map<string, PreviewAnnotationScreenshot>())
 
   const [files, setFiles] = useState<PreviewFile[]>([])
+  const [workspaceExpanded, setWorkspaceExpanded] = useState(false)
   const [filesTruncated, setFilesTruncated] = useState(false)
   const [filesLoading, setFilesLoading] = useState(() => initialPreviewFilesLoading({ attachment, initialPath }))
   const [activePath, setActivePath] = useState<string | null>(initialPath)
@@ -311,6 +312,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [activePath, attachment, visual, clearVisualHighlight])
 
   useEffect(() => {
+    setWorkspaceExpanded(false)
+  }, [botId, tabId])
+
+  useEffect(() => {
     let alive = true
     void store.ready().then((client) => client.previewRoles(botId)).then((res) => {
       if (alive && res?.roles) workbench.hydrateHostRoles(botId, res.roles)
@@ -333,7 +338,6 @@ export const PreviewPanel = memo(function PreviewPanel({
       setFiles(result.files)
       setFilesTruncated(Boolean(result.truncated))
       setError('')
-      if (!tabId) setActivePath((current) => current ?? result.files[0]?.relativePath ?? null)
     }).catch((reason: unknown) => {
       if (!alive) return
       setFiles([])
@@ -2041,8 +2045,16 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!onSelectGalleryItem) return [] as GalleryItem[]
     return collectPreviewGalleryItems(chatEntries, botId, (fileName) =>
       canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName }),
-    ).filter((item) => !isGalleryItemAlreadyListed(item, [], files))
-  }, [botId, chatEntries, files, onSelectGalleryItem, store.computer.id, store.plugins])
+    )
+  }, [botId, chatEntries, onSelectGalleryItem, store.computer.id, store.plugins])
+  const pickerWorkspaceFiles = useMemo(() => {
+    const galleryPaths = new Set(
+      pickerGalleryItems
+        .filter((item) => item.source === 'verifiedFile' && item.relativePath)
+        .map((item) => item.relativePath),
+    )
+    return files.filter((file) => !galleryPaths.has(file.relativePath))
+  }, [files, pickerGalleryItems])
 
   const isPagedStage = !visual && (shown?.kind === 'pdf' || shown?.kind === 'docx' || (shown?.kind === 'document' && docMode === 'paged'))
   const effectivePageCount = shown?.kind === 'document' && docMode === 'paged' ? pagedDocPages.length : pageCount
@@ -2320,27 +2332,6 @@ export const PreviewPanel = memo(function PreviewPanel({
           {emptyBody === 'picker' && (onSelectFile || onSelectGalleryItem) ? (
             <div className="preview-file-picker" role="list" aria-label={tr('Preview')}>
               <div className="preview-picker-title">{tr('Choose a file from this chat to preview it.')}</div>
-              {filesTruncated ? (
-                <div className="preview-picker-notice" role="status">
-                  {tr('Showing first {count} previewable files.').replace('{count}', String(files.length))}
-                </div>
-              ) : null}
-              {files.length > 0 && pickerGalleryItems.length > 0 ? (
-                <div className="preview-picker-section">{tr('Workspace files')}</div>
-              ) : null}
-              {onSelectFile ? files.map((file) => (
-                <button
-                  key={file.relativePath}
-                  type="button"
-                  role="listitem"
-                  className="preview-file-choice"
-                  title={file.relativePath}
-                  onClick={() => onSelectFile(file.relativePath)}
-                >
-                  <span>{file.name}</span>
-                  <span className="preview-file-path">{file.relativePath}</span>
-                </button>
-              )) : null}
               {pickerGalleryItems.length > 0 && onSelectGalleryItem ? (
                 <>
                   <div className="preview-picker-section">{tr('Chat gallery')}</div>
@@ -2357,6 +2348,41 @@ export const PreviewPanel = memo(function PreviewPanel({
                       <span className="preview-file-path">{tr(galleryItemDetail(item))}</span>
                     </button>
                   ))}
+                </>
+              ) : null}
+              {files.length > 0 && onSelectFile ? (
+                <>
+                  <button
+                    type="button"
+                    className="preview-picker-section preview-picker-toggle"
+                    aria-expanded={workspaceExpanded}
+                    onClick={() => setWorkspaceExpanded((open) => !open)}
+                  >
+                    <Icon name={workspaceExpanded ? 'chevron.down' : 'chevron.right'} size={10} />
+                    <span>{tr('Workspace files')} ({files.length})</span>
+                  </button>
+                  {workspaceExpanded ? (
+                    <>
+                      {filesTruncated ? (
+                        <div className="preview-picker-notice" role="status">
+                          {tr('Showing first {count} previewable files.').replace('{count}', String(files.length))}
+                        </div>
+                      ) : null}
+                      {pickerWorkspaceFiles.map((file) => (
+                        <button
+                          key={file.relativePath}
+                          type="button"
+                          role="listitem"
+                          className="preview-file-choice"
+                          title={file.relativePath}
+                          onClick={() => onSelectFile(file.relativePath)}
+                        >
+                          <span>{file.name}</span>
+                          <span className="preview-file-path">{file.relativePath}</span>
+                        </button>
+                      ))}
+                    </>
+                  ) : null}
                 </>
               ) : null}
             </div>

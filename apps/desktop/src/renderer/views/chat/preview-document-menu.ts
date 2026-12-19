@@ -154,41 +154,42 @@ export function buildPreviewDocumentMenuItems(params: {
     action: () => activateDocument(document.id),
   }))
 
-  const dedupedWorkspace = files.filter(
-    (file) => !documents.some((document) => document.source === 'workspace' && document.path === file.relativePath),
-  )
-
-  const dedupedGallery = openGalleryItem
-    ? galleryItems.filter((item) => !isGalleryItemAlreadyListed(item, documents, files))
+  // Conversation files come first: the chat gallery is not hidden by a workspace file of the same path.
+  const shownGallery = openGalleryItem
+    ? galleryItems.filter((item) => !isGalleryItemAlreadyListed(item, documents, []))
     : []
 
-  const workspaceItems: MenuItem[] = dedupedWorkspace.map((file, index) => ({
+  const galleryMenuItems: MenuItem[] = openGalleryItem
+    ? shownGallery.map((item, index) => ({
+        title: item.name,
+        detail: galleryItemDetail(item),
+        icon: galleryItemIcon(item),
+        verbatim: true,
+        ...(index === 0 ? { heading: 'Chat gallery', divider: openItems.length > 0 } : {}),
+        action: () => openGalleryItem(item),
+      }))
+    : []
+
+  const galleryPaths = new Set(
+    shownGallery
+      .filter((item) => item.source === 'verifiedFile' && item.relativePath)
+      .map((item) => item.relativePath),
+  )
+  const dedupedWorkspace = files.filter(
+    (file) =>
+      !documents.some((document) => document.source === 'workspace' && document.path === file.relativePath) &&
+      !galleryPaths.has(file.relativePath),
+  )
+
+  const workspaceFileItems: MenuItem[] = dedupedWorkspace.map((file) => ({
     title: file.name,
     detail: file.relativePath,
     icon: artifactPreviewTabIcon(file.name),
     verbatim: true,
-    ...(index === 0 ? { heading: 'Workspace files', divider: openItems.length > 0 } : {}),
     action: () => openDocument(file.relativePath),
   }))
-
-  if (!files.length && error) {
-    workspaceItems.push({
-      title: sanitizePreviewError(error),
-      verbatim: true,
-      disabled: true,
-      ...(openItems.length > 0 && workspaceItems.length === 0 ? { divider: true } : {}),
-      action: () => {},
-    })
-  } else if (!files.length && !documents.length && !dedupedGallery.length) {
-    workspaceItems.push({
-      title: loading ? 'Loading…' : 'No previewable files in this workspace',
-      disabled: true,
-      action: () => {},
-    })
-  }
-
   if (truncated && files.length) {
-    workspaceItems.push({
+    workspaceFileItems.push({
       title: 'Showing first {count} previewable files.',
       detail: `${files.length}`,
       disabled: true,
@@ -196,20 +197,39 @@ export function buildPreviewDocumentMenuItems(params: {
     })
   }
 
-  const galleryMenuItems: MenuItem[] = openGalleryItem
-    ? dedupedGallery.map((item, index) => ({
-        title: item.name,
-        detail: galleryItemDetail(item),
-        icon: galleryItemIcon(item),
-        verbatim: true,
-        ...(index === 0
-          ? { heading: 'Chat gallery', divider: openItems.length > 0 || workspaceItems.length > 0 }
-          : {}),
-        action: () => openGalleryItem(item),
-      }))
-    : []
+  const workspaceItems: MenuItem[] = []
+  if (dedupedWorkspace.length > 0) {
+    workspaceItems.push({
+      title: 'Workspace files',
+      detail: `${dedupedWorkspace.length}`,
+      icon: 'folder',
+      divider: openItems.length > 0 || galleryMenuItems.length > 0,
+      submenu: workspaceFileItems,
+    })
+  } else if (!files.length && error) {
+    workspaceItems.push({
+      title: sanitizePreviewError(error),
+      verbatim: true,
+      disabled: true,
+      divider: openItems.length > 0 || galleryMenuItems.length > 0,
+      action: () => {},
+    })
+  } else if (!files.length && !documents.length && !galleryMenuItems.length) {
+    workspaceItems.push({
+      title: loading ? 'Loading…' : 'No previewable files in this workspace',
+      disabled: true,
+      action: () => {},
+    })
+  } else if (!files.length && truncated) {
+    workspaceItems.push({
+      title: 'Showing first {count} previewable files.',
+      detail: '0',
+      disabled: true,
+      action: () => {},
+    })
+  }
 
-  const hasPreceding = openItems.length > 0 || workspaceItems.length > 0 || galleryMenuItems.length > 0
+  const hasPreceding = openItems.length > 0 || galleryMenuItems.length > 0 || workspaceItems.length > 0
   const viewItems: MenuItem[] = views.map((view, index) => ({
     title: view.label,
     icon: view.icon,
@@ -218,5 +238,5 @@ export function buildPreviewDocumentMenuItems(params: {
     action: () => openView(view.id),
   }))
 
-  return [...openItems, ...workspaceItems, ...galleryMenuItems, ...viewItems]
+  return [...openItems, ...galleryMenuItems, ...workspaceItems, ...viewItems]
 }

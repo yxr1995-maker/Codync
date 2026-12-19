@@ -777,11 +777,27 @@
 }
 
 .preview-picker-section {
-  margin: 10px 0 4px;
+  margin: 12px 0 4px;
   padding: 0 4px;
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--tertiary);
+}
+
+.preview-picker-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.preview-picker-toggle:hover {
+  color: var(--text);
 }
 
 .preview-stage-meta-bar {
