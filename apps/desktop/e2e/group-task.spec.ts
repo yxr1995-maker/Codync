@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test'
-import { api, attach, workBot } from './sandbox.ts'
+import { api, attach, useEnglish, workBot } from './sandbox.ts'
+
+useEnglish()
 
 // A member that starts a task from its chat in a group (docs/features/groups-and-replies.md): the scripted agent
 // (host/tests/fixtures/work_agent.py) calls `add_task` on an `ADD <title>|<brief>` line. The group shows the member's

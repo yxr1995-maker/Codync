@@ -335,7 +335,14 @@
   height: 40px;
 }
 
-/* Quiet single-line Node Badge on non-local / remote bots: neutral field fill, zero border/dots/capsules. */
+.bot-row-name {
+  flex: 1 1 auto;
+  /* A readable floor: the name gives way to the badge, but never to nothing. */
+  min-width: 2.5em;
+}
+
+/* Quiet single-line Node Badge on non-local / remote bots: neutral field fill, zero border/dots/capsules.
+ * The host is whole; only the network suffix may be dropped when the row is tight. */
 .bot-node-badge {
   display: inline-flex;
   align-items: center;
@@ -343,23 +350,28 @@
   padding: 4px 8px;
   border-radius: var(--radius-xs);
   background: var(--field);
-  max-width: 120px;
-  min-width: 0;
   flex: 0 1 auto;
   font-size: var(--text-caption);
   line-height: 1.1;
+  white-space: nowrap;
 }
-.bot-node-badge-host {
+.bot-node-badge-host,
+.bot-node-badge-network {
   color: var(--secondary);
   font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.bot-node-badge-host {
+  flex: 0 0 auto;
 }
 .bot-node-badge-network {
   color: var(--tertiary);
-  flex: none;
-  white-space: nowrap;
+  font-weight: 400;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  /* The suffix is decoration; the full label stays in the badge's tooltip. */
+  text-overflow: clip;
 }
 
 /* Remote Codync Network bots section in the roster (edit / delete without opening an SSH store). */
@@ -381,6 +393,8 @@
   padding: 0 8px;
   border-radius: var(--radius-m);
   transition: background-color var(--hover);
+  /* The badge's layout queries resolve against the space this row actually has. */
+  container-type: inline-size;
 }
 .remote-roster-row + .remote-roster-row {
   margin-top: 4px;
@@ -407,4 +421,39 @@
 .remote-roster-row:hover .remote-roster-actions,
 .remote-roster-row:focus-within .remote-roster-actions {
   opacity: 1;
+}
+
+/* In a very tight row the badge takes its own line: the name stays readable and the host is never clipped.
+ * The suffix is decoration; the full label stays in the badge's tooltip. */
+@container (max-width: 210px) {
+  .remote-roster-main .bot-row-text > .hstack:first-child {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .remote-roster-main .bot-node-badge {
+    flex-basis: 100%;
+  }
+  .bot-node-badge-network {
+    display: none;
+  }
+  .remote-roster-actions {
+    position: absolute;
+    right: 8px;
+    top: 2px;
+  }
+}
+/* At usual-but-tight widths the badge stays on the name line; lift the actions above it and drop the suffix. */
+@container (min-width: 211px) and (max-width: 260px) {
+  .bot-node-badge-network {
+    display: none;
+  }
+  /* Keep the badge clear of the hover actions: the name takes only its readable floor here. */
+  .remote-roster-main .bot-row-name {
+    max-width: 2.5em;
+  }
+  .remote-roster-actions {
+    position: absolute;
+    right: 4px;
+    top: 2px;
+  }
 }

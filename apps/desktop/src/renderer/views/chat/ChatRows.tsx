@@ -426,6 +426,16 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
   // A voice note's player keeps the message's Copy (its text), as on the phones.
   const menu: MessageMenu = { items: rest, reactions }
   const download = (file: SharedFile) => downloadItem(store.fileDownloads.states.get(file.id), () => store.fileDownloads.toggle(store.client, entry.id, file))
+  // The message's right-click items: its Copy, then what it can do. Its bubble and its task line (which stands outside
+  // the bubble) open the same menu, so right-clicking either still offers Reply and Show what it did.
+  const menuItems = (selection: string): MenuItem[] => [
+    ...messageCopyItems(store, entry, selection),
+    ...(voiceNote ? [download(voiceNote)] : []),
+    ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
+    ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
+    ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
+    ...(pluginMenuItems?.() ?? []),
+  ]
   const previewFile = (file: SharedFile) => {
     openAttachmentPreview?.({
       botId: entry.botId,
@@ -462,91 +472,95 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
   }
   const groupTask = groupTaskOf(entry.data.groupTask)
   return (
-    <div className="message agent" title={fullDate.format(entry.createdAt)} onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
+    <div
+      className="message agent"
+      data-author={entry.data.author ?? entry.botId}
+      title={fullDate.format(entry.createdAt)}
+      onMouseEnter={() => setHovering(true)}
+      onMouseLeave={() => setHovering(false)}
+    >
       {/* The message the bot answers (`reply_to`), above its bubble. */}
       {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} className="bubble-quote agent-quote" jumps /> : null}
       <div className="message-body">
-        <Bubble
-          className={isFileMessage ? 'file-message' : botAccentClass(speakerBot, 'bubble agent')}
-          style={isFileMessage ? undefined : botAccentStyle(speakerBot)}
-          reactions={reactions}
-          items={(selection) => [
-            ...messageCopyItems(store, entry, selection),
-            ...(voiceNote ? [download(voiceNote)] : []),
-            ...(reply ? [{ title: 'Reply', icon: 'arrowshape.turn.up.left', action: reply }] : []),
-            ...(sideQuestion ? [{ title: 'Side question', icon: 'questionmark.circle', action: sideQuestion }] : []),
-            ...(openTrace ? [{ title: 'Show what it did', icon: 'list.bullet', action: openTrace }] : []),
-            ...(pluginMenuItems?.() ?? []),
-          ]}
-        >
-          {entry.data.artifact ? (
-            <ArtifactCard botId={entry.botId} card={entry.data.artifact} open={() => openArtifact?.(entry.data.artifact!.id)} />
-          ) : voiceNote ? (
-            <>
-              <VoiceNotePlayer entry={entry} file={voiceNote} menu={{ ...menu, items: () => [...messageCopyItems(store, entry), ...rest()] }} />
-              <MarkdownText text={entry.data.text ?? ''} findable />
-            </>
-          ) : entry.data.files?.length ? (
-            <div className="file-message-cards">{entry.data.files.map((file) => (
-              <FileDownloadCard
-                key={file.id}
-                entry={entry}
-                file={file}
-                menu={menu}
-                onPreview={openAttachmentPreview && (isImageName(file.name) || canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })) ? previewFile : undefined}
-              />
-            ))}</div>
-          ) : groupTask ? (
-            <GroupTaskMessage task={groupTask} />
-          ) : (
-            <>
-              {displayText ? (
-                <MarkdownText
-                  text={displayText}
-                  findable
-                  verifiedFiles={verifiedFiles}
-                  mentionBots={mentionBots}
-                  onOpenPreview={openPreview}
-                  onOpenVerifiedFile={openPreview ? openVerifiedFile : undefined}
-                  onDragVerifiedFile={dragVerifiedFile}
+        {groupTask ? null : (
+          <Bubble
+            className={isFileMessage ? 'file-message' : botAccentClass(speakerBot, 'bubble agent')}
+            style={isFileMessage ? undefined : botAccentStyle(speakerBot)}
+            reactions={reactions}
+            items={menuItems}
+          >
+            {entry.data.artifact ? (
+              <ArtifactCard botId={entry.botId} card={entry.data.artifact} open={() => openArtifact?.(entry.data.artifact!.id)} />
+            ) : voiceNote ? (
+              <>
+                <VoiceNotePlayer entry={entry} file={voiceNote} menu={{ ...menu, items: () => [...messageCopyItems(store, entry), ...rest()] }} />
+                <MarkdownText text={entry.data.text ?? ''} findable />
+              </>
+            ) : entry.data.files?.length ? (
+              <div className="file-message-cards">{entry.data.files.map((file) => (
+                <FileDownloadCard
+                  key={file.id}
+                  entry={entry}
+                  file={file}
+                  menu={menu}
+                  onPreview={openAttachmentPreview && (isImageName(file.name) || canOpenAttachmentPreview({ plugins: store.plugins, computerId: store.computer.id, fileName: file.name })) ? previewFile : undefined}
                 />
-              ) : null}
-              {leftoverFiles.length ? (
-                <div className="agent-verified-files">
-                  {leftoverFiles.map((file) => (
-                    <FileChip
-                      key={`${file.relativePath}:${file.line ?? file.page ?? file.sheet ?? ""}`}
-                      file={file}
-                      draggable
-                      onOpen={() => openVerifiedFile(file)}
-                      onDragStart={(_f, event) => dragVerifiedFile(file, event)}
-                    />
-                  ))}
-                </div>
-              ) : null}
-              {visualCards.length ? (
-                <div className="visual-card-stack">
-                  {visualCards.map((card, index) => {
-                    const cardKey = pickCardKey(entry.id, index)
-                    return (
-                      <VisualCard
-                        key={cardKey}
-                        card={card}
-                        onExpand={onExpandVisual ? () => onExpandVisual(card, entry.id, index) : undefined}
-                        onAnnotate={onAnnotateVisual ? () => onAnnotateVisual(card) : undefined}
-                        onOpenPreview={openPreview}
-                        onDraft={onComposerDraft}
-                        onSend={onSendText}
-                        pickSent={sentPickCards?.has(cardKey) ?? false}
-                        onMarkPickSent={onMarkPickSent ? () => onMarkPickSent(cardKey) : undefined}
+              ))}</div>
+            ) : (
+              <>
+                {displayText ? (
+                  <MarkdownText
+                    text={displayText}
+                    findable
+                    verifiedFiles={verifiedFiles}
+                    mentionBots={mentionBots}
+                    onOpenPreview={openPreview}
+                    onOpenVerifiedFile={openPreview ? openVerifiedFile : undefined}
+                    onDragVerifiedFile={dragVerifiedFile}
+                  />
+                ) : null}
+                {leftoverFiles.length ? (
+                  <div className="agent-verified-files">
+                    {leftoverFiles.map((file) => (
+                      <FileChip
+                        key={`${file.relativePath}:${file.line ?? file.page ?? file.sheet ?? ""}`}
+                        file={file}
+                        draggable
+                        onOpen={() => openVerifiedFile(file)}
+                        onDragStart={(_f, event) => dragVerifiedFile(file, event)}
                       />
-                    )
-                  })}
-                </div>
-              ) : null}
-            </>
-          )}
-        </Bubble>
+                    ))}
+                  </div>
+                ) : null}
+                {visualCards.length ? (
+                  <div className="visual-card-stack">
+                    {visualCards.map((card, index) => {
+                      const cardKey = pickCardKey(entry.id, index)
+                      return (
+                        <VisualCard
+                          key={cardKey}
+                          card={card}
+                          onExpand={onExpandVisual ? () => onExpandVisual(card, entry.id, index) : undefined}
+                          onAnnotate={onAnnotateVisual ? () => onAnnotateVisual(card) : undefined}
+                          onOpenPreview={openPreview}
+                          onDraft={onComposerDraft}
+                          onSend={onSendText}
+                          pickSent={sentPickCards?.has(cardKey) ?? false}
+                          onMarkPickSent={onMarkPickSent ? () => onMarkPickSent(cardKey) : undefined}
+                        />
+                      )
+                    })}
+                  </div>
+                ) : null}
+              </>
+            )}
+          </Bubble>
+        )}
+        {groupTask ? (
+          <Bubble className="group-task-message" reactions={reactions} items={menuItems}>
+            <GroupTaskMessage task={groupTask} />
+          </Bubble>
+        ) : null}
         <PluginMessageCard entry={entry} />
         {reactions ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} /> : null}
       </div>

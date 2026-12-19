@@ -9,6 +9,7 @@ import { useTr } from '../../lib/use-language'
 import { analytics } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { OpenConversation } from './DetailsPanel'
+import { conversationPeer } from './conversation-peer'
 import { conversationSummary } from './conversation-state'
 
 /** The compact chat line for requests between this bot and another: who, never what. Opens their conversation. */
@@ -19,8 +20,9 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
   const links = entries.map((e) => e.data.conversation!)
   const { id, name } = links.at(-1)!
   const conversation = store.bots.get(id)
-  const peer = conversation?.members.find((member) => member !== entries[0]!.botId)
-  const peerBot = peer ? store.bots.get(peer) : undefined
+  const peerId = conversation?.members.find((member) => member !== entries[0]!.botId)
+  const peerBot = (peerId ? conversationPeer(store, peerId) : null)
+    ?? (conversation?.conversation?.peer ? conversationPeer(store, conversation.conversation.peer.id) : null)
   const { lead, state, attention, failed } = conversationSummary(links, conversation)
   return (
     <button
@@ -28,7 +30,9 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
       title={tr('Open conversation')}
       onClick={() => {
         analytics.track({ event: 'conversation_opened', from: 'row', found: !!conversation })
-        if (conversation) open(conversation.id)
+        // The conversation group can be absent from a store whose peer is on another computer: its id still routes
+        // through the existing cross-bot conversation opener.
+        open(id)
       }}
     >
       {failed ? <Icon name="exclamationmark.triangle.fill" size={10} color="var(--danger)" /> : null}

@@ -104,7 +104,7 @@ export const BotRow = memo(function BotRow({
       <VStack gap={2} className="bot-row-text">
         <HStack align="center" gap={4} shrink>
           {bot.pinned ? <Icon name="pin.fill" size={10} color="var(--tertiary)" /> : null}
-          <Text size="body" weight={bot.dot ? 'semibold' : 'medium'} tone="text" truncate>{bot.name}</Text>
+          <Text className="bot-row-name" size="body" weight={bot.dot ? 'semibold' : 'medium'} tone="text" truncate>{bot.name}</Text>
           {sourceMeta ? <BotNodeBadge source={sourceMeta} /> : null}
           {usingComputer ? <Icon name="cursorarrow.motionlines" size={10} color="var(--accent)" title="Using the computer" /> : null}
         </HStack>

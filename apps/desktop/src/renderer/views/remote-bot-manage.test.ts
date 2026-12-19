@@ -407,6 +407,25 @@ test('Node Badge CSS obeys 4px rhythm, neutral fill, zero border+fill mixing, ze
   assert.equal(/margin[^;]*:\s*-\d/.test(badgeBlock), false)
 })
 
+test('the roster name keeps a readable floor while the whole host badge never clips and keeps its full-label tooltip', () => {
+  const botRowSource = readFileSync(new URL('./BotRow.tsx', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./chat-window.css', import.meta.url), 'utf8')
+  const nameBlock = css.slice(css.indexOf('.bot-row-name {'))
+  const badgeBlock = css.slice(css.indexOf('.bot-node-badge {'))
+  const hostBlock = badgeBlock.slice(badgeBlock.indexOf('.bot-node-badge-host {'))
+  const networkBlock = badgeBlock.slice(badgeBlock.indexOf('.bot-node-badge-network {'))
+  assert.match(nameBlock, /\.bot-row-name\s*\{[^}]*flex:\s*1 1 auto/s)
+  assert.match(nameBlock, /\.bot-row-name\s*\{[^}]*min-width:\s*2\.5em/s)
+  assert.match(badgeBlock, /\.bot-node-badge\s*\{[^}]*flex:\s*0 1 auto/s)
+  assert.match(hostBlock, /\.bot-node-badge-host\s*\{[^}]*flex:\s*0 0 auto/s)
+  assert.equal(/text-overflow:\s*ellipsis/.test(hostBlock.split('}')[0] ?? ''), false)
+  assert.equal(/overflow:\s*hidden/.test(hostBlock.split('}')[0] ?? ''), false)
+  assert.match(networkBlock, /\.bot-node-badge-network\s*\{[^}]*overflow:\s*hidden/s)
+  assert.match(css, /@container\s*\(max-width:\s*210px\)/)
+  assert.match(botRowSource, /className="bot-row-name"[^>]*truncate/)
+  assert.match(botRowSource, /className="bot-node-badge"\s+title=\{source\.fullLabel\}/)
+})
+
 test('all 10 language catalogs translate all remote bot lifecycle phrases cleanly', () => {
   const keys = [
     'Source computer',
