@@ -727,6 +727,11 @@ textarea.market-field {
   flex: none;
 }
 
+/* The shared switch fills its parent; in this actions row it must stay beside the copy. */
+.market-plugin-row > .switch {
+  width: auto;
+}
+
 .market-plugin-glyph {
   width: 24px;
   height: 24px;
