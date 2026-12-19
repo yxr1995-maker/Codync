@@ -23,7 +23,7 @@ test('a conversation peer on this computer is its own bot', () => {
   assert.equal(conversationPeer(lookup([local]), 'chief'), local)
 })
 
-test("a peer on another computer is the remote member's bot, so the row gets the same avatar", () => {
+test("a remote conversation falls back to its stored peer when the remote id isn't in members", () => {
   const remote = bot('chief@oracle-sj-node', 'Chief')
   assert.equal(conversationPeer(lookup([], [remote]), 'chief@oracle-sj-node'), remote)
 })
@@ -45,6 +45,7 @@ test('the row opens the conversation it names, found locally or not', () => {
   const source = readFileSync(new URL('./ConversationLinkRow.tsx', import.meta.url), 'utf8')
   assert.match(source, /const \{ id, name \} = links\.at\(-1\)!/)
   assert.match(source, /conversationPeer\(store, peerId\)/)
+  assert.match(source, /conversation\?\.conversation\?\.peer \? conversationPeer\(store, conversation\.conversation\.peer\.id\)/)
   assert.match(source, /open\(id\)/)
   assert.doesNotMatch(source, /if \(conversation\) open\(conversation\.id\)/)
 })

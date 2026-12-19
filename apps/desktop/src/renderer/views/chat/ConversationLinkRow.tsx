@@ -21,7 +21,8 @@ export function ConversationLinkRow({ entries }: { entries: Entry[] }) {
   const { id, name } = links.at(-1)!
   const conversation = store.bots.get(id)
   const peerId = conversation?.members.find((member) => member !== entries[0]!.botId)
-  const peerBot = peerId ? conversationPeer(store, peerId) : null
+  const peerBot = (peerId ? conversationPeer(store, peerId) : null)
+    ?? (conversation?.conversation?.peer ? conversationPeer(store, conversation.conversation.peer.id) : null)
   const { lead, state, attention, failed } = conversationSummary(links, conversation)
   return (
     <button
