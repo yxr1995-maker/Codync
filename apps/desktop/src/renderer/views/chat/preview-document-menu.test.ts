@@ -227,4 +227,7 @@ test('PreviewPanel picker lists conversation files first, folds workspace files 
   const workspaceToggleIdx = previewSrc.indexOf('preview-picker-toggle')
   assert.ok(galleryIdx > 0 && workspaceToggleIdx > galleryIdx, 'Chat gallery renders before the folded workspace files section')
   assert.match(previewSrc, /\{workspaceExpanded \? \(/)
+  assert.match(previewSrc, /\{pickerWorkspaceFiles\.length > 0 && onSelectFile \?/)
+  assert.match(previewSrc, /\{tr\('Workspace files'\)\} \(\{pickerWorkspaceFiles\.length\}\)/)
+  assert.doesNotMatch(previewSrc, /\{tr\('Workspace files'\)\} \(\{files\.length\}\)/)
 })

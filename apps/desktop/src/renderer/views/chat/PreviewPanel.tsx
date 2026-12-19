@@ -2350,7 +2350,7 @@ export const PreviewPanel = memo(function PreviewPanel({
                   ))}
                 </>
               ) : null}
-              {files.length > 0 && onSelectFile ? (
+              {pickerWorkspaceFiles.length > 0 && onSelectFile ? (
                 <>
                   <button
                     type="button"
@@ -2359,7 +2359,7 @@ export const PreviewPanel = memo(function PreviewPanel({
                     onClick={() => setWorkspaceExpanded((open) => !open)}
                   >
                     <Icon name={workspaceExpanded ? 'chevron.down' : 'chevron.right'} size={10} />
-                    <span>{tr('Workspace files')} ({files.length})</span>
+                    <span>{tr('Workspace files')} ({pickerWorkspaceFiles.length})</span>
                   </button>
                   {workspaceExpanded ? (
                     <>
