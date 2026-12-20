@@ -960,7 +960,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(row, ("task-1".into(), "graph".into(), "".into(), "".into()));
+        assert_eq!(row, ("task-1".into(), "graph".into(), String::new(), String::new()));
         assert_eq!(
             c.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workflow_runs_old'",

@@ -2652,7 +2652,7 @@ mod turbo_tests {
         assert!(!fixture.actor.restart_before_turn, "no restart is owed across a flag that can't be used");
     }
 
-    async fn test_profile_slot(profile_id: &str) -> std::path::PathBuf {
+    fn test_profile_slot(profile_id: &str) -> std::path::PathBuf {
         let slot = crate::service::data_dir().join("login-profiles/antigravity").join(profile_id);
         std::fs::create_dir_all(slot.join("antigravity-acp")).expect("profile slot");
         std::fs::write(slot.join("antigravity-acp/antigravity-oauth-token"), "tok").expect("cli token");
@@ -2677,7 +2677,7 @@ mod turbo_tests {
         .await
         .expect("add profile");
         let profile_id = profile["id"].as_str().expect("profile id").to_owned();
-        let slot = test_profile_slot(&profile_id).await;
+        let slot = test_profile_slot(&profile_id);
         fixture.actor.cfg.login_profile = Some(profile_id.clone());
         let other_cfg = turbo_cfg("other-shared", &dir, None, false);
         let other_id = other_cfg.id.clone();
