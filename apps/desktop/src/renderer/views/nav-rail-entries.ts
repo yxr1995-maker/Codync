@@ -9,8 +9,7 @@ export interface RailEntry {
 
 const ENTRIES: readonly RailEntry[] = [
   { id: 'bots', title: 'Bots', icon: 'bot' },
-  { id: 'threads', title: 'Threads', icon: 'checklist' },
-  { id: 'workflows', title: 'Workflows', icon: 'flowchart' },
+  { id: 'threads', title: 'Tasks', icon: 'checklist' },
   { id: 'computers', title: 'Computers', icon: 'desktopcomputer' },
   { id: 'network', title: 'Network', icon: 'codync.network' },
   { id: 'extensions', title: 'Extensions', icon: 'square.grid.2x2' },
@@ -19,6 +18,6 @@ const ENTRIES: readonly RailEntry[] = [
 
 /** Workflows appears only while a computer offers them. Plugin slots are deliberately absent: plugins open
  * inside a conversation, never as a rail destination or a full-screen page. */
-export function railEntries(workflows: boolean): readonly RailEntry[] {
-  return ENTRIES.filter((entry) => workflows || entry.id !== 'workflows')
+export function railEntries(_workflows: boolean): readonly RailEntry[] {
+  return ENTRIES
 }

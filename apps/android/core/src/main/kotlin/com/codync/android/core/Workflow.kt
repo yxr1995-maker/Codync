@@ -122,6 +122,7 @@ data class WorkflowRunSummary(
     val startedAt: Long = 0,
     val endedAt: Long? = null,
     val error: String? = null,
+    val taskId: String? = null,
 )
 
 @Serializable data class WorkflowRunPage(val runs: List<WorkflowRunSummary> = emptyList(), val hasMore: Boolean = false)
@@ -155,6 +156,7 @@ data class WorkflowRunDetail(
     val startedAt: Long = 0,
     val endedAt: Long? = null,
     val error: String? = null,
+    val taskId: String? = null,
     val graph: Graph = Graph(),
     val steps: List<WorkflowStep> = emptyList(),
 )
@@ -168,7 +170,7 @@ data class WorkflowChanged(
     val enabled: Boolean? = null,
 )
 
-private val OPEN_RUN = setOf("running", "approval", "stopping")
+private val OPEN_RUN = setOf("running", "approval", "stopping", "awaitingReview")
 
 /** In-progress workflows first, then most recently updated. */
 fun List<WorkflowSummary>.listed(): List<WorkflowSummary> =
@@ -179,6 +181,7 @@ fun WorkflowSummary.statusLabel(): String? {
     fun label(status: String?) = when (status) {
         "running", "stopping" -> "Running"
         "approval" -> "Needs you"
+        "awaitingReview" -> "Awaiting review"
         "done" -> "Done"
         "failed" -> "Failed"
         "stopped" -> "Stopped"

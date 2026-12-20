@@ -386,6 +386,11 @@ fn run_args_and_context(hub: &Hub, caller: &str, args: &Value) -> (String, super
     let wake_thread = cfg.as_ref().filter(|c| c.is_thread()).map(|c| c.id.clone());
     let initiator_cwd = arg_cwd.or_else(|| cfg.as_ref().map(|c| c.cwd.trim().to_owned()).filter(|s| !s.is_empty()));
     let ctx = super::RunContext {
+        task_id: cfg
+            .as_ref()
+            .filter(|c| c.is_thread())
+            .and_then(|c| crate::chat::work::card_task(&hub.store, c))
+            .map(|(task_id, _)| task_id),
         initiator_bot: Some(initiator_bot.clone()),
         wake_bot: Some(initiator_bot),
         wake_thread,

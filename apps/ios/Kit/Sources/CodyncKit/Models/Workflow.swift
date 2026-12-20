@@ -278,8 +278,9 @@ public struct WorkflowRunSummary: Decodable, Identifiable, Hashable, Sendable {
     public var startedAt: Int64
     public var endedAt: Int64?
     public var error: String?
+    public var taskId: String?
 
-    public var isOpen: Bool { ["running", "approval", "stopping"].contains(status) }
+    public var isOpen: Bool { ["running", "approval", "stopping", "awaitingReview"].contains(status) }
 }
 
 public struct WorkflowRunPage: Decodable, Sendable {
@@ -314,17 +315,18 @@ public struct WorkflowRunDetail: Identifiable, Hashable, Sendable {
     public var startedAt: Int64
     public var endedAt: Int64?
     public var error: String?
+    public var taskId: String?
     public var graph: WorkflowGraph
     public var steps: [WorkflowStep]
 
     public var summary: WorkflowRunSummary {
-        WorkflowRunSummary(id: id, number: number, source: source, status: status, startedAt: startedAt, endedAt: endedAt, error: error)
+        WorkflowRunSummary(id: id, number: number, source: source, status: status, startedAt: startedAt, endedAt: endedAt, error: error, taskId: taskId)
     }
 }
 
 extension WorkflowRunDetail: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case id, number, source, status, startedAt, endedAt, error, graph, steps
+        case id, number, source, status, startedAt, endedAt, error, taskId, graph, steps
     }
 
     public init(from decoder: Decoder) throws {

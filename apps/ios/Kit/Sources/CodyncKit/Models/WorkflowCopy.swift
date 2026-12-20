@@ -12,6 +12,7 @@ public enum WorkflowCopy {
         case "running": "Running"
         case "approval": "Needs you"
         case "stopping": "Stopping"
+        case "awaitingReview": "Awaiting review"
         case "done": "Done"
         case "failed": "Failed"
         case "stopped": "Stopped"

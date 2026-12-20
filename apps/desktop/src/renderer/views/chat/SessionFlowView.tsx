@@ -12,7 +12,7 @@ import { botAccentClass, botAccentStyle } from '../../lib/bot-theme'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { WORK_MARK, WorkDot, type WorkMark } from './WorkMark'
-import { contextLine } from '@shared/work'
+import { contextLine, type WorkTask } from '@shared/work'
 import {
   buildSessionFlow,
   matchesSessionFilter,
@@ -82,6 +82,7 @@ function summaryStatusWord(status: 'working' | 'needsYou' | 'failed' | 'idle'): 
 
 export function SessionFlowView({
   bot,
+  thread,
   openThread,
   openCard,
   openConversation,
@@ -91,6 +92,7 @@ export function SessionFlowView({
   onJumpToMessage,
 }: {
   bot: Bot
+  thread?: WorkTask
   openThread: (taskId: string) => void
   openCard: (taskId: string) => void
   openConversation?: (conversationId: string) => void
@@ -154,7 +156,7 @@ export function SessionFlowView({
     }
   }, [bot.id, group, store])
 
-  const entries = store.allEntries(bot.id)
+  const entries = thread?.thread ? store.threadEntriesOf(thread.thread) : store.allEntries(bot.id)
   const members = useMemo(() => (group ? store.members(bot) : []), [bot, group, store])
   const conversations = useMemo(
     () => (group ? [] : store.conversations.filter((c) => c.members.includes(bot.id))),
@@ -171,8 +173,9 @@ export function SessionFlowView({
         artifacts: store.artifacts.byId,
         kanban,
         maxTurns: showAllTurns ? 48 : undefined,
+        session: group ? undefined : { taskId: thread?.id },
       }),
-    [bot, conversations, entries, kanban, members, showAllTurns, store.artifacts.byId, store.bots],
+    [bot, conversations, entries, group, kanban, members, showAllTurns, store.artifacts.byId, store.bots, thread?.id],
   )
 
   const filteredTasks = useMemo(

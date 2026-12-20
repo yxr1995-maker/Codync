@@ -19,10 +19,10 @@ import { Text } from '../components/Text'
 import { useModels } from '../lib/observable'
 import { prefs, stepTextSize, usePref, DEFAULT_TEXT_SIZE } from '../lib/prefs'
 import { chatsDot, threadsDot, workflowsDot } from '../lib/notification-dot'
+import { topDot } from '@shared/dot'
 import { limitSectionName, sectionName } from '../lib/roster-sections'
 import { useApp, StoreContext } from '../store/context'
 import { analytics } from '../store/analytics'
-import { errorText } from '../lib/error-text'
 import { refKey, sameRef, parseRef, type BotRef } from '../lib/bot-ref'
 import type { AppModel } from '../store/app-model'
 import type { BotStore } from '../store/bot-store'
@@ -30,8 +30,8 @@ import { useComputerRoster } from '../store/computer-roster'
 import { withOlderThreads } from '../store/older-threads'
 import { BotRoster } from './BotRoster'
 import { NavRail, OpenBot, OpenExtensions, OpenThread, OpenWorkflow, pageIcon, type AppPage } from './NavRail'
-import { ThreadDetail, ThreadList, canStartThread, type ThreadPick } from './ThreadsPage'
-import { botItems, threadItems, workflowItems } from './search-items'
+import { ThreadDetail, type ThreadPick } from './ThreadsPage'
+import { botItems } from './search-items'
 import { ComputerFilterHeader, computerSelection } from './ComputerFilterHeader'
 import { ChatView } from './chat/ChatView'
 import { queueVoiceKey } from './chat/voice-shortcut-keys'
@@ -49,8 +49,8 @@ import { FindBar } from './FindBar'
 import { useFindBar } from './use-conversation-find'
 import { SearchPalette } from './SearchPalette'
 import { WorkflowsView, type WorkflowFocus } from './workflows/WorkflowsView'
-import { WorkflowList, type WorkflowPlace } from './workflows/WorkflowList'
-import { computerSymbol } from './ComputerBadge'
+import { type WorkflowPlace } from './workflows/WorkflowList'
+import { TasksPage } from './TasksPage'
 import { canOpenWorkflows } from './workflows/pins'
 import { computerChoice, deploymentChoice, firstAmong } from './computer-choice'
 import { AccountWelcomeView, useWelcomeGate } from './AccountWelcomeView'
@@ -238,8 +238,6 @@ function ChatSplitView() {
   const [listHidden, setListHidden] = usePref(prefs.listHidden)
   const [botsByComputer, setBotsByComputer] = usePref(prefs.botsByComputer)
   const [botsByStatus, setBotsByStatus] = usePref(prefs.botsByStatus)
-  const [threadsGroup, setThreadsGroup] = usePref(prefs.threadsGroup)
-  const [threadsByActivity, setThreadsByActivity] = usePref(prefs.threadsByActivity)
   const [sidebarWidth, setSidebarWidth] = usePref(prefs.sidebarWidth)
   const [hidden, setHidden] = usePref(prefs.hiddenComputers)
   const [searching, setSearching] = useState(false)
@@ -269,11 +267,14 @@ function ChatSplitView() {
   const [shownWorkflow, setShownWorkflow] = useState<WorkflowPlace | null>(null)
   // The thread the Threads page shows.
   const [picked, setPicked] = useState<ThreadPick | null>(null)
+  const [threadOpen, setThreadOpen] = useState(false)
   // The bot a new thread starts with, where the user chose one; the page it starts from shows with no thread picked.
   const [starting, setStarting] = useState<BotRef | null>(null)
   const startThread = (ref: BotRef | null) => {
     setStarting(ref)
     setPicked(null)
+    setThreadOpen(true)
+    setPage('threads')
   }
   const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight })
   const newButton = useRef<HTMLButtonElement>(null)
@@ -305,8 +306,7 @@ function ChatSplitView() {
   // The rail's dots: the bots' chats, the threads the user started, an install that failed.
   const railDots = {
     bots: chatsDot(visibleRoster.map((i) => i.bot)),
-    threads: threadsDot(threadRoster.flatMap((of) => of.bot.work)),
-    workflows: workflowsDot(stores.flatMap((s) => s.workflows)),
+    threads: topDot([threadsDot(threadRoster.flatMap((of) => of.bot.work)), workflowsDot(stores.flatMap((s) => s.workflows))]),
     extensions: stores.some((s) => s.setupNotices.some((n) => n.state === 'failed')) ? 'failed' as const : null,
   }
   /** The thread `threadId` of the bot `ref` names (a key), on the Threads page: a clicked alert of a thread's. Looked
@@ -316,7 +316,7 @@ function ChatSplitView() {
     const ofThread = (work: readonly WorkTask[] | undefined) => work?.find((t) => t.thread === threadId)
     const task = ofThread(threadRoster.find((of) => refKey(of.ref) === key)?.bot.work)
       ?? (ref ? ofThread(app.store(ref.computerId)?.bots.get(ref.botId)?.work) : undefined)
-    if (ref && task) setPicked({ ref, taskId: task.id })
+    if (ref && task) { setPicked({ ref, taskId: task.id }); setThreadOpen(true) }
     setPage('threads')
   }
   /** Task `taskId` of the bot `ref` names, on the Threads page. */
@@ -324,6 +324,7 @@ function ChatSplitView() {
     const found = await app.store(ref.computerId)?.findThread(ref.botId, taskId) ?? false
     if (found) {
       setPicked({ ref, taskId })
+      setThreadOpen(true)
       setPage('threads')
     }
     return found
@@ -359,6 +360,7 @@ function ChatSplitView() {
       setExtensionsOf(null)
       setExtensionsFocus(null)
     }
+    if (next === 'threads') { setThreadOpen(false); setPage('threads'); return }
     if (next !== page) setPage(next)
     else if (listed) setListHidden(!listHidden)
   }
@@ -372,6 +374,7 @@ function ChatSplitView() {
     unfoldWorkflows(computerId)
     setWorkflowsOf(computerId)
     setWorkflowFocus({ create: true })
+    setPage('workflows')
   }
   const openWorkflows = (computerId: string, workflowId?: string, runId?: string, from?: WorkflowOpenSource) => {
     if (workflowId && from) analytics.track({ event: 'workflow_run_opened', from })
@@ -469,9 +472,6 @@ function ChatSplitView() {
   // Of the computers offering workflows: the one asked for, else the selected bot's, this one, any.
   const workflowStores = onlineStores.filter(canOpenWorkflows)
   const workflowStore = firstAmong(workflowStores, [workflowsOf ? app.store(workflowsOf) : null, selectedStore, app.local])
-  // The header's + on Workflows: the computers listed that take a new workflow, picked from a menu when there are several.
-  const workflowHomes = shownStores.filter(canOpenWorkflows)
-  const newWorkflowItems = (): MenuItem[] => workflowHomes.map((s) => ({ title: s.hostName, verbatim: true, icon: computerSymbol(s.computer.device), action: () => newWorkflow(s.computer.id) }))
   const extensionsStore = (extensionsOf ? app.store(extensionsOf) : null) ?? selectedStore ?? app.local ?? onlineStores[0] ?? null
   const extensionsReady = !!extensionsStore && extensionsStore.connection.kind === 'online' && !extensionsStore.mismatch
   const extensionsChoice = computerChoice(onlineStores, extensionsStore?.computer.id, setExtensionsOf)
@@ -577,62 +577,25 @@ function ChatSplitView() {
       menu: newItems,
       search: { label: 'Search bots', empty: 'No matching bots', items: () => botItems(visibleRoster, openBot) },
     },
-    threads: {
-      title: 'Threads',
-      add: <IconButton title="New thread" icon="plus" size={32} className="sidebar-header-action" onClick={() => startThread(null)} disabled={!canStartThread(threadRoster)} />,
-      menu: undefined,
-      search: { label: 'Search', empty: 'No results', items: () => threadItems(threadRoster, setPicked) },
-    },
-    workflows: {
-      title: 'Workflows',
-      add: <IconButton title="New workflow" icon="plus" size={32} className="sidebar-header-action" buttonRef={newButton} menuOpen={workflowHomes.length > 1 ? newMenu : undefined}
-        onClick={() => (workflowHomes.length > 1 ? setNewMenu((o) => !o) : workflowHomes[0] && newWorkflow(workflowHomes[0].computer.id))} disabled={!workflowHomes.length} />,
-      menu: newWorkflowItems,
-      search: { label: 'Search', empty: 'No results', items: () => workflowItems(shownStores, openWorkflows) },
-    },
   }
-  const list = page === 'bots' || page === 'threads' || page === 'workflows' ? lists[page] : null
+  const list = page === 'bots' ? lists.bots : null
   const listed = list !== null
-  // Search away from a list (its command) finds the bots.
   const search = (list ?? lists.bots).search
-  // How the list shown is laid out, each list its own choice: the Threads list one grouping at a time.
-  const layOut = (option: 'folder' | 'bot' | 'computer' | 'status', on: boolean) => {
-    analytics.track({ event: 'list_layout_changed', list: page === 'threads' ? 'threads' : 'bots', option, on })
-    if (page === 'threads') setThreadsGroup(on ? option : 'none')
-    else if (option === 'status') setBotsByStatus(on)
+  const layOut = (option: 'computer' | 'status', on: boolean) => {
+    analytics.track({ event: 'list_layout_changed', list: 'bots', option, on })
+    if (option === 'status') setBotsByStatus(on)
     else setBotsByComputer(on)
   }
-  const sortThreads = (on: boolean) => {
-    analytics.track({ event: 'list_layout_changed', list: 'threads', option: 'activity', on })
-    setThreadsByActivity(on)
-  }
+
   // The computers shown that can move a bot with a new message to the top (hosts before 2.45.1 can't): theirs to
   // keep, so the choice reaches every device, unlike the two above.
   const ordering = page === 'bots'
     ? [...shown].flatMap((id) => app.store(id) ?? []).filter((s) => s.autoOrder != null && s.shownConnection.kind === 'online')
     : []
   const byActivity = ordering.length > 0 && ordering.every((s) => s.autoOrder)
-  // The computers shown that keep *Show bot threads' status* (hosts before it don't): theirs to keep, for the account.
-  const statusKeepers = page === 'threads'
-    ? [...shown].flatMap((id) => app.store(id) ?? []).filter((s) => s.botThreadStatus != null && s.shownConnection.kind === 'online')
-    : []
-  const botStatus = statusKeepers.length > 0 && statusKeepers.every((s) => s.botThreadStatus)
-  const listOptions: MenuItem[] = [
-    ...(page === 'threads'
-      ? [
-          ...(['folder', 'bot', 'computer', 'status'] as const).map((by) => ({ title: ({ folder: 'Group by folder', bot: 'Group by bot', computer: 'Group by computer', status: 'Group by status' } as const)[by], selected: threadsGroup === by, keepsOpen: true, action: () => layOut(by, threadsGroup !== by) })),
-          // Beside the grouping: how the rows of each group are ordered.
-          { title: 'Sort by last active', divider: true, selected: threadsByActivity, keepsOpen: true, action: () => sortThreads(!threadsByActivity) },
-          ...(statusKeepers.length ? [{
-            title: "Show bot threads' status", detail: "Working, needs-you and failed marks on threads your bots started",
-            divider: true, selected: botStatus, keepsOpen: true,
-            action: () => { for (const store of statusKeepers) void store.setBotThreadStatus(!botStatus).catch((e: unknown) => store.setError(errorText(e))) },
-          }] : []),
-        ]
-      : page !== 'bots' ? [] : [
-          { title: 'Group by computer', selected: botsByComputer, keepsOpen: true, action: () => layOut('computer', !botsByComputer) },
-          { title: 'Group by status', selected: botsByStatus, keepsOpen: true, action: () => layOut('status', !botsByStatus) },
-        ]),
+  const listOptions: MenuItem[] = page !== 'bots' ? [] : [
+    { title: 'Group by computer', selected: botsByComputer, keepsOpen: true, action: () => layOut('computer', !botsByComputer) },
+    { title: 'Group by status', selected: botsByStatus, keepsOpen: true, action: () => layOut('status', !botsByStatus) },
     ...(ordering.length ? [{
       title: 'Sort by last active', selected: byActivity, keepsOpen: true,
       action: () => {
@@ -642,7 +605,7 @@ function ChatSplitView() {
     }] : []),
   ]
   // Grouping or sorting the list another way slides its rows to their new places.
-  useListFlip(sidebar, page, page === 'threads' ? `${threadsGroup}/${threadsByActivity}/${botStatus}` : `${botsByComputer}/${botsByStatus}/${byActivity}`)
+  useListFlip(sidebar, page, `${botsByComputer}/${botsByStatus}/${byActivity}`)
   const settingsPages: Partial<Record<AppPage, SettingsPage>> = { computers: 'computers', network: 'network', usage: 'usage', settings: settingsPage }
   return (
     <OpenExtensions.Provider value={openExtensions}>
@@ -657,7 +620,7 @@ function ChatSplitView() {
         setTitle={setBarTitle}
         setEnd={setBarEnd}
       />
-      <NavRail page={page} go={go} dots={railDots} approvals={app.approvals.length} workflows={!!workflowStore} />
+      <NavRail page={page === 'workflows' ? 'threads' : page} go={go} dots={railDots} approvals={app.approvals.length} workflows={!!workflowStore} />
       <div className="page-frame">
       {list ? (
         <>
@@ -693,22 +656,7 @@ function ChatSplitView() {
                     </div>
                   ) : null}
                 </div>
-              ) : page === 'workflows' ? (
-                <div className="roster">
-                  <WorkflowList stores={shownStores} place={shownWorkflow} open={openWorkflows} />
-                </div>
-              ) : (
-                <div className="roster">
-                  <ThreadList
-                    roster={threadRoster}
-                    picked={picked}
-                    pick={setPicked}
-                    start={startThread}
-                    openChat={(ref) => { app.select(ref); setPage('bots') }}
-                    editBot={(of) => setEditing({ id: crypto.randomUUID(), draft: draftOf(of.bot), store: of.store })}
-                  />
-                </div>
-              )}
+              ) : null}
             </div>
           </aside>
           <ResizeHandle label={tr('Resize sidebar')} width={width} min={0} max={listMax} edge="trailing" onResize={resizeSidebar} onDragging={setResizing} />
@@ -722,33 +670,27 @@ function ChatSplitView() {
         </WindowBarSlots.Provider>
         {find.focus !== null && selectedBot ? <FindBar focusKey={find.focus} onClose={find.close} /> : null}
       </main>
-      {page === 'threads' ? (
+      {page === 'threads' || page === 'workflows' ? (
         <main className="detail">
-          <WindowBarSlots.Provider value={{ title: barTitle, end: barEnd }}>
-            <ThreadDetail roster={threadRoster} picked={picked} pick={setPicked} starting={starting} start={setStarting} openChat={(ref) => { app.select(ref); setPage('bots') }} />
-          </WindowBarSlots.Provider>
-        </main>
-      ) : page === 'workflows' && workflowStore ? (
-        <main className="detail">
-          <StoreContext.Provider value={workflowStore}>
-            <WindowBarSlots.Provider value={{ title: null, end: barEnd }}>
-              <WorkflowsView
-                key={workflowStore.computer.id}
-                focus={workflowsOf === workflowStore.computer.id ? workflowFocus : null}
-                onFocused={() => setWorkflowFocus(null)}
-                shown={shownWorkflow?.computerId === workflowStore.computer.id ? shownWorkflow.workflowId : null}
-                onShown={(workflowId) => setShownWorkflow({ computerId: workflowStore.computer.id, workflowId })}
-                roster={threadRoster}
-                openChat={(ref) => { app.select(ref); setPage('bots') }}
-              />
-            </WindowBarSlots.Provider>
-          </StoreContext.Provider>
-        </main>
-      ) : page === 'workflows' ? (
-        <main className="detail">
-          <div className="empty-detail">
-            <Text as="div" tone="secondary">{tr(`Waiting for a computer`)}</Text>
-          </div>
+          <TasksPage roster={threadRoster} stores={shownStores} localId={app.local?.computer.id ?? null}
+            external={page === 'workflows' || threadOpen}
+            closeExternal={() => { setThreadOpen(false); setPage('threads') }}
+            openThread={(ref, taskId) => { setPicked({ ref, taskId }); setThreadOpen(true); setPage('threads') }}
+            newThread={() => startThread(null)}
+            openWorkflow={(computerId, workflowId) => workflowId ? openWorkflows(computerId, workflowId) : newWorkflow(computerId)}>
+            {page === 'workflows' && workflowStore ? <StoreContext.Provider value={workflowStore}>
+              <WindowBarSlots.Provider value={{ title: null, end: barEnd }}>
+                <WorkflowsView key={workflowStore.computer.id}
+                  focus={workflowsOf === workflowStore.computer.id ? workflowFocus : null}
+                  onFocused={() => setWorkflowFocus(null)}
+                  shown={shownWorkflow?.computerId === workflowStore.computer.id ? shownWorkflow.workflowId : null}
+                  onShown={(workflowId) => setShownWorkflow({ computerId: workflowStore.computer.id, workflowId })}
+                  roster={threadRoster} openChat={openBot} />
+              </WindowBarSlots.Provider>
+            </StoreContext.Provider> : threadOpen ? <WindowBarSlots.Provider value={{ title: barTitle, end: barEnd }}>
+              <ThreadDetail roster={threadRoster} picked={picked} pick={setPicked} starting={starting} start={setStarting} openChat={openBot} />
+            </WindowBarSlots.Provider> : null}
+          </TasksPage>
         </main>
       ) : listed ? null : (
         <main className="app-page">

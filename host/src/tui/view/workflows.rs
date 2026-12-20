@@ -464,6 +464,7 @@ fn status_word(status: &str) -> String {
     match status {
         "running" | "stopping" => "Running",
         "approval" => "Needs you",
+        "awaitingReview" => "Awaiting review",
         "done" => "Done",
         "failed" => "Failed",
         "stopped" => "Stopped",
@@ -474,7 +475,7 @@ fn status_word(status: &str) -> String {
 }
 
 fn open_status(status: &str) -> bool {
-    matches!(status, "running" | "approval" | "stopping")
+    matches!(status, "running" | "approval" | "awaitingReview" | "stopping")
 }
 
 fn step_name(app: &App, node: &Node) -> String {

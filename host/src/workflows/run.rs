@@ -3,7 +3,10 @@
 use super::graph::BotState;
 use super::graph::loop_edges;
 use super::limits::{MAX_RUN_PAGE, MAX_STEPS, MAX_TEXT};
-use super::model::{Branch, Graph, Node, NodeKind, OutputTarget, RunSource, RunStatus, StepStatus, field_str, new_id};
+use super::model::{
+    ACTIVE_RUN_STATUSES, Branch, Graph, Node, NodeKind, OutputTarget, RunSource, RunStatus, StepStatus, field_str,
+    new_id,
+};
 use super::store;
 use super::walk::{self, Action, Recorded};
 use crate::hub::Hub;
@@ -19,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator_bot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +49,8 @@ pub(super) fn load_run_context(store: &Store, run_id: &str) -> Option<RunContext
 }
 
 pub(super) fn save_run_context(store: &Store, run_id: &str, ctx: &RunContext) {
-    if ctx.initiator_bot.is_none()
+    if ctx.task_id.is_none()
+        && ctx.initiator_bot.is_none()
         && ctx.wake_bot.is_none()
         && ctx.wake_thread.is_none()
         && ctx.initiator_cwd.is_none()
@@ -139,7 +145,8 @@ pub fn start_with_context(
             bail!("A run is already in progress");
         }
         let snapshot = graph.clone();
-        let new = NewRun { workflow: id, from, source, payload, scheduled_for, key: &key };
+        let new =
+            NewRun { workflow: id, from, source, payload, scheduled_for, key: &key, task_id: ctx.task_id.as_deref() };
         if summary["source"].as_str() == Some("script") {
             let run_id = super::script_run::start_script(hub, &new, &summary, &snapshot)?;
             save_run_context(&hub.store, &run_id, ctx);
@@ -167,10 +174,11 @@ pub(super) struct NewRun<'a> {
     pub payload: &'a str,
     pub scheduled_for: Option<i64>,
     pub key: &'a str,
+    pub task_id: Option<&'a str>,
 }
 
 fn start_graph(hub: &Hub, new: &NewRun<'_>, summary: &Value, snapshot: &Graph, ctx: &RunContext) -> Result<Value> {
-    let NewRun { workflow: id, from, source, payload, scheduled_for, key } = *new;
+    let NewRun { workflow: id, from, source, payload, scheduled_for, key, task_id } = *new;
     let scope = scope_of(snapshot, from)?;
     check_ready(snapshot, &scope)?;
     let run_id = new_id();
@@ -179,8 +187,8 @@ fn start_graph(hub: &Hub, new: &NewRun<'_>, summary: &Value, snapshot: &Graph, c
         let number: i64 = tx.query_row("SELECT next_run_number FROM workflows WHERE id = ?1", [id], |r| r.get(0))?;
         tx.execute("UPDATE workflows SET next_run_number = ?2 WHERE id = ?1", params![id, number + 1])?;
         tx.execute(
-            "INSERT INTO workflow_runs(id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, started_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?12)",
+            "INSERT INTO workflow_runs(id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, started_at, updated_at, task_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?12,?13)",
             params![
                 run_id,
                 id,
@@ -194,6 +202,7 @@ fn start_graph(hub: &Hub, new: &NewRun<'_>, summary: &Value, snapshot: &Graph, c
                 serde_json::to_string(snapshot)?,
                 payload,
                 now,
+                task_id,
             ],
         )?;
         if from.is_some_and(|node| snapshot.nodes.iter().any(|n| n.id == node && n.kind != NodeKind::Trigger)) {
@@ -1296,6 +1305,7 @@ pub fn run_detail(hub: &Hub, run_id: &str) -> Result<Value> {
             "output": run.output,
             "startedAt": run.started,
             "endedAt": run.ended,
+            "taskId": run.task_id,
             "error": run.error,
             "graph": graph,
             "steps": steps.into_iter().map(|s| step_json(&s, &graph)).collect::<Vec<_>>(),
@@ -1388,6 +1398,7 @@ struct RunRow {
     exec: String,
     started: i64,
     ended: Option<i64>,
+    task_id: Option<String>,
     title: String,
 }
 
@@ -1414,7 +1425,7 @@ struct StepRow {
 fn load_run(store: &Store, id: &str) -> Result<Option<RunRow>> {
     store.with_immediate(|tx| {
         tx.query_row(
-            "SELECT r.id, r.workflow_id, r.number, r.from_node_id, r.source, r.graph_json, COALESCE(r.payload, ''), r.status, r.error, r.output, COALESCE(r.exec, 'graph'), r.started_at, r.ended_at, w.title
+            "SELECT r.id, r.workflow_id, r.number, r.from_node_id, r.source, r.graph_json, COALESCE(r.payload, ''), r.status, r.error, r.output, COALESCE(r.exec, 'graph'), r.started_at, r.ended_at, r.task_id, w.title
              FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id WHERE r.id = ?1",
             [id],
             |r| {
@@ -1432,7 +1443,8 @@ fn load_run(store: &Store, id: &str) -> Result<Option<RunRow>> {
                     exec: r.get(10)?,
                     started: r.get(11)?,
                     ended: r.get(12)?,
-                    title: r.get(13)?,
+                    task_id: r.get(13)?,
+                    title: r.get(14)?,
                 })
             },
         )
@@ -1512,7 +1524,15 @@ fn find_key(store: &Store, workflow: &str, key: &str) -> Result<Option<String>> 
 
 pub fn open_run(store: &Store, workflow: &str) -> Result<Option<String>> {
     store.with_immediate(|tx| {
-        tx.query_row("SELECT id FROM workflow_runs WHERE workflow_id = ?1 AND status IN ('running','approval','stopping') LIMIT 1", [workflow], |r| r.get(0)).optional().map_err(Into::into)
+        tx.query_row(
+            &format!(
+                "SELECT id FROM workflow_runs WHERE workflow_id = ?1 AND status IN ({ACTIVE_RUN_STATUSES}) LIMIT 1"
+            ),
+            [workflow],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     })
 }
 
@@ -1579,15 +1599,37 @@ pub fn runs_page(
     before_at: Option<i64>,
     before_id: Option<&str>,
 ) -> Result<Value> {
+    run_page(store, Some(workflow), limit, before_at, before_id)
+}
+
+pub fn all_runs_page(store: &Store, limit: i64, before_at: Option<i64>, before_id: Option<&str>) -> Result<Value> {
+    run_page(store, None, limit, before_at, before_id)
+}
+
+fn run_page(
+    store: &Store,
+    workflow: Option<&str>,
+    limit: i64,
+    before_at: Option<i64>,
+    before_id: Option<&str>,
+) -> Result<Value> {
     let limit = limit.clamp(1, MAX_RUN_PAGE);
     let take = usize::try_from(limit).unwrap_or(20);
     store.with_immediate(|tx| {
         let rows = if let (Some(at), Some(id)) = (before_at, before_id) {
-            let mut st = tx.prepare("SELECT id, number, source, status, started_at, ended_at, error, output FROM workflow_runs WHERE workflow_id = ?1 AND (started_at, id) < (?2, ?3) ORDER BY started_at DESC, id DESC LIMIT ?4")?;
-            st.query_map(params![workflow, at, id, limit + 1], run_summary)?.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut st = tx.prepare("SELECT id, number, source, status, started_at, ended_at, error, output FROM workflow_runs WHERE workflow_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2")?;
+            if let Some(workflow) = workflow {
+                let mut st = tx.prepare("SELECT r.id, r.number, r.workflow_id, r.source, r.status, r.started_at, r.ended_at, r.error, r.output, r.task_id, w.title FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id WHERE r.workflow_id = ?1 AND (r.started_at, r.id) < (?2, ?3) ORDER BY r.started_at DESC, r.id DESC LIMIT ?4")?;
+                st.query_map(params![workflow, at, id, limit + 1], run_summary)?.collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut st = tx.prepare("SELECT r.id, r.number, r.workflow_id, r.source, r.status, r.started_at, r.ended_at, r.error, r.output, r.task_id, w.title FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id WHERE (r.started_at, r.id) < (?1, ?2) ORDER BY r.started_at DESC, r.id DESC LIMIT ?3")?;
+                st.query_map(params![at, id, limit + 1], run_summary)?.collect::<Result<Vec<_>, _>>()?
+            }
+        } else if let Some(workflow) = workflow {
+            let mut st = tx.prepare("SELECT r.id, r.number, r.workflow_id, r.source, r.status, r.started_at, r.ended_at, r.error, r.output, r.task_id, w.title FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id WHERE r.workflow_id = ?1 ORDER BY r.started_at DESC, r.id DESC LIMIT ?2")?;
             st.query_map(params![workflow, limit + 1], run_summary)?.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut st = tx.prepare("SELECT r.id, r.number, r.workflow_id, r.source, r.status, r.started_at, r.ended_at, r.error, r.output, r.task_id, w.title FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id ORDER BY r.started_at DESC, r.id DESC LIMIT ?1")?;
+            st.query_map(params![limit + 1], run_summary)?.collect::<Result<Vec<_>, _>>()?
         };
         let has_more = rows.len() > take;
         Ok(json!({"runs": rows.into_iter().take(take).collect::<Vec<_>>(), "hasMore": has_more}))
@@ -1595,10 +1637,10 @@ pub fn runs_page(
 }
 
 fn run_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let output: Option<String> = r.get(7)?;
+    let output: Option<String> = r.get(8)?;
     let output = output.map(|s| clip_chars(s.trim(), 400)).filter(|s| !s.is_empty());
     Ok(
-        json!({"id": r.get::<_, String>(0)?, "number": r.get::<_, i64>(1)?, "source": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "startedAt": r.get::<_, i64>(4)?, "endedAt": r.get::<_, Option<i64>>(5)?, "error": r.get::<_, Option<String>>(6)?, "output": output}),
+        json!({"id": r.get::<_, String>(0)?, "number": r.get::<_, i64>(1)?, "workflowId": r.get::<_, String>(2)?, "workflowTitle": r.get::<_, Option<String>>(10)?, "source": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?, "startedAt": r.get::<_, i64>(5)?, "endedAt": r.get::<_, Option<i64>>(6)?, "error": r.get::<_, Option<String>>(7)?, "output": output, "taskId": r.get::<_, Option<String>>(9)?}),
     )
 }
 
@@ -2086,6 +2128,77 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["y", "b1", "z"]);
         assert_eq!(outcome(false, &rows), (RunStatus::Done, None));
+    }
+
+    #[test]
+    fn an_awaiting_review_run_blocks_another_start() {
+        let hub = crate::chat::calls::context::tests::hub();
+        hub.store.save_bot(&crate::chat::calls::context::tests::bot("owner", "Owner", "/tmp")).unwrap();
+        let wf = hub.workflows.create(&hub, "Review Gate", None, None, None, Some("owner")).unwrap();
+        let wf_id = wf["workflow"]["id"].as_str().unwrap().to_owned();
+        let graph: Graph = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "t", "kind": "trigger", "at": {"x": 80, "y": 80}, "fields": {"trigger": "manual"}},
+                {"id": "p", "kind": "approval", "at": {"x": 380, "y": 80}, "fields": {"question": "Ship it?"}}
+            ],
+            "edges": [{"id": "t>p:text", "from": "t", "to": "p", "type": "text"}]
+        }))
+        .unwrap();
+        hub.workflows.save(&hub, &wf_id, 1, &graph).unwrap();
+        let started = start_with_context(
+            &hub,
+            &wf_id,
+            "req-awaiting-1",
+            None,
+            RunSource::Manual,
+            "First",
+            None,
+            &RunContext { task_id: Some("task-1".into()), ..Default::default() },
+        )
+        .unwrap();
+        let run_id = started["run"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(started["run"]["status"], "approval");
+        hub.store
+            .with_immediate(|tx| {
+                Ok(tx.execute("UPDATE workflow_runs SET status = 'awaitingReview' WHERE id = ?1", [&run_id])?)
+            })
+            .unwrap();
+        assert_eq!(open_run(&hub.store, &wf_id).unwrap().as_deref(), Some(run_id.as_str()));
+        let detail = run_detail(&hub, &run_id).unwrap();
+        assert_eq!(detail["run"]["status"], "awaitingReview");
+        assert_eq!(detail["run"]["taskId"], json!("task-1"));
+        for page in
+            [all_runs_page(&hub.store, 20, None, None).unwrap(), runs_page(&hub.store, &wf_id, 20, None, None).unwrap()]
+        {
+            let listed = page["runs"][0].clone();
+            assert_eq!(listed["id"], json!(run_id));
+            assert_eq!(listed["workflowTitle"], json!("Review Gate"));
+            assert_eq!(listed["taskId"], json!("task-1"));
+        }
+        let before: i64 = hub
+            .store
+            .with_immediate(|tx| {
+                Ok(tx.query_row("SELECT COUNT(*) FROM workflow_runs WHERE workflow_id = ?1", [&wf_id], |r| r.get(0))?)
+            })
+            .unwrap();
+        let second = start_with_context(
+            &hub,
+            &wf_id,
+            "req-awaiting-2",
+            None,
+            RunSource::Manual,
+            "Second",
+            None,
+            &RunContext::default(),
+        );
+        assert!(second.is_err(), "an awaiting-review run must not be started twice");
+        let after: i64 = hub
+            .store
+            .with_immediate(|tx| {
+                Ok(tx.query_row("SELECT COUNT(*) FROM workflow_runs WHERE workflow_id = ?1", [&wf_id], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]

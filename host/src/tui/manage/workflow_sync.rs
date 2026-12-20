@@ -377,7 +377,7 @@ pub(super) fn text(v: &Value, key: &str) -> String {
 }
 
 pub(super) fn open_status(status: Option<&str>) -> bool {
-    matches!(status, Some("running" | "approval" | "stopping"))
+    matches!(status, Some("running" | "approval" | "awaitingReview" | "stopping"))
 }
 
 pub(super) fn delete_confirm(id: &str, title: &str) -> Confirm {

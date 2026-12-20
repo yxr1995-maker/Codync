@@ -1,6 +1,6 @@
 //! The lock around a sweep and a person's action, and the methods the API calls.
 
-use super::model::{Graph, StepStatus};
+use super::model::{ACTIVE_RUN_STATUSES, Graph, StepStatus};
 use super::outline::{self, EditMode};
 use super::run;
 use super::store::{self, Saved};
@@ -213,6 +213,11 @@ impl Workflows {
         run::runs_page(&hub.store, id, limit, before_at, before_id)
     }
 
+    pub fn all_runs(&self, hub: &Hub, limit: i64, before_at: Option<i64>, before_id: Option<&str>) -> Result<Value> {
+        let _gate = self.gate.locked();
+        run::all_runs_page(&hub.store, limit, before_at, before_id)
+    }
+
     pub fn run(&self, hub: &Hub, run_id: &str) -> Result<Value> {
         let _gate = self.gate.locked();
         run::run_detail(hub, run_id)
@@ -403,7 +408,7 @@ fn recover(hub: &Arc<Hub>) -> Result<()> {
         let _gate = hub.workflows.gate.locked();
         let runs = hub.store.with_immediate(|tx| {
             let mut st =
-                tx.prepare("SELECT id FROM workflow_runs WHERE status IN ('running','approval','stopping')")?;
+                tx.prepare(&format!("SELECT id FROM workflow_runs WHERE status IN ({ACTIVE_RUN_STATUSES})"))?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 /// Current schema version (kv `schema`). `hello` carries it: a migration may rewrite or delete rows in place, so
 /// a client whose copy was synced under another schema fetches the conversation again.
-pub const SCHEMA: i64 = 18;
+pub const SCHEMA: i64 = 20;
 
 /// 3: authorized devices (keys, not push tickets) with their push and Live Activity
 /// tickets. The old ticket-only `devices` table is dropped; phones re-register on connect.
@@ -29,6 +29,8 @@ pub const SCHEMA: i64 = 18;
 /// 16: a bot's Approvals (`permission`) give way to its agent's mode alone (see [`approvals_to_modes`]).
 /// 17: no-op in Fork (upstream pinned `maxThreads` to 3; Fork keeps unset `maxThreads` under global auto-concurrency Governor).
 /// 18: no rows change; shared files are read with a `preview` (`chat::files::stamp_previews`), so clients fetch again.
+/// 19: a workflow run records the task that started it, so a task list can show its run and the run its task.
+/// 20: repair workflow-run databases missing the review status or run metadata after an interrupted migration.
 fn migrate(c: &Connection) -> Result<()> {
     let version: i64 =
         c.query_row("SELECT CAST(v AS INTEGER) FROM kv WHERE k = 'schema'", [], |r| r.get(0)).optional()?.unwrap_or(0);
@@ -77,6 +79,12 @@ fn migrate(c: &Connection) -> Result<()> {
     }
     if version < 17 {
         pin_threads(c)?;
+    }
+    if version < 19 {
+        migrate_19(c)?;
+    }
+    if version < 20 {
+        migrate_20(c)?;
     }
     c.execute("INSERT INTO kv(k, v) VALUES('schema', ?1) ON CONFLICT(k) DO UPDATE SET v = ?1", [SCHEMA.to_string()])?;
     Ok(())
@@ -364,6 +372,129 @@ fn migrate_13(c: &Connection) -> Result<()> {
         return Ok(());
     }
     c.execute_batch(include_str!("schema_10.sql"))?;
+    Ok(())
+}
+
+fn migrate_19(c: &Connection) -> Result<()> {
+    ensure_workflow_run_schema(c)
+}
+
+/// Schema 20 repairs databases that reached schema 19 without all workflow-run columns or the review status check.
+fn migrate_20(c: &Connection) -> Result<()> {
+    ensure_workflow_run_schema(c)
+}
+
+/// SQLite cannot replace a CHECK in place. Rebuild the run table once, retaining every column that exists.
+/// `legacy_alter_table` keeps `workflow_steps.run_id` pointing at `workflow_runs` when the replacement is renamed.
+fn ensure_workflow_run_schema(c: &Connection) -> Result<()> {
+    if !table_exists(c, "workflow_runs")? {
+        return Ok(());
+    }
+    let mut found = std::collections::HashSet::new();
+    let mut statement = c.prepare("SELECT name FROM pragma_table_info('workflow_runs')")?;
+    for name in statement.query_map([], |row| row.get::<_, String>(0))? {
+        found.insert(name?);
+    }
+    let has_review_state = c
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workflow_runs'", [], |row| {
+            row.get::<_, String>(0)
+        })?
+        .contains("awaitingReview");
+    let steps_reference_live_runs = c
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workflow_steps'", [], |r| {
+            r.get::<_, String>(0)
+        })?
+        .contains("REFERENCES workflow_runs(id)");
+    if ["task_id", "exec", "script_text", "output"].iter().all(|name| found.contains(*name))
+        && has_review_state
+        && steps_reference_live_runs
+    {
+        return Ok(());
+    }
+
+    let has_task = found.contains("task_id");
+    let has_exec = found.contains("exec");
+    let has_script_text = found.contains("script_text");
+    let has_output = found.contains("output");
+    c.execute_batch(
+        "PRAGMA legacy_alter_table = ON;
+         BEGIN IMMEDIATE;
+         DROP INDEX IF EXISTS workflow_runs_open;
+         ALTER TABLE workflow_runs RENAME TO workflow_runs_old;
+         CREATE TABLE workflow_runs (
+           id TEXT PRIMARY KEY,
+           workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+           number INTEGER NOT NULL CHECK(number >= 1),
+           trigger_node_id TEXT,
+           from_node_id TEXT,
+           source TEXT NOT NULL CHECK(source IN ('manual','schedule','webhook')),
+           scheduled_for INTEGER,
+           idempotency_key TEXT NOT NULL,
+           revision INTEGER NOT NULL CHECK(revision >= 0),
+           graph_json TEXT NOT NULL CHECK(json_valid(graph_json)),
+           payload TEXT,
+           status TEXT NOT NULL CHECK(status IN ('running','approval','stopping','awaitingReview','done','failed','stopped')),
+           task_id TEXT,
+           exec TEXT NOT NULL DEFAULT 'graph',
+           script_text TEXT NOT NULL DEFAULT '',
+           output TEXT,
+           error TEXT,
+           started_at INTEGER NOT NULL,
+           ended_at INTEGER,
+           updated_at INTEGER NOT NULL,
+           UNIQUE(workflow_id, number),
+           UNIQUE(workflow_id, idempotency_key)
+         );",
+    )?;
+    let columns = format!(
+        "id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, {}, {}, {}, {}, error, started_at, ended_at, updated_at",
+        if has_task { "task_id" } else { "NULL" },
+        if has_exec { "COALESCE(exec, 'graph')" } else { "'graph'" },
+        if has_script_text { "COALESCE(script_text, '')" } else { "''" },
+        if has_output { "output" } else { "NULL" },
+    );
+    c.execute_batch(&format!(
+        "INSERT INTO workflow_runs SELECT {columns} FROM workflow_runs_old;
+         DROP TABLE workflow_runs_old;
+         CREATE INDEX workflow_runs_recent ON workflow_runs(workflow_id, started_at DESC, id);
+         CREATE INDEX workflow_runs_open ON workflow_runs(status) WHERE status IN ('running','approval','stopping','awaitingReview');
+         COMMIT;
+         PRAGMA legacy_alter_table = OFF;",
+    ))?;
+    if !steps_reference_live_runs {
+        c.execute_batch(
+            "ALTER TABLE workflow_steps RENAME TO workflow_steps_old;
+             CREATE TABLE workflow_steps (
+               id TEXT PRIMARY KEY,
+               workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+               run_id TEXT REFERENCES workflow_runs(id) ON DELETE CASCADE,
+               node_id TEXT NOT NULL,
+               attempt INTEGER NOT NULL CHECK(attempt >= 1),
+               request_id TEXT NOT NULL,
+               kind TEXT NOT NULL CHECK(kind IN ('prompt','agent','condition','approval','output','trigger')),
+               bot_id TEXT,
+               status TEXT NOT NULL CHECK(status IN ('running','approval','done','failed','stopped','skipped')),
+               input TEXT NOT NULL DEFAULT '',
+               output TEXT,
+               branch TEXT CHECK(branch IS NULL OR branch IN ('yes','no')),
+               passes INTEGER NOT NULL DEFAULT 1 CHECK(passes >= 1),
+               truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0, 1)),
+               error TEXT,
+               started_at INTEGER,
+               ended_at INTEGER,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               label TEXT,
+               phase TEXT,
+               schema_json TEXT,
+               UNIQUE(workflow_id, request_id)
+             );
+             INSERT INTO workflow_steps SELECT * FROM workflow_steps_old;
+             DROP TABLE workflow_steps_old;
+             CREATE UNIQUE INDEX workflow_steps_attempt ON workflow_steps(run_id, node_id, attempt) WHERE run_id IS NOT NULL;
+             CREATE INDEX workflow_steps_open ON workflow_steps(status) WHERE status IN ('running','approval');",
+        )?;
+    }
     Ok(())
 }
 
@@ -717,5 +848,141 @@ mod tests {
         assert_eq!(s.kv_get("read.root"), None);
         assert_eq!(s.kv_get("lane.session.b@b/root"), None);
         assert_eq!(s.kv_get("lane.session.b@b/routine-r1").as_deref(), Some("s2"), "a run's session stays");
+    }
+
+    #[test]
+    fn migration_19_preserves_script_run_fields_when_task_id_is_missing() {
+        let db = temp_db();
+        {
+            let c = Connection::open(&db).unwrap();
+            Store::open(&db).unwrap();
+            c.execute_batch(
+                "UPDATE kv SET v = '18' WHERE k = 'schema';
+                 DROP TABLE workflow_runs;
+                 CREATE TABLE workflow_runs (
+                   id TEXT PRIMARY KEY,
+                   workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+                   number INTEGER NOT NULL CHECK(number >= 1),
+                   trigger_node_id TEXT,
+                   from_node_id TEXT,
+                   source TEXT NOT NULL CHECK(source IN ('manual','schedule','webhook')),
+                   scheduled_for INTEGER,
+                   idempotency_key TEXT NOT NULL,
+                   revision INTEGER NOT NULL CHECK(revision >= 0),
+                   graph_json TEXT NOT NULL CHECK(json_valid(graph_json)),
+                   payload TEXT,
+                   status TEXT NOT NULL CHECK(status IN ('running','approval','stopping','done','failed','stopped')),
+                   exec TEXT NOT NULL DEFAULT 'graph',
+                   script_text TEXT NOT NULL DEFAULT '',
+                   output TEXT,
+                   error TEXT,
+                   started_at INTEGER NOT NULL,
+                   ended_at INTEGER,
+                   updated_at INTEGER NOT NULL,
+                   UNIQUE(workflow_id, number),
+                   UNIQUE(workflow_id, idempotency_key)
+                 );
+                 INSERT INTO workflows(id, title, revision, strokes_json, enabled, created_at, updated_at)
+                   VALUES('w', 'W', 1, '{}', 1, 1, 1);
+                 INSERT INTO workflow_runs(id, workflow_id, number, source, idempotency_key, revision, graph_json,
+                                           status, exec, script_text, output, error, started_at, updated_at)
+                   VALUES('r', 'w', 1, 'manual', 'k', 1, '{}', 'done', 'script', 'print(1)', '1', NULL, 1, 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        let row: (Option<String>, String, String, String) =
+            s.db.locked()
+                .query_row(
+                    "SELECT task_id, exec, script_text, COALESCE(output, '') FROM workflow_runs WHERE id = 'r'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(row, (None, "script".into(), "print(1)".into(), "1".into()));
+        assert_eq!(s.kv_get("schema"), Some(SCHEMA.to_string()));
+    }
+
+    #[test]
+    fn migration_19_repairs_a_partially_migrated_run_table() {
+        let db = temp_db();
+        {
+            let c = Connection::open(&db).unwrap();
+            Store::open(&db).unwrap();
+            c.execute_batch(
+                "UPDATE kv SET v = '18' WHERE k = 'schema';
+                 DROP TABLE workflow_runs;
+                 CREATE TABLE workflow_runs (
+                   id TEXT PRIMARY KEY,
+                   workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+                   number INTEGER NOT NULL CHECK(number >= 1),
+                   trigger_node_id TEXT,
+                   from_node_id TEXT,
+                   source TEXT NOT NULL CHECK(source IN ('manual','schedule','webhook')),
+                   scheduled_for INTEGER,
+                   idempotency_key TEXT NOT NULL,
+                   revision INTEGER NOT NULL CHECK(revision >= 0),
+                   graph_json TEXT NOT NULL CHECK(json_valid(graph_json)),
+                   payload TEXT,
+                   status TEXT NOT NULL CHECK(status IN ('running','approval','stopping','awaitingReview','done','failed','stopped')),
+                   task_id TEXT,
+                   error TEXT,
+                   started_at INTEGER NOT NULL,
+                   ended_at INTEGER,
+                   updated_at INTEGER NOT NULL,
+                   UNIQUE(workflow_id, number),
+                   UNIQUE(workflow_id, idempotency_key)
+                 );
+                 INSERT INTO workflows(id, title, revision, strokes_json, enabled, created_at, updated_at)
+                   VALUES('w', 'W', 1, '{}', 1, 1, 1);
+                 INSERT INTO workflow_runs(id, workflow_id, number, source, idempotency_key, revision, graph_json,
+                                           status, task_id, error, started_at, updated_at)
+                   VALUES('r', 'w', 1, 'manual', 'k', 1, '{}', 'awaitingReview', 'task-1', NULL, 1, 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        let c = s.db.locked();
+        let columns: std::collections::HashSet<String> = c
+            .prepare("SELECT name FROM pragma_table_info('workflow_runs')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for name in ["task_id", "exec", "script_text", "output"] {
+            assert!(columns.contains(name), "missing {name}");
+        }
+        let row: (String, String, String, String) = c
+            .query_row(
+                "SELECT task_id, COALESCE(exec, ''), COALESCE(script_text, ''), COALESCE(output, '') FROM workflow_runs WHERE id = 'r'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("task-1".into(), "graph".into(), "".into(), "".into()));
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workflow_runs_old'",
+                [],
+                |r| { r.get::<_, i64>(0) }
+            )
+            .unwrap(),
+            0,
+            "the temporary migration table must not be left behind"
+        );
+        let foreign: Vec<(String, String)> = c
+            .prepare("PRAGMA foreign_key_list(workflow_steps)")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(2)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            foreign.contains(&("workflow_runs".into(), "id".into())),
+            "step rows must reference the live run table, got {foreign:?}"
+        );
+        drop(c);
+        assert_eq!(s.kv_get("schema"), Some(SCHEMA.to_string()));
     }
 }

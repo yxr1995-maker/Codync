@@ -217,6 +217,7 @@ export function DetailsPanel({ botId, routineId, editGroup, openArtifact, openCa
     ) : id === 'flow' ? (
       <SessionFlowView
         bot={bot}
+        thread={thread}
         openThread={(taskId) => showTab(threadTab(taskId), at)}
         openCard={openCard}
         openConversation={(convId) => showTab(conversationTab(convId), at)}

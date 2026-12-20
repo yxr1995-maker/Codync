@@ -655,6 +655,7 @@ export class BotSync extends BotMirror {
       const { workflows } = await listWorkflows(client)
       if (this.retired || this.hello?.workflows !== true) return
       this.workflows = workflows
+      this.workflowRunTick++
       this.changed()
     } catch (error) {
       this.reportWorkflowFailure(error)
@@ -675,6 +676,10 @@ export class BotSync extends BotMirror {
     if (event.change === 'enabled' && event.enabled !== undefined) {
       this.workflows = this.workflows.map((item) => item.id === event.workflowId ? { ...item, enabled: event.enabled! } : item)
     }
+    // Live run/phase/step events are the desktop equivalent of the phone's workflow tick: a global task
+    // list refreshes its first run pages without waiting for a manual refresh.
+    this.workflowRunTick++
+    this.changed()
     void this.loadWorkflowSummaries()
     if (event.change === 'graph') {
       const session = this.workflowSession

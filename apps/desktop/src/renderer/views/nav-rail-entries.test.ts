@@ -5,7 +5,8 @@ import { railEntries } from './nav-rail-entries.ts'
 
 test('the left rail holds only Codync destinations, never a plugin slot', () => {
   const entries = railEntries(true)
-  assert.deepEqual(entries.map((entry) => entry.id), ['bots', 'threads', 'workflows', 'computers', 'network', 'extensions', 'usage'])
+  assert.deepEqual(entries.map((entry) => entry.id), ['bots', 'threads', 'computers', 'network', 'extensions', 'usage'])
+  assert.equal(entries.find((entry) => entry.id === 'threads')?.title, 'Tasks')
   assert.ok(entries.every((entry) => !String(entry.id).startsWith('plugin:')))
   assert.ok(railEntries(false).every((entry) => entry.id !== 'workflows'))
 })

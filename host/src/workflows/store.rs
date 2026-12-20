@@ -2,7 +2,7 @@
 
 use super::graph::{self, BotState};
 use super::limits::{MAX_TITLE, MAX_VERSIONS, VERSION_GAP_MS};
-use super::model::{Graph, NodeKind, TriggerKind, VersionKind, default_graph, field_str, new_id};
+use super::model::{ACTIVE_RUN_STATUSES, Graph, NodeKind, TriggerKind, VersionKind, default_graph, field_str, new_id};
 use crate::store::{Store, now_ms};
 use anyhow::{Result, bail};
 use rusqlite::{OptionalExtension, params};
@@ -302,7 +302,7 @@ fn load_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<(Value, Gr
     let graph = read_graph(tx, id, &strokes)?;
     let running: Option<String> = tx
         .query_row(
-            "SELECT status FROM workflow_runs WHERE workflow_id = ?1 AND status IN ('running','approval','stopping') ORDER BY started_at DESC LIMIT 1",
+            &format!("SELECT status FROM workflow_runs WHERE workflow_id = ?1 AND status IN ({ACTIVE_RUN_STATUSES}) ORDER BY started_at DESC LIMIT 1"),
             [id],
             |r| r.get(0),
         )
@@ -716,6 +716,24 @@ mod tests {
             })
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn an_awaiting_review_run_is_an_open_run() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let id = create(&store, "Review Gate", None, None, None).unwrap();
+        store
+            .with_immediate(|tx| {
+                tx.execute(
+                    "INSERT INTO workflow_runs(id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, started_at, updated_at, task_id)
+                     VALUES('r', ?1, 1, 't', 't', 'manual', NULL, 'k', 1, '{}', '', 'awaitingReview', 1, 1, 'task-1')",
+                    [&id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (summary, _) = load(&store, &id).unwrap().unwrap();
+        assert_eq!(summary["running"], json!("awaitingReview"));
     }
 
     #[test]

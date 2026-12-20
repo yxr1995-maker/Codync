@@ -53,6 +53,9 @@ export const decideWorkflowStep = (client: HostClient, stepId: string, approved:
 export const workflowRuns = (client: HostClient, id: string, limit: number, before?: { startedAt: number; id: string }) =>
   client.call<{ runs: RunSummary[]; hasMore: boolean }>('workflowRuns', before ? { id, limit, before } : { id, limit })
 
+export const allWorkflowRuns = (client: HostClient, limit: number, before?: { startedAt: number; id: string }) =>
+  client.call<{ runs: RunSummary[]; hasMore: boolean }>('allWorkflowRuns', before ? { limit, before } : { limit })
+
 export const fetchWorkflowRun = (client: HostClient, runId: string) => client.call<{ run: RunDetail }>('workflowRun', { runId })
 
 export const rotateWorkflowWebhook = (client: HostClient, id: string, nodeId: string) =>

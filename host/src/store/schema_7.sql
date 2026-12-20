@@ -95,7 +95,8 @@ CREATE TABLE workflow_runs (
   revision INTEGER NOT NULL CHECK(revision >= 0),
   graph_json TEXT NOT NULL CHECK(json_valid(graph_json)),
   payload TEXT,
-  status TEXT NOT NULL CHECK(status IN ('running','approval','stopping','done','failed','stopped')),
+  status TEXT NOT NULL CHECK(status IN ('running','approval','stopping','awaitingReview','done','failed','stopped')),
+  task_id TEXT,
   error TEXT,
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
@@ -104,7 +105,7 @@ CREATE TABLE workflow_runs (
   UNIQUE(workflow_id, idempotency_key)
 );
 CREATE INDEX workflow_runs_recent ON workflow_runs(workflow_id, started_at DESC, id);
-CREATE INDEX workflow_runs_open ON workflow_runs(status) WHERE status IN ('running','approval','stopping');
+CREATE INDEX workflow_runs_open ON workflow_runs(status) WHERE status IN ('running','approval','stopping','awaitingReview');
 CREATE TABLE workflow_steps (
   id TEXT PRIMARY KEY,
   workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,

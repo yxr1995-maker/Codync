@@ -135,6 +135,8 @@ export class BotMirror extends Observable {
   workflowDetailToken = 0
   workflowRunToken = 0
   workflowRun: RunDetail | null = null
+  /** Bumps on live workflow events and reconnects so global task lists can refresh their first run pages. */
+  workflowRunTick = 0
   /** The latest state of a step run on its own ("Run this step"): it belongs to no run, so `workflowRun` never carries it. */
   workflowSoloStep: WorkflowStep | null = null
   /** The host predates `workflowStep`: a solo step's event can't be read back, while every other workflow method works. */
@@ -577,6 +579,7 @@ export class BotMirror extends Observable {
     this.workflowSession = null
     this.workflowDetail = null
     this.workflowRun = null
+    this.workflowRunTick++
     this.workflowSoloStep = null
     this.workflowStepMissing = false
     this.workflowDeleted = null

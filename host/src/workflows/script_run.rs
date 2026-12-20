@@ -1182,7 +1182,7 @@ pub fn start_script(
     summary: &Value,
     snapshot: &super::model::Graph,
 ) -> Result<String> {
-    let run::NewRun { workflow: id, from, source, payload, scheduled_for, key } = *new;
+    let run::NewRun { workflow: id, from, source, payload, scheduled_for, key, task_id } = *new;
     if let Some(node) = from
         && !snapshot.nodes.iter().any(|n| n.id == node && n.kind == super::model::NodeKind::Trigger)
     {
@@ -1194,12 +1194,12 @@ pub fn start_script(
         let number: i64 = tx.query_row("SELECT next_run_number FROM workflows WHERE id = ?1", [id], |r| r.get(0))?;
         tx.execute("UPDATE workflows SET next_run_number = ?2 WHERE id = ?1", params![id, number + 1])?;
         tx.execute(
-            "INSERT INTO workflow_runs(id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, started_at, updated_at, exec, script_text)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?12,'script',?13)",
+            "INSERT INTO workflow_runs(id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, revision, graph_json, payload, status, started_at, updated_at, exec, script_text, task_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?12,'script',?13,?14)",
             params![
                 run_id, id, number, from, from, source.as_str(), scheduled_for, key,
                 summary["revision"].as_i64().unwrap_or(0), serde_json::to_string(snapshot)?, payload, now,
-                summary["script"].as_str().unwrap_or("")
+                summary["script"].as_str().unwrap_or(""), task_id
             ],
         )?;
         Ok(())

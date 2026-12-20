@@ -117,10 +117,13 @@ pub enum RunStatus {
     Running,
     Approval,
     Stopping,
+    AwaitingReview,
     Done,
     Failed,
     Stopped,
 }
+
+pub const ACTIVE_RUN_STATUSES: &str = "'running','approval','stopping','awaitingReview'";
 
 impl RunStatus {
     pub fn as_str(self) -> &'static str {
@@ -128,6 +131,7 @@ impl RunStatus {
             Self::Running => "running",
             Self::Approval => "approval",
             Self::Stopping => "stopping",
+            Self::AwaitingReview => "awaitingReview",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
@@ -139,6 +143,7 @@ impl RunStatus {
             "running" => Some(Self::Running),
             "approval" => Some(Self::Approval),
             "stopping" => Some(Self::Stopping),
+            "awaitingReview" => Some(Self::AwaitingReview),
             "done" => Some(Self::Done),
             "failed" => Some(Self::Failed),
             "stopped" => Some(Self::Stopped),

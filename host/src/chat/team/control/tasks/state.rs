@@ -182,6 +182,7 @@ fn workflow(hub: &Hub, p: &Principal, id: &str) -> Result<State> {
         FlowStatus::Running => (Status::Working, "Running."),
         FlowStatus::Approval => (Status::Working, "A step waits for the user's approval in Codync."),
         FlowStatus::Stopping => (Status::Working, "Stopping."),
+        FlowStatus::AwaitingReview => (Status::Working, "Waiting for a review."),
         FlowStatus::Done => (Status::Completed, "Done."),
         FlowStatus::Failed => (Status::Completed, "It failed: the result says why."),
         FlowStatus::Stopped => (Status::Cancelled, "Stopped."),

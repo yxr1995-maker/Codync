@@ -61,7 +61,9 @@ pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<Contr
         "startWorkflowRun" => {
             let (input, paths, cwd) = crate::workflows::parse_run_args(&b);
             let initiator = b["initiatorBotId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let task = b["taskId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             let ctx = crate::workflows::RunContext {
+                task_id: task,
                 initiator_bot: initiator.clone(),
                 wake_bot: initiator,
                 initiator_cwd: cwd,
@@ -88,6 +90,15 @@ pub(super) async fn call(hub: &Arc<Hub>, method: &str, b: Value) -> Result<Contr
             hub.workflows.runs(
                 hub,
                 str_arg(&b, "id")?,
+                b["limit"].as_i64().unwrap_or(20),
+                before.and_then(|v| v["startedAt"].as_i64()),
+                before.and_then(|v| v["id"].as_str()),
+            )?
+        }
+        "allWorkflowRuns" => {
+            let before = b["before"].as_object();
+            hub.workflows.all_runs(
+                hub,
                 b["limit"].as_i64().unwrap_or(20),
                 before.and_then(|v| v["startedAt"].as_i64()),
                 before.and_then(|v| v["id"].as_str()),

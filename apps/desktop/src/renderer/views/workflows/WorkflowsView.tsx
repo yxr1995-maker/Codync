@@ -22,7 +22,7 @@ import { ChatSidePanel, useSidePanelWidth } from '../chat/ChatSidePanel'
 import type { BotRef } from '../../lib/bot-ref'
 import type { RosterItem } from '../../store/app-model'
 import { pendingWorkflowDrafts } from '@shared/distill'
-import { cloneGraphNewIds, copyTitle, emptyGraph, latestStepByNode, type Graph, type RunDetail, type RunSummary, type WorkflowDetail, type WorkflowStep, type WorkflowVersion } from './workflow'
+import { cloneGraphNewIds, copyTitle, emptyGraph, isOpenRun, latestStepByNode, type Graph, type RunDetail, type RunSummary, type WorkflowDetail, type WorkflowStep, type WorkflowVersion } from './workflow'
 import './workflows.css'
 
 /** What the canvas keeps beside the chat. */
@@ -98,7 +98,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
   const historical = viewed !== null && versionGraph === null
   const shown = versionGraph ?? (viewed && historical ? viewed.graph : graph)
   const steps = [...(historical ? viewed.steps : liveRun?.steps ?? []), ...solo]
-  const live = !!liveRun && (liveRun.status === 'running' || liveRun.status === 'approval' || liveRun.status === 'stopping')
+  const live = !!liveRun && isOpenRun(liveRun.status)
   const screen: Screen = !selected ? 'workflows' : versionGraph || historical ? 'workflowRun' : 'workflowEditor'
   useScreenViewed(screen, selected)
 
@@ -181,7 +181,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
           await showRun(targetRunId)
           return
         }
-        const open = page.runs.find((run) => run.status === 'running' || run.status === 'approval' || run.status === 'stopping')
+        const open = page.runs.find((run) => isOpenRun(run.status))
         if (open) {
           const { run } = await fetchWorkflowRun(client, open.id)
           if (cancel) return
@@ -551,7 +551,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
       setVersionGraph(null)
       setPreviewId(null)
       previewRef.current = null
-      const open = detail.status === 'running' || detail.status === 'approval' || detail.status === 'stopping'
+      const open = isOpenRun(detail.status)
       if (open) {
         followRef.current = true
         runIdRef.current = detail.id
@@ -651,7 +651,7 @@ export function WorkflowsView({ focus, onFocused, shown: lastShown, onShown, ros
     setLiveRun((current) => (current?.id === id ? run : current))
     setViewed((current) => (current?.id === id ? run : current))
     setRuns((current) => upsertRun(current, run))
-    const open = run.status === 'running' || run.status === 'approval' || run.status === 'stopping'
+    const open = isOpenRun(run.status)
     if (!open) setSolo((current) => current.filter((step) => !run.steps.some((item) => item.nodeId === step.nodeId)))
   }
 
@@ -677,6 +677,6 @@ function runTone(status: string): 'text' | 'added' | 'danger' | 'attention' | 's
 
 function upsertRun(current: RunSummary[], run: RunSummary): RunSummary[] {
   const next = current.filter((item) => item.id !== run.id)
-  next.push({ id: run.id, number: run.number, source: run.source, status: run.status, startedAt: run.startedAt, endedAt: run.endedAt, error: run.error, output: run.output })
+  next.push({ id: run.id, number: run.number, source: run.source, status: run.status, startedAt: run.startedAt, endedAt: run.endedAt, error: run.error, output: run.output, taskId: run.taskId })
   return next.sort((a, b) => b.number - a.number)
 }

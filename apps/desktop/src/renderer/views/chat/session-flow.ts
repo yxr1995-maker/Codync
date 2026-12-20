@@ -16,6 +16,7 @@ import {
   type WorkStatus,
   type WorkTask,
 } from '../../../shared/work.ts'
+import { conversationEntries, conversationWork } from '../task-records.ts'
 import { nestedSteps, runningTurn, traceTurns } from './trace-turns.ts'
 
 export type SessionFlowFilter = 'all' | 'active' | 'needsYou' | 'failed' | 'stopped' | 'done'
@@ -149,6 +150,8 @@ export interface SessionFlowInput {
   artifacts: ReadonlyMap<string, Artifact>
   kanban?: KanbanBoard | null
   maxTurns?: number
+  /** Explicitly scope a chat's Tasks tab, not the bot-wide Details timeline. */
+  session?: { taskId?: string }
 }
 
 const MAX_DEFAULT_TURNS = 8
@@ -313,8 +316,14 @@ export function matchesSessionFilter(status: WorkStatus, filter: SessionFlowFilt
 }
 
 export function buildSessionFlow(input: SessionFlowInput): SessionFlowModel {
-  const { bot, entries, conversations, members, allBots, artifacts, kanban } = input
-  const group = isGroup(bot)
+  const { members, allBots, artifacts, kanban } = input
+  const group = isGroup(input.bot)
+  const scoped = !group && input.session !== undefined
+  const entries = scoped ? conversationEntries(input.entries) : input.entries
+  const work = scoped ? conversationWork(input.bot.work, entries, input.session?.taskId) : input.bot.work
+  const links = new Set(entries.flatMap((e) => e.data.conversation ? [e.data.conversation.id] : []))
+  const bot = scoped ? { ...input.bot, work, groupChats: input.bot.groupChats.filter((c) => work.some((t) => t.group?.id === c.group)) } : input.bot
+  const conversations = scoped ? input.conversations.filter((c) => links.has(c.id)) : input.conversations
   const tasks: SessionFlowTaskNode[] = []
   const seenTaskKeys = new Set<string>()
   const reversedEntries = [...entries].reverse()

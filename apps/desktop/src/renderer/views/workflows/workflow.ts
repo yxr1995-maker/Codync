@@ -6,7 +6,7 @@ export type PortType = 'text'
 export type Branch = 'yes' | 'no'
 export type EditMode = 'outline' | 'fields' | 'script' | 'readOnly'
 export type BotState = 'ok' | 'missing' | 'group'
-export type RunStatus = 'running' | 'approval' | 'stopping' | 'done' | 'failed' | 'stopped'
+export type RunStatus = 'running' | 'approval' | 'stopping' | 'awaitingReview' | 'done' | 'failed' | 'stopped'
 export type StepStatus = 'running' | 'approval' | 'done' | 'failed' | 'stopped' | 'skipped'
 
 export interface Point { x: number; y: number }
@@ -91,12 +91,15 @@ export interface WorkflowVersion {
 export interface RunSummary {
   id: string
   number: number
+  workflowId?: string
+  workflowTitle?: string
   source: string
   status: string
   startedAt: number
   endedAt?: number | null
   error?: string | null
   output?: string | null
+  taskId?: string | null
 }
 
 export interface WorkflowStep {
@@ -156,6 +159,8 @@ export const MAX_SIZE = 100_000
 
 export const isNodeKind = (kind: string): kind is NodeKind => (NODE_KINDS as string[]).includes(kind)
 export const isAnnotation = (kind: string) => kind === 'text' || kind === 'note' || kind === 'shape'
+export const isOpenRun = (status: string | null | undefined) =>
+  status === 'running' || status === 'approval' || status === 'stopping' || status === 'awaitingReview'
 export const isStep = (kind: string) => isNodeKind(kind) && !isAnnotation(kind)
 
 /** What a node accepts and what it emits. Notes have neither. */
@@ -233,6 +238,8 @@ export function runStatusLabel(status: string | null | undefined) {
       return 'Running'
     case 'approval':
       return 'Needs you'
+    case 'awaitingReview':
+      return 'Awaiting review'
     case 'done':
       return 'Done'
     case 'failed':
