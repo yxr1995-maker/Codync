@@ -46,9 +46,11 @@ pub(crate) fn antigravity_cli_usable(store: &crate::store::Store, login_profile:
         return false;
     }
     if let Some((Server::Registry, fallback)) = antigravity::observed_server(profile) {
-        let upgraded =
-            fallback == Some(antigravity::Fallback::SignedInWithRegistry) && antigravity::cli_signed_in_profile(&env);
-        if !upgraded {
+        // `SignedInWithRegistry` is about the login itself: agy has no token it can read. Another concurrent launch
+        // can fall back for a process-local reason (a `LaunchFailed` or a timed-out probe) while this profile still
+        // holds agy's own token; that observation must not take Turbo's flag away from this bot.
+        let cli_signed_in = antigravity::cli_signed_in_profile(&env);
+        if !cli_signed_in || fallback == Some(antigravity::Fallback::SignedInWithRegistry) {
             return false;
         }
     }

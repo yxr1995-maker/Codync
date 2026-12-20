@@ -464,7 +464,7 @@ pub(super) fn term_size(b: &Value) -> (u16, u16) {
     (dim("cols", 80), dim("rows", 24))
 }
 
-fn allow_turbo(hub: &Hub, backend: &str, login_profile: Option<&str>, bot_id: Option<&str>) -> bool {
+pub(crate) fn allow_turbo(hub: &Hub, backend: &str, login_profile: Option<&str>, bot_id: Option<&str>) -> bool {
     if backend != "antigravity" {
         return false;
     }

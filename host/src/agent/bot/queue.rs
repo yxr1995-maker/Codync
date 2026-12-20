@@ -2652,6 +2652,86 @@ mod turbo_tests {
         assert!(!fixture.actor.restart_before_turn, "no restart is owed across a flag that can't be used");
     }
 
+    async fn test_profile_slot(profile_id: &str) -> std::path::PathBuf {
+        let slot = crate::service::data_dir().join("login-profiles/antigravity").join(profile_id);
+        std::fs::create_dir_all(slot.join("antigravity-acp")).expect("profile slot");
+        std::fs::write(slot.join("antigravity-acp/antigravity-oauth-token"), "tok").expect("cli token");
+        slot
+    }
+
+    #[tokio::test]
+    async fn another_bot_on_the_same_profile_does_not_take_turbo_away() {
+        crate::agent::init_runtime();
+        let dir = fixture_dir("shared-profile");
+        let cfg = turbo_cfg("turbo-shared", &dir, None, false);
+        let mut fixture = turbo_test_actor(hub(), cfg, &dir, Access::Allow, Some(true)).await;
+        let old = pid(&fixture);
+
+        // Both bots run on the same synthetic profile. The slot has agy's token, so the official CLI can serve it;
+        // `allow_turbo` is the catalog gate the other bot's chat consults when it enables the same profile.
+        let profile = crate::agent::login_profiles::add(
+            &fixture.actor.hub.store,
+            "antigravity",
+            crate::agent::login_profiles::Kind::Account,
+        )
+        .await
+        .expect("add profile");
+        let profile_id = profile["id"].as_str().expect("profile id").to_owned();
+        let slot = test_profile_slot(&profile_id).await;
+        fixture.actor.cfg.login_profile = Some(profile_id.clone());
+        let other_cfg = turbo_cfg("other-shared", &dir, None, false);
+        let other_id = other_cfg.id.clone();
+        fixture.actor.hub.store.save_bot(&other_cfg).expect("save other bot");
+        assert!(crate::api::host::allow_turbo(&fixture.actor.hub, "antigravity", Some(&profile_id), Some(&other_id)));
+
+        // The other bot's concurrent launch falls back to the registry build for a process-local failure. That
+        // observation is shared per profile, but must not revoke this bot's Turbo permission: agy can still serve it.
+        codync_agent::backends::antigravity::note_launch(
+            Some(&profile_id),
+            Some(&codync_agent::backends::LaunchReport {
+                server: Some(codync_agent::backends::Server::Registry),
+                fallback: Some(codync_agent::backends::antigravity::Fallback::LaunchFailed),
+            }),
+        );
+        assert!(crate::api::host::allow_turbo(&fixture.actor.hub, "antigravity", Some(&profile_id), Some(&other_id)));
+        assert!(
+            super::super::modes::antigravity_cli_usable(&fixture.actor.hub.store, Some(&profile_id)),
+            "a concurrent registry fallback on a CLI-signed-in profile must not suppress Turbo"
+        );
+
+        fixture.actor.enforce_turn_turbo_boundary().await;
+
+        assert_eq!(pid(&fixture), old, "the Turbo process was retired by another bot's launch");
+        assert!(fixture.actor.conn.as_ref().is_some_and(|c| c.turbo), "the Turbo process is no longer available");
+        assert!(!fixture.actor.restart_before_turn, "the next turn would not start a Turbo process");
+        let _ = std::fs::remove_dir_all(&slot);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_registry_only_profile_still_blocks_turbo_after_a_concurrent_launch() {
+        crate::agent::init_runtime();
+        let hub = hub();
+        let profile =
+            crate::agent::login_profiles::add(&hub.store, "antigravity", crate::agent::login_profiles::Kind::Account)
+                .await
+                .expect("add profile");
+        let profile_id = profile["id"].as_str().expect("profile id").to_owned();
+        let slot = crate::service::data_dir().join("login-profiles/antigravity").join(&profile_id);
+        std::fs::create_dir_all(slot.join("antigravity-acp")).expect("profile slot");
+        std::fs::write(slot.join("antigravity-acp/acp_token.json"), "{}").expect("registry token");
+
+        codync_agent::backends::antigravity::note_launch(
+            Some(&profile_id),
+            Some(&codync_agent::backends::LaunchReport {
+                server: Some(codync_agent::backends::Server::Registry),
+                fallback: Some(codync_agent::backends::antigravity::Fallback::LaunchFailed),
+            }),
+        );
+        assert!(!super::super::modes::antigravity_cli_usable(&hub.store, Some(&profile_id)));
+        let _ = std::fs::remove_dir_all(&slot);
+    }
+
     #[tokio::test]
     async fn a_local_turbo_turn_replaces_a_restricted_process_and_keeps_the_session() {
         crate::agent::init_runtime();

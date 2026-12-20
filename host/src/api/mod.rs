@@ -13,7 +13,7 @@ mod files;
 mod folders;
 mod group_kanban;
 pub(crate) mod group_meta;
-mod host;
+pub(crate) mod host;
 mod http;
 pub(crate) mod marketplace;
 mod mcp;

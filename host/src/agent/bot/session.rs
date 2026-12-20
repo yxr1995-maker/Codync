@@ -854,6 +854,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_profile_registry_observation_still_launches_turbo_on_the_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-shared-turbo-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let args_log = dir.join("agy-args");
+        let init = r#"{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}}}}"#;
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" > \"{}\"\nread l\nid=$(echo \"$l\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}}\\n' \"$id\" '{init}'\n",
+            args_log.display()
+        );
+        let agy = dir.join("agy");
+        std::fs::write(&agy, script).expect("mock agy");
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).expect("chmod mock agy");
+        let _search = codync_agent::backends::TestSearchPath::set(dir.clone());
+
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = crate::chat::calls::context::tests::bot("shared-turbo-cli", "Turbo", "/tmp");
+        cfg.backend = "antigravity".into();
+        cfg.mode = Some(codync_agent::modes::BYPASS.into());
+        cfg.cwd = dir.to_string_lossy().into_owned();
+        let profile =
+            crate::agent::login_profiles::add(&hub.store, "antigravity", crate::agent::login_profiles::Kind::Account)
+                .await
+                .expect("add profile");
+        let profile_id = profile["id"].as_str().expect("profile id").to_owned();
+        let slot = crate::service::data_dir().join("login-profiles/antigravity").join(&profile_id);
+        std::fs::create_dir_all(slot.join("antigravity-acp")).expect("slot");
+        std::fs::write(slot.join("antigravity-acp/antigravity-oauth-token"), "tok").expect("cli token");
+        cfg.login_profile = Some(profile_id.clone());
+        hub.ceilings.set(&cfg.id, codync_network::Access::Allow);
+
+        // Another bot using the same login observed a process-local registry fallback. The profile's own token still
+        // says the official CLI can serve it, so Turbo's flag must be on this bot's launch all the same.
+        codync_agent::backends::antigravity::note_launch(
+            Some(&profile_id),
+            Some(&codync_agent::backends::LaunchReport {
+                server: Some(codync_agent::backends::Server::Registry),
+                fallback: Some(codync_agent::backends::antigravity::Fallback::LaunchFailed),
+            }),
+        );
+        let actor = actor_with(cfg, hub);
+        let candidate = Candidate::Ready(codync_agent::registry::Cmd {
+            program: agy.to_string_lossy().into_owned(),
+            args: String::new(),
+        });
+        let conn = actor
+            .start_candidate(candidate, Vec::new(), Duration::from_secs(10), None, |_| {})
+            .await
+            .expect("the official CLI starts on a CLI-signed-in profile");
+        let args = std::fs::read_to_string(&args_log).expect("the launch wrote its arguments");
+        assert!(
+            args.contains(codync_agent::turbo::SKIP_PERMISSIONS),
+            "Turbo's flag is missing from the CLI launch: {args}"
+        );
+        assert!(conn.turbo, "the launched process is Turbo");
+        conn.acp.kill().await;
+        let _ = std::fs::remove_dir_all(&slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_reopen_keeps_background_work_ending_and_nothing_that_would_list_it_again() {
         let said = |update: Value| not_history(&Event::parse(&update));
