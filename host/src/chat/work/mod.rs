@@ -42,6 +42,7 @@ mod rename;
 pub mod reply;
 pub(crate) mod request_wait;
 pub mod rotate;
+mod scope;
 mod seen;
 mod sources;
 mod steer;
@@ -1015,12 +1016,31 @@ fn finished_properties(task: &Task, agent: Option<&str>) -> serde_json::Map<Stri
     properties.as_object().cloned().unwrap_or_default()
 }
 
+/// Final foreground gate, including reports queued by a group's fallback path.
+/// Missing or stale task identity cannot authorize a private-chat turn.
+pub(crate) fn may_report_to_foreground(hub: &Hub, bot: &str, report: &Report) -> bool {
+    let allowed = tasks::load(&hub.store, bot).iter().any(|task| {
+        task.id == report.task
+            && task.execution_round == report.round
+            && matches!(task.address, Some(scope::Address::Foreground { .. }))
+            && scope::may_deliver(bot, task)
+    });
+    if !allowed {
+        analytics::capture(hub, Event::WorkScopeBlocked, Default::default());
+    }
+    allowed
+}
+
 /// Sends what `task` came to where its source reads it: the bot's own work, as a turn in the chat it was started
 /// from (its own, or its chat in a group, `chat::group::speak`); a routine run, as the routine's message there, and
 /// once that was posted, as the bot's own work (a message reopened it, `sources::run_over`); a thread the user
 /// started, nowhere (they read it there). A report that can't be handed on stays on its task for the
 /// next host start.
 fn deliver(hub: &Hub, bot: &str, task: &Task) {
+    if !scope::may_deliver(bot, task) {
+        analytics::capture(hub, Event::WorkScopeBlocked, Default::default());
+        return;
+    }
     if let Some(req_id) = task.parent_request_id.as_deref() {
         request_wait::on_child_terminal(hub, req_id, task);
         if task.report.is_some() {
@@ -1072,6 +1092,7 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
     if let (Some(group), Some(line), None) =
         (task.chat.group(), crate::chat::group::work::line_of(task.status), &task.report)
         && task.source.is_bot()
+        && scope::may_deliver(bot, task)
     {
         let result = task.result.as_deref();
         crate::chat::group::work::ended(hub, bot, group, &task.id, task.execution_round, &task.title, line, result);

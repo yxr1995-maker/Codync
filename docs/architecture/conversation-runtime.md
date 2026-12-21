@@ -59,13 +59,24 @@ sessions, so a turn anywhere is keyed by a bot id:
 
 | Source | Waits for a seat | Its result | The user may write to its thread |
 | --- | --- | --- | --- |
-| The bot (`add_task`, from its own chat or its chat in a group) | Yes | A report, which becomes a turn of the chat that added it (`Task::chat`: its own, or its chat in that group, where it speaks up; its own when it left the group) | Yes |
+| The bot (`add_task`, from its own chat or its chat in a group) | Yes | A report bound to the chat that added it; a missing group never falls back to the private foreground chat | Yes |
 | A routine's run | Yes | The routine's message in the chat, with no turn of the bot's | No: read only |
 | The user (`startThread`) | No: starts at once | Stays in the thread | Yes |
 | An outside app over [MCP](../features/mcp-access.md) (`chat/work/external.rs`) | No: a user's thread, marked `startedBy`, its turns held to the app's level (`work::access_of`) | Read by the app (`thread_read`, `thread_wait`), reported nowhere | Yes |
 
 Another bot's `message_bot` request is not a task: it is a turn of the recipient's chat in their conversation, and
 what that turn hands to `add_task` is a task of the first row.
+
+Task reports also carry a host-only logical address in the durable box: foreground bot,
+group + bot, or isolated task. This is independent of transient agent/session ids. New work
+is bound once in the box transaction; later changes cannot change its address or promote
+private work into a group. Report dispatch and the foreground actor both validate the
+address (and the foreground actor checks the execution round). Background sources and
+group fallback paths cannot start a private foreground report turn. An old task without
+an address remains readable but has no delivery authority: its report stays in the box
+for verification rather than guessing a destination. No internal addresses are added to
+public task rows or model prompts. `work_scope_blocked` counts refusals without ids or text.
+This does not change explicit @ activation or room response ownership.
 
 The bot sees and steers only its own work (its tasks and runs: `work_status`, `recall_task`,
 `steer_task`, `tell_thread`); a thread the user or an app started is not its.

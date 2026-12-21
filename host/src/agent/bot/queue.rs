@@ -588,8 +588,13 @@ impl Actor {
                         && reports.first().is_none_or(|first| first.access() == next.access())
                     {
                         if let Some(Queued::TaskReport(report)) = self.queue.pop_front() {
-                            reports.push(report);
+                            if work::may_report_to_foreground(&self.hub, &self.cfg.id, &report) {
+                                reports.push(report);
+                            }
                         }
+                    }
+                    if reports.is_empty() {
+                        continue;
                     }
                     let access = reports.first().map_or(Access::Allow, work::Report::access);
                     self.hub.ceilings.hold(&self.cfg.id, crate::chat::team::Hold::message(access));

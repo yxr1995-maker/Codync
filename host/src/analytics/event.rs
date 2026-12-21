@@ -288,6 +288,8 @@ pub enum Event {
     FollowUpCancelled,
     /// A bot's `add_task` ended (`outcome`).
     WorkAdded,
+    /// A report's logical scope was unverified or mismatched; never carries ids or content.
+    WorkScopeBlocked,
     /// A task of a bot's box ended (`outcome`).
     WorkFinished,
     /// A thread called a tool only its bot's chat may call (`tool`): one its tool list still offered it.
@@ -794,6 +796,7 @@ impl Event {
             Self::FollowUpFired => "follow_up_fired",
             Self::FollowUpCancelled => "follow_up_cancelled",
             Self::WorkAdded => "work_added",
+            Self::WorkScopeBlocked => "work_scope_blocked",
             Self::WorkFinished => "work_finished",
             Self::ThreadToolRefused => "thread_tool_refused",
             Self::WorkSteered => "work_steered",

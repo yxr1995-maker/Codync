@@ -391,7 +391,7 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
     }
     // A routine run (a thread's): its reply goes elsewhere, and so would the report's.
     let own_chat = hub.runtime(chat).lane.is_some_and(|lane| lane.chat == chat);
-    if !own_chat {
+    if !own_chat || cfg.is_thread() {
         let why = anyhow!("add_task works only in your own chat with the user: its report comes back there");
         return Err((Admission::Elsewhere, why));
     }

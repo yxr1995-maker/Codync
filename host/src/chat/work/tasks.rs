@@ -491,6 +491,9 @@ pub(super) struct Task {
     /// The chat it was started from, where its report goes.
     #[serde(default, skip_serializing_if = "TaskChat::is_own")]
     pub chat: TaskChat,
+    /// Immutable report destination; absent saved addresses never authorize a fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<super::scope::Address>,
     /// When spawned via `add_task` during a `BotRequest` turn, the parent request's `requestId` (`delegationId`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
@@ -616,6 +619,7 @@ impl Task {
             copy_of: None,
             start_card: None,
             chat: TaskChat::Own,
+            address: None,
             parent_request_id: None,
             execution_round: 0,
             auto_retries: 0,
@@ -719,6 +723,7 @@ pub(super) fn change<T>(hub: &Hub, bot: &str, change: impl FnOnce(&mut Vec<Task>
     let mut tasks = old.as_deref().map(decode).unwrap_or_default();
     let before = tasks.clone();
     let out = change(&mut tasks)?;
+    super::scope::seal(bot, &before, &mut tasks)?;
     let mut retry_claims = Vec::new();
     for task in &tasks {
         if let Some(previous) = before.iter().find(|previous| previous.id == task.id)
