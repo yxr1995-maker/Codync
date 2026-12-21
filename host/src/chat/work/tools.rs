@@ -53,11 +53,9 @@ pub fn acting_as(hub: &Hub, bot: &str, what: &str) -> Result<String> {
         let conversation = crate::chat::group::chats::group_id(&cfg.id)
             .and_then(|group| crate::chat::team::conversation::get(&hub.store, group));
         if what == MESSAGE_BOT && conversation.is_none() {
-            analytics::capture(hub, Event::GroupMessageBotRefused, serde_json::Map::new());
-            bail!(
-                "message_bot isn't available in a group chat: the room talks in the open. @-mention the bot in your \
-                 message here instead; it answers in the room."
-            );
+            // Authorization is rechecked at team dispatch; split into the task-only route here.
+            crate::chat::team::delegation::authorize(hub, bot, &cfg.owner())?;
+            return Ok(cfg.owner().to_owned());
         }
         return Ok(cfg.owner().to_owned());
     }

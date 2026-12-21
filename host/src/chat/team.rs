@@ -26,6 +26,7 @@ mod ceilings;
 mod cloud_mail;
 pub mod control;
 pub mod conversation;
+pub(crate) mod delegation;
 mod directory;
 mod groups;
 pub mod hops;
@@ -982,7 +983,7 @@ fn visible_bot(hub: &Hub, id: &str) -> Result<BotConfig> {
 }
 
 /// A bot a request may go to: a visible one, and not a thread, which has no box to take it.
-fn recipient_bot(hub: &Hub, id: &str) -> Result<BotConfig> {
+pub(crate) fn recipient_bot(hub: &Hub, id: &str) -> Result<BotConfig> {
     let bot = visible_bot(hub, id)?;
     if bot.is_thread() {
         bail!("unknown or hidden bot");
@@ -1004,6 +1005,9 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
         return app_call(hub, from, turn, &by, name, args);
     }
     if name == "message_bot" {
+        if delegation::is_group_turn(hub, turn) {
+            return delegation::call(hub, from, turn, args).await;
+        }
         let (to, message) = message_args(args)?;
         if let Some(id) = conversation::answers(hub, from, turn, to, args["replyTo"].as_str())? {
             return reply(hub, turn, &id, message);
@@ -1055,6 +1059,12 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
         "cancel_request" => {
             visible_bot(hub, from)?;
             let request_id = args["requestId"].as_str().ok_or_else(|| anyhow!("requestId is required"))?;
+            if let Some(result) = delegation::cancel(hub, from, turn, request_id).await? {
+                return Ok(result);
+            }
+            if delegation::is_group_turn(hub, turn) {
+                bail!("a group turn may cancel only its own group delegations");
+            }
             remote::cancel_request(hub, remote::CancelCaller::Bot(from), Some(from), request_id).await
         }
         "list_groups" | "create_group" | "update_group" | "message_group" => {

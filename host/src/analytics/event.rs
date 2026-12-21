@@ -462,6 +462,8 @@ pub enum Event {
     GroupSpoke,
     /// A bot called `message_bot` in a group chat, which refused it (it @-mentions there instead).
     GroupMessageBotRefused,
+    /// Isolated group delegation: categorical outcome, route and reason only.
+    GroupDelegation,
     /// A bot's dreaming or the lead's scheduled check-in waited: its plan was past its `limits.backgroundNearLimit`
     /// (`work`: `dream`, `check_in`; the watchdog's wait is `watchdog_flagged` with `reason: near_limit`).
     BackgroundWaited,
@@ -863,6 +865,7 @@ impl Event {
             Self::GroupTurnLimited => "group_turn_limited",
             Self::GroupSpoke => "group_spoke",
             Self::GroupMessageBotRefused => "group_message_bot_refused",
+            Self::GroupDelegation => "group_delegation",
             Self::BackgroundWaited => "background_waited",
             Self::DevServerStarted => "dev_server_started",
             Self::DevServerStopped => "dev_server_stopped",

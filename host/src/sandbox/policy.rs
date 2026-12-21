@@ -169,11 +169,15 @@ pub(crate) fn build(profile: Profile, cfg: &BotConfig, env: &[(String, String)],
         policy.readable.push(exe);
     }
     // A plan thread reads its bot's memory and its own folder (a thread's worktree is in the data folder).
-    policy.readable.push(PathBuf::from(&cfg.cwd));
-    policy.readable.push(data.join("bots").join(cfg.owner()));
-    policy.readable.push(crate::chat::memory::files::folder(None));
+    // A delegation's workspace is its only readable root; never reveal the shared memory folder or the recipient's
+    // regular bot workspace to its temporary agent.
+    if profile != Profile::Delegation {
+        policy.readable.push(PathBuf::from(&cfg.cwd));
+        policy.readable.push(data.join("bots").join(cfg.owner()));
+        policy.readable.push(crate::chat::memory::files::folder(None));
+    }
     let cwd = PathBuf::from(&cfg.cwd);
-    let git = git_dir(&cwd);
+    let git = if profile == Profile::Delegation { None } else { git_dir(&cwd) };
     policy.readable.extend(git.clone());
     if profile == Profile::AppThread {
         // Its folder, and the `.git` its commits go to (a worktree's is a file, its common one elsewhere); what git,

@@ -30,6 +30,8 @@ pub(crate) enum Profile {
     PlanReadOnly,
     /// A side question (`chat::side`): the same read-only policy, in the bot's own folder.
     SideReadOnly,
+    /// A single group delegation: only its isolated workspace and agent state, with memory and host data hidden.
+    Delegation,
     /// An outside app's thread below Allow (one with a ceiling): its folder writable, but Codync's data folder (its
     /// token among it) and the user's credentials out of sight, so its agent reaches the host only through its own
     /// servers, as that thread.
@@ -71,6 +73,7 @@ impl Profile {
             Self::Off => "off",
             Self::PlanReadOnly => "plan",
             Self::SideReadOnly => "side",
+            Self::Delegation => "delegation",
             Self::AppThread => "app",
         }
     }
@@ -275,7 +278,7 @@ fn launch_refusal(cwd: &str, writable: &[PathBuf]) -> Option<String> {
 pub(crate) fn give_token(secret: &str, profile: Profile, cfg: &BotConfig, exe: &Path, servers: &mut serde_json::Value) {
     let kind = match profile {
         Profile::Off => return,
-        Profile::PlanReadOnly | Profile::SideReadOnly => GrantKind::Plan,
+        Profile::PlanReadOnly | Profile::SideReadOnly | Profile::Delegation => GrantKind::Plan,
         Profile::AppThread => GrantKind::App,
     };
     let grant = Grant { bot: cfg.id.clone(), kind };
