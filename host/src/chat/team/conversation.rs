@@ -576,9 +576,12 @@ pub(super) fn taken(hub: &Hub, entry: &str) -> Option<(String, Value)> {
 pub(super) fn answers(hub: &Hub, bot: &str, turn: &str, to: &str, reply_to: Option<&str>) -> Result<Option<String>> {
     let open = hub.team.open_for(bot);
     if let Some(id) = reply_to {
+        let Some(conversation) = at(hub, turn).filter(|conversation| conversation.conversation.is_some()) else {
+            return Ok(None);
+        };
         return open
             .into_iter()
-            .find(|r| r.id == id)
+            .find(|r| r.id == id && r.conversation == conversation.id)
             .map(|r| Some(r.id))
             .ok_or_else(|| anyhow!("no open request {id} was sent to you: it was answered, cancelled or never yours"));
     }

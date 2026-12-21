@@ -1008,6 +1008,9 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
         if let Some(id) = conversation::answers(hub, from, turn, to, args["replyTo"].as_str())? {
             return reply(hub, turn, &id, message);
         }
+        // One admission boundary for every new request target, including local session and cloud mailboxes.
+        // Keep replies above it: a valid reply in a two-bot conversation must still be delivered there.
+        check_request(hub, turn, message)?;
     }
     match name {
         "list_bots" => {
@@ -1161,7 +1164,7 @@ fn check_message(message: &str) -> Result<()> {
 fn check_request(hub: &Hub, turn: &str, message: &str) -> Result<()> {
     check_message(message)?;
     hub.ceilings.check_tool(turn, "message_bot")?;
-    // The reply would come back to the sender's own chat, away from the user group that asked.
+    // A private two-bot conversation is an allowed lane: its reply returns to that conversation, not a group room.
     if hub
         .runtime(turn)
         .lane

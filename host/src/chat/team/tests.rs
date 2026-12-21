@@ -2,6 +2,7 @@ use super::*;
 use crate::LockExt;
 use crate::hub::BotStatus;
 use crate::store::Store;
+use codync_network::{Connector, Node};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -258,6 +259,108 @@ async fn message_roundtrip_wakes_the_sender_and_keeps_user_messages_separate() {
 
 /// While its turn runs, whatever the recipient sends its peer from the conversation is the answer, `replyTo` or not.
 #[tokio::test]
+async fn group_member_message_bot_refuses_every_target_before_routing() {
+    let f = Fixture::new();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "group-test", "kind": "group", "name": "Crew", "members": ["a", "b"]
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&group).unwrap();
+    let turn = crate::chat::group::chats::id(&group.id, "a");
+    f.hub.set_runtime(&turn, |runtime| {
+        runtime.lane = Some(Lane::main(&group.id));
+        runtime.status = BotStatus::Working;
+    });
+    let caller = crate::network::sessions::Caller {
+        kind: AgentKind::ClaudeCode,
+        session: Some("group-guard-test".into()),
+        process: "fixture".into(),
+        cwd: f.dir.to_string_lossy().into_owned(),
+    };
+    let (session, _) = f
+        .hub
+        .network
+        .sessions
+        .register(&f.hub.store, &caller, Some("Coding fixture".into()), None, || Ok("coding-fixture".into()))
+        .unwrap();
+    let cloud = crate::remote::assistants::mailbox(&f.hub, "https://chatgpt.com/c.json", "chatgpt", "ChatGPT").unwrap();
+    assert!(cloud_mail::mailbox_named(&f.hub, &session.address).unwrap().is_some());
+    assert!(cloud_mail::mailbox_named(&f.hub, "chatgpt@cloud").unwrap().is_some());
+    let (node, _) = Node::start(&f.dir.join("guard-network"), &Connector::Private).await.unwrap();
+    node.create("desk").unwrap();
+    let (peer, _) = Node::start(&f.dir.join("guard-peer"), &Connector::Private).await.unwrap();
+    peer.set_agents([(
+        codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        },
+        codync_network::Reach::App,
+    )]);
+    peer.join(&node.invite().unwrap(), "other").await.unwrap();
+    node.peers().await.unwrap();
+    let slot = crate::network::attach_test_node(&f.hub, "network", "network", node);
+    assert!(matches!(f.hub.network.recipient("reviewer@other.network").unwrap(), Recipient::There(_)));
+    let targets = ["b", "reviewer@other.network", session.address.as_str(), "chatgpt@cloud"];
+    for target in targets {
+        let before = f.hub.team.0.locked().messages;
+        let error =
+            call_async(&f.hub, "a", &turn, "message_bot", &json!({"botId": target, "message": "private escape"}))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("message_bot isn't available in a group chat"), "{target}: {error}");
+        assert_eq!(f.hub.team.0.locked().messages, before, "{target}: no request reservation");
+    }
+    assert!(
+        call_async(
+            &f.hub,
+            "a",
+            &turn,
+            "message_bot",
+            &json!({"botId": "b", "message": "not a group reply", "replyTo": "nonexistent"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("message_bot isn't available in a group chat"),
+        "an invalid replyTo cannot bypass group admission"
+    );
+    let source = f.hub.store.bot("a").unwrap().unwrap().config;
+    for mailbox in [&session, &cloud] {
+        let error =
+            remote::to_local_session(&f.hub, &source, &turn, mailbox, "private escape").unwrap_err().to_string();
+        assert!(error.contains("message_bot isn't available in a group chat"), "{error}");
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &mailbox.key).is_empty(), "no mailbox side effects");
+    }
+    assert!(f.hub.team.open_for("b").is_empty(), "no local request created");
+    let before = f.hub.team.0.locked().messages;
+    assert!(
+        call_async(
+            &f.hub,
+            "a",
+            &turn,
+            "message_bot",
+            &json!({"botId": "b", "message": "invalid reply target", "replyTo": "not-a-request"}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(f.hub.team.0.locked().messages, before);
+    for mailbox in [&session, &cloud] {
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &mailbox.key).is_empty());
+    }
+    slot.node.shutdown().await;
+    peer.shutdown().await;
+    assert_eq!(f.hub.team.0.locked().messages, 0, "no request reservations survive the group refusal");
+    assert!(f.hub.network.sessions.letters(&f.hub.store, &session.key).is_empty());
+    assert!(f.hub.network.sessions.letters(&f.hub.store, &cloud.key).is_empty());
+    assert!(f.hub.store.history("a", i64::MAX, 100).unwrap().iter().all(|e| e.kind != "notice"));
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_answer_sent_with_message_bot_is_the_reply() {
     let f = Fixture::new();
     let receipt = f.message("BLOCK review").unwrap();
@@ -267,8 +370,42 @@ async fn an_answer_sent_with_message_bot_is_the_reply() {
     let wrong = json!({"botId": "a", "message": "x", "replyTo": "nope"});
     let wrong = call_async(&f.hub, "b", &turn, "message_bot", &wrong).await.unwrap_err().to_string();
     assert!(wrong.contains("no open request nope"), "{wrong}");
-    let answer = json!({"botId": "a", "message": "two findings"});
-    assert_eq!(call_async(&f.hub, "b", &turn, "message_bot", &answer).await.unwrap()["status"], "completed");
+    let b = f.hub.store.bot("b").unwrap().unwrap().config;
+    let c = f.hub.store.bot("c").unwrap().unwrap().config;
+    let unrelated = conversation::between(&f.hub, &b, Side::Bot(&c)).unwrap();
+    let active_id = receipt["requestId"].as_str().unwrap();
+    assert!(f.hub.team.begin(active_id).is_some(), "the target has taken up the request");
+    let other_turn = crate::chat::group::chats::id(&unrelated.id, "b");
+    f.hub.set_runtime(&other_turn, |runtime| {
+        runtime.lane = Some(Lane::main(&unrelated.id));
+        runtime.status = BotStatus::Working;
+    });
+    let before = f.hub.team.0.locked().messages;
+    let cross = json!({"botId": "a", "message": "cross-conversation", "replyTo": receipt["requestId"]});
+    let rejected = call_async(&f.hub, "b", &other_turn, "message_bot", &cross).await.unwrap_err().to_string();
+    assert!(rejected.contains("no open request"), "the same request id cannot cross conversations: {rejected}");
+    assert_eq!(f.hub.team.0.locked().messages, before, "reject before reserving a new request");
+    let group: BotConfig =
+        serde_json::from_value(json!({"id":"reply-scope-group","kind":"group","name":"Room","members":["a","b"]}))
+            .unwrap();
+    f.hub.store.save_bot(&group).unwrap();
+    let group_turn = crate::chat::group::chats::id(&group.id, "b");
+    f.hub.set_runtime(&group_turn, |runtime| {
+        runtime.lane = Some(Lane::main(&group.id));
+        runtime.status = BotStatus::Working;
+    });
+    let rejected = call_async(&f.hub, "b", &group_turn, "message_bot", &cross).await.unwrap_err().to_string();
+    assert!(
+        rejected.contains("message_bot isn't available in a group chat"),
+        "same id from a group lane is refused: {rejected}"
+    );
+    assert_eq!(f.hub.team.0.locked().messages, before, "group refusal has no reservation side effect");
+    let answer = json!({"botId": "a", "message": "two findings", "replyTo": receipt["requestId"]});
+    assert_eq!(
+        call_async(&f.hub, "b", &turn, "message_bot", &answer).await.unwrap()["status"],
+        "completed",
+        "the current conversation's open request remains an allowed replyTo route"
+    );
     std::fs::write(f.dir.join("b/release"), "").unwrap();
     f.until(|| f.ended(&receipt, "completed") && f.took("a", 1)).await;
     assert_eq!(f.finals("a"), ["Relayed: two findings"]);

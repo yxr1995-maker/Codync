@@ -1605,7 +1605,8 @@ pub(super) fn to_local_session(
     to: &Session,
     message: &str,
 ) -> Result<Value> {
-    super::check_message(message)?;
+    // Keep the session/mailbox route behind the same admission guard as bot and remote requests.
+    check_request(hub, turn, message)?;
     let origin = super::conversation::at(hub, turn).map(|c| c.id);
     // Checked like any request (turn, usage brake); the slot goes back at once, since a session may never answer.
     let hops = super::reserve(hub, source, turn, None)?;
