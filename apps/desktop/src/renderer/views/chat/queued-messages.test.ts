@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { lastQueued, outsideQueue, waitingMessages } from './queued-messages.ts'
+import { isUserQueuedForSteer, lastQueued, outsideQueue, waitingMessages } from './queued-messages.ts'
 import { withoutRemoved, type Entry, type EntryData } from '../../../shared/models.ts'
 
 const user = (id: string, status: string, data: EntryData = {}): Entry => ({
@@ -29,4 +29,17 @@ test("only the user's own queued message comes back to the box, never one a thre
   const app = { mcp: { label: 'Cursor', client: 'c' } }
   assert.equal(lastQueued([user('mine', 'queued'), user('app', 'queued', app), user('chat', 'queued', { from: 'host', relay: true }), user('thread', 'queued', { from: 'host', fromThread: { taskId: 't7', title: 'Refactor auth' } })])?.id, 'mine')
   assert.equal(lastQueued([user('app', 'queued', app)]), undefined)
+})
+
+test('only user-origin queue rows are offered to Send now', () => {
+  const passedOn = [
+    user('mine', 'queued'),
+    user('app', 'queued', { mcp: { label: 'Cursor', client: 'c' } }),
+    user('relay', 'queued', { relay: true }),
+    user('task', 'queued', { fromThread: { taskId: 't7', title: 'Refactor auth' } }),
+    user('report', 'queued', { task: 't7' }),
+  ]
+  assert.deepEqual(waitingMessages(passedOn, true).map((e) => e.id), ['mine'])
+  assert.deepEqual(outsideQueue(passedOn, true).map((e) => e.id), ['app', 'relay', 'task', 'report'])
+  assert.equal(isUserQueuedForSteer(user('sent', 'sent')), false)
 })

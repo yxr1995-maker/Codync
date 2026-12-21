@@ -703,6 +703,7 @@ export class BotStore extends BotSync {
   /** Has a queued message handled now (`steer`): the computer's update takes it out of the queue. One in a
    *  `thread` is named by its bot and task, never by its own id. */
   steer(entry: Entry, thread?: ThreadRef) {
+    if (this.isOffline || entry.data.steering) return
     this.answer(entry, 'steer', (c) => c.call('steer', { botId: thread?.botId ?? entry.botId, taskId: thread?.taskId, entryId: entry.id }))
   }
 
@@ -781,6 +782,7 @@ export class BotStore extends BotSync {
 
   /** Takes back a queued message (`unqueue`): gone at once, back if the computer refuses. */
   unqueue(entry: Entry, thread?: ThreadRef) {
+    if (this.isOffline || this.answering.has(entry.id) || entry.data.steering) return
     const show = (e: Entry) => {
       if (thread) this.mergeThread(entry.botId, [e])
       else this.upsert(e)

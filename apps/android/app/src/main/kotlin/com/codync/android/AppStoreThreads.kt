@@ -144,8 +144,10 @@ internal fun AppStore.discardThreadSend(taskId: String, nonce: String) {
 }
 
 /** A message waiting in [taskId]'s thread goes now, as a chat's does ([steer]); the caller names the bot's task, never its thread. */
-internal fun AppStore.steerThread(botId: String, taskId: String, entry: Entry) =
+internal fun AppStore.steerThread(botId: String, taskId: String, entry: Entry) {
+    if (entry.isSteering) return
     command("steer", body("botId" to botId, "taskId" to taskId, "entryId" to entry.id), queuedKey(entry))
+}
 
 /** A message waiting in [taskId]'s thread never goes out: its row leaves when the computer says so (`removed`), its
  *  buttons waiting meanwhile. */

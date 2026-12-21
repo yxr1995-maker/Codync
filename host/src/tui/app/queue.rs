@@ -41,14 +41,14 @@ pub(in crate::tui) fn refilled(recalled: &str, draft: &str) -> String {
 impl App {
     /// `bot`'s queued messages, oldest (the next to go) first.
     pub fn queued(&self, bot: &str) -> Vec<&Entry> {
-        let mut v: Vec<&Entry> = self.lane(bot).into_iter().filter(|e| e.queued()).collect();
+        let mut v: Vec<&Entry> = self.lane(bot).into_iter().filter(|e| e.user_queued_for_steer()).collect();
         v.sort_by_key(|e| e.seq);
         v
     }
 
     /// `bot`'s chat: its lane without the queued messages, which wait above the composer.
     pub fn chat(&self, bot: &str) -> Vec<&Entry> {
-        self.lane(bot).into_iter().filter(|e| !e.queued()).collect()
+        self.lane(bot).into_iter().filter(|e| !e.user_queued_for_steer()).collect()
     }
 
     /// Whether the host takes `S` and `D`: an older one only queues.
@@ -205,10 +205,12 @@ mod tests {
         entry(&mut app, "second", 3, &json!({"text": "two", "status": "queued"}));
         entry(&mut app, "first", 2, &json!({"text": "one", "status": "queued"}));
         entry(&mut app, "gone", 4, &json!({"text": "x", "status": "cancelled", "removed": true}));
+        entry(&mut app, "relay", 5, &json!({"text": "x", "status": "queued", "from": "host", "relay": true}));
+        entry(&mut app, "report", 6, &json!({"text": "x", "status": "queued", "task": "t7"}));
         let ids: Vec<&str> = app.queued("a").iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["first", "second"]);
         let chat: Vec<&str> = app.chat("a").iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(chat, ["sent"], "the chat has neither the waiting messages nor a removed one");
+        assert_eq!(chat, ["sent", "relay", "report"], "the chat has neither the waiting messages nor a removed one");
     }
 
     #[test]

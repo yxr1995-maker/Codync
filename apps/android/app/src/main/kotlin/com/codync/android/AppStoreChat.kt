@@ -457,7 +457,10 @@ fun AppStore.decide(entry: Entry, option: String) = action("decision:" + entry.i
 }
 
 /** A queued message goes now: into the running turn when the agent can take it, else as the next turn (the host decides). */
-internal fun AppStore.steer(entry: Entry) = command("steer", body("botId" to entry.botId, "entryId" to entry.id), queuedKey(entry))
+internal fun AppStore.steer(entry: Entry) {
+    if (entry.isSteering) return
+    command("steer", body("botId" to entry.botId, "entryId" to entry.id), queuedKey(entry))
+}
 
 /** A queued message never goes out: gone at once, back if the computer refuses (its error shows). */
 internal fun AppStore.unqueue(entry: Entry) {

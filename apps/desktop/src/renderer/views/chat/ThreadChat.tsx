@@ -2,6 +2,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { draftOf, type Bot, type BotDraft } from '@shared/models'
 import { isTold } from '@shared/threads'
+import { stopTarget } from '@shared/stop-route'
 import { agentOf, groupLine, startedByLine, isLive, phaseWords, readOnlyReason, workStatusWord, type WorkTask } from '@shared/work'
 import { isPlan } from '@shared/plans'
 import { AgentIcon } from '../../components/AgentIcon'
@@ -264,7 +265,10 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
                     working: isLive(task),
                     files: task.talkFiles,
                     send: (text, files) => store.sendToThread(thread, threadId, text, { files }),
-                    stop: () => setStopping(true),
+                    stop: () => {
+                      const target = stopTarget({ kind: 'work', botId: bot.id, taskId: task.id })
+                      if (target.kind === 'work') setStopping(true)
+                    },
                     recallLast: () => store.recallLast(lastQueued(entries), { thread, draftKey: threadDraftKey }),
                     // The agent and model it runs on, then where it works; the bot's own folder goes without saying, as in the list.
                     controls: <>

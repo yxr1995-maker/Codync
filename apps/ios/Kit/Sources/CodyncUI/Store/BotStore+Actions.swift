@@ -184,11 +184,13 @@ extension BotStore {
     /// leaves the queue once the computer says so.
     /// `thread`: the task's thread the message waits in, not a chat.
     public func steer(_ entry: Entry, in thread: WorkThread? = nil) {
+        guard connection == .online, answering[entry.id] == nil, entry.data.steering != true else { return }
         answer(entry, "steer") { try await $0.steer(botId: thread?.botId ?? entry.botId, entryId: entry.id, taskId: thread?.taskId) }
     }
 
     /// Takes back a queued message, which never goes out: gone at once, back if the computer refuses.
     public func unqueue(_ entry: Entry, in thread: WorkThread? = nil) {
+        guard connection == .online, answering[entry.id] == nil, entry.data.steering != true else { return }
         let mark = { (removed: Bool?) in
             if let thread {
                 var taken = entry

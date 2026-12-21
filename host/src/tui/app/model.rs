@@ -333,6 +333,17 @@ impl Entry {
         self.kind == Kind::User && self.data["status"] == "queued"
     }
 
+    /// A queued row Send now may steer: the user's own words, not a host relay, an outside app's message, a task
+    /// passed on, a report or a thread's brief.
+    pub fn user_queued_for_steer(&self) -> bool {
+        self.queued()
+            && !self.told()
+            && self.data["relay"] != true
+            && !self.data["fromThread"].is_object()
+            && !self.data["task"].is_object()
+            && !self.data["task"].is_string()
+    }
+
     /// Approval options in the apps' order: allow once, allow always, reject once, reject always.
     pub fn options(&self) -> Vec<(String, String, String)> {
         let rank = |k: &str| match k {

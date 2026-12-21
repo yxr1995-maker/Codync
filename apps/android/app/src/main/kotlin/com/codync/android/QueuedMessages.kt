@@ -36,7 +36,7 @@ import com.kyant.shapes.RoundedRectangle
 /** While the bot works (anywhere: a room, a routine), the user's waiting messages show above the composer instead of in
  *  the chat (iOS `queue(working:)`), oldest first. A bot that isn't working starts them at once. */
 internal fun queuedMessages(chat: List<Entry>, working: Boolean): List<Entry> =
-    if (working) chat.filter(Entry::isQueued).sortedBy(Entry::seq) else emptyList()
+    if (working) chat.filter(Entry::isUserQueuedForSteer).sortedBy(Entry::seq) else emptyList()
 
 /** A queued message is sent now (`steer`) or taken back (`unqueue`) on a computer that works with this app ([hostSupported]); before its `hello` (offline) it only shows. */
 internal val AppState.supportsQueueActions: Boolean
