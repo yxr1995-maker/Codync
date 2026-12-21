@@ -7,7 +7,7 @@ use crate::agent::fallback::Reason;
 use crate::store::Store;
 use codync_agent::models_chain::Family;
 
-const PREFIX: &str = "rest_model.";
+pub(super) const PREFIX: &str = "rest_model.";
 
 fn key(login: &str, model: &str) -> String {
     format!("{PREFIX}{login}.{model}")
@@ -40,7 +40,7 @@ pub fn record_model(
 
 /// Model `model`'s rest on `login` is over: the user asked for it again (Switch back, a pick).
 pub fn clear_model(store: &Store, login: &str, model: &str) {
-    if let Err(error) = store.kv_delete(&key(login, model)) {
+    if let Err(error) = store.with_immediate(|tx| super::clear_key(tx, &key(login, model))) {
         tracing::warn!(login, model, error = format!("{error:#}"), "couldn't clear a model's rest");
     }
 }

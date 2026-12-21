@@ -6,6 +6,7 @@
 //! ([`services`]), lands each reading on its login, and reports failures ([`reading`]).
 
 mod claude;
+mod land;
 mod reading;
 mod ring;
 mod services;
@@ -99,7 +100,7 @@ fn spent_window(backend: &str, windows: &[Window], checked: Checked, model: &str
 /// `seven_day_sonnet`, `seven_day_fable`) only for that model, so a full Opus week doesn't slow a bot on Sonnet; on
 /// Antigravity only the limits of the model's own family ([`antigravity_holds`]). A bot on its agent's default model
 /// can't tell which one it runs on: not knowing is not near.
-fn for_model(backend: &str, windows: &[Window], model: &str) -> Vec<Window> {
+pub(crate) fn for_model(backend: &str, windows: &[Window], model: &str) -> Vec<Window> {
     let model = model.to_ascii_lowercase();
     let antigravity = codync_agent::backends::agent_id(backend) == "antigravity";
     let applies = |w: &&Window| {
@@ -382,11 +383,6 @@ pub async fn poll(hub: Arc<Hub>) {
     loop {
         read_all(&hub).await;
         crate::chat::work::plan_ring::resend_moved(&hub, hub.usage.locked());
-        // A usage limit's rest ends when the reading says it resets (one begun without a reset time guessed an hour).
-        let retimed = crate::agent::fallback::rest::retime(&hub.store, &hub.usage.locked(), crate::store::now_ms());
-        for login in retimed {
-            crate::agent::fallback::tell_bots(&hub, &login);
-        }
         let next = tokio::time::Instant::now() + POLL_EVERY;
         // An agent that just became wanted (a new bot's, one the user turned on) reads right away.
         while tokio::time::timeout_at(next, hub.usage_wake.notified()).await.is_ok() {
@@ -435,23 +431,28 @@ async fn read(hub: &Hub, readers: Vec<&'static Reader>) {
     for reader in readers {
         if default_logins {
             readings.push(Box::pin(async move {
-                let reading = match (reader.read)(hub).await {
+                let started_at = crate::store::now_ms();
+                let outcome = (reader.read)(hub).await;
+                let name = outcome.name();
+                let reading = match outcome {
                     Outcome::Read(windows) => Reading::All(windows),
                     // Skipped while the agent is being read already, whose reading lands instead, or on purpose.
                     Outcome::Skipped => return,
                     Outcome::Failed if usage::busy(reader.id) => return,
                     Outcome::Failed => Reading::Unknown,
                 };
-                hub.update_usage(|usage| usage.land(reader, reader.source, None, reading));
+                tracing::debug!(agent = reader.id, outcome = name, "usage reading ended");
+                land::land_reading(hub, reader, None, reading, started_at);
             }));
         }
         for profile in listed_profiles(hub, reader) {
             readings.push(Box::pin(async move {
+                let started_at = crate::store::now_ms();
                 let guard_key = usage::profile_key(reader.id, &profile);
                 let Some(reading) = profile_reading(hub, reader, &profile, &guard_key).await else {
                     return;
                 };
-                hub.update_usage(|usage| usage.land(reader, reader.source, Some(&profile), reading));
+                land::land_reading(hub, reader, Some(&profile), reading, started_at);
             }));
         }
     }
@@ -590,7 +591,37 @@ mod tests {
         let rows = listed_profiles(&hub, &MULTI);
         assert_eq!(rows, [GOOD, BAD]);
 
+        // A failed profile probe must not borrow the healthy default login's cached windows, nor clear its rest.
+        hub.update_usage(|usage| {
+            usage.land(&MULTI, MULTI.source, None, Reading::All(vec![Window::new("seven_day", "Weekly", 0.0, None)]));
+        });
+        let failed_login = crate::agent::fallback::login::key("antigravity", None, Some(BAD));
+        let before = crate::agent::fallback::rest::record(
+            &hub.store,
+            &failed_login,
+            crate::agent::fallback::Reason::UsageLimit,
+            crate::store::now_ms() - 1,
+            None,
+        );
+        let before_model = crate::agent::fallback::rest::record_model(
+            &hub.store,
+            &failed_login,
+            "gemini-4-argon",
+            crate::agent::fallback::Reason::UsageLimit,
+            crate::store::now_ms() - 1,
+            None,
+        );
         read(&hub, vec![&MULTI]).await;
+        assert_eq!(crate::agent::fallback::rest::get(&hub.store, &failed_login, crate::store::now_ms()), before);
+        assert_eq!(
+            crate::agent::fallback::rest::model_resting(
+                &hub.store,
+                &failed_login,
+                "gemini-4-argon",
+                crate::store::now_ms()
+            ),
+            before_model
+        );
         let usage = hub.usage.locked();
         let profiles = &usage.providers.iter().find(|p| p.id == "antigravity").unwrap().login_profiles;
         let one = profiles.iter().find(|row| row.id == GOOD).unwrap();

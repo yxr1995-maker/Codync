@@ -136,26 +136,39 @@ impl Actor {
         })
     }
 
-    /// The model the turn just failed on rests on its login for `reason` (a usage limit until that model's own window
-    /// resets, when the agent reports one, or until any reset time named in `error`); every bot on that login shows it.
-    /// Its rest, unless the reason doesn't rest it.
+    /// The model the turn just failed on rests on its login for `reason` (a usage limit until the error's valid reset
+    /// time or its own still-running usage window resets); every bot on that login shows it. Its rest, unless the reason
+    /// doesn't rest it.
     pub(super) fn rest_model(&self, reason: Reason, error: &anyhow::Error, now: i64) -> Option<rest::Rest> {
-        let resets = self.model_window_reset().or_else(|| fallback::reason::parse_resets_at(&error.to_string(), now));
+        let resets =
+            fallback::reason::parse_resets_at(&error.to_string(), now).filter(|until| *until > now).or_else(|| {
+                let model = rest::model_key(&self.cfg.backend, self.cfg.model.as_deref());
+                self.model_window_reset().or_else(|| {
+                    let profile = Login::of(&self.hub.store, &self.cfg).profile;
+                    let usage = self.hub.usage.locked();
+                    let windows = usage.windows(&self.cfg.backend, profile.as_deref())?;
+                    model_window_reset(&self.cfg.backend, &model, windows, now)
+                })
+            });
         self.record_model_rest(reason, now, resets)
     }
 
-    /// When the window of the model the bot runs (Claude Code's weekly Opus one) is used up: when it resets.
+    /// When the model's own window is used up: its future reset, excluding the login's shared windows.
     pub(super) fn model_window_reset(&self) -> Option<i64> {
         let family = Family::of(&self.cfg.backend, self.cfg.model.as_deref());
         let profile = Login::of(&self.hub.store, &self.cfg).profile;
         family.and_then(Family::scoped_window).and_then(|own| {
             let usage = self.hub.usage.locked();
             let windows = usage.windows(&self.cfg.backend, profile.as_deref())?;
-            windows.iter().find(|w| w.id == own && w.percent >= USED_UP).and_then(|w| w.resets_at)
+            windows
+                .iter()
+                .find(|w| w.id == own && w.text.is_none() && w.percent >= USED_UP)
+                .and_then(|w| w.resets_at)
+                .filter(|at| *at > crate::store::now_ms())
         })
     }
 
-    /// The model the bot runs rests on its login for `reason`, until `resets` when known; every bot on it shows it.
+    /// The model the turn just failed on rests on its login for `reason`, until `resets` when known; every bot on it shows it.
     pub(super) fn record_model_rest(&self, reason: Reason, now: i64, resets: Option<i64>) -> Option<rest::Rest> {
         let login = fallback::login::of(&self.cfg);
         let model = rest::model_key(&self.cfg.backend, self.cfg.model.as_deref());
@@ -164,9 +177,86 @@ impl Actor {
         Some(rest)
     }
 
-    /// The user asked for the bot's own agent again: its own model's rest is over too.
+    /// The user asked for the bot's own agent again: its rest is over too.
     pub(in crate::agent::bot) fn clear_own_model(&self) {
         let model = rest::model_key(&self.base.backend, self.base.model.as_deref());
         rest::clear_model(&self.hub.store, &fallback::login(&self.base, 0), &model);
+    }
+}
+
+/// The latest future reset of a full window that applies to this model.
+fn model_window_reset(backend: &str, model: &str, windows: &[codync_agent::usage::Window], now: i64) -> Option<i64> {
+    crate::usage::for_model(backend, windows, model)
+        .iter()
+        .filter(|window| window.text.is_none() && window.percent >= USED_UP)
+        .filter_map(|window| window.resets_at)
+        .filter(|until| *until > now)
+        .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codync_agent::usage::Window;
+
+    #[test]
+    fn model_rest_reset_uses_the_latest_matching_future_window_only() {
+        let now = 1_000;
+        let windows = [
+            Window::new("five_hour", "5-hour", 100.0, Some(3_000)),
+            Window::new("seven_day_opus", "Opus", 100.0, Some(7_000)),
+            Window::new("seven_day_sonnet", "Sonnet", 100.0, Some(9_000)),
+            Window::new("seven_day", "Weekly", 50.0, Some(8_000)),
+        ];
+        assert_eq!(model_window_reset("claude", "claude-opus-5-5", &windows, now), Some(7_000));
+        assert_eq!(model_window_reset("claude", "sonnet", &windows, now), Some(9_000));
+        assert_eq!(model_window_reset("claude", "haiku", &windows, now), Some(3_000));
+        let default = rest::model_key("claude", None);
+        assert_eq!(model_window_reset("claude", &default, &windows, now), Some(7_000));
+        assert_eq!(model_window_reset("claude", "opus", &windows, 7_000), None);
+        let antigravity = [
+            Window::new("claude_five_hour", "Claude", 100.0, Some(4_000)),
+            Window::new("five_hour", "Gemini", 100.0, Some(8_000)),
+        ];
+        assert_eq!(model_window_reset("antigravity", "claude-sonnet-4.5", &antigravity, now), Some(4_000));
+    }
+
+    /// A login whose only full limit is one model's own weekly window is a model failure, not a login failure; a full
+    /// login-wide window makes it a login failure no matter which model runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_scoped_window_rests_the_model_and_a_full_login_window_rests_the_login() {
+        use crate::agent::bot::test_support::{turbo_cfg, turbo_test_actor};
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-model-scope-{}", uuid::Uuid::new_v4()));
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = turbo_cfg("scopes", &dir, None, false);
+        cfg.backend = "claude".into();
+        cfg.model = Some("opus".into());
+        let mut fixture = turbo_test_actor(hub.clone(), cfg, &dir, codync_network::Access::Allow, None).await;
+        let actor = &mut fixture.actor;
+        let now = crate::store::now_ms();
+        let login = fallback::login::of(&actor.cfg);
+        actor.hub.update_usage(|usage| {
+            usage.land_for_test("claude", vec![Window::new("seven_day_opus", "Opus", 100.0, Some(now + 1_800_000))]);
+        });
+        assert!(actor.model_scoped(Reason::UsageLimit, now), "only Opus is full");
+        let recorded = actor.rest_model(Reason::UsageLimit, &anyhow::anyhow!("out of usage"), now);
+        assert_eq!(recorded.map(|r| r.until), Some(now + 1_800_000));
+        assert!(rest::get(&actor.hub.store, &login, now).is_none(), "the login still answers");
+        assert!(rest::model_resting(&actor.hub.store, &login, "sonnet", now).is_none());
+        assert_eq!(fallback::model_for(&actor.hub.store, &actor.base, 0, now).as_deref(), Some("sonnet"));
+        rest::clear_model(&actor.hub.store, &login, "opus");
+
+        actor.hub.update_usage(|usage| {
+            usage.land_for_test("claude", vec![Window::new("seven_day_sonnet", "Sonnet", 100.0, None)]);
+        });
+        assert!(!actor.model_scoped(Reason::UsageLimit, now), "another model's window doesn't rest Opus");
+        actor.hub.update_usage(|usage| {
+            usage.land_for_test("claude", vec![Window::new("five_hour", "5-hour", 100.0, Some(now + 600_000))]);
+        });
+        assert!(!actor.model_scoped(Reason::UsageLimit, now), "a shared limit belongs to the login");
+        drop(fixture);
+        std::fs::remove_dir_all(&dir).expect("remove the fixture folder");
     }
 }

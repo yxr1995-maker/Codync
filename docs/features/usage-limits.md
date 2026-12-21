@@ -23,6 +23,19 @@ A check that fails (a reader's `None`, a login profile's `Reading::Unknown`) kee
 
 Adding an agent is its reader in the crate (`codync_agent::usage::<agent>`) and one row in `READERS` (`host/src/usage/services.rs`). The reader's `id` is the harness id, so a bot's `backend` finds it (`backends::harness_of`, which also answers to the registry id).
 
+## Cooldowns after a usage limit
+
+A complete, successful probe (`Reading::All`) reconciles only `usageLimit` rests of that login. Default-login
+and profile readings never clear each other's rests; a failed, partial, empty or note-only reading is not evidence
+of recovery. The probe must have started after the rest was created, so a slow check cannot clear a newer failure.
+
+A model rest uses its own reported quota (Claude's `seven_day_opus`, `seven_day_sonnet` or `seven_day_fable`;
+Antigravity's matching model/family windows), while a login rest uses only login-wide windows. Missing target
+windows leave the rest unchanged. Every target limit must be finite and below 99.5% to clear it: a full window with
+an old reset timestamp is not recovery. Full windows with future resets retime only their own rest. A `flapped`
+rest keeps its lengthened debounce, even when a probe reports headroom. Clears use the shared rest-clear path and
+notify bots using that login once; signed-out, provider-auth, credit and other failure rests are not affected.
+
 ## Login profiles
 
 An agent with signed-in [account login profiles](login-profiles.md) lists every login under its name, the default one

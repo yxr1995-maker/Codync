@@ -9,22 +9,21 @@
 
 mod flap;
 mod model;
+mod usage;
 
 pub use flap::{note_return, returning};
-pub use model::{clear_model, model_key, model_resting, model_rests, record_model};
+pub use model::{clear_model, clear_refused, model_key, model_resting, model_rests, record_model};
 
 use super::{Reason, login};
 use crate::LockExt;
 use crate::store::Store;
-use std::sync::Mutex;
-
-/// Serializes read-modify-write updates on `rest.<login>`, `back.<login>`, and `rest_model.<login>.*`
-/// so concurrent bots and background threads cannot overwrite each other's cooldowns or flap counts.
-pub(super) static REST_LOCK: Mutex<()> = Mutex::new(());
 use crate::usage::Usage;
 use codync_agent::models_chain::{self, Family};
-
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+
+/// Serializes read-modify-write updates on rest and backoff keys.
+pub(super) static REST_LOCK: Mutex<()> = Mutex::new(());
 
 const MINUTE: i64 = 60_000;
 /// Transient failures in a row rest 1, 5, 25, then 60 minutes.
@@ -147,6 +146,18 @@ fn save(store: &Store, key: &str, value: &impl Serialize) {
     }
 }
 
+/// Retimes or clears usage rests for one complete, successful login reading.
+pub fn reconcile_usage(
+    store: &Store,
+    backend: &str,
+    profile: Option<&str>,
+    windows: &[crate::usage::Window],
+    started_at: i64,
+    now: i64,
+) -> Vec<String> {
+    usage::reconcile(store, backend, profile, windows, started_at, now)
+}
+
 /// Usage-limit rests whose login's windows (`usage`, just read) now give a reset time other than their own end take
 /// it, so a rest guessed at an hour (no reset known when it began) ends when the limit really resets. The logins whose
 /// rest changed.
@@ -229,6 +240,12 @@ pub fn clear(store: &Store, login: &str) -> bool {
         tracing::warn!(login, error = format!("{error:#}"), "couldn't clear the agent's rest");
     }
     true
+}
+
+/// Shared by explicit clears and usage reconciliation inside its read/check/write transaction. Return markers
+/// (`back.<login>`) are deliberately untouched: a subsequent failure still observes the flap debounce.
+fn clear_key(db: &rusqlite::Connection, key: &str) -> anyhow::Result<bool> {
+    Ok(db.execute("DELETE FROM kv WHERE k = ?1", [key])? != 0)
 }
 
 #[cfg(test)]
@@ -421,9 +438,15 @@ mod tests {
         let mut usage = Usage::default();
         let full = codync_agent::usage::Window::new("seven_day", "Weekly", 100.0, Some(5 * UNKNOWN_RESET));
         usage.land_for_test("claude", vec![full]);
-        assert_eq!(retime(&store, &usage, 1), ["claude".to_owned()]);
+        assert_eq!(
+            reconcile_usage(&store, "claude", None, usage.windows("claude", None).expect("a reading"), 1, 1),
+            ["claude".to_owned()]
+        );
         assert_eq!(get(&store, "claude", 1).map(|r| r.until), Some(5 * UNKNOWN_RESET));
-        assert!(retime(&store, &usage, 1).is_empty(), "already on it");
+        assert!(
+            reconcile_usage(&store, "claude", None, usage.windows("claude", None).expect("a reading"), 1, 1).is_empty(),
+            "already on it"
+        );
         assert_eq!(get(&store, "codex", 1).map(|r| r.until), Some(MINUTE), "only a usage limit's rest");
     }
 
@@ -442,7 +465,10 @@ mod tests {
 
         let store = Store::open(std::path::Path::new(":memory:")).expect("a store");
         record(&store, "claude", Reason::UsageLimit, 0, Some(UNKNOWN_RESET));
-        assert!(retime(&store, &usage, 1).is_empty(), "a model's week doesn't stretch the login's rest");
+        assert!(
+            reconcile_usage(&store, "claude", None, usage.windows("claude", None).expect("a reading"), 1, 1).is_empty(),
+            "a model's week doesn't stretch the login's rest"
+        );
     }
 
     #[test]
