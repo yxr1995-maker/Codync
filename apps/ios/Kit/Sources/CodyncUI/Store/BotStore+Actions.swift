@@ -229,7 +229,7 @@ extension BotStore {
             let files = back.files(cached: Self.cachedAttachment)
             // Before the files already in the box, as its words go before the draft.
             self.addComposerFiles(files, for: key, first: true)
-            Motion.animate { self.lastRecall = Recall(draftKey: key, reply: thread == nil ? back.replyTo : nil) }
+            Motion.animate { self.lastRecall = Recall(draftKey: key, reply: thread == nil ? back.replyTo : nil, appliesReply: true) }
         }
     }
 

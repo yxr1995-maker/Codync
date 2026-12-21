@@ -122,7 +122,8 @@ function MineStatus({ entry, thread, draftKey }: { entry: Entry; thread: ThreadR
   const tr = useTr()
   const store = useStore()
   const busy = store.answering.has(entry.id) || !!entry.data.steering || store.isOffline
-  switch (entry.data.status) {
+  const phase = store.deliveryPhase(entry)
+  switch (phase ?? entry.data.status) {
     case 'queued':
       return (
         <HStack as="span" gap={2}>
@@ -136,15 +137,19 @@ function MineStatus({ entry, thread, draftKey }: { entry: Entry; thread: ThreadR
       )
     case 'sending':
       return <Text size="caption2" tone="tertiary">{tr('Sending…')}</Text>
+    case 'unconfirmed':
+      return <Text size="caption2" tone="tertiary">{tr('Delivery unconfirmed')}</Text>
     case 'failed':
+    case 'missingAttachments':
       return (
         <HStack as="span" gap={2}>
-          <Text size="caption2" weight="semibold" tone="danger" className="work-thread-mine-status">{tr('Failed to send')}</Text>
+          <Text size="caption2" weight="semibold" tone="danger" className="work-thread-mine-status">{tr(phase === 'missingAttachments' ? 'Attachments unavailable — restore and attach again' : 'Failed to send')}</Text>
           {/* Only one that never arrived can go again; one the host failed (a restart) is its record. */}
           {entry.rev === 0 && entry.data.clientNonce ? (
             <>
-              <IconButton title="Resend" icon="arrow.clockwise" size={24} disabled={store.isOffline} onClick={() => store.resendToThread(thread, entry)} />
-              <IconButton title="Delete" icon="trash" size={24} onClick={() => store.discardFromThread(entry)} />
+              <IconButton title="Resend" icon="arrow.clockwise" size={24} disabled={store.isOffline || phase === 'missingAttachments'} onClick={() => store.resendToThread(thread, entry)} />
+              {draftKey ? <IconButton title="Restore to draft" icon="arrow.uturn.backward" size={24} onClick={() => store.restoreFailed(entry, { draftKey, thread })} /> : null}
+              <IconButton title="Dismiss" icon="xmark" size={24} onClick={() => store.discardFromThread(entry)} />
             </>
           ) : null}
         </HStack>

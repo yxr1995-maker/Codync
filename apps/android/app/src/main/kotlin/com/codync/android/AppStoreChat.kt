@@ -292,7 +292,46 @@ internal class EarlierPaging {
 /** One history load per chat at a time, so a chat still loading doesn't make the one opened next wait. */
 internal fun historyKey(botId: String) = "history:$botId"
 
-fun AppStore.retry(send: PendingSend) = action("send:" + send.nonce) { deliver(send.copy(status = SendStatus.Sending, error = null)) }
+fun AppStore.retry(send: PendingSend) = action("send:" + send.nonce) {
+    if (send.files.any { !fileUsable(it) }) {
+        showError(Exception("This message's files aren't on this device anymore. Restore it and attach them again."))
+        return@action
+    }
+    deliver(send.copy(status = SendStatus.Sending, error = null))
+}
+
+/** The failed row is put back in its chat's box without sending, keeping the box's own message ID. */
+fun AppStore.restoreFailedChat(clicked: PendingSend, draftKey: String, currentReply: ReplyQuote?, restoreReply: (ReplyQuote) -> Unit) {
+    if (clicked.status != SendStatus.Failed) return
+    action("restore:" + clicked.nonce) {
+        val now = state.value
+        val failed = now.pending.firstOrNull { it.nonce == clicked.nonce }
+        val restored = failed?.let {
+            restoredDraft(it, clicked, draftKey, now.drafts[draftKey], currentReply, now.hasConfirmedChatSend(it.nonce))
+        }
+        if (restored == null) return@action
+        // Delete only the exact pending row: a same-nonce row from a newer tap must survive.
+        val discarded = withContext(Dispatchers.IO) { requireNotNull(database).discardPending(failed) }
+        if (!discarded) {
+            showError(Exception("Couldn't remove the failed message. Retry before leaving this chat."))
+            return@action
+        }
+        confirmDraftSaved(restored.draft)
+        mutableState.update { current ->
+            val before = current.pending.firstOrNull { it.nonce == clicked.nonce }
+            if (before == failed && !current.hasConfirmedChatSend(clicked.nonce)) {
+                current.copy(pending = current.pending.filterNot { it.nonce == clicked.nonce },
+                    lastRecall = Recall(draftKey, restored.reply, System.nanoTime()))
+            } else current
+        }
+        if (restored.missingAttachments) {
+            showError(Exception("Text restored. Some attachments are unavailable on this device; attach them again before sending."))
+        }
+        restored.reply?.let(restoreReply)
+        Analytics.capture(AnalyticsEvent.FailedSendRestored("chat", if (restored.missingAttachments) "missing_attachments" else "restored"))
+    }
+}
+
 fun AppStore.discard(send: PendingSend) = action("discard:" + send.nonce) {
     require(send.status == SendStatus.Failed) { "Cancel a queued message before discarding it." }
     withContext(Dispatchers.IO) { requireNotNull(database).discard(send.nonce) }

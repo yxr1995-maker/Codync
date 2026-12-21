@@ -744,6 +744,8 @@ export interface EntryData {
   /** notice: info | error */
   style?: string
   author?: string
+  /** user: text pasted into the composer before this message; kept apart from authored text for memory. */
+  pasted?: string[]
   /** user: the message this one replies to. */
   replyTo?: ReplyQuote
   reactions?: string[]

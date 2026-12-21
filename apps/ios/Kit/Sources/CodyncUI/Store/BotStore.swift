@@ -15,6 +15,11 @@ public enum SendProgress: Sendable {
     case sending, queued, delivered, failed, cancelled
 }
 
+/// Device-only presentation of a user's message delivery state; never written back to the host.
+public enum DeliveryPhase: Equatable, Sendable {
+    case sending, unconfirmed, failed, missingAttachments
+}
+
 /// One computer's mirror (bots, transcripts) for a client (iPhone app, Mac window), kept by one
 /// events stream (catch-up since `rev`, then live) over the encrypted channel.
 /// `AccountStore` holds one per computer.

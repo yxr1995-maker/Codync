@@ -249,22 +249,41 @@ struct UserBubble: View {
     }
 
     @ViewBuilder private var status: some View {
-        switch entry.data.status {
-        case "sending":
+        let phase = model.deliveryPhase(entry)
+        switch phase {
+        case .sending:
             Text(L10n.tr("Sending…")).font(.caption2).foregroundStyle(Palette.tertiary)
-        case "failed":
+        case .failed:
             HStack(spacing: 10) {
-                Text(L10n.tr("Failed to send")).foregroundStyle(Palette.danger)
-                Button(L10n.tr("Resend"), systemImage: "arrow.clockwise") { model.retry(entry, in: thread) }.labelStyle(.iconOnly).help("Resend")
-                Button(L10n.tr("Delete"), systemImage: "trash") { model.discard(entry, in: thread) }.labelStyle(.iconOnly).help("Delete")
+                Text(L10n.tr("Failed to send"))
+                    .foregroundStyle(Palette.danger)
+                Button(L10n.tr("Resend"), systemImage: "arrow.clockwise") { model.retry(entry, in: thread) }
+                    .labelStyle(.iconOnly).help("Resend")
+                if entry.id.hasPrefix("local-") {
+                    Button(L10n.tr("Restore to draft"), systemImage: "arrow.uturn.backward") { model.restoreFailed(entry, in: thread) }
+                        .labelStyle(.iconOnly).help("Restore to draft")
+                }
+                Button(L10n.tr("Delete"), systemImage: "trash") { model.discard(entry, in: thread) }
+                    .labelStyle(.iconOnly).help("Delete")
             }
             .buttonStyle(.plain)
             .font(.caption2.bold())
-        case "cancelled":
-            Text(L10n.tr("Not sent — stopped")).font(.caption2).foregroundStyle(Palette.tertiary)
-        case "waiting", "held":
+        case .missingAttachments:
             HStack(spacing: 10) {
-                Text(L10n.tr("Waiting for the computer to come online")).foregroundStyle(Palette.tertiary)
+                Text(L10n.tr("Attachments unavailable — restore and attach again"))
+                    .foregroundStyle(Palette.danger)
+                if entry.id.hasPrefix("local-") {
+                    Button(L10n.tr("Restore to draft"), systemImage: "arrow.uturn.backward") { model.restoreFailed(entry, in: thread) }
+                        .labelStyle(.iconOnly).help("Restore to draft")
+                }
+                Button(L10n.tr("Delete"), systemImage: "trash") { model.discard(entry, in: thread) }
+                    .labelStyle(.iconOnly).help("Delete")
+            }
+            .buttonStyle(.plain)
+            .font(.caption2.bold())
+        case .unconfirmed:
+            HStack(spacing: 10) {
+                Text(L10n.tr("Delivery unconfirmed")).foregroundStyle(Palette.tertiary)
                 Button(L10n.tr("Cancel"), systemImage: "xmark.circle") { model.cancelQueued(entry) }
                     .labelStyle(.iconOnly)
                     .help("Don't send")
@@ -272,10 +291,15 @@ struct UserBubble: View {
             }
             .buttonStyle(.plain)
             .font(.caption2)
-        case "delivering":
-            Text(L10n.tr("Delivered to the computer")).font(.caption2).foregroundStyle(Palette.tertiary)
-        default:
+        case nil:
+            switch entry.data.status {
+            case "cancelled":
+                Text(L10n.tr("Not sent — stopped")).font(.caption2).foregroundStyle(Palette.tertiary)
+            case "delivering":
+                Text(L10n.tr("Delivered to the computer")).font(.caption2).foregroundStyle(Palette.tertiary)
+            default:
                 EmptyView()
+            }
         }
     }
 }

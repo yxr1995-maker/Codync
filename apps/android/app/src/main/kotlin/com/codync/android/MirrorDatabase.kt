@@ -236,6 +236,13 @@ class MirrorDatabase(context: Context, directory: File, computerId: String) :
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "Couldn't save the pending message." }
     }
     @Synchronized fun discard(nonce: String) = transaction { it.delete("pending", "nonce=?", arrayOf(nonce)) }
+    /**
+     * Removes [send] only when the pending row is still byte-for-byte the one the user saw. Restore uses this rather
+     * than [discard], so a send overtaken by a newer failed attempt with the same nonce cannot be removed by a stale tap.
+     */
+    @Synchronized fun discardPending(send: PendingSend): Boolean = transaction { db ->
+        db.delete("pending", "nonce=? AND payload=?", arrayOf(send.nonce, WireJson.encodeToString(send))) > 0
+    }
     @Synchronized fun recoverInterrupted() = transaction { db ->
         pending(db).filter { it.status == SendStatus.Sending }.forEach { writePending(db, it.copy(status = SendStatus.Failed,
             error = "Sending was interrupted. Retry uses the same message ID.")) }

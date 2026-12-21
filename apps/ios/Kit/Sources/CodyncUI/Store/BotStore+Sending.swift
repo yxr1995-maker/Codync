@@ -280,6 +280,45 @@ extension BotStore {
         entry.data.attachments?.isEmpty == false && entry.data.clientNonce.flatMap { outgoingFiles[$0] } == nil
     }
 
+    /// Device-only display phase for the existing wire status.
+    public func deliveryPhase(_ entry: Entry) -> DeliveryPhase? {
+        switch entry.data.status {
+        case "sending": return .sending
+        case "waiting", "held", "delivering", "queued": return .unconfirmed
+        case "failed": return filesGone(entry) ? .missingAttachments : .failed
+        default: return nil
+        }
+    }
+
+    /// Restores a still-local failed send to its chat or thread composer without sending it.
+    /// A stale row (including one already replaced by the computer) is ignored, so a late host
+    /// acknowledgement can never be removed by an old button tap.
+    public func restoreFailed(_ entry: Entry, in thread: WorkThread? = nil) {
+        let key = thread?.draftKey ?? entry.botId
+        let current = if let thread {
+            threadEntries[thread.threadId]?.first { $0.id == entry.id }
+        } else {
+            entries[entry.botId]?.first { $0.id == entry.id }
+        }
+        guard let current, current.id == entry.id, current.id.hasPrefix("local-"), current.data.status == "failed" else { return }
+
+        let files = current.data.clientNonce.flatMap { outgoingFiles[$0] }
+        let missingAttachments = filesGone(current)
+        let pasted = composerPasted[key] ?? []
+        setComposerDraft(refill(current.data.text ?? "", keeping: composerDraft(for: key)), for: key)
+        composerPasted[key] = (current.data.pasted ?? []) + pasted
+        if let files, !files.isEmpty { addComposerFiles(files, for: key, first: true) }
+        if missingAttachments {
+            // Translation key is owned by the shared catalogs.
+            lastError = L10n.tr("Text restored. Some attachments are unavailable on this device; attach them again before sending.")
+        }
+        Motion.animate { self.lastRecall = Recall(draftKey: key, reply: thread == nil ? current.data.replyTo : nil,
+                                                  appliesReply: true, preserveNewerReply: true) }
+        discard(current, in: thread)
+        Analytics.shared.capture(.failedSendRestored(scope: thread == nil ? "chat" : "thread",
+                                                     outcome: missingAttachments ? "missing_attachments" : "restored"))
+    }
+
     public func retry(_ entry: Entry, in thread: WorkThread? = nil) {
         guard !filesGone(entry) else {
             lastError = "This message's files aren't on this device anymore. Delete it and attach them again."

@@ -239,7 +239,8 @@ private const val PR_REFRESH_MS = 2 * 60 * 1000L
                                 planShown = PlanOpen(it)
                             }
                             is ChatItem.Pending -> PendingBubble(item.send, item.groupStart, state, store, retry = { store.deliverToThread(taskId, item.send) },
-                                discard = { store.discardThreadSend(taskId, item.send.nonce) })
+                                discard = { store.discardThreadSend(taskId, item.send.nonce) },
+                                restore = { store.restoreFailedThreadSend(taskId, item.send, threadDraftKey(bot.id, taskId)) })
                             is ChatItem.Conversation -> ConversationLinkRow(item.entries, state, store)
                         }
                     }

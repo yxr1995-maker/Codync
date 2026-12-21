@@ -82,7 +82,8 @@ internal fun AppStore.receiveThreads(events: List<MirrorEvent>) = mutableState.u
 internal fun AppStore.sendToThread(botId: String, taskId: String, draftKey: String, text: String) {
     val files = state.value.drafts[draftKey]?.files.orEmpty()
     if (text.isBlank() && files.isEmpty()) return
-    val send = PendingSend(UUID.randomUUID().toString(), botId, text.trim(), System.currentTimeMillis(), files = files)
+    val send = PendingSend(UUID.randomUUID().toString(), botId, text.trim(), System.currentTimeMillis(), files = files,
+        pasted = state.value.drafts[draftKey]?.pasted.orEmpty())
     lastSentNonce = send.nonce
     mutableState.update { it.copy(drafts = it.drafts - draftKey) }
     persistDrafts()
@@ -91,6 +92,10 @@ internal fun AppStore.sendToThread(botId: String, taskId: String, draftKey: Stri
 
 /** Sends [send] to [taskId]'s thread, again too: the same nonce, so the computer never takes it twice. */
 internal fun AppStore.deliverToThread(taskId: String, send: PendingSend) {
+    if (send.status == SendStatus.Failed && send.files.any { !fileUsable(it) }) {
+        showError(Exception("This message's files aren't on this device anymore. Restore it and attach them again."))
+        return
+    }
     mutableState.update { it.holdingThreadSend(taskId, send.copy(status = SendStatus.Sending, error = null)) }
     contextScope.launch {
         try {
@@ -104,6 +109,30 @@ internal fun AppStore.deliverToThread(taskId: String, send: PendingSend) {
         catch (error: Exception) {
             mutableState.update { it.holdingThreadSend(taskId, send.copy(status = SendStatus.Failed, error = error.message ?: "Couldn't send.")) }
         }
+    }
+}
+
+/** A failed thread row is put back in its task's box without sending; the task's box takes no chat quote. */
+internal fun AppStore.restoreFailedThreadSend(taskId: String, clicked: PendingSend, draftKey: String) {
+    if (clicked.status != SendStatus.Failed) return
+    action("restore-thread:" + clicked.nonce) {
+        val now = state.value
+        val failed = now.threadSends[taskId].orEmpty().firstOrNull { it.nonce == clicked.nonce }
+        val confirmed = now.hasConfirmedThreadSend(clicked.nonce)
+        val restored = failed?.let { restoredDraft(it, clicked, draftKey, now.drafts[draftKey], null, confirmed) }
+        if (restored == null) return@action
+        confirmDraftSaved(restored.draft)
+        mutableState.update { current ->
+            val before = current.threadSends[taskId].orEmpty().firstOrNull { it.nonce == clicked.nonce }
+            if (before == failed && !current.hasConfirmedThreadSend(clicked.nonce)) {
+                current.copy(threadSends = current.withoutThreadSend(taskId, clicked.nonce).threadSends,
+                    lastRecall = Recall(draftKey, null, System.nanoTime()))
+            } else current
+        }
+        if (restored.missingAttachments) {
+            showError(Exception("Text restored. Some attachments are unavailable on this device; attach them again before sending."))
+        }
+        Analytics.capture(AnalyticsEvent.FailedSendRestored("thread", if (restored.missingAttachments) "missing_attachments" else "restored"))
     }
 }
 
