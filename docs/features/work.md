@@ -1520,17 +1520,29 @@ off and can be resumed (`agent::bot::resumable`: a restart mark under an hour ol
 works on it in a shim) stays working, and its thread's actor resumes the turn, or on macOS and Linux takes over the
 turn its agent kept working on through the restart, with no resume prompt, or the idle agent the last host left
 running with the background work the task waits on ([agents that outlive a host
-restart](../architecture/agent-shim.md)); one whose thread can't goes back to waiting once, as a task that was cut in on, and fails with
-a report the second time. An ended task's undelivered report is sent again: to the bot, or, for a routine's run,
-as its message in the chat (posted once, by its entry id) and its saved outcome. A run the box no longer holds is
+restart](../architecture/agent-shim.md)); one whose thread can't goes back to waiting within the automatic retry
+budget below. An ended task's undelivered report is sent again using its persisted `Task::chat`: its exact owning
+group/control conversation, or its own chat; a routine's run posts its message in the chat (once, by its entry id)
+and its saved outcome. Queueing a report does not acknowledge it: `Task::report` stays persisted until `reported`
+confirms delivery, so losing an in-memory room queue at restart does not lose the report. A run the box no longer holds is
 queued again if it waited, and ends `interrupted` if it ran. Thread bots whose bot is gone, or that no
 task names, are deleted. Deleting a bot deletes its box and its threads, and cancels the requests it hadn't answered.
+
+Automatic retries (`work/reliability.rs`) are limited to **two per task**, shared by eligible agent failures,
+timeouts, and restart/lost-thread recovery. Explicit stop/cancel/refusal, typed authorization/permission or invalid
+parameter errors, setup/start failures, background work, and external routine/request sources do not automatically
+retry. Budget exhaustion ends the task as failed with its report. A retry persists Waiting at the front of the box;
+the normal dispatcher admits it into a fresh thread and increments `executionRound` only when execution begins.
+`autoRetries` and `executionRound` default to zero on legacy rows. A SQLite `BEGIN IMMEDIATE` compare-and-swap commits the work-box snapshot and an owner/task/execution-round claim
+together, preventing duplicate retries for one round. Each claimed retry emits the existing `work_steered` event with
+`how: automatic_retry`, `by: host`, the task kind, and attempt count only (no task id, title, or error text). Claims use the separate `task_retry_claim:` namespace with JSON-encoded tuple identities, never `work.`.
+Changed task rows emit activity only for their distinct old/new `Task::chat` groups, after releasing the box lock.
 
 The hourly look (`work/sweep.rs`) catches what no event said. After every dispatcher pass that leaves waiting or
 working tasks, or a kept [worktree](#worktrees), in a box, one timer per bot is set for an hour later (reset by the
 next pass, none for an empty box). It also looks each kept worktree over again.
 When it fires, the host takes a dispatcher pass again, and a working task whose thread runs no turn (its actor is
-gone or idle, and nothing is about to resume) follows the restart rule: back to waiting once, then failed with a
+gone or idle, and nothing is about to resume) follows the same bounded retry budget, then fails with a
 report (`work_finished` `error: lost`). A turn that runs is never touched, however long and quiet (the
 [watchdog](#watchdog) asks the bot to look at one that seems stuck). The look is host code only: no agent is woken
 unless a task was lost.

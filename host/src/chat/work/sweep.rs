@@ -101,7 +101,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_working_task_whose_thread_is_gone_waits_again_once_then_fails() {
+    fn a_working_task_whose_thread_is_gone_retries_twice_then_fails() {
         let hub = hub();
         hub.store.save_bot(&bot("b1", "Mika", "/tmp")).expect("saved");
         // The bot's own turn runs, so the dispatcher starts nothing here: only the look itself is under test.
@@ -112,12 +112,22 @@ mod tests {
         let task = tasks::load(&hub.store, "b1").remove(0);
         assert_eq!((task.status, task.thread, task.restarted), (Status::Waiting, None, true));
 
-        let again = json!({"id": "i1", "title": "Work", "brief": "x", "status": "working", "order": 1,
-            "createdAt": 0, "thread": "thread-2", "restarted": true});
-        hub.store.kv_set(&format!("{}b1", tasks::PREFIX), &json!([again]).to_string()).expect("saved");
-        sweep(&hub, "b1");
-        let task = tasks::load(&hub.store, "b1").remove(0);
-        assert_eq!((task.status, task.result.as_deref()), (Status::Failed, Some(LOST)));
+        for retry in 1..=super::super::reliability::MAX_AUTO_RETRIES {
+            tasks::change(&hub, "b1", |tasks| {
+                tasks[0].status = Status::Working;
+                tasks[0].execution_round += 1;
+                tasks[0].thread = Some(format!("thread-{}", retry + 1));
+                Ok(())
+            })
+            .expect("start next execution");
+            sweep(&hub, "b1");
+            let task = tasks::load(&hub.store, "b1").remove(0);
+            if retry < super::super::reliability::MAX_AUTO_RETRIES {
+                assert_eq!((task.status, task.auto_retries), (Status::Waiting, retry + 1));
+            } else {
+                assert_eq!((task.status, task.result.as_deref()), (Status::Failed, Some(LOST)));
+            }
+        }
         // Nothing left to look at: no next look is set.
         arm(&hub, "b1");
         assert!(hub.work.sweeps.locked().is_empty());

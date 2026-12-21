@@ -126,6 +126,50 @@ impl Store {
         Ok(out)
     }
 
+    /// Compare-and-swap a work box and atomically claim its automatic retry rounds.
+    /// Claims use task id + execution round in SQLite and the box write is in the same transaction.
+    pub(crate) fn work_box_cas(
+        &self,
+        key: &str,
+        old: Option<&str>,
+        new: &str,
+        retry_claims: &[(String, String, u32)],
+    ) -> Result<bool> {
+        self.with_immediate(|tx| {
+            if retry_claims.iter().any(|(owner, _, _)| *owner != key.strip_prefix("work.").unwrap_or_default()) {
+                return Ok(false);
+            }
+            let current: Option<String> =
+                tx.query_row("SELECT v FROM kv WHERE k = ?1", [key], |row| row.get(0)).optional()?;
+            if current.as_deref() != old {
+                return Ok(false);
+            }
+            for (owner, task, round) in retry_claims {
+                let claim_key = format!("task_retry_claim:{}", serde_json::to_string(&(owner, task, round))?);
+                let exists: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE k = ?1)", [claim_key], |row| row.get(0))?;
+                if exists {
+                    return Ok(false);
+                }
+            }
+            match old {
+                Some(old) => {
+                    let changed =
+                        tx.execute("UPDATE kv SET v = ?3 WHERE k = ?1 AND v = ?2", rusqlite::params![key, old, new])?;
+                    anyhow::ensure!(changed == 1, "work box changed during compare-and-swap");
+                }
+                None => {
+                    tx.execute("INSERT INTO kv(k, v) VALUES(?1, ?2)", rusqlite::params![key, new])?;
+                }
+            }
+            for (owner, task, round) in retry_claims {
+                let claim_key = format!("task_retry_claim:{}", serde_json::to_string(&(owner, task, round))?);
+                tx.execute("INSERT INTO kv(k, v) VALUES(?1, ?2)", rusqlite::params![claim_key, now_ms().to_string()])?;
+            }
+            Ok(true)
+        })
+    }
+
     pub fn current_rev(&self) -> i64 {
         self.kv_get("rev").and_then(|v| v.parse().ok()).unwrap_or(0)
     }
@@ -144,6 +188,45 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_box_cas_claim_is_atomic_and_scoped_to_owner_task_and_round() {
+        let store = temp_store();
+        assert!(
+            store.work_box_cas("work.owner", None, "[]", &[("owner".into(), "task".into(), 1)]).expect("initial claim")
+        );
+        assert!(
+            !store
+                .work_box_cas("work.owner", Some("[]"), "[duplicate]", &[("owner".into(), "task".into(), 1)])
+                .expect("duplicate claim")
+        );
+        assert_eq!(store.kv_read("work.owner").expect("duplicate did not write"), Some("[]".into()));
+        assert!(
+            store
+                .work_box_cas("work.other", None, "[]", &[("other".into(), "task".into(), 1)])
+                .expect("other owner claim")
+        );
+        assert!(
+            store
+                .work_box_cas("work.owner", Some("[]"), "[other-task]", &[("owner".into(), "other-task".into(), 1)])
+                .expect("other task claim")
+        );
+        assert!(
+            !store
+                .work_box_cas("work.owner", Some("stale"), "wrong", &[("owner".into(), "task".into(), 2)])
+                .expect("stale snapshot")
+        );
+        assert_eq!(store.kv_read("work.owner").expect("read"), Some("[other-task]".into()));
+        // A stale write must not consume the next round's claim.
+        assert!(
+            store
+                .work_box_cas("work.owner", Some("[other-task]"), "[next-round]", &[("owner".into(), "task".into(), 2)])
+                .expect("next round")
+        );
+        let distinct_round =
+            format!("task_retry_claim:{}", serde_json::to_string(&("owner", "task", 2)).expect("claim key"));
+        assert!(store.kv_read(&distinct_round).expect("read claim").is_some(), "successful CAS stores its claim");
+    }
 
     pub(super) fn temp_store() -> Store {
         let dir = std::env::temp_dir().join(format!("codync-test-{}", uuid::Uuid::new_v4()));

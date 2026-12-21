@@ -292,7 +292,8 @@ pub enum Event {
     WorkFinished,
     /// A thread called a tool only its bot's chat may call (`tool`): one its tool list still offered it.
     ThreadToolRefused,
-    /// A task was moved, cut in, replaced, stopped, dropped or tried again (`how`), by the bot or the user (`by`).
+    /// A task was moved, cut in, replaced, stopped, dropped or tried again (`how`), by the bot or the user (`by`);
+    /// automatic retries carry only an enumerated task `kind` and bounded `attempt` count.
     WorkSteered,
     /// More of a bot's work took seats than its `maxThreads` (`cause`: `reopened`, the user wrote to a thread that had
     /// ended; `dispatch`, a dispatcher pass seated work past it, the bug fixed in 2.55.0), with how many past it (`over`).

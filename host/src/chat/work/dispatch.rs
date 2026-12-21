@@ -986,6 +986,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_task_is_persisted_waiting_then_readmitted_with_a_new_execution_round() {
+        let hub = hub();
+        let cfg = bot("b1", "Member", "/tmp");
+        hub.store.save_bot(&cfg).expect("bot");
+        let task = Task {
+            status: Status::Working,
+            thread: Some("old-thread".into()),
+            execution_round: 1,
+            ..Task::waiting("Retry", "brief", None, None, 0)
+        };
+        let id = task.id.clone();
+        tasks::change(&hub, "b1", |tasks| {
+            tasks.push(task);
+            Ok(())
+        })
+        .expect("save");
+        tasks::change(&hub, "b1", |tasks| {
+            assert!(
+                super::super::end(
+                    tasks,
+                    "old-thread",
+                    Outcome::Failed(super::super::Failure::TimedOut, "timeout".into())
+                )
+                .is_none()
+            );
+            Ok(())
+        })
+        .expect("retry CAS");
+        let waiting = tasks::load(&hub.store, "b1");
+        assert_eq!((waiting[0].status, waiting[0].auto_retries, waiting[0].execution_round), (Status::Waiting, 1, 1));
+        let planned = tasks::change(&hub, "b1", |tasks| plan(&hub, &cfg, tasks, None)).expect("readmit");
+        let (_, admitted) = &planned.start[0];
+        assert_eq!(admitted.id, id);
+        assert_eq!((admitted.status, admitted.auto_retries, admitted.execution_round), (Status::Working, 1, 2));
+        assert_ne!(admitted.thread.as_deref(), Some("old-thread"));
+    }
+
+    #[test]
     fn a_routines_next_run_gives_its_place_to_the_task_behind_it() {
         let hub = hub();
         let cfg = BotConfig { max_threads: Some(2), ..bot("b1", "Mika", "/tmp") };

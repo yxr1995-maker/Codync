@@ -714,11 +714,29 @@ fn decode(json: &str) -> Vec<Task> {
 // ponytail: one lock for every bot's box; a lock per bot if boxes ever change often enough to wait on each other.
 pub(super) fn change<T>(hub: &Hub, bot: &str, change: impl FnOnce(&mut Vec<Task>) -> Result<T>) -> Result<T> {
     let guard = hub.work.boxes.locked();
-    let mut tasks = load(&hub.store, bot);
+    let key = key(bot);
+    let old = hub.store.kv_read(&key)?;
+    let mut tasks = old.as_deref().map(decode).unwrap_or_default();
     let before = tasks.clone();
     let out = change(&mut tasks)?;
-    hub.store.kv_set(&key(bot), &serde_json::to_string(&tasks)?)?;
+    let mut retry_claims = Vec::new();
+    for task in &tasks {
+        if let Some(previous) = before.iter().find(|previous| previous.id == task.id)
+            && task.auto_retries > previous.auto_retries
+        {
+            retry_claims.push((bot.to_owned(), task.id.clone(), previous.execution_round));
+        }
+    }
+    let json = serde_json::to_string(&tasks)?;
+    ensure!(hub.store.work_box_cas(&key, old.as_deref(), &json, &retry_claims)?, "the work box changed concurrently");
     drop(guard);
+    for (_, task_id, _) in &retry_claims {
+        if let Some(task) = tasks.iter().find(|task| &task.id == task_id) {
+            crate::analytics::capture(hub, crate::analytics::Event::WorkSteered,
+                json!({"how": "automatic_retry", "by": "host", "kind": task.kind.as_str(), "attempt": task.auto_retries})
+                    .as_object().cloned().unwrap_or_default());
+        }
+    }
     emit_changed_group_tasks(hub, &before, &tasks);
     Ok(out)
 }
@@ -1362,6 +1380,21 @@ mod tests {
         let event = events.try_recv().expect("owning group should receive a bot event");
         assert_eq!(event["bot"]["id"], "group-a");
         assert!(events.try_recv().is_err(), "unrelated group must not be emitted");
+    }
+
+    #[test]
+    fn retry_claims_are_not_enumerated_as_work_boxes() {
+        let hub = crate::chat::calls::context::tests::hub();
+        assert!(hub.store.work_box_cas(&key("b1"), None, "[]", &[("b1".into(), "task".into(), 1)]).expect("CAS"));
+        assert_eq!(bots(&hub.store), ["b1"]);
+    }
+
+    #[test]
+    fn legacy_task_box_defaults_retry_metadata() {
+        let task = decode(r#"[{"id":"legacy","title":"t","brief":"x","status":"waiting","order":0,"createdAt":0}]"#)
+            .pop()
+            .expect("legacy task");
+        assert_eq!((task.execution_round, task.auto_retries), (0, 0));
     }
 
     #[test]

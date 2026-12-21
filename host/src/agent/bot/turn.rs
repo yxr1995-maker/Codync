@@ -732,9 +732,17 @@ impl Actor {
             if stopped {
                 Outcome::Stopped
             } else if let Some(error) = done.as_ref().err() {
-                Outcome::Failed(Failure::Agent, format!("its agent failed: {error}"))
+                if work::reliability::suppress_agent_retry(error) {
+                    Outcome::FailedPermanent(Failure::Agent, format!("its agent failed: {error}"))
+                } else {
+                    Outcome::Failed(Failure::Agent, format!("its agent failed: {error}"))
+                }
             } else if stop_reason != "end_turn" {
-                Outcome::Failed(Failure::EndedEarly, format!("it ended early ({stop_reason})"))
+                if matches!(stop_reason.as_str(), "cancelled" | "refusal") {
+                    Outcome::FailedPermanent(Failure::EndedEarly, format!("it ended early ({stop_reason})"))
+                } else {
+                    Outcome::Failed(Failure::EndedEarly, format!("it ended early ({stop_reason})"))
+                }
             } else if left.is_some() {
                 Outcome::Waiting { text: final_text.clone() }
             } else {

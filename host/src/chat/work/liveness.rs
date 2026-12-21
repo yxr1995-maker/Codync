@@ -552,14 +552,32 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // 4. Second hang on already-restarted task -> Status::Failed with Failure::Lost + notifies parent bot.
-        let stale_wall_2 = now_ms() + 20_000;
-        scan_with(&hub, Instant::now() + Duration::from_secs(20), stale_wall_2, false, test_thresholds(50)).await;
-        let after_second = tasks::load(&hub.store, "b1");
-        assert_eq!(after_second[0].status, Status::Failed);
-        assert_eq!(after_second[0].failure, Some(Failure::Lost));
-        assert_eq!(after_second[0].result.as_deref(), Some(STALE_LOST));
-        assert!(!hub.has_actor(&thread2));
+        // Each remaining retry stops the previous actor before creating a fresh execution.
+        let mut previous_thread = thread2;
+        for retry in 1..=super::super::reliability::MAX_AUTO_RETRIES {
+            scan_with(&hub, Instant::now() + Duration::from_secs(20), now_ms() + 20_000, false, test_thresholds(50))
+                .await;
+            let after = tasks::load(&hub.store, "b1");
+            assert!(!hub.has_actor(&previous_thread));
+            assert_ne!(hub.runtime(&previous_thread).status, BotStatus::Working);
+            if retry == super::super::reliability::MAX_AUTO_RETRIES {
+                assert_eq!(after[0].status, Status::Failed);
+                assert_eq!(after[0].failure, Some(Failure::Lost));
+                assert_eq!(after[0].result.as_deref(), Some(STALE_LOST));
+                break;
+            }
+            assert_eq!(after[0].auto_retries, retry + 1);
+            let next_thread = after[0].thread.clone().expect("retried onto fresh thread");
+            assert_ne!(next_thread, previous_thread);
+            previous_thread = next_thread;
+            let started = Instant::now();
+            while hub.runtime(&previous_thread).status != BotStatus::Working
+                || std::fs::read_dir(&marker_dir).expect("read").count() < usize::from(retry) + 2
+            {
+                assert!(started.elapsed() < Duration::from_secs(8), "retried thread never entered session/prompt");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

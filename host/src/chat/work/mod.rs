@@ -37,6 +37,7 @@ pub mod plan_ring;
 mod prompts;
 pub mod pull;
 mod recall;
+pub(crate) mod reliability;
 mod rename;
 pub mod reply;
 pub(crate) mod request_wait;
@@ -164,6 +165,8 @@ pub enum Outcome {
     },
     /// Why, in words for its bot.
     Failed(Failure, String),
+    /// A failure with a typed permission/parameter/auth marker that must never be retried.
+    FailedPermanent(Failure, String),
     /// The host couldn't give the task to its thread, so no agent was ever asked; why, in words for its bot.
     Undispatched(String),
     Stopped,
@@ -182,9 +185,8 @@ impl std::fmt::Display for SetupTimedOut {
 impl std::error::Error for SetupTimedOut {}
 
 impl Outcome {
-    /// Its thread's turn never began, for `error`.
     pub fn not_started(error: &anyhow::Error) -> Self {
-        Self::Failed(Failure::Start, format!("{NOT_STARTED}{error:#}"))
+        Self::FailedPermanent(Failure::Start, format!("{NOT_STARTED}{error:#}"))
     }
 
     /// A routine run went past its time limit.
@@ -218,7 +220,7 @@ pub enum Failure {
     EndedEarly,
     /// A host restart cut it off and it couldn't pick up.
     Restart,
-    /// Its thread ran no turn any more and no end ever arrived, twice (`sweep`).
+    /// Its thread ran no turn any more and no end ever arrived (`sweep`).
     Lost,
     /// It was asked for its report (`settling`) and gave none.
     NoReport,
@@ -626,7 +628,9 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
         dispatch::run(hub, &owner, Some(&thread));
         wake_waiting_bots(hub);
     };
-    if matches!(outcome, Outcome::Stopped | Outcome::Failed(..)) && liveness::is_reclaiming(hub, &cfg.id) {
+    if matches!(outcome, Outcome::Stopped | Outcome::Failed(..) | Outcome::FailedPermanent(..))
+        && liveness::is_reclaiming(hub, &cfg.id)
+    {
         return false;
     }
     rotate::release(hub, &cfg.id);
@@ -882,15 +886,18 @@ fn end_with(tasks: &mut [Task], thread: &str, outcome: Outcome, empty_ok: bool) 
     let front = tasks::front(tasks);
     let task = tasks::of_thread_mut(tasks, thread)?;
     let progress = task.progress.take();
+    let permanent = matches!(outcome, Outcome::FailedPermanent(..));
+    if let Outcome::Failed(failure, _) = &outcome
+        && reliability::should_retry(task, *failure, permanent)
+    {
+        task.set_aside(front);
+        task.progress = progress;
+        task.auto_retries = task.auto_retries.saturating_add(1);
+        task.restarted |= matches!(failure, Failure::Restart | Failure::Lost);
+        task.cut_in = true;
+        return None;
+    }
     let (status, result, failure) = match outcome {
-        // Only the bot's own work starts again: a routine run or a request done twice could act twice.
-        Outcome::Failed(Failure::Restart | Failure::Lost, _) if !task.restarted && task.source.own() => {
-            task.progress = progress;
-            task.set_aside(front);
-            task.restarted = true;
-            task.cut_in = true;
-            return None;
-        }
         // Its agent's work ended with no turn of its own after it: what the thread said last is all there is.
         Outcome::Done(text) | Outcome::Waiting { text } => {
             match report_text(task, text) {
@@ -917,7 +924,9 @@ fn end_with(tasks: &mut [Task], thread: &str, outcome: Outcome, empty_ok: bool) 
                 }
             }
         }
-        Outcome::Failed(failure, why) => (Status::Failed, Some(Err(why)), Some(failure)),
+        Outcome::FailedPermanent(failure, why) | Outcome::Failed(failure, why) => {
+            (Status::Failed, Some(Err(why)), Some(failure))
+        }
         // To its bot, and in the box, a turn that never began; only `work_finished` tells the two apart.
         Outcome::Undispatched(why) => {
             task.undispatched = true;
@@ -1534,7 +1543,7 @@ mod tests {
             (&json!("failed"), &json!("dispatch"), &json!("claude"))
         );
         assert_eq!(told["waitedMs"], json!(1), "from added to started");
-        let never = end(&mut tasks, "t2", Outcome::not_started(&error)).expect("ended");
+        let never = end(&mut tasks, "t2", Outcome::start_failed(&error)).expect("ended");
         let told = finished_properties(&never, None);
         assert_eq!((told["error"].as_str(), told.get("agent")), (Some("start"), None), "no thread, no agent");
         let unstarted = Task { started_at: None, ..never };
@@ -1544,7 +1553,7 @@ mod tests {
     #[test]
     fn setup_cut_off_by_the_time_limit_ends_as_timed_out_not_as_a_start_failure() {
         let ended = |error: anyhow::Error| match Outcome::start_failed(&error) {
-            Outcome::Failed(failure, why) => (failure, why),
+            Outcome::Failed(failure, why) | Outcome::FailedPermanent(failure, why) => (failure, why),
             _ => panic!("a turn that couldn't start fails"),
         };
         let timed_out = (Failure::TimedOut, crate::routines::TIMED_OUT.to_owned());
@@ -1556,6 +1565,8 @@ mod tests {
         );
         let other = ended(anyhow!("agent process exited"));
         assert_eq!(other, (Failure::Start, "it could not start: agent process exited".to_owned()));
+        let error = anyhow!("agent process exited");
+        assert!(matches!(Outcome::not_started(&error), Outcome::FailedPermanent(Failure::Start, _)));
     }
 
     #[test]
@@ -1654,12 +1665,16 @@ mod tests {
     }
 
     #[test]
-    fn a_task_a_restart_cut_off_waits_again_once_then_fails() {
+    fn a_task_a_restart_cut_off_waits_twice_then_fails() {
         let mut tasks = [working("a", "t1")];
-        assert!(end(&mut tasks, "t1", Outcome::Failed(Failure::Restart, CUT_OFF.into())).is_none());
-        let task = &tasks[0];
-        assert!(task.status == Status::Waiting && task.cut_in && task.thread.is_none(), "{task:?}");
-
+        for retry in 1..=2 {
+            tasks[0].status = Status::Working;
+            tasks[0].thread = Some("t1".into());
+            assert!(end(&mut tasks, "t1", Outcome::Failed(Failure::Restart, CUT_OFF.into())).is_none());
+            let task = &tasks[0];
+            assert!(task.status == Status::Waiting && task.cut_in && task.thread.is_none(), "{task:?}");
+            assert_eq!(task.auto_retries, retry);
+        }
         tasks[0].status = Status::Working;
         tasks[0].thread = Some("t2".into());
         let failed = end(&mut tasks, "t2", Outcome::Failed(Failure::Restart, CUT_OFF.into())).expect("ended");
