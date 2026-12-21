@@ -242,6 +242,8 @@ pub enum Event {
     ElicitationReplied,
     ReactionAdded,
     HandoffAnswered,
+    /// The handoff prompt was accepted and its provisional main session became current; carries no content or ids.
+    HandoffDelivered,
     RoutineSaved,
     RoutineToggled,
     RoutineDeleted,
@@ -773,6 +775,7 @@ impl Event {
             Self::ElicitationReplied => "elicitation_replied",
             Self::ReactionAdded => "reaction_added",
             Self::HandoffAnswered => "handoff_answered",
+            Self::HandoffDelivered => "handoff_delivered",
             Self::RoutineSaved => "routine_saved",
             Self::RoutineToggled => "routine_toggled",
             Self::RoutineDeleted => "routine_deleted",

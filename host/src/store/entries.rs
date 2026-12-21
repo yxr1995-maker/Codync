@@ -184,6 +184,37 @@ impl Store {
         Ok(c.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"), [id], row_entry).optional()?)
     }
 
+    /// Inserts `entry` and saves `set` kv rows in one transaction, so a crash keeps the handoff card
+    /// and its recovery record together. Existing deterministic entry ids are left untouched.
+    pub fn insert_entry_with_kv(
+        &self,
+        id: &str,
+        lane: &Lane,
+        kind: EntryKind,
+        turn: i64,
+        data: &Value,
+        set: &[(String, String)],
+    ) -> Result<(Entry, bool)> {
+        let mut c = self.db.locked();
+        let tx = c.transaction()?;
+        if let Some(entry) =
+            tx.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?"), [id], row_entry).optional()?
+        {
+            return Ok((entry, false));
+        }
+        let rev = next_rev(&tx)?;
+        let now = now_ms();
+        let added = tx.execute(&format!("INSERT INTO entries(id, bot_id, rev, kind, turn, data, created_at, updated_at) SELECT ?1, ?2, ?3, ?4, ?7, ?5, ?6, ?6 {LIVE_CHAT}"),
+            params![id, lane.chat, rev, kind.as_str(), data.to_string(), now, turn])?;
+        ensure!(added == 1, "the chat was deleted");
+        for (k, v) in set {
+            tx.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2", params![k, v])?;
+        }
+        let entry = tx.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?"), [id], row_entry)?;
+        tx.commit()?;
+        Ok((entry, true))
+    }
+
     /// Updates `entries` (each stamped with the next rev), deletes the `delete` kv rows and saves the `set` ones in one
     /// transaction, so a crash keeps all of it or none; the entries as updated.
     pub fn update_entries_kv(
@@ -191,6 +222,17 @@ impl Store {
         entries: &[(String, Value)],
         delete: &[String],
         set: &[(String, String)],
+    ) -> Result<Vec<Entry>> {
+        self.update_entries_kv_session(entries, delete, set, None)
+    }
+
+    /// The handoff's accepted prompt changes the session pointer in the same commit as its delivery record.
+    pub(crate) fn update_entries_kv_session(
+        &self,
+        entries: &[(String, Value)],
+        delete: &[String],
+        set: &[(String, String)],
+        session: Option<(&str, Option<&str>)>,
     ) -> Result<Vec<Entry>> {
         let mut c = self.db.locked();
         let tx = c.transaction()?;
@@ -210,6 +252,9 @@ impl Store {
         }
         for (k, v) in set {
             tx.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2", params![k, v])?;
+        }
+        if let Some((bot, session)) = session {
+            tx.execute("UPDATE bots SET session_id = ?2 WHERE id = ?1", params![bot, session])?;
         }
         tx.commit()?;
         Ok(updated)

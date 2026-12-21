@@ -274,6 +274,9 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         compacting: None,
         raw_prompt: false,
         handoff: None,
+        handoff_card: None,
+        pending_session: None,
+        handoff_tx: None,
         compaction_notice: None,
         dreamer,
         turn_text: None,
@@ -532,6 +535,12 @@ pub(in crate::agent::bot) struct Actor {
     raw_prompt: bool,
     /// What the next prompt carries from the conversation it starts over from.
     handoff: Option<String>,
+    /// The durable handoff card being delivered by the current prompt.
+    handoff_card: Option<String>,
+    /// A new main-session id opened for rollover but not yet accepted by its prompt.
+    pending_session: Option<String>,
+    /// Where a prompt's handoff response arrives, beside the generic turn-completion channel.
+    handoff_tx: Option<mpsc::UnboundedSender<(HandoffToken, bool)>>,
     /// The chat line of the last compaction, which a late summary fills in.
     compaction_notice: Option<String>,
     dreamer: mpsc::UnboundedSender<memory::DreamEvent>,
@@ -710,6 +719,13 @@ impl std::error::Error for PermitWaitCancelled {}
 
 type Done = Result<Value>;
 
+/// The prompt whose JSON-RPC response settles a taken rollover handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HandoffToken {
+    card: String,
+    session: String,
+}
+
 impl Actor {
     fn touch_progress(&mut self) {
         if self.turn.is_some() {
@@ -821,12 +837,22 @@ impl Actor {
         self.next_in_queue(done_tx).await;
     }
 
+    /// Settles handoffs sent immediately before a matching prompt completion, before that completion can start the
+    /// next queued turn. The sender sends to this channel before sending the corresponding `Done`.
+    pub(super) fn settle_pending_handoffs(&mut self, handoff_rx: &mut mpsc::UnboundedReceiver<(HandoffToken, bool)>) {
+        while let Ok((token, accepted)) = handoff_rx.try_recv() {
+            self.settle_accepted_handoff(&token, accepted);
+        }
+    }
+
     /// `interrupted`: the previous host process stopped a turn in the bot's chat; resume it first. `kept`: it left
     /// that turn running in the agent's shim, to take over instead.
     async fn run(mut self, rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>, kept: Option<Kept>) {
         self.cmd_rx = Some(rx);
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+        let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel::<(HandoffToken, bool)>();
         self.done_tx = Some(done_tx.clone());
+        self.handoff_tx = Some(handoff_tx);
         let mut flush_tick = tokio::time::interval(Duration::from_millis(300));
         if let Some(lane) = interrupted {
             self.take_over(lane, kept, &done_tx).await;
@@ -867,7 +893,11 @@ impl Actor {
                 }
                 Some(file) = self.files.rx.recv() => self.finish_file(file),
                 inc = recv_incoming(&mut self.conn) => self.on_incoming(inc).await,
-                Some(done) = done_rx.recv() => self.turn_ended(done, &done_tx).await,
+                Some(done) = done_rx.recv() => {
+                    self.settle_pending_handoffs(&mut handoff_rx);
+                    self.turn_ended(done, &done_tx).await;
+                }
+                Some((token, accepted)) = handoff_rx.recv() => self.settle_accepted_handoff(&token, accepted),
                 _ = flush_tick.tick() => {
                     self.flush(false);
                     // The agent's shim holds only what this host hasn't handled yet.
@@ -1075,12 +1105,13 @@ pub(crate) mod test_support {
         cfg
     }
 
-    fn write_fixture(dir: &Path, log: &Path) {
+    fn write_fixture_with(dir: &Path, log: &Path, fail_prompt: bool) {
         let script = dir.join("turbo_acp.py");
         let agy = dir.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
         let body = format!(
             r#"import json, os, sys
 log = {log:?}
+fail_prompt = {fail_python}
 turbo = "--dangerously-skip-permissions" in sys.argv
 def send(value):
     print(json.dumps({{"jsonrpc": "2.0", **value}}), flush=True)
@@ -1109,13 +1140,17 @@ for line in sys.stdin:
     elif method in ("session/set_mode", "session/set_config_option"):
         send({{"id": rid, "result": {{}}}})
     elif method == "session/prompt":
-        update = {{"sessionId": "{sid}", "update": {{"sessionUpdate": "agent_message_chunk",
-            "content": {{"type": "text", "text": "done"}}}}}}
-        send({{"method": "session/update", "params": update}})
-        send({{"id": rid, "result": {{"stopReason": "end_turn"}}}})
+        if not fail_prompt:
+            update = {{"sessionId": "{sid}", "update": {{"sessionUpdate": "agent_message_chunk",
+                "content": {{"type": "text", "text": "done"}}}}}}
+            send({{"method": "session/update", "params": update}})
+            send({{"id": rid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"id": rid, "error": {{"code": -32000, "message": "prompt refused by fixture"}}}})
     else:
         send({{"id": rid, "result": {{}}}})
 "#,
+            fail_python = if fail_prompt { "True" } else { "False" },
             log = log.display(),
             sid = SID,
         );
@@ -1152,14 +1187,37 @@ for line in sys.stdin:
     /// idle bot is when the next turn reaches it.
     pub(crate) async fn turbo_test_actor(
         hub: Arc<Hub>,
-        mut cfg: BotConfig,
+        cfg: BotConfig,
         dir: &Path,
         access: Access,
         turbo: Option<bool>,
     ) -> TurboFixture {
+        turbo_test_actor_with(hub, cfg, dir, access, turbo, false).await
+    }
+
+    /// The same fixture, with `session/prompt` answered by a JSON-RPC error after its write is logged.
+    #[cfg(test)]
+    pub(crate) async fn turbo_test_actor_with_prompt_error(
+        hub: Arc<Hub>,
+        cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+        turbo: Option<bool>,
+    ) -> TurboFixture {
+        turbo_test_actor_with(hub, cfg, dir, access, turbo, true).await
+    }
+
+    async fn turbo_test_actor_with(
+        hub: Arc<Hub>,
+        mut cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+        turbo: Option<bool>,
+        fail_prompt: bool,
+    ) -> TurboFixture {
         std::fs::create_dir_all(dir).expect("create the fixture folder");
         let log = dir.join("calls.jsonl");
-        write_fixture(dir, &log);
+        write_fixture_with(dir, &log, fail_prompt);
         let search_path = TestSearchPath::set(dir.to_path_buf());
         let running = crate::agent::login_profiles::hold(&hub.store, &cfg.backend, None).expect("hold login");
         let command = if cfg!(windows) {
@@ -1215,6 +1273,9 @@ for line in sys.stdin:
             compacting: None,
             raw_prompt: false,
             handoff: None,
+            handoff_card: None,
+            pending_session: None,
+            handoff_tx: None,
             compaction_notice: None,
             dreamer: mpsc::unbounded_channel().0,
             turn_text: None,
