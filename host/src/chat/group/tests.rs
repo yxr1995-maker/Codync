@@ -183,7 +183,7 @@ impl Room {
             "test-host".into(),
             crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
             "test-token".into(),
-            19222,
+            0,
         );
         hub.start().unwrap();
         // `a` twice: the roster deduplicates.
@@ -361,7 +361,7 @@ async fn a_side_question_conclusion_reaches_the_room_without_an_entry() {
     assert!(
         prompts("a").contains(&room_line(
             "user",
-            "<replying_to>\nBrought back from a side question:\nUse plan B\n</replying_to>"
+            &Element::new(Tag::ReplyingTo).ours("Brought back from a side question:").data("Use plan B").to_string()
         )),
         "the room line carries the side conclusion: {}",
         prompts("a")
@@ -1261,7 +1261,7 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("test.db")).unwrap();
     let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
-    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 19222);
+    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 0);
     // The member's task works in its own folder: one that exists on every system (`/tmp` is no full path on Windows).
     // Occupy the single seat so both added tasks remain Waiting under Fork's Governor.
     let member = BotConfig { cwd: dir.to_string_lossy().into_owned(), max_threads: Some(1), ..bot("a", "Alice") };
@@ -1332,7 +1332,7 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
     // The host's end line, when the member said nothing: with the result's first line.
     let crew = crate::chat::work::FromGroup { id: "g".into(), name: "Crew".into() };
     let result = Some("\nPatched the redirect in auth.rs; tests pass.\n\nDetails…");
-    work::ended(&hub, "a", &crew, &task, "Ship the fix", work::Line::Done, result);
+    work::ended(&hub, "a", &crew, &task, 2, "Ship the fix", work::Line::Done, result);
     let lines = hub.store.messages_after(&Lane::main("g"), 0, 20).unwrap();
     let line = lines.last().unwrap();
     assert_eq!(line.data["text"], "Finished: Ship the fix\n\nPatched the redirect in auth.rs; tests pass.");
@@ -1340,7 +1340,7 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
 
     // A member that left the group: the room hears nothing.
     hub.store.save_bot(&BotConfig { members: vec![], ..group }).unwrap();
-    work::ended(&hub, "a", &crew, &task, "Ship the fix", work::Line::Failed, None);
+    work::ended(&hub, "a", &crew, &task, 2, "Ship the fix", work::Line::Failed, None);
     assert_eq!(hub.store.messages_after(&Lane::main("g"), 0, 20).unwrap().len(), lines.len());
     std::fs::remove_dir_all(dir).ok();
 }
@@ -1382,6 +1382,40 @@ async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
 }
 
 #[tokio::test]
+async fn dropped_failed_group_report_stays_in_group_and_acknowledges_only_after_group_line() {
+    let room = Room::with(&["a"]);
+    let mut failure = report("t-failed", "");
+    failure.outcome = Err("Private failure details stay group-scoped".into());
+    let saved = json!([{
+        "id": "t-failed", "title": failure.title, "brief": "brief", "status": "failed", "order": 0,
+        "createdAt": 1, "endedAt": 2, "chat": {"group": {"id": room.group, "name": "Crew"}},
+        "report": failure,
+    }]);
+    room.hub.store.kv_set("work.a", &saved.to_string()).expect("persist group task outbox");
+    let speak = speak::Speak { member: "a".into(), why: speak::Why::Reports(vec![failure.clone()]) };
+    speak::dropped(&room.hub, &room.group, vec![speak]);
+    let main = Lane::main(&room.group);
+    let rows = room.hub.store.messages_after(&main, 0, 100).expect("group transcript");
+    assert!(rows.iter().any(|entry| {
+        entry.data["groupTask"]["task"] == failure.task
+            && entry.data["groupTask"]["status"] == "failed"
+            && entry.data["groupTask"]["summary"] == "Private failure details stay group-scoped"
+    }));
+    assert!(
+        room.hub.store.messages_after(&Lane::main("a"), 0, 100).expect("own transcript").is_empty(),
+        "a dropped group report must not leak into Own"
+    );
+    let saved: Value = serde_json::from_str(&room.hub.store.kv_read("work.a").unwrap().unwrap()).unwrap();
+    assert!(saved[0]["report"].is_null(), "successful group line acknowledges the durable report");
+    // Replaying the outbox after a crash between insertion and acknowledgment adds no duplicate.
+    let replay = speak::Speak { member: "a".into(), why: speak::Why::Reports(vec![failure.clone()]) };
+    speak::dropped(&room.hub, &room.group, vec![replay]);
+    let replayed = room.hub.store.messages_after(&main, 0, 100).unwrap();
+    assert_eq!(replayed.iter().filter(|entry| entry.data["groupTask"]["task"] == failure.task).count(), 1);
+    room.shutdown().await;
+}
+
+#[tokio::test]
 async fn group_stop_cancels_queued_user_messages() {
     let room = Room::new();
     let main = Lane::main(&room.group);
@@ -1405,7 +1439,7 @@ async fn group_stop_cancels_queued_user_messages() {
 }
 
 #[tokio::test]
-async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_sends_it_home() {
+async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_keeps_it_in_group() {
     let room = Room::new();
     let main = Lane::main(&room.group);
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
@@ -1416,14 +1450,14 @@ async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_sen
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(room.replies(&main).is_empty(), "the report waits its turn");
 
-    // The user writes: the report hadn't begun, so it goes to the member's own chat, and the room sees the task end.
+    // The user writes: a queued report stays in its owning group as a durable task line.
     room.send("@b hello", None).await;
     // b's prompt shows the room's BLOCK too.
     for member in ["a", "b"] {
         std::fs::write(room.dir.join(member).join("release"), "").unwrap();
     }
-    room.until(|| !room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty(), "a's own chat").await;
     room.settle().await;
+    assert!(room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty(), "no Own leak");
     let lines = room.hub.store.messages_after(&main, 0, 100).unwrap();
     assert!(lines.iter().any(|e| e.data["groupTask"]["task"] == "t1" && e.data["groupTask"]["status"] == "done"));
 
@@ -1536,7 +1570,7 @@ async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
 }
 
 #[tokio::test]
-async fn the_groups_stop_sends_a_waiting_report_home() {
+async fn the_groups_stop_keeps_a_waiting_report_in_its_group() {
     let room = Room::new();
     let main = Lane::main(&room.group);
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
@@ -1545,8 +1579,8 @@ async fn the_groups_stop_sends_a_waiting_report_home() {
     speak::report(&room.hub, "a", &crew, report("t1", "Fixed it"));
     stop(&room.hub, &room.group);
     std::fs::write(room.dir.join("a").join("release"), "").unwrap();
-    room.until(|| !room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty(), "a's own chat").await;
     room.settle().await;
+    assert!(room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty(), "no Own leak");
     let lines = room.hub.store.messages_after(&main, 0, 100).unwrap();
     assert!(lines.iter().any(|e| e.data["groupTask"]["task"] == "t1" && e.data["groupTask"]["status"] == "done"));
     room.shutdown().await;
@@ -2032,7 +2066,7 @@ async fn speak_report_acquires_and_releases_governor_slot() {
     room.until(|| room.replies(&main).len() == 1, "a completes speak reply").await;
     room.until(|| room.hub.concurrency.status().active_count == cap - 1, "speak permit released on completion").await;
 
-    // Re-saturate and stop while speak waits -> ask_member drops its waiting permit immediately and falls back home.
+    // Re-saturate and stop while speak waits: release its permit and persist the result only in this group.
     held.push(
         room.hub
             .concurrency
@@ -2042,14 +2076,13 @@ async fn speak_report_acquires_and_releases_governor_slot() {
     speak::report(&room.hub, "a", &crew, report("t2", "BLOCK hold_cancel"));
     room.until(|| room.hub.concurrency.status().waiting_count == 1, "second speak waits for slot").await;
     stop(&room.hub, &room.group);
-    let fell_back_home = || {
-        room.hub.store.messages_after(&main, 0, 100).unwrap().iter().any(|e| e.data["groupTask"]["task"] == "t2")
-            && room.hub.runtime("a").status == BotStatus::Working
-    };
-    room.until(fell_back_home, "group stop cancels waiting speak permit and falls back home").await;
+    let reported_in_group =
+        || room.hub.store.messages_after(&main, 0, 100).unwrap().iter().any(|e| e.data["groupTask"]["task"] == "t2");
+    room.until(reported_in_group, "group stop persists the waiting report in its group").await;
+    assert_ne!(room.hub.runtime("a").status, BotStatus::Working, "no private fallback turn");
+    assert!(room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap().lines().count(), 1);
-    let _ = room.hub.send_cmd("a", Cmd::Stop);
-    room.until(|| room.hub.concurrency.status().waiting_count == 0, "private fallback actor cancels cleanly").await;
+    room.until(|| room.hub.concurrency.status().waiting_count == 0, "waiting speak permit cancels cleanly").await;
     drop(held);
     assert_eq!(room.hub.concurrency.status().active_count, 0);
     room.shutdown().await;

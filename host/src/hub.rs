@@ -35,6 +35,7 @@ mod switch;
 mod sync;
 mod validate;
 pub use dot::Dot;
+pub use groups::ActivityStatus;
 pub(crate) use patch::patched;
 pub(crate) use validate::validate;
 
@@ -54,6 +55,8 @@ pub struct Runtime {
     pub status: BotStatus,
     pub activity: String,
     pub started_at: Option<i64>,
+    /// The actor's concrete turn, stamped at admission rather than inferred from later chat entries.
+    pub turn_id: Option<i64>,
     /// Where the running turn talks: its own chat or a group.
     pub lane: Option<Lane>,
     /// The user's message that started the running turn, typed in the bot's own chat; `None` for a turn a routine,
@@ -600,17 +603,26 @@ impl Hub {
         };
         if before.status != after.status
             || before.activity != after.activity
+            || before.started_at != after.started_at
+            || before.turn_id != after.turn_id
             || before.lane != after.lane
             || before.fast_mode != after.fast_mode
             || before.agent_step != after.agent_step
             || before.background != after.background
         {
             self.emit_bot(id);
-            // A group shows what its busy member is doing.
-            for lane in [&before.lane, &after.lane].into_iter().flatten() {
-                if lane.chat != id {
-                    self.emit_bot(&lane.chat);
-                }
+            // A group shows only work owned by that chat, never a member's unrelated DM or task.
+            let mut chats: std::collections::BTreeSet<String> = [&before.lane, &after.lane]
+                .into_iter()
+                .flatten()
+                .filter(|lane| lane.chat != id)
+                .map(|lane| lane.chat.clone())
+                .collect();
+            if let Some(group) = crate::chat::work::group_for_task_thread(&self.store, id) {
+                chats.insert(group);
+            }
+            for chat in chats {
+                self.emit_bot(&chat);
             }
             self.update_keep_awake();
         }

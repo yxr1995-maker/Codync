@@ -70,11 +70,13 @@ quotes itself.
   (one that passed after seeing the mention isn't asked again). Nobody named,
   and the room turn ends after the round: a member brings a teammate in by naming it, and a
   `(pass)` costs no extra rounds. Members speak one at a time; each round starts one member later.
-- A member's chat in the group lists every tool of its own chat. `message_bot` is refused there
-  (`work::acting_as`, `group_message_bot_refused`), with a message telling it to @-mention instead (a
-  [two-bot conversation](#two-bots-conversations) takes it). `send_file` and `publish_artifact` post in the room as the bot's messages, like `send_message` (the artifact is the bot's, in its Library; a file is saved with the bot's, `readFile` reads it from the room). Members @-mention each other ([bot collaboration](bot-collaboration.md)).
+- A member's chat in the group lists every tool of its own chat. `message_bot` is refused there on every target route—local bots, network peers, coding-agent sessions and cloud-assistant mailboxes—and asks it to use a group `@` mention instead. A valid `replyTo` in an active two-bot conversation remains a reply. An `@` that names no present member shows a room notice and does not broadcast or fall back to the admin. `send_file` and `publish_artifact` post in the room as the bot's messages, like `send_message` (the artifact is the bot's, in its Library; a file is saved with the bot's, `readFile` reads it from the room). Members @-mention each other ([bot collaboration](bot-collaboration.md)).
   `follow_up` works and comes back to the group ([follow-ups](follow-ups.md)); `add_task` and the rest of the box's
-  tools work as in its own chat ([starting work from a group](#starting-work-from-a-group)).
+  tools work as in its own chat ([starting work from a group](#starting-work-from-a-group)). A dropped or failed report
+  for a task started here stays in this group while the group and member remain: the host writes a `groupTask` result
+  line and acknowledges the persisted report only after that line is stored. It is never rerouted to the member's Own
+  chat just because a room turn was dropped or failed. If the group was deleted or the member left, no owning group
+  destination remains and the report falls back to the member's Own chat.
 - A group's `description` ("About") tells its members what the room is for.
 - A member answers in its **chat in the group** (`host/src/chat/group/chats.rs`), never in its
   own chat: another chat of the bot's, with the tools, rules and instructions of its own chat. It is a side row of the
@@ -176,12 +178,13 @@ recall any task of the box.
 - **The report** comes back to the member's chat in that group (`work::deliver`, `chat::group::speak::report`), where
   the member [speaks up](#speaking-up-by-itself) and tells the room how it went. When the member left the group or
   the group was deleted, the report goes to its own chat instead.
-- **The host's end line** comes only as a fallback, when the room would otherwise not see the task end: the report
-  turn said nothing (a pass, a failure, past the room's wait), the report went to the member's own chat, the task
-  ended without a report, or a waiting task was removed. It has `status` `done`, `failed` or `stopped` with `summary`,
-  the first line of its result (at most 200 characters), and the `text` "Finished: <title>", "Couldn't finish:
-  <title>" or "Stopped: <title>" plus that line (`group::work::Line`). Skipped once the group is gone or the member
-  left it.
+- **The host's end line** comes as a fallback when the room would otherwise not see the task end: the report turn said
+  nothing (a pass, failure, or past the room's wait), the report turn failed or was dropped, the task ended without a
+  report, or a waiting task was removed. The report's group line is durable: it is acknowledged only after that visible
+  line is stored, and it never leaks to Own while its group and member remain. It has `status` `done`, `failed` or
+  `stopped` with `summary`, the first line of its result (at most 200 characters), and the `text` "Finished: <title>",
+  "Couldn't finish: <title>" or "Stopped: <title>" plus that line (`group::work::Line`). Skipped once the group is gone
+  or the member left it; only then does the report fall back to Own.
 - Task lines start no room turn, and their words never @-mention anyone into one (`group::work_line`), but members
   read them as room lines; they move no member's read position in the room (`Store::last_spoke`). The apps word the
   lines in the user's language from `status` and `title` and open the member's task thread on a click or tap, its
@@ -200,16 +203,16 @@ due.
 
 - It is a room turn of its own: right away when no room turn runs, else once the running one ends (after any late
   room turn waiting). Reports waiting for the same member join one turn; only reports from that group chat do.
-- The user's next message or the group's Stop drops one that hasn't started: a dropped report goes to the member's
-  own chat, so nothing its thread found is lost, and the group gets the host's end line; a dropped follow-up is
+- The user's next message or the group's Stop drops one that hasn't started: a dropped report stays in the owning
+  group and gets the host's durable task-result line; it is not sent to the member's Own chat. A dropped follow-up is
   cancelled ("Follow-up cancelled").
 - The member speaks first. The members its words @-mention each answer once, and what they say pulls nobody else in.
   The group's Limits (rounds, replies) apply.
-- A report the member passes on gets the host's end line in the group. One whose turn failed or never ran (its group
-  chat couldn't start, a usage limit, the user wrote or pressed Stop before it began there) goes to the member's own
-  chat, with the end line in the group. One the room stopped waiting for (overdue) gets no end line: the member's
-  answer lands late. A task its report's turn adds carries the report's chain on, so the bot's pause near the usage
-  limit applies there too, its Continue notice in the group.
+- A report the member passes on gets the host's end line in the group. One whose room turn failed or was dropped while
+  its group and member remain also gets that group line, with the durable report acknowledged only after storage. It
+  does not go to Own. One the room stopped waiting for (overdue) gets no end line: the member's answer lands late. A
+  task its report's turn adds carries the report's chain on, so the bot's pause near the usage limit applies there too,
+  its Continue notice in the group.
 - A follow-up due after the member left the group, or the group was deleted, runs in the bot's own chat, its lines
   there.
 - As in any room turn: the 10-minute member wait, the group's Stop, one "done" push. For analytics (`turn_finished`'s `source`) a

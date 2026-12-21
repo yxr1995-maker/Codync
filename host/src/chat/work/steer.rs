@@ -404,7 +404,16 @@ pub fn drop_task(hub: &Arc<Hub>, bot: &str, id: &str) -> Result<()> {
         // The group it came from last heard that it started, and no report will tell it more.
         if let Some(group) = dropped.chat.group() {
             let line = crate::chat::group::work::Line::Stopped;
-            crate::chat::group::work::ended(hub, bot, group, &dropped.id, &dropped.title, line, None);
+            crate::chat::group::work::ended(
+                hub,
+                bot,
+                group,
+                &dropped.id,
+                dropped.execution_round,
+                &dropped.title,
+                line,
+                None,
+            );
         }
     }
     // A worktree it had from before it gave way goes with it, if nothing was done there; so does a thread's own folder.
@@ -439,6 +448,7 @@ pub fn retry(hub: &Arc<Hub>, bot: &str, id: &str) -> Result<()> {
         task.failure = None;
         task.cut_in = false;
         task.restarted = false;
+        task.execution_round = task.execution_round.saturating_add(1);
         Ok(())
     })?;
     // The group it came from heard how it ended: now that it starts again.

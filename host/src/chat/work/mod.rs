@@ -24,6 +24,7 @@ pub mod context_use;
 mod dispatch;
 pub mod external;
 mod fill;
+mod group_activity;
 mod leftovers;
 pub mod level;
 pub mod liveness;
@@ -57,6 +58,7 @@ mod watch;
 mod worktree;
 
 pub use dispatch::{Wait, as_side, dispatch};
+pub use group_activity::{group_for_task_thread, group_task_activities};
 pub use prompts::Writer;
 pub use prompts::{BRIEF, EACH_TURN, asked, in_thread, relayed, report_notice, report_prompt};
 pub use rename::rename;
@@ -114,6 +116,11 @@ pub const CUT_OFF: &str = "the computer's Codync restarted while it worked";
 /// Why a task whose thread's turn never began didn't finish; the error follows.
 const NOT_STARTED: &str = "it could not start: ";
 
+/// Durable identity for a task's group result line, including a manual restart's new round.
+pub(crate) fn group_result_id(group: &str, bot: &str, task: &str, round: u32) -> String {
+    format!("group-task-result:{}", json!([group, bot, task, round]))
+}
+
 /// What a task came to, for its bot.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +131,9 @@ pub struct Report {
     pub title: String,
     /// Its thread's last message; `Err` holds why it didn't finish.
     pub outcome: Result<String, String>,
+    /// Execution round of this task's completed result, so outbox replay keeps the same visible entry id.
+    #[serde(default)]
+    pub round: u32,
     pub hops: u8,
     /// The git worktree it worked in, if it had one of its own: where its changes are.
     #[serde(default)]
@@ -923,6 +933,7 @@ fn end_with(tasks: &mut [Task], thread: &str, outcome: Outcome, empty_ok: bool) 
         task: task.id.clone(),
         title: task.title.clone(),
         outcome,
+        round: task.execution_round,
         hops: task.hops,
         worktree: None,
         told: std::mem::take(&mut task.told),
@@ -1054,7 +1065,7 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
         && task.source.is_bot()
     {
         let result = task.result.as_deref();
-        crate::chat::group::work::ended(hub, bot, group, &task.id, &task.title, line, result);
+        crate::chat::group::work::ended(hub, bot, group, &task.id, task.execution_round, &task.title, line, result);
         let stopped = Err(format!("its thread \"{}\" was stopped", task.title));
         crate::chat::team::conversation::work_over(hub, bot, &group.id, &stopped, codync_network::Access::Allow);
     }
@@ -1572,6 +1583,74 @@ mod tests {
         assert!(report.result.expect("a result").len() < long.len());
         let routine = end(&mut tasks, "t2", Outcome::Done(Some(long.clone()))).expect("ended");
         assert_eq!(routine.result, Some(long), "a routine's message is posted whole");
+    }
+
+    #[tokio::test]
+    async fn persisted_group_report_replays_after_restart_until_acknowledged() {
+        use crate::chat::calls::context::tests::bot;
+        let dir = std::env::temp_dir().join(format!("codync-report-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let open = || {
+            let store = Store::open(&dir.join("test.db")).expect("store");
+            let identity = crate::remote::identity::Identity::load_or_create(&dir).expect("identity");
+            Hub::new(store, "h".into(), identity, "t".into(), 0)
+        };
+        let hub = open();
+        hub.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member");
+        let group =
+            BotConfig { kind: crate::store::BotKind::Group, members: vec!["b1".into()], ..bot("g1", "Group", "/tmp") };
+        hub.store.save_bot(&group).expect("group");
+        let mut rows = [working("b1", "t1")];
+        rows[0].chat = tasks::TaskChat::Group(FromGroup { id: "g1".into(), name: "Group".into() });
+        let (report_task, _) = end_claimed(&mut rows, "t1", Outcome::Done(Some("finished".into()))).expect("ended");
+        hub.store
+            .kv_set(&tasks::key("b1"), &serde_json::to_string(&[report_task]).expect("task JSON"))
+            .expect("persist report");
+        drop(hub);
+
+        let hub = open();
+        hub.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member remains saved");
+        hub.store.save_bot(&group).expect("group remains saved");
+        hub.set_runtime("b1", |runtime| runtime.status = crate::hub::BotStatus::Working);
+        pick_up(&hub, "b1", &HashSet::new()).expect("startup replay");
+        assert!(
+            hub.groups.reports_waiting("g1", "b1"),
+            "tasks: {:?}",
+            tasks::load(&hub.store, "b1")
+                .iter()
+                .map(|task| (&task.id, task.status, task.report.is_some(), task.chat.group().map(|group| &group.id)))
+                .collect::<Vec<_>>()
+        );
+        assert!(!hub.groups.reports_waiting("unrelated", "b1"));
+        assert!(tasks::load(&hub.store, "b1")[0].report.is_some(), "queueing is not acknowledgment");
+        // A later execution round gets a distinct visible entry id; repeating one round is replay-safe.
+        assert_ne!(group_result_id("g1", "b1", "t1", 1), group_result_id("g1", "b1", "t1", 2));
+        assert_eq!(group_result_id("g1", "b1", "t1", 2), group_result_id("g1", "b1", "t1", 2));
+
+        // A second restart before the room can persist a result replays the outbox again.
+        drop(hub);
+        let restarted = open();
+        restarted.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member remains saved");
+        restarted.store.save_bot(&group).expect("group remains saved");
+        restarted.set_runtime("b1", |runtime| runtime.status = crate::hub::BotStatus::Working);
+        pick_up(&restarted, "b1", &HashSet::new()).expect("replay again");
+        assert!(restarted.groups.reports_waiting("g1", "b1"));
+        let report = tasks::load(&restarted.store, "b1")[0].report.clone().expect("report");
+        assert!(crate::chat::group::work::ended_report(
+            &restarted,
+            "b1",
+            &FromGroup { id: "g1".into(), name: "Group".into() },
+            &report,
+            crate::chat::group::work::Line::Done,
+        ));
+        reported(&restarted, "b1", std::slice::from_ref(&report.task));
+        drop(restarted);
+        let acknowledged = open();
+        acknowledged.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member remains saved");
+        acknowledged.store.save_bot(&group).expect("group remains saved");
+        pick_up(&acknowledged, "b1", &HashSet::new()).expect("acknowledged startup");
+        assert!(!acknowledged.groups.reports_waiting("g1", "b1"));
+        assert!(tasks::load(&acknowledged.store, "b1")[0].report.is_none());
     }
 
     #[test]

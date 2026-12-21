@@ -53,6 +53,7 @@ pub(super) struct PendingAsk {
 
 #[derive(Clone)]
 struct RemoteActive {
+    id: uuid::Uuid,
     epoch: u64,
     member: String,
     activity: String,
@@ -735,6 +736,7 @@ impl Rooms {
             return;
         }
         room.remote.push(RemoteActive {
+            id: uuid::Uuid::new_v4(),
             epoch,
             member: member.to_owned(),
             activity: activity.to_owned(),
@@ -751,10 +753,15 @@ impl Rooms {
         }
     }
 
-    pub(crate) fn remote_runtime(&self, group: &str) -> Option<(String, String, i64)> {
+    /// Every remote activity in this room; callers publish a full scoped snapshot, never a delta.
+    pub(crate) fn remote_activities(&self, group: &str) -> Vec<(String, String, i64, uuid::Uuid)> {
         let rooms = self.rooms.locked();
-        let active = rooms.get(group)?.remote.iter().max_by_key(|r| r.started_at)?;
-        Some((active.member.clone(), active.activity.clone(), active.started_at))
+        rooms
+            .get(group)
+            .into_iter()
+            .flat_map(|room| &room.remote)
+            .map(|active| (active.member.clone(), active.activity.clone(), active.started_at, active.id))
+            .collect()
     }
 
     pub(super) fn member_timeout(&self) -> Duration {
@@ -770,6 +777,28 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_activity_snapshot_keeps_each_admission_independent_and_group_scoped() {
+        let rooms = Rooms::default();
+        let (turn, _) = rooms.start(&Lane::main("g"));
+        rooms.set_remote("g", turn.epoch, "a", "Reading");
+        rooms.set_remote("g", turn.epoch, "b", "Building");
+        let first = rooms.remote_activities("g");
+        assert_eq!(first.len(), 2);
+        assert!(rooms.remote_activities("other").is_empty());
+        rooms.set_remote("g", turn.epoch, "a", "Writing");
+        let update = rooms.remote_activities("g");
+        assert_eq!(update[0].3, first[0].3, "activity updates keep the same row");
+        assert_eq!(update[0].2, first[0].2, "elapsed time starts at admission");
+        rooms.clear_remote("g", turn.epoch, "a");
+        assert_eq!(rooms.remote_activities("g"), first[1..]);
+        rooms.set_remote("g", turn.epoch, "a", "New turn");
+        let next = rooms.remote_activities("g");
+        assert_ne!(next[1].3, first[0].3, "a new turn in the same room epoch has a new identity");
+        rooms.stop("g");
+        assert!(rooms.remote_activities("g").is_empty());
+    }
 
     /// Late answers wait for the room turn that runs, start a few late turns per message of the user's at most,
     /// and none after Stop.

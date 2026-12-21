@@ -56,12 +56,12 @@ impl Hub {
                 .into();
         }
         let rt = if cfg.is_group() {
+            let activities = self.group_activities(cfg);
+            let runtime = self.group_runtime_for_snapshot(cfg, &activities);
+            v["activities"] = json!(activities);
             v["remoteWorkspaceAccess"] = json!(cfg.effective_remote_workspace_access());
             // A group has no agent: Fast mode belongs to its members.
-            crate::hub::Runtime {
-                fast_mode: codync_agent::config::FastModeSupport::default(),
-                ..self.group_runtime(cfg)
-            }
+            crate::hub::Runtime { fast_mode: codync_agent::config::FastModeSupport::default(), ..runtime }
         } else {
             self.runtime.locked().get(&cfg.id).cloned().unwrap_or_default()
         };

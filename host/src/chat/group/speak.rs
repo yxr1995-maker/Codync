@@ -3,15 +3,13 @@
 //! they started in that one.
 //!
 //! It is a room turn of its own ([`Rooms::speak`](super::Rooms)): right away when none runs, else once the running one
-//! ends; reports that wait for the same member join one turn. The user's next message or Stop drops one that hasn't
-//! started: a report then goes to the member's own chat, so what its thread found is never lost, and a follow-up is
-//! cancelled. The member speaks first; who its words @-mention answer once, each, and what they say pulls nobody else
-//! in. When the member passes on a report, or the report went elsewhere, the group gets the host's line with how the
-//! task ended (`chat::group::work::ended`), so the room still sees it end; a report whose turn failed or never ran goes
-//! to the member's own chat too. A follow-up whose member left the group runs in its own chat.
-//!
-//! Two bots' conversation uses the same turns for what wakes one of them there: a request the other side sent, the
-//! reply to one it sent from there, and a thread's question. Nobody else is pulled in after them.
+//! ends; reports that wait for the same member join one turn. A dropped or failed report whose owner group and member
+//! still exist stays as a group task result, acknowledged only after its visible group line is durably stored. A removed
+//! group or departed member has no owning destination; only that case sends a report to the member's own chat. A
+//! follow-up whose member left the group runs in its own chat. The member speaks first; who its words @-mention answer
+//! once, each, and what they say pulls nobody else in. Two bots' conversation uses the same turns for what wakes one
+//! of them there: a request the other side sent, the reply to one it sent from there, and a thread's question. Nobody
+//! else is pulled in after them.
 
 use super::{Answer, Asked, GroupMember, Reply, TurnKind, ask_member, members};
 use crate::agent::bot::Cmd;
@@ -164,7 +162,13 @@ fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
     let home = outcome == Outcome::Left || matches!(speak.why, Why::Reports(_) | Why::Reply(_) | Why::Question { .. });
     captured(hub, speak.kind(), outcome, home, 0);
     match speak.why {
-        Why::Reports(reports) => hand_home(hub, &speak.member, group, reports),
+        Why::Reports(reports) => {
+            if super::chats::live(hub, group, &speak.member).is_some() {
+                deliver_group_reports(hub, &speak.member, group, reports);
+            } else {
+                hand_home(hub, &speak.member, group, reports);
+            }
+        }
         Why::FollowUp(id) if outcome == Outcome::Left => hub.routines.hand_follow_up(hub, &speak.member, &id),
         Why::FollowUp(id) => hub.routines.drop_group_follow_up(hub, &id),
         // Dropped, it is cancelled.
@@ -182,24 +186,37 @@ fn home_cmd(hub: &Hub, bot: &str, cmd: Cmd) {
     }
 }
 
-/// `reports` go to `bot`'s own chat, and `group` gets each task's line.
+/// `reports` go to `bot`'s own chat only when their owning group/member is gone.
 fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
+    if super::chats::live(hub, group, bot).is_some() {
+        deliver_group_reports(hub, bot, group, reports);
+        return;
+    }
     for report in reports {
-        ended_line(hub, bot, group, &report);
-        let (outcome, access) = (report.outcome.clone(), report.access());
+        let outcome = report.outcome.clone();
+        let access = report.access();
         home_cmd(hub, bot, Cmd::TaskReport(report));
         team::conversation::work_over(hub, bot, group, &outcome, access);
     }
 }
 
-/// The group's line with how `report`'s task ended, from `bot`.
-fn ended_line(hub: &Hub, bot: &str, group: &str, report: &Report) {
+fn deliver_group_reports(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
     let Some(from) = super::chats::live(hub, group, bot) else { return };
-    let (line, result) = match &report.outcome {
-        Ok(text) => (super::work::Line::Done, text),
-        Err(why) => (super::work::Line::Failed, why),
-    };
-    super::work::ended(hub, bot, &from, &report.task, &report.title, line, Some(result));
+    for report in reports {
+        let outcome = report.outcome.clone();
+        let access = report.access();
+        let delivered = super::work::ended_report(
+            hub,
+            bot,
+            &from,
+            &report,
+            if outcome.is_ok() { super::work::Line::Done } else { super::work::Line::Failed },
+        );
+        if delivered {
+            work::reported(hub, bot, std::slice::from_ref(&report.task));
+        }
+        team::conversation::work_over(hub, bot, group, &outcome, access);
+    }
 }
 
 fn captured(hub: &Hub, why: &str, outcome: Outcome, fell_back: bool, asked: usize) {
@@ -293,16 +310,9 @@ pub(super) async fn run(
             home_cmd(hub, &member.id, Cmd::TaskAnswer { prompt, hops, access, question: Some(asked) });
         }
         Why::Reports(reports) => match &answer {
-            // Its turn failed or never ran: it may never have seen them, so its own chat gets them.
-            _ if outcome == Outcome::Failed => hand_home(hub, &member.id, group_id, reports),
-            // It passed: the room still sees each task end. One overdue still answers in the room, late.
-            Ok(Answer::Silent) => {
-                for report in &reports {
-                    ended_line(hub, &member.id, group_id, report);
-                }
-                work::reported(hub, &member.id, &task_ids(&reports));
-            }
-            _ => work::reported(hub, &member.id, &task_ids(&reports)),
+            Ok(Answer::Spoke(_)) => work::reported(hub, &member.id, &task_ids(&reports)),
+            // No visible answer yet: persist a result line before acknowledging the outbox.
+            _ => hand_home(hub, &member.id, group_id, reports),
         },
         // A reply is marked delivered by the member, when its turn starts: the room may stop waiting first.
         Why::Request(_) | Why::Reply(_) | Why::Question { .. } | Why::FollowUp(_) => {}

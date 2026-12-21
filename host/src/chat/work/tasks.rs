@@ -494,6 +494,12 @@ pub(super) struct Task {
     /// When spawned via `add_task` during a `BotRequest` turn, the parent request's `requestId` (`delegationId`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
+    /// Durable execution round for retry claims (`task_id + execution_round`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub execution_round: u32,
+    /// Automatic retries already used; capped at two for this task's lifetime.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_retries: u8,
     /// Messages its thread sent to other threads (`peer`), which the user's limit counts.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messaged: u32,
@@ -501,6 +507,11 @@ pub(super) struct Task {
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if takes a reference")]
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's skip_serializing_if takes a reference")]
+fn is_zero_u8(n: &u8) -> bool {
     *n == 0
 }
 
@@ -606,6 +617,8 @@ impl Task {
             start_card: None,
             chat: TaskChat::Own,
             parent_request_id: None,
+            execution_round: 0,
+            auto_retries: 0,
             messaged: 0,
         }
     }
@@ -700,11 +713,42 @@ fn decode(json: &str) -> Vec<Task> {
 /// Changes `bot`'s box. One change at a time, so two can't write over each other.
 // ponytail: one lock for every bot's box; a lock per bot if boxes ever change often enough to wait on each other.
 pub(super) fn change<T>(hub: &Hub, bot: &str, change: impl FnOnce(&mut Vec<Task>) -> Result<T>) -> Result<T> {
-    let _g = hub.work.boxes.locked();
+    let guard = hub.work.boxes.locked();
     let mut tasks = load(&hub.store, bot);
+    let before = tasks.clone();
     let out = change(&mut tasks)?;
     hub.store.kv_set(&key(bot), &serde_json::to_string(&tasks)?)?;
+    drop(guard);
+    emit_changed_group_tasks(hub, &before, &tasks);
     Ok(out)
+}
+
+/// Notify only groups whose own task rows changed; own-chat tasks never fan out to any group.
+fn emit_changed_group_tasks(hub: &Hub, before: &[Task], after: &[Task]) {
+    fn snapshot(tasks: &[Task]) -> HashMap<&str, (Option<&str>, Option<Value>)> {
+        tasks
+            .iter()
+            .map(|task| {
+                (task.id.as_str(), (task.chat.group().map(|group| group.id.as_str()), serde_json::to_value(task).ok()))
+            })
+            .collect()
+    }
+    let before = snapshot(before);
+    let after = snapshot(after);
+    let mut affected = HashSet::new();
+    for task_id in before.keys().chain(after.keys()) {
+        let previous = before.get(task_id);
+        let next = after.get(task_id);
+        if previous.map(|(_, value)| value) == next.map(|(_, value)| value) {
+            continue;
+        }
+        for (group, _) in previous.into_iter().chain(next).filter_map(|(group, value)| group.map(|id| (id, value))) {
+            affected.insert(group.to_owned());
+        }
+    }
+    for group in affected {
+        hub.emit_bot(&group);
+    }
 }
 
 /// A deleted bot's box goes with it.
@@ -1281,6 +1325,44 @@ fn summary(live: &[(Status, &str, &str)], most: Option<u8>, slow: bool, whose: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_change_emits_only_groups_owned_by_changed_task_rows_after_releasing_box_lock() {
+        use crate::chat::calls::context::tests::{bot, hub};
+        use crate::chat::work::FromGroup;
+        let hub = hub();
+        hub.store.save_bot(&bot("member", "Member", "/tmp")).expect("member");
+        let group_a =
+            BotConfig { id: "group-a".into(), kind: crate::store::BotKind::Group, ..bot("group-a", "A", "/tmp") };
+        let group_b =
+            BotConfig { id: "group-b".into(), kind: crate::store::BotKind::Group, ..bot("group-b", "B", "/tmp") };
+        hub.store.save_bot(&group_a).expect("group A");
+        hub.store.save_bot(&group_b).expect("group B");
+        let own = Task::waiting("own", "brief", None, None, 0);
+        change(&hub, "member", |tasks| {
+            tasks.push(own.clone());
+            Ok(())
+        })
+        .expect("add own task");
+        let mut events = hub.events.subscribe();
+        change(&hub, "member", |tasks| {
+            tasks[0].title = "own changed".into();
+            Ok(())
+        })
+        .expect("change own task");
+        assert!(events.try_recv().is_err(), "own-chat task must not emit group activity");
+
+        let mut group_task = Task::waiting("group work", "brief", None, None, 0);
+        group_task.chat = TaskChat::Group(FromGroup { id: "group-a".into(), name: "A".into() });
+        change(&hub, "member", |tasks| {
+            tasks.push(group_task.clone());
+            Ok(())
+        })
+        .expect("add group task");
+        let event = events.try_recv().expect("owning group should receive a bot event");
+        assert_eq!(event["bot"]["id"], "group-a");
+        assert!(events.try_recv().is_err(), "unrelated group must not be emitted");
+    }
 
     #[test]
     fn only_the_bots_own_tasks_still_to_come_report_to_its_chat() {

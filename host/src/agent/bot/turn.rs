@@ -256,6 +256,7 @@ impl Actor {
             r.status = BotStatus::Working;
             r.activity = if has_permit { starting_activity } else { "Queued" }.into();
             r.started_at = Some(now_ms());
+            r.turn_id = Some(turn);
             r.lane = Some(lane.clone());
             r.message = message;
         });
@@ -318,6 +319,7 @@ impl Actor {
                 r.status = BotStatus::Idle;
                 r.activity = String::new();
                 r.started_at = None;
+                r.turn_id = None;
                 r.lane = None;
                 r.message = None;
                 r.session = None;
@@ -797,6 +799,7 @@ impl Actor {
             };
             r.activity = needs.unwrap_or_default();
             r.started_at = None;
+            r.turn_id = None;
             r.lane = None;
             r.message = None;
             r.session = None;

@@ -889,6 +889,7 @@ impl Actor {
             r.status = BotStatus::Idle;
             r.activity.clear();
             r.started_at = None;
+            r.turn_id = None;
             r.lane = None;
             r.message = None;
             r.session = None;
@@ -926,6 +927,7 @@ impl Actor {
             r.status = BotStatus::Failed;
             r.activity = "Couldn't start".into();
             r.started_at = None;
+            r.turn_id = None;
             r.lane = None;
             r.message = None;
             r.session = None;
@@ -984,6 +986,7 @@ impl Actor {
             };
             r.activity = needs.unwrap_or_else(|| if cant_hold { String::new() } else { "Couldn't start".into() });
             r.started_at = None;
+            r.turn_id = None;
             r.lane = None;
             r.message = None;
             r.session = None;
@@ -2169,6 +2172,7 @@ for line in sys.stdin:
             task: task_id.to_owned(),
             title: format!("Title {task_id}"),
             outcome: Ok("done".to_owned()),
+            round: 0,
             hops: 0,
             level: None,
             worktree: None,

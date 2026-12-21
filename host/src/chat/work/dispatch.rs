@@ -470,6 +470,7 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
             let setup = before.map(|b| tasks[b].setup.clone());
             let task = &mut tasks[at];
             task.status = Status::Working;
+            task.execution_round = task.execution_round.saturating_add(1);
             task.started_at = Some(now_ms());
             if let Standing::Join(thread) = standing {
                 task.began = began;

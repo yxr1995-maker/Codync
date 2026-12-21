@@ -5,7 +5,7 @@
 //! room turn.
 
 use crate::analytics::errors::host_error;
-use crate::chat::work::FromGroup;
+use crate::chat::work::{FromGroup, Report};
 use crate::hub::Hub;
 use crate::store::{EntryKind, Lane};
 use serde::{Deserialize, Serialize};
@@ -45,18 +45,67 @@ impl Line {
 /// the group or the member's place in it is gone.
 pub fn started(hub: &Hub, bot: &str, group: &FromGroup, task: &str, title: &str) {
     if super::chats::member_of(hub, &group.id, bot) {
-        post(hub, bot, group, task, title, Line::Started, None);
+        post(hub, bot, group, task, title, Line::Started, None, None);
     }
 }
 
 /// Member `bot`'s task from `group` ended (`line`, `result`) and the member said nothing of it there (its report's
 /// turn passed or failed, the report went to its own chat, or there was none): the group's line with how, unless the
 /// group or the member's place in it is gone.
-pub fn ended(hub: &Hub, bot: &str, group: &FromGroup, task: &str, title: &str, line: Line, result: Option<&str>) {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task identity, execution round, display line and optional outcome form one notification"
+)]
+pub fn ended(
+    hub: &Hub,
+    bot: &str,
+    group: &FromGroup,
+    task: &str,
+    round: u32,
+    title: &str,
+    line: Line,
+    result: Option<&str>,
+) {
+    let _ = ended_fallible(hub, bot, group, task, round, title, line, result);
+}
+
+/// Fallible group-task notification; `false` leaves a persisted report pending for replay.
+pub(crate) fn ended_report(hub: &Hub, bot: &str, group: &FromGroup, report: &Report, line: Line) -> bool {
+    let result = match &report.outcome {
+        Ok(text) => text,
+        Err(why) => why,
+    };
+    ended_fallible(hub, bot, group, &report.task, report.round, &report.title, line, Some(result))
+}
+
+/// Fallible group-task notification; `false` leaves a persisted report pending for replay.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group task notification carries its identity and rendered result together"
+)]
+pub(crate) fn ended_fallible(
+    hub: &Hub,
+    bot: &str,
+    group: &FromGroup,
+    task: &str,
+    round: u32,
+    title: &str,
+    line: Line,
+    result: Option<&str>,
+) -> bool {
     if !super::chats::member_of(hub, &group.id, bot) {
-        return;
+        return false;
     }
-    post(hub, bot, group, task, title, line, result.and_then(summary));
+    post(
+        hub,
+        bot,
+        group,
+        task,
+        title,
+        line,
+        result.and_then(summary),
+        Some(crate::chat::work::group_result_id(&group.id, bot, task, round)),
+    )
 }
 
 /// The first line of a task's result, short enough for the group.
@@ -72,7 +121,17 @@ fn summary(result: &str) -> Option<String> {
 
 /// Writes member `bot`'s line about `task` in `group`, as its message there: a room line members read too, which
 /// starts no room turn.
-fn post(hub: &Hub, bot: &str, group: &FromGroup, task: &str, title: &str, line: Line, summary: Option<String>) {
+#[expect(clippy::too_many_arguments, reason = "stores the task marker, summary and idempotency key in one group entry")]
+fn post(
+    hub: &Hub,
+    bot: &str,
+    group: &FromGroup,
+    task: &str,
+    title: &str,
+    line: Line,
+    summary: Option<String>,
+    result_id: Option<String>,
+) -> bool {
     let text = match &summary {
         Some(summary) => format!("{}\n\n{summary}", line.text(title)),
         None => line.text(title),
@@ -83,11 +142,18 @@ fn post(hub: &Hub, bot: &str, group: &FromGroup, task: &str, title: &str, line: 
     }
     let data = json!({"text": text, "final": true, "author": bot, "groupTask": marker});
     let lane = Lane::main(&group.id);
-    if hub.add_entry(&lane, EntryKind::Agent, hub.store.max_turn(&group.id), &data).is_none() {
+    let id = result_id.unwrap_or_else(|| format!("group-task-result:{}", json!([group.id, bot, task, line])));
+    let saved = if line == Line::Started {
+        hub.add_entry(&lane, EntryKind::Agent, hub.store.max_turn(&group.id), &data).is_some()
+    } else {
+        hub.add_entry_once(&id, &lane, EntryKind::Agent, hub.store.max_turn(&group.id), &data).is_ok()
+    };
+    if !saved {
         host_error!(hub, "couldn't post a group task's line", group = group.id, bot, line = format!("{line:?}"));
-        return;
+        return false;
     }
     hub.emit_bot(&group.id);
+    true
 }
 
 /// The group line `status` of a task that ended so.
