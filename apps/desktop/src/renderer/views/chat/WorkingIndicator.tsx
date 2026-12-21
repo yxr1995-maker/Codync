@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { needsYou, type Bot, type Entry, type GroupActivity } from '@shared/models'
 import { Reveal } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -10,16 +10,17 @@ import { useTr } from '../../lib/use-language'
 import { useFollowEnd } from './follow-end'
 import { Nested, TraceRow } from './TraceView'
 import { nestedSteps } from './trace-turns'
+import { advancePresentation, applySnapshot, emptyPresentation, nextWake, scopeActivities, type ActivityPresentation, type ActivityScope } from './activity-presentation'
 
 /** The bot's current activity and elapsed time; with thinking details on (Settings), a click unfolds the turn's steps. */
-export function WorkingIndicator({ bot, steps }: { bot: Bot; steps: Entry[] }) {
+export function WorkingIndicator({ bot, steps, scope }: { bot: Bot; steps: Entry[]; scope?: ActivityScope | null }) {
   const tr = useTr()
   const [details] = usePref(prefs.thinkingDetails)
   const waiting = needsYou(bot)
   const [expanded, setExpanded] = useState(false)
   const open = details && expanded
   if (bot.kind === 'group' && bot.activities !== null && bot.activities !== undefined) {
-    return <GroupActivities activities={bot.activities} />
+    return <GroupActivities activities={bot.activities} scope={scope ?? { groupId: bot.id }} />
   }
   const status = (
     <HStack as="span" gap={8} className="working-status">
@@ -51,12 +52,13 @@ export function WorkingIndicator({ bot, steps }: { bot: Bot; steps: Entry[] }) {
   )
 }
 
-/** Render the Host's complete group-scoped snapshot; each turn/task has its own stable key and timer. */
-function GroupActivities({ activities }: { activities: GroupActivity[] }) {
+/** Render the scoped Host snapshot. Each row has its stable id, and phrase/exit holds prevent flashes. */
+function GroupActivities({ activities, scope }: { activities: readonly GroupActivity[]; scope: ActivityScope }) {
   const tr = useTr()
+  const state = useActivityPresentation(activities, scope)
   return (
     <VStack align="flex-start" gap={6} className="agent-inset">
-      {activities.map((item) => {
+      {state.shown.map((item) => {
         const waiting = item.status === 'needsYou'
         return (
           <div key={item.id} className="working">
@@ -74,6 +76,38 @@ function GroupActivities({ activities }: { activities: GroupActivity[] }) {
       })}
     </VStack>
   )
+}
+
+/** One timer per visible group: deadlines are absolute, so a render delay can't restart an 800 ms hold. */
+function useActivityPresentation(snapshot: readonly GroupActivity[] | null, scope: ActivityScope): ActivityPresentation {
+  const scoped = useMemo(() => scopeActivities(snapshot, scope), [
+    snapshot,
+    scope.groupId,
+    scope.taskId,
+    scope.memberId,
+  ])
+  const key = scoped === null ? 'legacy' : JSON.stringify(scoped.map((item) => [item.id, item.status, item.title, item.activity]))
+  const [state, setState] = useState<ActivityPresentation>(emptyPresentation)
+  const latest = useRef({ scoped, state, now: Date.now() })
+  latest.current = { scoped, state, now: Date.now() }
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const apply = () => {
+      const next = applySnapshot(latest.current.scoped, latest.current.state, Date.now())
+      latest.current.state = next
+      if (next !== state) setState(next)
+      const wake = nextWake(next)
+      if (wake !== null) timer = setTimeout(() => {
+        const advanced = advancePresentation(latest.current.state, Date.now())
+        latest.current.state = advanced
+        setState(advanced)
+        apply()
+      }, Math.max(0, wake - Date.now()))
+    }
+    apply()
+    return () => { if (timer) clearTimeout(timer) }
+  }, [key])
+  return state
 }
 
 /** The turn's thinking, narration, tool calls and plan in a bounded box that follows new steps until the reader scrolls

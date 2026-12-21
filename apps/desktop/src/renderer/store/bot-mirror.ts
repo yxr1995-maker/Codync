@@ -37,6 +37,7 @@ import { trNow } from '../lib/tr-now.ts'
 import { resolveRemoteMember, type RemoteMemberInfo } from '../lib/remote-members.ts'
 import { ThreadTranscripts } from './thread-transcripts'
 import { OlderThreads, type OlderThread } from './older-threads'
+import { WorkProcessStore } from './work-process.ts'
 import type { AgentModels } from '@shared/agent-models'
 
 export type Connection =
@@ -96,6 +97,8 @@ export class BotMirror extends Observable {
   /** An update asked of this computer from here while it's behind; cleared once its version changes. */
   hostUpdate: HostUpdate | null = null
   bots = new Map<string, Bot>()
+  /** Process text from bot snapshots, delivered to views once per frame. Entries stay on the mirror's own path. */
+  readonly process = new WorkProcessStore()
   entries = new Map<string, Entry[]>()
   private threadTranscripts = new ThreadTranscripts()
   /** Ended threads from before the last day, listed on the Threads page (`hello.threadKeepDays` hosts). */

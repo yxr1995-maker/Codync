@@ -11,6 +11,7 @@ import { ThinkingOrb } from '../../components/ThinkingOrb'
 import { botAccentClass, botAccentStyle } from '../../lib/bot-theme'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
+import { useWorkProcess } from '../../store/work-process'
 import { WORK_MARK, WorkDot, type WorkMark } from './WorkMark'
 import { contextLine, type WorkTask } from '@shared/work'
 import {
@@ -103,6 +104,8 @@ export function SessionFlowView({
 }) {
   const tr = useTr()
   const store = useStore()
+  // Bot snapshots arrive at stream speed; this map changes once per frame instead of on every store notification.
+  const allBots = useWorkProcess(store.process)
   const [filter, setFilter] = useState<SessionFlowFilter>('all')
   const [expandedSteps, setExpandedSteps] = useState<ReadonlySet<string>>(() => new Set())
   const [expandedTasks, setExpandedTasks] = useState<ReadonlySet<string>>(() => new Set())
@@ -169,13 +172,13 @@ export function SessionFlowView({
         entries,
         conversations,
         members,
-        allBots: store.bots,
+        allBots,
         artifacts: store.artifacts.byId,
         kanban,
         maxTurns: showAllTurns ? 48 : undefined,
         session: group ? undefined : { taskId: thread?.id },
       }),
-    [bot, conversations, entries, group, kanban, members, showAllTurns, store.artifacts.byId, store.bots, thread?.id],
+    [bot, conversations, entries, group, kanban, members, showAllTurns, store.artifacts.byId, allBots, thread?.id],
   )
 
   const filteredTasks = useMemo(
@@ -503,7 +506,7 @@ export function SessionFlowView({
             accessory={<Text size="caption" tone="tertiary" tabular>{model.peers.length}</Text>}
           >
             {model.peers.map((peer) => {
-              const peerBot = peer.botId ? store.bots.get(peer.botId) : undefined
+              const peerBot = peer.botId ? allBots.get(peer.botId) : undefined
               const interactive = Boolean(
                 (peer.conversationId && openConversation)
                 || (peer.botId && peer.kind !== 'conversation' && openBot)
@@ -595,7 +598,7 @@ export function SessionFlowView({
             )}
           >
             {model.turns.map((turn) => {
-              const speakerBot = turn.speakerBotId ? store.bots.get(turn.speakerBotId) : undefined
+              const speakerBot = turn.speakerBotId ? allBots.get(turn.speakerBotId) : undefined
               return (
                 <div
                   key={turn.turn}
@@ -728,7 +731,7 @@ export function SessionFlowView({
                   {turn.handoffs.length > 0 ? (
                     <div className="session-flow-handoffs">
                       {turn.handoffs.map((h) => {
-                        const linkedBot = store.bots.get(h.id)
+                        const linkedBot = allBots.get(h.id)
                         return (
                           <button
                             key={`${turn.turn}-${h.entryId}`}

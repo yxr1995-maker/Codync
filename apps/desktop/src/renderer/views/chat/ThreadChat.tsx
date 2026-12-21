@@ -247,7 +247,7 @@ export function ThreadChat({ bot, task, openChat, keepsPanel = false }: { bot: B
           row={row}
           working={<>
             {failed ? <ThreadReadFailed error={error} retry={retry} /> : null}
-            <WorkingTransition bot={working} visible={live} steps={steps} />
+            <WorkingTransition bot={working} visible={live} steps={steps} scope={bot.kind === 'group' ? { groupId: bot.id, taskId: task.id } : null} />
           </>}
         />
         <div className="composer-dock" ref={dock}>
