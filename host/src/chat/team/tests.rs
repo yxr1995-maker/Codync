@@ -33,12 +33,15 @@ impl Fixture {
             .unwrap();
             store.save_bot(&cfg).unwrap();
         }
-        let hub = Hub::new(
+        // No API listener is started by Hub::start; port zero also keeps generated
+        // fixture URLs away from a running host. Plugins belong to this fixture.
+        let hub = Hub::with_plugins_root(
             store,
             "test-host".into(),
             crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
             "test-token".into(),
-            19222,
+            0,
+            dir.join("plugins"),
         );
         hub.start().unwrap();
         let f = Self { hub, dir };
@@ -994,6 +997,93 @@ async fn a_reply_turn_takes_its_replies_and_is_marked_running_in_one_write() {
     assert!(f.hub.store.unrelayed_replies().unwrap().is_empty());
     assert!(f.hub.store.kv_get(&relaying_key(&notice.id)).is_none());
     assert_eq!(f.hub.store.kv_get("turn.inflight.other").as_deref(), Some("42"));
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reciprocal_admission_is_atomic_and_cancelled_edges_can_be_retried() {
+    let f = Fixture::new();
+    f.sending("b");
+    let a = f.hub.store.bot("a").unwrap().unwrap().config;
+    let b = f.hub.store.bot("b").unwrap().unwrap().config;
+    let conversation = conversation::between(&f.hub, &a, Side::Bot(&b)).unwrap();
+    f.hub.groups.hold_for_test(&Lane::main(&conversation.id));
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let handles: Vec<_> = [("a", "b"), ("b", "a")]
+        .into_iter()
+        .map(|(from, to)| {
+            let hub = Arc::clone(&f.hub);
+            let barrier = Arc::clone(&barrier);
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let _entered = runtime.enter();
+                barrier.wait();
+                (from, to, call(&hub, from, from, "message_bot", &json!({"botId":to, "message":"simultaneous"})))
+            })
+        })
+        .collect();
+    barrier.wait();
+    let outcomes: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|(_, _, result)| result.is_ok()).count(), 1);
+    let (from, to, failure) = outcomes.iter().find(|(_, _, result)| result.is_err()).unwrap();
+    assert!(failure.as_ref().unwrap_err().to_string().contains("cycle"));
+    assert_eq!(f.hub.store.open_requests().unwrap().len(), 1, "rejection persisted no request");
+    for bot in ["a", "b"] {
+        assert_eq!(
+            f.hub
+                .store
+                .history(bot, i64::MAX, 100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.data.get("botMessage").is_some())
+                .count(),
+            1,
+            "rejection wrote no extra link"
+        );
+    }
+    let receipt = outcomes.iter().find_map(|(_, _, result)| result.as_ref().ok()).unwrap();
+    drop(f.hub.team.take(receipt["requestId"].as_str().unwrap()));
+    assert!(f.hub.store.open_requests().unwrap().is_empty());
+    let retry = call(&f.hub, from, from, "message_bot", &json!({"botId":to, "message":"after cleanup"})).unwrap();
+    drop(f.hub.team.take(retry["requestId"].as_str().unwrap()));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_long_group_handoff_keeps_full_text_at_each_delivery_boundary() {
+    let f = Fixture::new();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "group-handoff", "kind": "group", "name": "Handoff", "members": ["a", "b"]
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&group).unwrap();
+    let long = format!("START_ASSIGNMENT {} FINAL_ASSIGNMENT", "x".repeat(8000));
+    let result = call(
+        &f.hub,
+        "a",
+        "a",
+        "message_group",
+        &json!({
+            "groupId": "group-handoff", "message": long, "mentions": ["b"]
+        }),
+    )
+    .unwrap();
+    let entry = f.hub.store.entry(result["entryId"].as_str().unwrap()).unwrap();
+    assert_eq!(entry.data["text"], long);
+    assert_eq!(entry.data["botMessage"], Value::Null);
+    let links = f.hub.store.history("a", i64::MAX, 20).unwrap();
+    let preview = links.iter().find(|e| e.data["delegationId"] == entry.id);
+    assert!(preview.is_none(), "group handoff has no private link preview");
+    f.until(|| f.prompts_of("b").iter().any(|prompt| prompt.contains(&long))).await;
+    let receipt = f.message(&long).unwrap();
+    f.until(|| f.ended(&receipt, "completed")).await;
+    let request = f.request(&receipt);
+    assert_eq!(request.data["text"], long);
+    for link in f.links(&receipt) {
+        assert_eq!(link.data["botMessage"]["text"], long, "the delivered payload is not its preview");
+        assert!(link.data["text"].as_str().unwrap().len() < long.len(), "only the link preview is clipped");
+    }
+    assert!(f.prompts_of("b").iter().any(|prompt| prompt.contains(&long)));
     f.shutdown().await;
 }
 

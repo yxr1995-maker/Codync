@@ -56,8 +56,14 @@ quotes itself.
   room ("The room stopped after {count} rounds, its limit in the group's settings.", or replies) and
   `group_turn_limited`. An independent safety ceiling of 50 rounds or replies also stops relaying and leaves an explicit notice; its analytics uses only the fixed `safetyRounds` / `safetyReplies` category and count.
 - Who answers the first round: the members the user @-mentioned (full name, name without
-  spaces, or first word; `@all` / `@everyone`) or replied to, or everyone if none is. A reply to
-  a member's message counts like `@`-mentioning it.
+  spaces, or first word; `@all` / `@everyone`) or replied to. With no explicit target, the room's
+  reply policy chooses its configured default responder (admin, then lead, then first eligible member);
+  `mention` policy leaves the message unanswered instead. Structured mentions and visible prose mentions
+  are normalized once at admission; code, quoted blocks, links, email-like boundaries and longer-name
+  prefixes do not route. A reply to a member's message counts like @-mentioning it. The shared group rules
+  stay at the front of each member prompt; roster, purpose, roles and workspace context are sent only when
+  their content hash changes, with the acknowledged epoch recorded only after the actor accepts the prompt.
+  Older room history is summarized with its head and tail and the room-message id remains the retrieval handle.
 - Typing `@` lists the group's members above the box, filtered by what follows it: each row shows
   the face, name and description, in the same list as the `/` commands
   ([marketplace](marketplace.md#commands)). On the desktop, with the caret at the end of the
@@ -69,7 +75,9 @@ quotes itself.
   (a member's `@all` / `@everyone`: all the others) and who haven't spoken or been asked since
   (one that passed after seeing the mention isn't asked again). Nobody named,
   and the room turn ends after the round: a member brings a teammate in by naming it, and a
-  `(pass)` costs no extra rounds. Members speak one at a time; each round starts one member later.
+  `(pass)` costs no extra rounds. Explicit targets are dispatched concurrently up to the group's
+  reply/concurrency limits; only when no target is explicit does the configured default responder apply.
+  Eligible idle slots may be backfilled while an earlier member is still working.
 - A member's chat in the group lists every tool of its own chat. `message_bot` is refused there on every target route—local bots, network peers, coding-agent sessions and cloud-assistant mailboxes—and asks it to use a group `@` mention instead. A valid `replyTo` in an active two-bot conversation remains a reply. An `@` that names no present member shows a room notice and does not broadcast or fall back to the admin. `send_file` and `publish_artifact` post in the room as the bot's messages, like `send_message` (the artifact is the bot's, in its Library; a file is saved with the bot's, `readFile` reads it from the room). Members @-mention each other ([bot collaboration](bot-collaboration.md)).
   `follow_up` works and comes back to the group ([follow-ups](follow-ups.md)); `add_task` and the rest of the box's
   tools work as in its own chat ([starting work from a group](#starting-work-from-a-group)). A dropped or failed report
@@ -286,3 +294,6 @@ group create/edit (name, members), Stop in a group calls `stop` with the group i
 
 Slack-style reply threads were removed for quote replies; [threads for teams](../plans/threads-for-teams.md)
 lists where their code lived and how to bring it back.
+
+
+Long bot-to-bot handoffs keep their full text in the conversation request and `botMessage.text`; a short link-row preview is not the assignment delivered to the recipient.

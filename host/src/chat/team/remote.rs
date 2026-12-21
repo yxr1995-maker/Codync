@@ -3306,26 +3306,27 @@ mod waiting_tests {
         let desk_slot = crate::network::attach_test_node(&desk_hub, "home", "home", desk_node);
         let laptop_slot = crate::network::attach_test_node(&laptop_hub, "home", "home", laptop_node);
 
-        // Give peers a moment to exchange directory / offered agents.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let peers = laptop_slot.node.peers().await.unwrap_or_default();
-                if peers.iter().any(|p| p.name == "desk" && p.agents.iter().any(|a| a.id == "reviewer")) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("paired network directory should sync");
-
         let reviewer_rx = desk_hub.attach_bot_for_test("reviewer");
         let mika_rx = laptop_hub.attach_bot_for_test("mika");
         laptop_hub.team.start_turn("mika", crate::chat::team::Turn::Chat(0));
+        hold_remote_requests(&desk_hub);
         tokio::spawn(listen(desk_hub.clone(), "home".into(), desk_inbox));
         tokio::spawn(listen(laptop_hub.clone(), "home".into(), laptop_inbox));
 
         (root, laptop_hub, desk_hub, mika_rx, reviewer_rx, laptop_slot, desk_slot)
+    }
+
+    /// These tests drive the recipient themselves. Reserve its conversation's
+    /// coordinator before delivery, so it cannot consume/end the request first.
+    fn hold_remote_requests(hub: &Arc<Hub>) {
+        let reviewer = hub.store.bot("reviewer").unwrap().unwrap().config;
+        let conversation = super::super::conversation::between(
+            hub,
+            &reviewer,
+            Side::Peer { id: "mika@laptop", name: "Mika on laptop" },
+        )
+        .unwrap();
+        hub.groups.hold_for_test(&Lane::main(&conversation.id));
     }
 
     async fn take_team_request(
@@ -3588,6 +3589,7 @@ mod waiting_tests {
         let mut mika_rx = laptop_hub.attach_bot_for_test("mika");
         let mut reviewer_rx = desk_hub.attach_bot_for_test("reviewer");
         laptop_hub.team.start_turn("mika", crate::chat::team::Turn::Chat(0));
+        hold_remote_requests(&desk_hub);
         tokio::spawn(listen(laptop_hub.clone(), "home".into(), laptop_inbox));
 
         let to = match laptop_hub.network.recipient("reviewer@desk").unwrap() {

@@ -423,6 +423,11 @@ impl Actor {
         self.prompt_id = Some(answer.id());
         self.prompt_sent = Some(sent);
         self.last_progress = Some(Instant::now());
+        if let Some(turn) = self.active_group.as_mut()
+            && let Err(error) = crate::chat::group::remember_context(&self.hub, turn)
+        {
+            tracing::warn!(error = format!("{error:#}"), "could not acknowledge room context");
+        }
         if std::mem::take(&mut self.relay.handing_off) {
             self.handed_off(true);
         }
@@ -1564,6 +1569,7 @@ mod tests {
                 member_gen: 0,
                 fresh: false,
                 reply: tx,
+                context: None,
                 answers: Vec::new(),
                 since: None,
                 after_seq: None,
@@ -1607,6 +1613,7 @@ mod tests {
             member_gen: 0,
             fresh: false,
             reply: tx,
+            context: None,
             answers: Vec::new(),
             since: None,
             after_seq: None,

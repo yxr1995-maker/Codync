@@ -22,8 +22,11 @@
 pub mod chats;
 #[cfg(test)]
 mod concurrency;
+mod prompt_state;
 mod rooms;
+mod route;
 pub mod speak;
+mod summary;
 pub mod work;
 
 use crate::agent::bot::{Cmd, NoticeStyle};
@@ -206,6 +209,8 @@ pub struct GroupTurn {
     pub fresh: bool,
     /// The reply the room sees, or `None` for a pass.
     pub reply: oneshot::Sender<Result<Option<String>>>,
+    /// Hash context snapshot acknowledged only after the actor's prompt submission succeeds.
+    pub(crate) context: Option<prompt_state::Context>,
     /// The user's message the room turn answers: one a voice call carried makes the reply the call's (`chat::calls`).
     pub answers: Vec<String>,
     /// A bot-initiated turn (`message_group`): the `seq` of the entry that triggered it (`None`: user's last message).
@@ -422,7 +427,7 @@ async fn dispatch_member_inner(
             if !member_current(&ctx.hub, &ctx.lane, ctx.epoch, &member.id, ctx.member_gen) {
                 return MemberOutcome::skipped(member);
             }
-            let (prompt, shown) = match ask(
+            let (prompt, shown, context) = match ask(
                 &ctx.hub,
                 &ctx.group,
                 &ctx.members,
@@ -455,6 +460,7 @@ async fn dispatch_member_inner(
                 member_gen: ctx.member_gen,
                 fresh,
                 reply,
+                context: Some(context),
                 answers: trigger_answers,
                 since: ctx.since,
                 after_seq: ctx.after_seq,
@@ -475,7 +481,7 @@ async fn dispatch_member_inner(
             ) {
                 return MemberOutcome { fused: Some(reason), ..MemberOutcome::skipped(member) };
             }
-            let (prompt, shown) = match ask(
+            let (prompt, shown, _context) = match ask(
                 &ctx.hub,
                 &ctx.group,
                 &ctx.members,
@@ -587,12 +593,28 @@ pub(crate) fn effective_limit(hub: &Hub, group_id: &str) -> usize {
     hub.concurrency.effective_group_limit(configured)
 }
 
+fn entry_route(entry: &Entry, members: &[GroupMember], admin_id: &str, use_default: bool) -> route::Envelope {
+    route::read(&entry.data)
+        .unwrap_or_else(|| route::admit(members, entry_kind(entry), &entry.data, admin_id, use_default))
+}
+
 fn entry_explicitly_targets_member(entry: &Entry, member: &GroupMember) -> bool {
-    let has_structured =
-        entry.data["directed"] == true && entry.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
-    entry.data["replyTo"]["author"] == member.id.as_str()
-        || specific_mention_in_data(entry, member)
-        || (!has_structured && entry.data["text"].as_str().is_some_and(|t| names(t, member)))
+    let route = entry_route(entry, std::slice::from_ref(member), "", false);
+    route.explicit && !route.all && route.targets.contains(&member.id)
+}
+
+/// Normalize before persistence; never re-interpret a saved route on replay or roster changes.
+pub(crate) fn normalize_route(hub: &Hub, cfg: &BotConfig, kind: EntryKind, data: &mut Value) {
+    if !cfg.is_group()
+        || !matches!(kind, EntryKind::User | EntryKind::Agent)
+        || (kind == EntryKind::Agent && data["final"] == false)
+        || route::read(data).is_some()
+    {
+        return;
+    }
+    let meta = stored_meta(hub, &cfg.id);
+    let route = route::admit(&members(hub, cfg), kind, data, &meta.admin_id, meta.reply_policy != ReplyPolicy::Mention);
+    data["route"] = json!(route);
 }
 
 fn ask_priority(hub: &Hub, ask: &rooms::PendingAsk, member: &GroupMember) -> crate::concurrency::Priority {
@@ -718,78 +740,9 @@ fn targets_for_entry(hub: &Hub, cfg: &BotConfig, entry: &Entry) -> Vec<String> {
 
 /// Returns textual @-handles that are not present members. The same `names` matcher used for dispatch is
 /// authoritative, including CJK adjacency, display-name aliases, remote qualification, and file boundaries.
+#[cfg(test)]
 fn unmatched_text_mentions(members: &[GroupMember], text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
-    let mut out = Vec::new();
-    for (at, _) in lower.match_indices('@') {
-        if at > 0 && lower[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-        {
-            continue; // email address or a qualified handle's second @
-        }
-        let matched = members.iter().any(|member| {
-            let mut known = handles(&member.name);
-            if let MemberKind::Remote { address, .. } = &member.kind {
-                known.push(member.id.to_lowercase());
-                known.push(address.agent.to_lowercase());
-            }
-            known.into_iter().any(|handle| {
-                let needle = format!("@{handle}");
-                let end = at.saturating_add(needle.len());
-                lower.get(at..end).is_some_and(|candidate| {
-                    candidate.eq_ignore_ascii_case(&needle) && mention_boundary(&lower, end, handle.contains('@'))
-                })
-            })
-        });
-        if matched {
-            continue;
-        }
-        let tail = &lower[at + 1..];
-        let end = tail
-            .char_indices()
-            .find_map(|(i, c)| {
-                (c.is_whitespace()
-                    || matches!(
-                        c,
-                        ',' | '，'
-                            | '!'
-                            | '！'
-                            | '?'
-                            | '？'
-                            | ':'
-                            | '：'
-                            | ';'
-                            | '；'
-                            | '('
-                            | ')'
-                            | '['
-                            | ']'
-                            | '「'
-                            | '」'
-                    ))
-                .then_some(i)
-            })
-            .unwrap_or(tail.len());
-        let raw = &tail[..end];
-        let qualified = raw.contains('@');
-        let looks_email = qualified && raw.rsplit_once('@').is_some_and(|(_, domain)| domain.contains('.'));
-        if raw.is_empty()
-            || looks_email
-            || raw.eq_ignore_ascii_case("all")
-            || raw.eq_ignore_ascii_case("everyone")
-            || raw.contains('/')
-            || raw.contains('\\')
-            || (raw.contains('.')
-                && raw
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())))
-        {
-            continue;
-        }
-        if !out.iter().any(|seen: &String| seen.eq_ignore_ascii_case(raw)) {
-            out.push(raw.to_owned());
-        }
-    }
-    out
+    route::missing(members, text)
 }
 
 /// Adds one visible notice for an active textual mention that cannot route to a present member.
@@ -797,20 +750,29 @@ fn notify_unmatched_text_mentions(
     hub: &Hub,
     group_id: &str,
     lane: &Lane,
-    members: &[GroupMember],
+    _members: &[GroupMember],
     entry: &Entry,
 ) -> bool {
     if !matches!(entry.kind.as_str(), "user" | "agent") || work_line(entry) {
         return false;
     }
-    let Some(text) = entry.data.get("text").and_then(Value::as_str) else { return false };
-    let missing = unmatched_text_mentions(members, text);
+    let missing = route::read(&entry.data).map_or_else(Vec::new, |route| route.missing);
     if missing.is_empty() {
         return false;
     }
-    let handles = missing.iter().map(|handle| format!("@{handle}")).collect::<Vec<_>>().join(", ");
+    let handles = missing
+        .iter()
+        .filter(|handle| !handle.is_empty())
+        .map(|handle| format!("@{handle}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = if handles.is_empty() {
+        format!("有 {} 个提及无法匹配群成员；请检查成员名称或使用群内 @ 提及。", missing.len())
+    } else {
+        format!("提及无法匹配群成员 {handles}；请检查成员名称或使用群内 @ 提及。")
+    };
     let data = json!({
-        "text": format!("未找到群成员 {handles}；请检查成员名称或使用群内 @ 提及。"),
+        "text": text,
         "style": NoticeStyle::Error,
         "sourceEntryId": entry.id,
     });
@@ -841,18 +803,6 @@ pub fn should_queue_message(hub: &Hub, cfg: &BotConfig, data: &Value) -> bool {
     hub.groups.should_queue(&cfg.id, &targets, limit)
 }
 
-fn specific_mention_in_data(entry: &Entry, member: &GroupMember) -> bool {
-    let Some(arr) = entry.data.get("mentions").and_then(Value::as_array) else {
-        return false;
-    };
-    let remote = matches!(member.kind, MemberKind::Remote { .. });
-    arr.iter().filter_map(Value::as_str).any(|target| {
-        !target.eq_ignore_ascii_case("all")
-            && !target.eq_ignore_ascii_case("everyone")
-            && if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }
-    })
-}
-
 /// Rule b: resolves who `steer()` cancels and dispatches to:
 /// 1. Configured `group_meta.admin_id` (if valid member)
 /// 2. Group's `lead` bot
@@ -865,12 +815,55 @@ fn resolve_steer_targets(members: &[GroupMember], admin_id: &str, entry: &Entry)
     if let Some(lead) = members.iter().find(|m| m.lead) {
         return vec![lead.id.clone()];
     }
-    let specific: Vec<String> =
-        members.iter().filter(|m| entry_explicitly_targets_member(entry, m)).map(|m| m.id.clone()).collect();
-    if !specific.is_empty() {
-        return specific;
+    let route = entry_route(entry, members, "", false);
+    if route.explicit && !route.all {
+        return route.targets.into_iter().filter(|id| members.iter().any(|member| member.id == *id)).collect();
     }
     members.first().map(|m| vec![m.id.clone()]).unwrap_or_default()
+}
+
+/// Claims durably before synchronous room admission, then records completion. An interrupted claim is retryable:
+/// room state is process-local, and the in-process ledger also prevents re-admission if the completion write fails.
+fn admit_dispatch<T>(hub: &Hub, id: &str, admit: impl FnOnce() -> T) -> Option<T> {
+    use crate::LockExt as _;
+    let mut admitted = hub.groups.dispatch.locked();
+    let entry = hub.store.entry(id)?;
+    if entry.data["routeDispatched"] == true {
+        admitted.remove(id);
+        return None;
+    }
+    if admitted.contains(id) {
+        if complete_dispatch(hub, id) {
+            admitted.remove(id);
+        }
+        return None;
+    }
+    if let Err(error) = hub.edit_entry(id, |entry| {
+        entry.data["routeDispatch"] = json!("claimed");
+        Ok(true)
+    }) {
+        tracing::warn!(entry = id, error = format!("{error:#}"), "couldn't claim group route dispatch");
+        return None;
+    }
+    let result = admit();
+    if !complete_dispatch(hub, id) {
+        admitted.insert(id.to_owned());
+    }
+    Some(result)
+}
+
+fn complete_dispatch(hub: &Hub, id: &str) -> bool {
+    match hub.edit_entry(id, |entry| {
+        entry.data["routeDispatch"] = json!("complete");
+        entry.data["routeDispatched"] = true.into();
+        Ok(true)
+    }) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(entry = id, error = format!("{error:#}"), "couldn't complete group route dispatch");
+            false
+        }
+    }
 }
 
 /// Dispatches an already-`sent` user entry (`entry_id`) into the room's slot pool without cancelling peers.
@@ -887,19 +880,21 @@ pub fn dispatch_sent(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, entry_id: &s
     let meta = stored_meta(hub, &group.id);
     let targets = targets_for_entry(hub, group, &entry);
     let group_members = members(hub, group);
-    let unmatched_mention = entry.kind == EntryKind::User.as_str()
-        && notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, &entry);
-    let (spawn_epoch, dropped, _budget_id) =
-        hub.groups.dispatch_asks(&lane, &targets, Some(entry_id), None, entry.seq, true, conversation);
-    speak::dropped(hub, &group.id, dropped);
-    if targets.is_empty() && meta.reply_policy == ReplyPolicy::Mention && !unmatched_mention {
-        let data = json!({
-            "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
-            "style": NoticeStyle::Info,
-        });
-        hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&group.id), &data);
+    let Some((spawn_epoch, dropped, _budget_id)) = admit_dispatch(hub, entry_id, || {
+        let unmatched_mention = entry.kind == EntryKind::User.as_str()
+            && notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, &entry);
+        if targets.is_empty() && meta.reply_policy == ReplyPolicy::Mention && !unmatched_mention {
+            let data = json!({
+                "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
+                "style": NoticeStyle::Info,
+            });
+            hub.add_entry(&lane, EntryKind::Notice, hub.store.max_turn(&group.id), &data);
+        }
+        hub.groups.dispatch_asks(&lane, &targets, Some(entry_id), None, entry.seq, true, conversation)
+    }) else {
         return;
-    }
+    };
+    speak::dropped(hub, &group.id, dropped);
     if let Some(epoch) = spawn_epoch {
         spawn_coordinator(hub, group.id.clone(), lane, epoch);
     }
@@ -940,31 +935,36 @@ pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
         notify_group_runtime(hub, group);
         return;
     }
-    let active_entries: Vec<Entry> = hub
+    let Some(entry) = hub
         .store
         .messages_after(&lane, seq - 1, HISTORY_LINES)
         .unwrap_or_default()
         .into_iter()
-        .filter(is_active_group_entry)
-        .collect();
+        .find(|entry| entry.seq == seq && is_active_group_entry(entry))
+    else {
+        return;
+    };
     let meta = stored_meta(hub, &group.id);
     let group_members = members(hub, group);
-    for entry in &active_entries {
-        notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, entry);
-    }
-    let targets: Vec<String> = responders(&group_members, &active_entries, meta.reply_policy, &meta.admin_id)
-        .into_iter()
-        .map(|m| m.id.clone())
-        .collect();
-    let (spawn_epoch, dropped, _) = hub.groups.dispatch_asks(
-        &lane,
-        &targets,
-        None,
-        Some(seq),
-        seq.saturating_sub(1),
-        false,
-        group.conversation.is_some(),
-    );
+    let targets: Vec<String> =
+        responders(&group_members, std::slice::from_ref(&entry), meta.reply_policy, &meta.admin_id)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+    let Some((spawn_epoch, dropped, _)) = admit_dispatch(hub, &entry.id, || {
+        notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, &entry);
+        hub.groups.dispatch_asks(
+            &lane,
+            &targets,
+            None,
+            Some(seq),
+            seq.saturating_sub(1),
+            false,
+            group.conversation.is_some(),
+        )
+    }) else {
+        return;
+    };
     speak::dropped(hub, &group.id, dropped);
     if let Some(epoch) = spawn_epoch {
         spawn_coordinator(hub, group.id.clone(), lane, epoch);
@@ -1672,7 +1672,7 @@ pub(super) enum Answer {
 }
 
 /// Asks `member` in `lane` for its turn (`asked`) and waits for it, at most the member timeout.
-#[allow(clippy::too_many_arguments, reason = "unified local/remote room turn dispatch preserves hooks and speak")]
+#[expect(clippy::too_many_arguments, reason = "unified local/remote room turn dispatch preserves hooks and speak")]
 pub(super) async fn ask_member(
     hub: &Arc<Hub>,
     group: &BotConfig,
@@ -1722,6 +1722,7 @@ pub(super) async fn ask_member(
     if !current(hub, lane, epoch) {
         return Ok(Answer::Unheard);
     }
+    let member_gen = hub.groups.member_gen(lane, epoch, &member.id).unwrap_or(0);
     let mut local_meta: Option<(String, String)> = None;
     let answer = match &member.kind {
         MemberKind::Local(cfg) => {
@@ -1770,7 +1771,7 @@ pub(super) async fn ask_member(
                     }
                 }
             }
-            let (prompt, shown) =
+            let (prompt, shown, context) =
                 ask(hub, group, &members, member, lane, fresh, trigger_entry, after_seq, what.lead.as_deref())?;
             asked.insert(member.id.clone(), shown);
             let (reply, answer) = oneshot::channel();
@@ -1784,9 +1785,10 @@ pub(super) async fn ask_member(
                 prompt,
                 shown,
                 epoch,
-                member_gen: 0,
+                member_gen,
                 fresh,
                 reply,
+                context: Some(context),
                 answers,
                 since,
                 after_seq,
@@ -1798,7 +1800,7 @@ pub(super) async fn ask_member(
             answer
         }
         MemberKind::Remote { target, .. } => {
-            let (prompt, shown) =
+            let (prompt, shown, _context) =
                 ask(hub, group, &members, member, lane, false, trigger_entry, after_seq, what.lead.as_deref())?;
             asked.insert(member.id.clone(), shown);
             let target = match target.clone() {
@@ -1824,7 +1826,7 @@ pub(super) async fn ask_member(
                 &target,
                 lane,
                 epoch,
-                0,
+                member_gen,
                 &prompt,
             ) {
                 Ok(answer) => answer,
@@ -2255,7 +2257,7 @@ pub fn refresh(hub: &Hub, turn: &mut GroupTurn, me: &str) -> Result<()> {
     let members = members(hub, &group);
     let me = members.iter().find(|m| m.id == me).ok_or_else(|| anyhow!("no longer in the group"))?;
     let trigger_entry = (turn.since.is_none()).then(|| turn.answers.first().cloned()).flatten();
-    (turn.prompt, turn.shown) = ask(
+    let (prompt, shown, context) = ask(
         hub,
         &group,
         &members,
@@ -2266,6 +2268,9 @@ pub fn refresh(hub: &Hub, turn: &mut GroupTurn, me: &str) -> Result<()> {
         turn.after_seq,
         turn.asked.lead.as_deref(),
     )?;
+    turn.prompt = prompt;
+    turn.shown = shown;
+    turn.context = Some(context);
     if let Some(seq) = turn.since {
         let trigger: Vec<Entry> = hub
             .store
@@ -2281,13 +2286,21 @@ pub fn refresh(hub: &Hub, turn: &mut GroupTurn, me: &str) -> Result<()> {
     Ok(())
 }
 
+/// Acknowledge only the context snapshot that the member's actor successfully submitted.
+pub(crate) fn remember_context(hub: &Hub, turn: &mut GroupTurn) -> Result<()> {
+    if let Some(context) = turn.context.take() {
+        prompt_state::remember(hub, &context)?;
+    }
+    Ok(())
+}
+
 pub(super) fn group(hub: &Hub, id: &str) -> Result<BotConfig> {
     Ok(hub.store.bot(id)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("group deleted"))?.config)
 }
 
 /// `me`'s prompt for a turn in the room, and the newest message it shows (its `seq`). `fresh`: its group chat's
 /// session is new. `lead`: what it speaks up about ([`speak`]).
-#[allow(clippy::too_many_arguments, reason = "room turn prompt context mirrors member_prompt inputs")]
+#[expect(clippy::too_many_arguments, reason = "room turn prompt context mirrors member_prompt inputs")]
 fn ask(
     hub: &Hub,
     group: &BotConfig,
@@ -2298,9 +2311,10 @@ fn ask(
     trigger_entry: Option<&str>,
     after_seq: Option<i64>,
     lead: Option<&str>,
-) -> Result<(String, i64)> {
+) -> Result<(String, i64, prompt_state::Context)> {
     let shown = hub.store.messages_after(lane, 0, 1)?.last().map_or(0, |e| e.seq);
-    Ok((member_prompt(hub, group, members, me, lane, fresh, trigger_entry, after_seq, lead)?, shown))
+    let (prompt, context) = member_prompt(hub, group, members, me, lane, fresh, trigger_entry, after_seq, lead)?;
+    Ok((prompt, shown, context))
 }
 
 fn remote_member(hub: &Hub, raw_id: &str) -> Option<GroupMember> {
@@ -2453,64 +2467,37 @@ fn responders<'a>(
     let sender =
         messages.first().filter(|e| e.kind == EntryKind::Agent.as_str()).and_then(|e| e.data["author"].as_str());
     let eligible: Vec<&GroupMember> = members.iter().filter(|m| sender.is_none_or(|s| m.id != s)).collect();
-    let explicit_directed = messages.iter().any(|e| e.data["directed"] == true);
-    let has_structured_mentions =
-        |e: &Entry| e.data["directed"] == true && e.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
-    let unmatched_text_mention = messages.iter().any(|e| {
-        matches!(e.kind.as_str(), "user" | "agent")
-            && !work_line(e)
-            && !has_structured_mentions(e)
-            && e.data["text"].as_str().is_some_and(|text| !unmatched_text_mentions(members, text).is_empty())
-    });
-    let everyone = messages.iter().any(|e| {
-        if has_structured_mentions(e) {
-            mentions_everyone_in_data(e)
-        } else {
-            mentions_everyone_in_data(e) || e.data["text"].as_str().is_some_and(names_everyone)
-        }
-    });
-    let entry_targets = |e: &Entry, m: &GroupMember| {
-        e.data["replyTo"]["author"] == m.id.as_str()
-            || mentioned_in_data(e, m)
-            || (!has_structured_mentions(e) && e.data["text"].as_str().is_some_and(|t| names(t, m)))
-    };
-    let named: Vec<&GroupMember> =
-        eligible.iter().copied().filter(|m| messages.iter().any(|e| entry_targets(e, m))).collect();
-    if everyone {
-        eligible
-    } else if explicit_directed || !named.is_empty() || unmatched_text_mention {
-        // An explicit but absent @ target is a failed directed request, not a broadcast/admin fallback.
-        named
-    } else {
-        match policy {
-            ReplyPolicy::Auto => eligible,
-            ReplyPolicy::Mention => Vec::new(),
-            ReplyPolicy::Admin => {
-                let admin: Vec<&GroupMember> = eligible.iter().copied().filter(|m| m.id == admin_id).collect();
-                if admin.is_empty() { eligible } else { admin }
-            }
-        }
+    let routes: Vec<route::Envelope> =
+        messages.iter().map(|entry| entry_route(entry, members, admin_id, policy != ReplyPolicy::Mention)).collect();
+    let explicit_targets: HashSet<String> = routes
+        .iter()
+        .filter(|route| route.explicit && !route.all)
+        .flat_map(|route| route.targets.iter().cloned())
+        .collect();
+    if !explicit_targets.is_empty() {
+        return eligible.into_iter().filter(|member| explicit_targets.contains(&member.id)).collect();
     }
+    if routes.iter().any(|route| route.all) {
+        return eligible;
+    }
+    if routes.iter().any(|route| route.explicit) {
+        return Vec::new();
+    }
+    if policy == ReplyPolicy::Mention {
+        return Vec::new();
+    }
+    eligible
+        .iter()
+        .copied()
+        .find(|member| member.id == admin_id)
+        .or_else(|| eligible.iter().copied().find(|member| member.lead))
+        .or_else(|| eligible.first().copied())
+        .into_iter()
+        .collect()
 }
 
-fn mentions_everyone_in_data(entry: &Entry) -> bool {
-    entry.data.get("mentions").and_then(Value::as_array).is_some_and(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .any(|target| target.eq_ignore_ascii_case("all") || target.eq_ignore_ascii_case("everyone"))
-    })
-}
-
-fn mentioned_in_data(entry: &Entry, member: &GroupMember) -> bool {
-    let Some(arr) = entry.data.get("mentions").and_then(Value::as_array) else {
-        return false;
-    };
-    let remote = matches!(member.kind, MemberKind::Remote { .. });
-    arr.iter().filter_map(Value::as_str).any(|target| {
-        target.eq_ignore_ascii_case("all")
-            || target.eq_ignore_ascii_case("everyone")
-            || if remote { target.eq_ignore_ascii_case(&member.id) } else { target == member.id }
-    })
+fn entry_kind(entry: &Entry) -> EntryKind {
+    if entry.kind == EntryKind::Agent.as_str() { EntryKind::Agent } else { EntryKind::User }
 }
 
 /// Who answers in a later round: the members another member @-mentioned or listed in `mentions` since the user's last
@@ -2528,14 +2515,12 @@ pub(super) fn cited<'a>(
         let Some(author) = e.data["author"].as_str() else { continue };
         let at = seen.entry(author).or_default();
         *at = (*at).max(e.seq);
-        let structured_only =
-            e.data["directed"] == true && e.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
-        let text = e.data["text"].as_str().unwrap_or_default();
-        let everyone = mentions_everyone_in_data(e) || (!structured_only && names_everyone(text));
-        for member in members
-            .iter()
-            .filter(|m| m.id != author && (everyone || mentioned_in_data(e, m) || (!structured_only && names(text, m))))
-        {
+        let route = route::read(&e.data);
+        let targets = route.as_ref().map_or(&[][..], |route| route.targets.as_slice());
+        for member in members.iter().filter(|m| m.id != author && targets.contains(&m.id)) {
+            if !route.as_ref().is_some_and(|route| route.explicit) {
+                continue;
+            }
             cited_at.insert(&member.id, e.seq);
         }
     }
@@ -2553,24 +2538,14 @@ fn work_line(e: &Entry) -> bool {
 
 /// The members other than `author` that `text` @-mentions (all of them on `@all` / `@everyone`).
 fn named_by<'a>(members: &'a [GroupMember], author: &str, text: &str) -> impl Iterator<Item = &'a GroupMember> {
-    let everyone = names_everyone(text);
-    members.iter().filter(move |m| m.id != author && (everyone || names(text, m)))
+    let data = json!({"text":text,"author":author});
+    let route = route::admit(members, EntryKind::Agent, &data, "", false);
+    members.iter().filter(move |m| route.explicit && m.id != author && route.targets.contains(&m.id))
 }
 
-/// `@all` or `@everyone` in `text`.
-fn names_everyone(text: &str) -> bool {
-    mentions(text, "all") || mentions(text, "everyone")
-}
-
-/// `member` @-mentioned in `text`.
+/// A textual mention, parsed by the same lexer used at admission.
 pub(crate) fn names(text: &str, member: &GroupMember) -> bool {
-    let bare_match = |h: &str| mentions_bare(text, h);
-    if let MemberKind::Remote { address, .. } = &member.kind {
-        return mentions(text, &member.id.to_lowercase())
-            || bare_match(&address.agent.to_lowercase())
-            || handles(&member.name).iter().any(|h| bare_match(h));
-    }
-    handles(&member.name).iter().any(|h| mentions(text, h))
+    route::names(text, member)
 }
 
 /// Ways to @-mention a bot: its full name, without spaces, or its first word (lowercased).
@@ -2598,16 +2573,6 @@ fn mention_boundary(text: &str, end: usize, reject_at: bool) -> bool {
         _ => true,
     };
     member_boundary && file_boundary
-}
-
-/// `@handle` in `text`, not followed by more of a Latin word (`@al` isn't `@alice`), a bare `@handle` qualified by
-/// `@computer`, or a file path/extension (`@api/workspace.rs`, `@Ada.md`). CJK names are often followed straight by
-/// the message, so only ASCII letters end a match early.
-fn mentions(text: &str, handle: &str) -> bool {
-    let lower = text.to_lowercase();
-    let needle = format!("@{handle}");
-    let has_at = handle.contains('@');
-    lower.match_indices(&needle).any(|(i, _)| mention_boundary(&lower, i + needle.len(), !has_at))
 }
 
 fn git_branch(repo_root: &std::path::Path) -> Option<String> {
@@ -2654,14 +2619,7 @@ fn workspace_meta(hub: &Hub, group: &BotConfig) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Bare `@handle` match for remote members that refuses qualified `@handle@other_computer` and file paths.
-fn mentions_bare(text: &str, handle: &str) -> bool {
-    let lower = text.to_lowercase();
-    let needle = format!("@{handle}");
-    lower.match_indices(&needle).any(|(i, _)| mention_boundary(&lower, i + needle.len(), true))
-}
-
-#[allow(clippy::too_many_arguments, reason = "room prompt needs room, member, lane, freshness, and trigger bounds")]
+#[expect(clippy::too_many_arguments, reason = "room prompt needs room, member, lane, freshness, and trigger bounds")]
 fn member_prompt(
     hub: &Hub,
     group: &BotConfig,
@@ -2672,7 +2630,7 @@ fn member_prompt(
     trigger_entry: Option<&str>,
     after_seq: Option<i64>,
     lead: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, prompt_state::Context)> {
     let remote = matches!(me.kind, MemberKind::Remote { .. });
     let peers: Vec<&GroupMember> = members.iter().filter(|m| m.id != me.id).collect();
     let away = group.conversation.as_ref().and_then(|c| c.peer.as_ref());
@@ -2685,21 +2643,18 @@ fn member_prompt(
     };
     let about = group.description.trim();
     let room = if about.is_empty() { format!("\"{}\"", group.name) } else { format!("\"{}\" — {about}", group.name) };
-    let mut out =
-        vec![format!("You are {}, one participant in a group chat ({room}) with the user and {peer_names}.", me.name)];
-    if !peers.is_empty() {
-        out.push("Other participants in the room:".into());
-        for p in &peers {
-            let about =
-                if p.description.trim().is_empty() { String::new() } else { format!(" ({})", p.description.trim()) };
-            // `p.name` for remotes is already `"Name on computer"` (see `remote_member`).
-            if let MemberKind::Remote { .. } = &p.kind {
-                out.push(format!("- {} (@{}){about}", p.name, p.id));
-            } else {
-                out.push(format!("- {}{about}", p.name));
-            }
-        }
-    }
+    let (delta, context) = prompt_state::delta(hub, group, members, &me.id, fresh);
+    let mut out = vec![prompt_state::SHARED_RULES.to_owned(), delta];
+    out.push(
+        Element::new(Tag::CodyncNote)
+            .attr("kind", "group_recipient")
+            .attr("id", &me.id)
+            .data(&format!(
+                "You are {}, one participant in a group chat ({room}) with the user and {peer_names}.",
+                me.name
+            ))
+            .to_string(),
+    );
     let calls = if group.conversation.is_some() {
         format!(
             "This is your conversation with {peer_names}: its requests to you arrive here, and anything you send it \
@@ -2810,7 +2765,7 @@ fn member_prompt(
             me.name
         )),
     }
-    Ok(out.join("\n"))
+    Ok((out.join("\n"), context))
 }
 
 /// A room line: a `<room_message>` with its message's id, which `send_message` and `send_file` take as `reply_to`,
@@ -2830,7 +2785,8 @@ fn line(hub: &Hub, group: &BotConfig, members: &[GroupMember], e: &Entry, me: &G
         return asked.within(message);
     }
     let author = e.data["author"].as_str().unwrap_or_default();
-    let text = codync_agent::acp::truncate(text, LINE_CHARS);
+    let text =
+        if entry_explicitly_targets_member(e, me) { text.to_owned() } else { summary::head_tail(text, LINE_CHARS) };
     let from = if author == me.id {
         format!("{} (you)", me.name)
     } else if let Some(member) = members.iter().find(|m| m.id == author) {
@@ -2973,9 +2929,8 @@ fn agent_entry_has_progress(entry: &Entry) -> bool {
 }
 
 fn entry_mentions_other(entry: &Entry, author: &str, members: &[GroupMember]) -> bool {
-    let text = entry.data.get("text").and_then(Value::as_str).unwrap_or_default();
-    let everyone = members.len() > 1 && (mentions_everyone_in_data(entry) || names_everyone(text));
-    everyone || members.iter().any(|m| m.id != author && (mentioned_in_data(entry, m) || names(text, m)))
+    route::read(&entry.data)
+        .is_some_and(|route| route.explicit && members.iter().any(|m| m.id != author && route.targets.contains(&m.id)))
 }
 
 fn char_bigrams(text: &str) -> HashSet<(char, char)> {

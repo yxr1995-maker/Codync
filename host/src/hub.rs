@@ -706,12 +706,21 @@ impl Hub {
     /// Persists and broadcasts a new transcript entry. A failed write is logged here
     /// (once) and yields `None`: the conversation goes on without that line.
     pub fn add_entry(&self, lane: &Lane, kind: EntryKind, turn: i64, data: &Value) -> Option<Entry> {
-        let e = self.insert_entry(lane, kind, turn, data)?;
+        let data = self.group_route_data(lane, kind, data);
+        let e = self.insert_entry(lane, kind, turn, &data)?;
         self.order_on_message(&e);
         if e.waits_on_user() {
             self.cards_changed(&e.bot_id);
         }
         Some(e)
+    }
+
+    fn group_route_data(&self, lane: &Lane, kind: EntryKind, data: &Value) -> Value {
+        let mut data = data.clone();
+        if let Ok(Some(row)) = self.store.bot(&lane.chat) {
+            crate::chat::group::normalize_route(self, &row.config, kind, &mut data);
+        }
+        data
     }
 
     fn insert_entry(&self, lane: &Lane, kind: EntryKind, turn: i64, data: &Value) -> Option<Entry> {
@@ -746,9 +755,10 @@ impl Hub {
         turn: i64,
         data: &Value,
     ) -> Result<(Entry, bool)> {
+        let data = self.group_route_data(lane, kind, data);
         let (entry, added) = {
             let _guard = self.emit_lock.locked();
-            let (entry, added) = self.store.insert_entry_once(id, lane, kind, turn, data)?;
+            let (entry, added) = self.store.insert_entry_once(id, lane, kind, turn, &data)?;
             if added {
                 let _ = self.events.send(entry_event(&entry));
             }
@@ -791,10 +801,18 @@ impl Hub {
     /// [`Self::set_entry`] that also moves the entry into `turn` when given.
     pub fn set_entry_turn(&self, id: &str, turn: Option<i64>, data: &Value) -> Option<Entry> {
         let old = self.store.entry(id);
+        let mut data = data.clone();
+        if let Some(old) = &old {
+            if let Some(route) = old.data.get("route") {
+                data["route"] = route.clone();
+            } else if old.kind == "agent" {
+                data = self.group_route_data(&Lane::main(&old.bot_id), EntryKind::Agent, &data);
+            }
+        }
         // A reply counts as a message once it's finished, which is an update; nothing else here is a new message.
         let finishes = data["final"] == true && old.as_ref().is_some_and(|old| old.data["final"] != true);
         let waited = old.is_some_and(|old| old.waits_on_user());
-        let e = self.update_entry(id, turn, data)?;
+        let e = self.update_entry(id, turn, &data)?;
         if finishes {
             self.order_on_message(&e);
         }
