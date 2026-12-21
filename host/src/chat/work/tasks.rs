@@ -494,6 +494,10 @@ pub(super) struct Task {
     /// When spawned via `add_task` during a `BotRequest` turn, the parent request's `requestId` (`delegationId`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<String>,
+    /// The owning `BotRequest`'s access, captured at admission so request cleanup cannot change this task's ceiling.
+    /// Rows without a captured value fail closed to Ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_access: Option<codync_network::Access>,
     /// Messages its thread sent to other threads (`peer`), which the user's limit counts.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messaged: u32,
@@ -606,6 +610,7 @@ impl Task {
             start_card: None,
             chat: TaskChat::Own,
             parent_request_id: None,
+            request_access: None,
             messaged: 0,
         }
     }

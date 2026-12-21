@@ -335,13 +335,17 @@ fn place_task(tasks: &mut Vec<Task>, mut task: Task, cap: Option<usize>) -> Resu
 
 /// Where a task `add_task` adds goes: the box it lands in, the bot whose setup it runs on, the chat it reports to, the
 /// user's words it carries, and its hops.
+struct RequestTarget {
+    id: String,
+    access: codync_network::Access,
+}
+
 struct Target {
     owner: BotConfig,
     chat: tasks::TaskChat,
     words: Option<String>,
     hops: u8,
-    parent_request_id: Option<String>,
-    from_request: bool,
+    request: Option<RequestTarget>,
 }
 
 /// Where a call of `chat`'s puts its task, or why it can't: only from a chat of the bot's with the user, its own or
@@ -349,7 +353,7 @@ struct Target {
 /// bot's `BotRequest` (`request_wait` aggregates derived subtasks into the reply).
 fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
     let failed = |error: anyhow::Error| (Admission::Failed, error);
-    if let Some((request_id, owner_id, _access)) = super::request_wait::active_for_actor(hub, chat) {
+    if let Some((request_id, owner_id, access)) = super::request_wait::active_for_actor(hub, chat) {
         hub.ceilings.check_tool(chat, ADD).map_err(|why| (Admission::Elsewhere, why))?;
         let owner = hub
             .store
@@ -364,8 +368,7 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
             chat: tasks::TaskChat::Own,
             words: None,
             hops,
-            parent_request_id: Some(request_id),
-            from_request: true,
+            request: Some(RequestTarget { id: request_id, access }),
         });
     }
     let row = hub.store.bot(chat).map_err(failed)?.filter(|r| !r.deleted);
@@ -380,14 +383,7 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
         // A pause near the usage limit tells the user in the group, where the chain runs.
         let hops = super::next_hop(hub, &owner, &group.id, chat).map_err(|why| (Admission::Usage, anyhow!(why)))?;
         let words = users_words(hub, chat);
-        return Ok(Target {
-            owner,
-            chat: tasks::TaskChat::Group(group),
-            words,
-            hops,
-            parent_request_id: None,
-            from_request: false,
-        });
+        return Ok(Target { owner, chat: tasks::TaskChat::Group(group), words, hops, request: None });
     }
     // A routine run (a thread's): its reply goes elsewhere, and so would the report's.
     let own_chat = hub.runtime(chat).lane.is_some_and(|lane| lane.chat == chat);
@@ -396,21 +392,15 @@ fn target(hub: &Hub, chat: &str) -> Result<Target, Refusal> {
         return Err((Admission::Elsewhere, why));
     }
     let hops = super::next_hop(hub, &cfg, chat, chat).map_err(|why| (Admission::Usage, anyhow!(why)))?;
-    Ok(Target {
-        words: users_words(hub, chat),
-        owner: cfg,
-        chat: tasks::TaskChat::Own,
-        hops,
-        parent_request_id: None,
-        from_request: false,
-    })
+    Ok(Target { words: users_words(hub, chat), owner: cfg, chat: tasks::TaskChat::Own, hops, request: None })
 }
 
 /// Puts a task in the box of the bot `chat` is a chat of, or says why not: the refusal's `work_added` outcome and its
 /// words for the bot.
 fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|t| !t.is_empty());
-    let Target { owner: cfg, chat: from, words, hops, parent_request_id, from_request } = target(hub, chat)?;
+    let Target { owner: cfg, chat: from, words, hops, request } = target(hub, chat)?;
+    let from_request = request.is_some();
     let (title, brief) = checked(text("title"), text("brief"))?;
     let folder = text("folder").map(checked_folder).transpose()?;
     let asked = match &args["place"] {
@@ -424,7 +414,8 @@ fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     task.setup.cwd = folder;
     let group = from.group().cloned();
     task.chat = from;
-    task.parent_request_id.clone_from(&parent_request_id);
+    task.parent_request_id = request.as_ref().map(|request| request.id.clone());
+    task.request_access = request.as_ref().map(|request| request.access);
     let folder = task.existing_folder(&cfg).map_err(|error| (Admission::Invalid, error))?;
     let kind = FolderKind::of(&cfg, &folder);
     let (place, place_note) = placed(asked, kind, &folder, task.after.is_some());
@@ -433,8 +424,8 @@ fn admit(hub: &Hub, chat: &str, args: &Value) -> Result<Admitted, Refusal> {
     let owner = cfg.id;
     let id = tasks::change(hub, &owner, |tasks| Ok(place_task(tasks, task, cap)))
         .map_err(|error| (Admission::Failed, error))??;
-    if from_request {
-        record_or_rollback_request_child(hub, chat, &owner, parent_request_id.as_deref(), &id, &title)?;
+    if let Some(request) = &request {
+        record_or_rollback_request_child(hub, chat, &owner, &request.id, &id, &title)?;
     } else if group.is_none() {
         // Stopping the chat's turn that added it drops it; a group's task starts at once (its room turn takes no seat).
         hub.work.added.locked().entry(owner.clone()).or_default().push(id.clone());
@@ -446,13 +437,11 @@ fn record_or_rollback_request_child(
     hub: &Hub,
     chat: &str,
     owner: &str,
-    parent_request_id: Option<&str>,
+    parent_request_id: &str,
     id: &str,
     title: &str,
 ) -> Result<(), Refusal> {
-    if parent_request_id
-        .is_some_and(|req_id| super::request_wait::record_child_for_request(hub, chat, req_id, id, title))
-    {
+    if super::request_wait::record_child_for_request(hub, chat, parent_request_id, id, title) {
         return Ok(());
     }
     match tasks::change(hub, owner, |tasks| {
@@ -944,6 +933,55 @@ mod tests {
     }
 
     #[test]
+    fn add_task_captures_request_access_before_coordinator_cleanup() {
+        use crate::chat::calls::context::tests::bot;
+        use codync_network::Access;
+
+        let dir = std::env::temp_dir().join(format!("codync-request-access-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test folder");
+        let owner = bot("owner", "Owner", &dir.to_string_lossy());
+        let request_thread =
+            BotConfig { thread_of: Some(owner.id.clone()), ..bot("request-thread", "Request", &dir.to_string_lossy()) };
+        let store = crate::store::Store::open(&dir.join("t.db")).expect("open test store");
+        store.save_bot(&owner).expect("save owner");
+        store.save_bot(&request_thread).expect("save request thread");
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).expect("test identity");
+        let hub = Hub::new(store, "test".into(), identity, "tok".into(), 0);
+
+        for access in [Access::Allow, Access::Auto, Access::Ask] {
+            super::super::request_wait::begin_turn(&hub, &request_thread.id, &owner.id, "parent-request", access);
+            let added = admit(&hub, &request_thread.id, &json!({"title": "Child", "brief": "Do work"}))
+                .expect("admit request child");
+            assert!(added.from_request);
+            super::super::request_wait::clear_actor(&hub, &request_thread.id);
+            assert!(super::super::request_wait::active_for_actor(&hub, &request_thread.id).is_none());
+            tasks::change(&hub, &owner.id, |tasks| {
+                let task = tasks.iter_mut().find(|task| task.id == added.id).expect("stored child");
+                task.thread = Some("child-thread".into());
+                task.status = Status::Working;
+                Ok(())
+            })
+            .expect("store working child");
+            let task =
+                tasks::load(&hub.store, &owner.id).into_iter().find(|task| task.id == added.id).expect("stored child");
+            let row = serde_json::to_value(&task).expect("serialize access");
+            assert_eq!(row["parentRequestId"], "parent-request");
+            assert_eq!(row["requestAccess"], serde_json::to_value(access).expect("serialize access"));
+            let child_thread =
+                BotConfig { id: "child-thread".into(), thread_of: Some(owner.id.clone()), ..owner.clone() };
+            hub.store.save_bot(&child_thread).expect("save child thread");
+            assert_eq!(sources::ceiling_of(&hub, &child_thread), (access, false));
+            tasks::change(&hub, &owner.id, |tasks| {
+                tasks.clear();
+                Ok(())
+            })
+            .expect("clear completed child");
+        }
+        drop(hub);
+        std::fs::remove_dir_all(dir).expect("remove test folder");
+    }
+
+    #[test]
     fn add_task_rolls_back_and_rejects_when_parent_request_cancelled_or_ended() {
         let dir = std::env::temp_dir().join(format!("codync-med1-rollback-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -986,15 +1024,9 @@ mod tests {
         // Replace active turn with a newer request_id so req-m2 is no longer active.
         super::super::request_wait::begin_turn(&hub, "thread-req", "owner", "req-other", codync_network::Access::Allow);
 
-        let (reason, err) = record_or_rollback_request_child(
-            &hub,
-            "thread-req",
-            "owner",
-            Some("req-m2"),
-            "orphan-task-1",
-            "Race child",
-        )
-        .expect_err("stale parent request must roll back child task");
+        let (reason, err) =
+            record_or_rollback_request_child(&hub, "thread-req", "owner", "req-m2", "orphan-task-1", "Race child")
+                .expect_err("stale parent request must roll back child task");
         assert_eq!(reason, Admission::Failed);
         assert!(err.to_string().contains("parent bot request already ended or was cancelled"), "{err}");
         assert!(tasks::load(&hub.store, "owner").is_empty(), "orphan child must be removed from box");
@@ -1020,7 +1052,7 @@ mod tests {
             &hub,
             "thread-req",
             "owner",
-            Some("req-other"),
+            "req-other",
             "orphan-task-2",
             "Cancel race child",
         )
