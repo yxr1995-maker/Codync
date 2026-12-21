@@ -46,16 +46,28 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
     assert_eq!(ids(&members, "@bob can you look"), ["b"]);
     assert_eq!(ids(&members, "@alicechen and @Alice"), ["a"]);
     assert_eq!(ids(&members, "@尼采課幫我整理"), ["c"], "CJK names can run into the message");
-    assert_eq!(ids(&members, "@bobby?"), ["a", "b", "c"], "a longer word isn't a mention");
+    assert!(ids(&members, "@bobby?").is_empty(), "a longer absent handle must not broadcast");
+    assert_eq!(
+        ids(&members, "@missing please help"),
+        Vec::<String>::new(),
+        "an absent explicit target is not a broadcast fallback"
+    );
     assert_eq!(ids(&members, "@all go"), ["a", "b", "c"]);
     assert_eq!(ids(&members, "@bob/workspace.rs"), ["a", "b", "c"], "a file path isn't a mention");
     assert_eq!(ids(&members, "@bob.md"), ["a", "b", "c"], "a file extension isn't a mention");
     assert_eq!(ids(&members, "@all/index.ts"), ["a", "b", "c"], "a file path isn't @all");
     assert_eq!(ids(&members, "@all.json"), ["a", "b", "c"], "a file extension isn't @all");
+    assert_eq!(ids(&members, "mail alice@example.com"), ["a", "b", "c"], "an email address isn't a directed mention");
     assert_eq!(ids(&members, "@Bob."), ["b"], "sentence punctuation still mentions");
     assert_eq!(ids(&members, "@Bob，"), ["b"], "CJK punctuation still mentions");
+    assert_eq!(ids(&members, "@Alice Chen please review"), ["a"], "full display names with spaces route");
+    assert_eq!(ids(&members, "@尼采課幫我整理"), ["c"], "CJK adjacency routes without a whitespace boundary");
+
     assert_eq!(ids(&members, "@Bob:"), ["b"], "a colon still mentions");
     assert_eq!(ids(&members, "@all!"), ["a", "b", "c"], "punctuation after @all still broadcasts");
+    assert!(unmatched_text_mentions(&members, "@Alice Chen, please @尼采課幫我整理").is_empty());
+    assert_eq!(unmatched_text_mentions(&members, "hello @missing please"), ["missing"]);
+    assert!(unmatched_text_mentions(&members, "mail alice@example.com; file @Bob.md and @bob/workspace.rs").is_empty());
     let mut reply = said("why?");
     reply.data["replyTo"] = json!({"id": "x", "author": "b", "text": "done"});
     let replied: Vec<String> =
@@ -271,6 +283,87 @@ impl Room {
         self.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(self.dir);
     }
+}
+
+#[test]
+fn hard_safety_cap_notice_distinguishes_round_and_reply_limits() {
+    let dir = std::env::temp_dir().join(format!("codync-safety-cap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::new(
+        Store::open(&dir.join("test.db")).unwrap(),
+        "test-host".into(),
+        crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
+        "test-token".into(),
+        0,
+    );
+    let mut last_id = None;
+    let lane = Lane::main("g");
+    for kind in ["rounds", "replies"] {
+        safety_capped(&hub, "g", &lane, kind, MAX_SAFETY_CEILING);
+        let last = hub
+            .store
+            .history("g", i64::MAX, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| last_id.as_ref().is_none_or(|id| *id != entry.id))
+            .find(|entry| entry.kind == "notice" && entry.data["safetyCap"] == true)
+            .expect("cap notice");
+        assert_eq!(last.data["kind"], kind);
+        assert_eq!(last.data["at"], MAX_SAFETY_CEILING);
+        assert!(last.data["text"].as_str().unwrap().contains("安全上限"));
+        last_id = Some(last.id);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn absent_text_mention_is_visible_and_does_not_broadcast_or_fallback_to_admin() {
+    let room = Room::new();
+    let lane = Lane::main(&room.group);
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"replyPolicy": "admin", "adminId": "a"}).to_string())
+        .unwrap();
+    room.send("请 @missing 帮忙", None).await;
+    room.settle().await;
+    assert!(
+        room.replies(&lane).is_empty(),
+        "an absent explicit mention cannot silently broadcast or fall back to admin"
+    );
+    let notices: Vec<_> = room
+        .hub
+        .store
+        .history(&room.group, i64::MAX, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1, "one notice per triggering entry");
+    assert!(notices[0].data["text"].as_str().unwrap().contains("@missing"));
+    assert!(!room.asked("a") && !room.asked("b"));
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn absent_text_mention_with_mention_policy_has_one_notice() {
+    let room = Room::new();
+    room.hub
+        .store
+        .kv_set(&format!("group_meta:{}", room.group), &json!({"replyPolicy": "mention"}).to_string())
+        .unwrap();
+    room.send("@missing please help", None).await;
+    room.settle().await;
+    let notices: Vec<_> = room
+        .hub
+        .store
+        .history(&room.group, i64::MAX, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].data["text"].as_str().unwrap().contains("@missing"));
+    room.shutdown().await;
 }
 
 #[tokio::test]

@@ -336,15 +336,28 @@ def prompt(request):
         reply = "reply: group" if by_user or "TRIGGER_REPLY" in last else "(pass)"
         if by_user and "PING" in last:
             reply = "@b over to you"
+        # A visible tool message followed by a pass still hands the room to the named peer.
+        if by_user and "SEND_MENTION_PASS" in last:
+            response = mcp_call("chat", "send_message", {"text": "@b TRIGGER_REPLY"})
+            assert not response.get("isError"), response
+            reply = "(pass)"
+        if by_user and "SEND_MISSING_PASS" in last:
+            response = mcp_call("chat", "send_message", {"text": "@missing please help"})
+            assert not response.get("isError"), response
+            reply = "(pass)"
         # Speaking up by itself (a report, a follow-up): what it says comes from what it speaks up about.
         if "nobody asked, you speak up" in text:
             reply = "(pass)" if "SPEAK_SILENT" in text else "@b take a look" if "SPEAK_NAME_B" in text else "Told the room"
         # Asked once by who spoke up: naming another pulls nobody in.
         if "@b take a look" in last:
             reply = "@c your turn"
-        # Members that keep asking each other: only the room's limit ends it.
+        # Members that keep asking each other: only the room's limit ends it. A completed, visible
+        # tool call gives the room distinct progress without weakening the production loop guard.
         if "BOUNCE" in last:
-            reply = "@Alpha @Beta BOUNCE"
+            bounce = sum(("BOUNCE" in line.body) for line in lines)
+            update({"sessionUpdate": "tool_call", "toolCallId": f"bounce-{bounce}",
+                    "title": f"Bounce step {bounce}", "kind": "execute", "status": "completed"})
+            reply = f"@Alpha @Beta BOUNCE {bounce}"
         if "REACT" in last:
             response = mcp_call("chat", "react", {"emoji": "👍", "to": "user"})
             assert not response.get("isError"), response

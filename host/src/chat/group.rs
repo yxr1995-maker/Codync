@@ -716,6 +716,119 @@ fn targets_for_entry(hub: &Hub, cfg: &BotConfig, entry: &Entry) -> Vec<String> {
         .collect()
 }
 
+/// Returns textual @-handles that are not present members. The same `names` matcher used for dispatch is
+/// authoritative, including CJK adjacency, display-name aliases, remote qualification, and file boundaries.
+fn unmatched_text_mentions(members: &[GroupMember], text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out = Vec::new();
+    for (at, _) in lower.match_indices('@') {
+        if at > 0 && lower[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            continue; // email address or a qualified handle's second @
+        }
+        let matched = members.iter().any(|member| {
+            let mut known = handles(&member.name);
+            if let MemberKind::Remote { address, .. } = &member.kind {
+                known.push(member.id.to_lowercase());
+                known.push(address.agent.to_lowercase());
+            }
+            known.into_iter().any(|handle| {
+                let needle = format!("@{handle}");
+                let end = at.saturating_add(needle.len());
+                lower.get(at..end).is_some_and(|candidate| {
+                    candidate.eq_ignore_ascii_case(&needle) && mention_boundary(&lower, end, handle.contains('@'))
+                })
+            })
+        });
+        if matched {
+            continue;
+        }
+        let tail = &lower[at + 1..];
+        let end = tail
+            .char_indices()
+            .find_map(|(i, c)| {
+                (c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | '，'
+                            | '!'
+                            | '！'
+                            | '?'
+                            | '？'
+                            | ':'
+                            | '：'
+                            | ';'
+                            | '；'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '「'
+                            | '」'
+                    ))
+                .then_some(i)
+            })
+            .unwrap_or(tail.len());
+        let raw = &tail[..end];
+        let qualified = raw.contains('@');
+        let looks_email = qualified && raw.rsplit_once('@').is_some_and(|(_, domain)| domain.contains('.'));
+        if raw.is_empty()
+            || looks_email
+            || raw.eq_ignore_ascii_case("all")
+            || raw.eq_ignore_ascii_case("everyone")
+            || raw.contains('/')
+            || raw.contains('\\')
+            || (raw.contains('.')
+                && raw
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())))
+        {
+            continue;
+        }
+        if !out.iter().any(|seen: &String| seen.eq_ignore_ascii_case(raw)) {
+            out.push(raw.to_owned());
+        }
+    }
+    out
+}
+
+/// Adds one visible notice for an active textual mention that cannot route to a present member.
+fn notify_unmatched_text_mentions(
+    hub: &Hub,
+    group_id: &str,
+    lane: &Lane,
+    members: &[GroupMember],
+    entry: &Entry,
+) -> bool {
+    if !matches!(entry.kind.as_str(), "user" | "agent") || work_line(entry) {
+        return false;
+    }
+    let Some(text) = entry.data.get("text").and_then(Value::as_str) else { return false };
+    let missing = unmatched_text_mentions(members, text);
+    if missing.is_empty() {
+        return false;
+    }
+    let handles = missing.iter().map(|handle| format!("@{handle}")).collect::<Vec<_>>().join(", ");
+    let data = json!({
+        "text": format!("未找到群成员 {handles}；请检查成员名称或使用群内 @ 提及。"),
+        "style": NoticeStyle::Error,
+        "sourceEntryId": entry.id,
+    });
+    let id = format!("group-missing-mention:{}", entry.id);
+    match hub.add_entry_once(&id, lane, EntryKind::Notice, hub.store.max_turn(group_id), &data) {
+        Ok((_, added)) => added,
+        Err(error) => {
+            tracing::warn!(
+                group = group_id,
+                entry = entry.id,
+                error = format!("{error:#}"),
+                "couldn't save a missing group mention notice"
+            );
+            false
+        }
+    }
+}
+
 /// Rule d: returns `true` when an incoming user message in `cfg` must enter `queued` (all concurrency slots
 /// occupied or all target bots currently busy).
 pub fn should_queue_message(hub: &Hub, cfg: &BotConfig, data: &Value) -> bool {
@@ -773,10 +886,13 @@ pub fn dispatch_sent(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, entry_id: &s
     }
     let meta = stored_meta(hub, &group.id);
     let targets = targets_for_entry(hub, group, &entry);
+    let group_members = members(hub, group);
+    let unmatched_mention = entry.kind == EntryKind::User.as_str()
+        && notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, &entry);
     let (spawn_epoch, dropped, _budget_id) =
         hub.groups.dispatch_asks(&lane, &targets, Some(entry_id), None, entry.seq, true, conversation);
     speak::dropped(hub, &group.id, dropped);
-    if targets.is_empty() && meta.reply_policy == ReplyPolicy::Mention {
+    if targets.is_empty() && meta.reply_policy == ReplyPolicy::Mention && !unmatched_mention {
         let data = json!({
             "text": "没有人被 @ 提及，本群设为「仅限提及」时只回应 @ 提及。",
             "style": NoticeStyle::Info,
@@ -798,9 +914,9 @@ pub fn start(hub: &Arc<Hub>, group: &BotConfig, lane: Lane) {
         return;
     }
     dream_recount_local_members(hub, &group.members);
-    let group_members = members(hub, group);
     let meta = stored_meta(hub, &group.id);
     let since_user = since_last_user_message(hub, &lane).unwrap_or_default();
+    let group_members = members(hub, group);
     let targets: Vec<String> = responders(&group_members, &since_user, meta.reply_policy, &meta.admin_id)
         .into_iter()
         .map(|m| m.id.clone())
@@ -833,6 +949,9 @@ pub fn start_from(hub: &Arc<Hub>, group: &BotConfig, lane: Lane, seq: i64) {
         .collect();
     let meta = stored_meta(hub, &group.id);
     let group_members = members(hub, group);
+    for entry in &active_entries {
+        notify_unmatched_text_mentions(hub, &group.id, &lane, &group_members, entry);
+    }
     let targets: Vec<String> = responders(&group_members, &active_entries, meta.reply_policy, &meta.admin_id)
         .into_iter()
         .map(|m| m.id.clone())
@@ -1277,10 +1396,25 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                 continue;
             }
             let budget = budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
-            if budget.replies >= MAX_SAFETY_CEILING
-                || max_replies.is_some_and(|max| budget.replies >= max)
-                || max_rounds.is_some_and(|max| ask.round >= max)
-            {
+            if budget.replies >= MAX_SAFETY_CEILING {
+                if !budget.limit_emitted {
+                    budget.limit_emitted = true;
+                    safety_capped(hub, group_id, lane, "replies", budget.replies);
+                }
+                continue;
+            }
+            if max_replies.is_some_and(|max| budget.replies >= max) {
+                if !budget.limit_emitted {
+                    budget.limit_emitted = true;
+                    limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies);
+                }
+                continue;
+            }
+            if max_rounds.is_some_and(|max| ask.round >= max) {
+                if !budget.limit_emitted {
+                    budget.limit_emitted = true;
+                    limited(hub, group_id, lane, LimitKey::GroupRounds, ask.round);
+                }
                 continue;
             }
             let since_user = since_for_ask(hub, lane, &ask)?;
@@ -1437,6 +1571,9 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                         if hit_max_replies && !budget.limit_emitted {
                             budget.limit_emitted = true;
                             limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies);
+                        } else if budget.replies >= MAX_SAFETY_CEILING && !budget.limit_emitted {
+                            budget.limit_emitted = true;
+                            safety_capped(hub, group_id, lane, "replies", budget.replies);
                         }
                         hub.groups.drop_budget_asks(group_id, epoch, budget_id);
                         let peer_ids: Vec<String> = active
@@ -1453,47 +1590,47 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                         continue;
                     }
 
-                    if cfg.conversation.is_none() && !stored_meta(hub, group_id).chat_paused {
-                        let since_user = budget.since_entries(hub, lane)?;
-                        let mut effective_asked = asked.clone();
-                        for (id, seq) in &in_flight_shown {
-                            effective_asked
-                                .entry(id.clone())
-                                .and_modify(|cur| *cur = (*cur).max(*seq))
-                                .or_insert(*seq);
-                        }
-                        let newly_cited: Vec<String> = cited(&group_members, &since_user, &effective_asked)
-                            .into_iter()
-                            .map(|m| m.id.clone())
-                            .collect();
-                        if !newly_cited.is_empty() {
-                            let next_round = round + 1;
-                            if max_rounds.is_some_and(|max| next_round >= max) {
-                                if !budget.limit_emitted {
-                                    budget.limit_emitted = true;
-                                    limited(hub, group_id, lane, LimitKey::GroupRounds, next_round);
-                                }
-                            } else if next_round < MAX_SAFETY_CEILING {
-                                let latest_seq =
-                                    since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str()).map(|e| e.seq).max();
-                                let asks = newly_cited
-                                    .into_iter()
-                                    .map(|mid| rooms::PendingAsk {
-                                        member_id: mid,
-                                        member_gen: 0,
-                                        round: next_round,
-                                        budget_id,
-                                        entry_id: budget.entry_id.clone(),
-                                        after_seq: budget.after_seq,
-                                        since: budget.since,
-                                        late: budget.late,
-                                        cited_seq: latest_seq,
-                                        forced_steer: false,
-                                        trigger_seq: budget.trigger_seq,
-                                    })
-                                    .collect();
-                                hub.groups.push_cited_asks(group_id, epoch, asks);
+                }
+                if cfg.conversation.is_none() && !stored_meta(hub, group_id).chat_paused {
+                    let Some(budget) = budgets.get_mut(&budget_id) else { continue };
+                    let since_user = budget.since_entries(hub, lane)?;
+                    for entry in since_user.iter().filter(|entry| {
+                        entry.kind == EntryKind::Agent.as_str() && entry.data["author"] == outcome.member.id
+                    }) {
+                        notify_unmatched_text_mentions(hub, group_id, lane, &group_members, entry);
+                    }
+                    let mut effective_asked = asked.clone();
+                    for (id, seq) in &in_flight_shown {
+                        effective_asked.entry(id.clone()).and_modify(|cur| *cur = (*cur).max(*seq)).or_insert(*seq);
+                    }
+                    let newly_cited: Vec<String> = cited(&group_members, &since_user, &effective_asked)
+                        .into_iter().map(|m| m.id.clone()).collect();
+                    if !newly_cited.is_empty() {
+                        let next_round = round + 1;
+                        if max_rounds.is_some_and(|max| next_round >= max) {
+                            if !budget.limit_emitted {
+                                budget.limit_emitted = true;
+                                limited(hub, group_id, lane, LimitKey::GroupRounds, next_round);
                             }
+                        } else if next_round < MAX_SAFETY_CEILING {
+                            let latest_seq = since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str()).map(|e| e.seq).max();
+                            let asks = newly_cited.into_iter().map(|member_id| rooms::PendingAsk {
+                                member_id,
+                                member_gen: 0,
+                                round: next_round,
+                                budget_id,
+                                entry_id: budget.entry_id.clone(),
+                                after_seq: budget.after_seq,
+                                since: budget.since,
+                                late: budget.late,
+                                cited_seq: latest_seq,
+                                forced_steer: false,
+                                trigger_seq: budget.trigger_seq,
+                            }).collect();
+                            hub.groups.push_cited_asks(group_id, epoch, asks);
+                        } else if !budget.limit_emitted {
+                            budget.limit_emitted = true;
+                            safety_capped(hub, group_id, lane, "rounds", next_round);
                         }
                     }
                 }
@@ -1754,6 +1891,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     let limits = group(hub, group_id)?.limits;
     let (max_rounds, max_replies) = (limits.count(LimitKey::GroupRounds), limits.count(LimitKey::GroupReplies));
     let mut capped = None;
+    let mut safety_cap = None;
     'rounds: for round in 0..MAX_SAFETY_CEILING {
         if !current(hub, lane, turn.epoch) {
             return Ok(());
@@ -1786,6 +1924,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
             break;
         }
         if replies >= MAX_SAFETY_CEILING {
+            safety_cap = Some(("replies", replies));
             break 'rounds;
         }
         if max_replies.is_some_and(|max| replies >= max) {
@@ -1879,6 +2018,7 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
                 }
                 last_reply = Some(Reply::of(&outcome.member, text));
                 if replies >= MAX_SAFETY_CEILING {
+                    safety_cap = Some(("replies", replies));
                     abort_joins(&mut joins, hub, group_id, turn.epoch).await;
                     break 'rounds;
                 }
@@ -1900,6 +2040,9 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
     if let Some((limit, at)) = capped {
         limited(hub, group_id, lane, limit, at);
     }
+    if let Some((kind, at)) = safety_cap {
+        safety_capped(hub, group_id, lane, kind, at);
+    }
     last_reply.map_or(Ok(()), |reply| reply.alert(hub, group_id, AlertSource::Reply))
 }
 
@@ -1912,6 +2055,19 @@ pub(super) fn limited(hub: &Hub, group_id: &str, lane: &Lane, limit: LimitKey, a
     let data = serde_json::json!({"text": text, "style": NoticeStyle::Info});
     hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
     let properties = serde_json::json!({"limit": limit, "at": at});
+    analytics::capture(hub, Event::GroupTurnLimited, properties.as_object().cloned().unwrap_or_default());
+}
+
+fn safety_capped(hub: &Hub, group_id: &str, lane: &Lane, kind: &str, at: usize) {
+    let data = json!({
+        "text": format!("本群协作已达到安全上限（{kind}: {at}），已停止继续 @ 接力；如需继续，请发送新的消息。"),
+        "style": NoticeStyle::Info,
+        "safetyCap": true,
+        "kind": kind,
+        "at": at,
+    });
+    hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+    let properties = json!({"limit": if kind == "rounds" { "safetyRounds" } else { "safetyReplies" }, "at": at});
     analytics::capture(hub, Event::GroupTurnLimited, properties.as_object().cloned().unwrap_or_default());
 }
 
@@ -2300,6 +2456,12 @@ fn responders<'a>(
     let explicit_directed = messages.iter().any(|e| e.data["directed"] == true);
     let has_structured_mentions =
         |e: &Entry| e.data["directed"] == true && e.data["mentions"].as_array().is_some_and(|a| !a.is_empty());
+    let unmatched_text_mention = messages.iter().any(|e| {
+        matches!(e.kind.as_str(), "user" | "agent")
+            && !work_line(e)
+            && !has_structured_mentions(e)
+            && e.data["text"].as_str().is_some_and(|text| !unmatched_text_mentions(members, text).is_empty())
+    });
     let everyone = messages.iter().any(|e| {
         if has_structured_mentions(e) {
             mentions_everyone_in_data(e)
@@ -2316,7 +2478,8 @@ fn responders<'a>(
         eligible.iter().copied().filter(|m| messages.iter().any(|e| entry_targets(e, m))).collect();
     if everyone {
         eligible
-    } else if explicit_directed || !named.is_empty() {
+    } else if explicit_directed || !named.is_empty() || unmatched_text_mention {
+        // An explicit but absent @ target is a failed directed request, not a broadcast/admin fallback.
         named
     } else {
         match policy {

@@ -54,7 +54,7 @@ quotes itself.
   spoken since. The group's **Limits** card (its `limits.groupRounds`, `groupReplies`; off by default, 3 rounds and
   10 replies unless moved: [usage brakes](usage-limits.md#usage-brakes)) stops it sooner, with an info notice in the
   room ("The room stopped after {count} rounds, its limit in the group's settings.", or replies) and
-  `group_turn_limited`.
+  `group_turn_limited`. An independent safety ceiling of 50 rounds or replies also stops relaying and leaves an explicit notice; its analytics uses only the fixed `safetyRounds` / `safetyReplies` category and count.
 - Who answers the first round: the members the user @-mentioned (full name, name without
   spaces, or first word; `@all` / `@everyone`) or replied to, or everyone if none is. A reply to
   a member's message counts like `@`-mentioning it.
@@ -120,7 +120,15 @@ quotes itself.
 - Tool calls, thoughts and permission cards of a member's group turn are written to the
   group (`author`: the member, never its chat there), not to the member's own chat. A card's answer
   reaches the group chat that asked: `work::card_actor` maps a group card's author to its chat there.
-  A group's `status` / `activity` are its members' chats' there. One "done" push per room turn.
+  A group's `activities` is the Host's complete group-scoped snapshot: one stable `id` per member turn or
+  task, with `botId`, `groupId`, optional `turnId`/`taskId`, `status` (`working`, `queued`, `needsYou`),
+  `activity`, optional `title` and `startedAt`. It includes working and queued tasks whose saved `Task::chat`
+  names exactly this group, never the member's own-chat work or another group's. Each client replaces the
+  snapshot and independently removes ended rows; `[]` clears all rows, while an absent/null field uses the
+  older single-activity presentation. Clients hide stale live rows while disconnected. The legacy
+  `status` / `activity` / `startedAt` come from the same snapshot's oldest activity (or the running room
+  while it waits between members). Task and runtime mutations refresh only the owning group.
+  One "done" push per room turn.
 - What the user says in a group reaches the member's dreaming as the user's words, with what the user says on its calls
   and the member's own replies there (`Store::conversation_since` reads the groups it is in), add-only:
   dreaming drops a removal that cites a group's message, so a room can add to memory but not
