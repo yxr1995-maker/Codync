@@ -33,6 +33,37 @@ async fn idle(host: &common::host::Host, bot: &str) {
     }
 }
 
+async fn prompts_received(host: &common::host::Host, bot: &str, count: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let prompts = host.log(bot, "prompts.jsonl");
+        if prompts.len() >= count {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: only {} prompt(s) arrived", prompts.len());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn held_at_barrier(host: &common::host::Host, bot: &str, what: &str) {
+    let path = host.workspace(bot).join("blocked");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{what}: fixture never entered the barrier");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn final_reply(host: &common::host::Host, group: &str, author: &str) -> Value {
+    until(
+        host,
+        group,
+        |entry| entry["kind"] == "agent" && entry["data"]["author"] == author && entry["data"]["final"] == true,
+        "group member final reply",
+    )
+    .await
+}
+
 async fn named_room(host: &common::host::Host, first: &str, second: &str) -> (String, String, String) {
     let a = host.fixture_bot(first, "team_agent.py", "").await;
     let b = host.fixture_bot(second, "team_agent.py", "").await;
@@ -150,6 +181,72 @@ async fn assert_hard_cap(command: &str, kind: &str) {
     assert_eq!(notices[0]["data"]["at"], SAFETY_CEILING);
     assert!(notices[0]["data"]["text"].as_str().is_some_and(|text| text.contains("安全上限")));
     assert_eq!(entries.iter().filter(|entry| entry["kind"] == "agent").count(), SAFETY_CEILING);
+}
+
+#[tokio::test]
+async fn one_user_message_activates_all_mentioned_members_before_any_is_released() {
+    if common::python_missing() {
+        return;
+    }
+    let host = common::host::Host::start().await;
+    let (a, b, group) = named_room(&host, "a", "b").await;
+    host.call("send", json!({"botId": &group, "text": "@a @b BLOCK TRIGGER_REPLY"})).await;
+
+    prompts_received(&host, &a, 1, "member a never received its prompt").await;
+    held_at_barrier(&host, &a, "member a").await;
+    prompts_received(&host, &b, 1, "member b was not activated concurrently while member a remained blocked").await;
+    held_at_barrier(&host, &b, "member b").await;
+    assert!(!host.workspace(&a).join("release").exists(), "member a must still be held at the barrier");
+
+    std::fs::write(host.workspace(&a).join("release"), "release a").expect("release member a");
+    std::fs::write(host.workspace(&b).join("release"), "release b").expect("release member b");
+    let (reply_a, reply_b) = tokio::join!(final_reply(&host, &group, &a), final_reply(&host, &group, &b));
+    assert_eq!(reply_a["data"]["text"], "reply: group");
+    assert_eq!(reply_b["data"]["text"], "reply: group");
+    let prompts_a = host.log(&a, "prompts.jsonl");
+    let prompts_b = host.log(&b, "prompts.jsonl");
+    assert_eq!(prompts_a.len(), 1, "member a should receive one prompt: {prompts_a:?}");
+    assert_eq!(prompts_b.len(), 1, "member b should receive one prompt: {prompts_b:?}");
+    idle(&host, &group).await;
+}
+
+#[tokio::test]
+async fn one_bot_reply_activates_all_mentioned_members_before_any_is_released() {
+    if common::python_missing() {
+        return;
+    }
+    let host = common::host::Host::start().await;
+    let a = host.fixture_bot("a", "team_agent.py", "").await;
+    let b = host.fixture_bot("b", "team_agent.py", "").await;
+    let c = host.fixture_bot("c", "team_agent.py", "").await;
+    let group = host.call("createBot", json!({"name": "Room", "kind": "group", "members": [&a, &b, &c]})).await["bot"]
+        ["id"]
+        .as_str()
+        .expect("group id")
+        .to_owned();
+    host.call("send", json!({"botId": &group, "text": "@c MULTI_MENTION_PING"})).await;
+
+    prompts_received(&host, &c, 1, "member c never received its initiating prompt").await;
+    prompts_received(&host, &a, 1, "member a was not activated concurrently while member b remained blocked").await;
+    held_at_barrier(&host, &a, "member a").await;
+    prompts_received(&host, &b, 1, "member b was not activated concurrently while member a remained blocked").await;
+    held_at_barrier(&host, &b, "member b").await;
+    assert!(!host.workspace(&a).join("release").exists(), "member a must still be held at the barrier");
+    assert!(!host.workspace(&b).join("release").exists(), "member b must still be held at the barrier");
+
+    for member in [&a, &b] {
+        std::fs::write(host.workspace(member).join("release"), "release member").expect("release group member");
+    }
+    let reply_c = final_reply(&host, &group, &c).await;
+    assert_eq!(reply_c["data"]["text"], "@a @b BLOCK TRIGGER_REPLY");
+    let (reply_a, reply_b) = tokio::join!(final_reply(&host, &group, &a), final_reply(&host, &group, &b));
+    assert_eq!(reply_a["data"]["text"], "reply: group");
+    assert_eq!(reply_b["data"]["text"], "reply: group");
+    for member in [&a, &b] {
+        let prompts = host.log(member, "prompts.jsonl");
+        assert_eq!(prompts.len(), 1, "{member} should receive one prompt: {prompts:?}");
+    }
+    idle(&host, &group).await;
 }
 
 #[tokio::test]

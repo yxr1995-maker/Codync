@@ -316,6 +316,8 @@ def prompt(request):
             "sessionId": session_id, "toolCall": {"toolCallId": "edit", "title": "Edit a file"},
             "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
         }})
+    if "BLOCK" in text:
+        pathlib.Path("blocked").write_text("held at test barrier", encoding="utf-8")
     while "BLOCK" in text and not pathlib.Path("release").exists() and not cancel.wait(0.01):
         pass
     if "PERMISSION" in text:
@@ -336,6 +338,8 @@ def prompt(request):
         reply = "reply: group" if by_user or "TRIGGER_REPLY" in last else "(pass)"
         if by_user and "PING" in last:
             reply = "@b over to you"
+        if by_user and "MULTI_MENTION_PING" in last:
+            reply = "@a @b BLOCK TRIGGER_REPLY"
         # A visible tool message followed by a pass still hands the room to the named peer.
         if by_user and "SEND_MENTION_PASS" in last:
             response = mcp_call("chat", "send_message", {"text": "@b TRIGGER_REPLY"})
