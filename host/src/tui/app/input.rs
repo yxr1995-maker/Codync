@@ -384,9 +384,10 @@ impl App {
             KeyCode::Char('P') => self.open_pair(),
             KeyCode::Char('N') => self.open_network(),
             KeyCode::Char('s') => {
-                if !self.stop_selected_turn() && self.bot().is_some() {
+                if !self.stop_selected_turn()
+                    && let Some(id) = self.bot().map(|b| b.id.clone())
+                {
                     // A turn waiting for a limit to reset is the one to stop.
-                    let id = self.bot().unwrap().id.clone();
                     if !self.cancel_resend(&id) {
                         self.flash("Not working right now");
                     }
