@@ -7,6 +7,18 @@ import { workingExitMs, workingTransition } from './working-transition.ts'
 const working = (startedAt: number) => normalizeBot({ id: 'bot', name: 'Bot', startedAt, status: 'working' })
 const finished = normalizeBot({ id: 'bot', name: 'Bot', status: 'idle' })
 
+test('a complete group snapshot clears ended rows even during exit', () => {
+  const a = { id: 'a', botId: 'member', groupId: 'g', status: 'working' as const, activity: 'A' }
+  const b = { ...a, id: 'b', activity: 'B' }
+  const previous = normalizeBot({ id: 'g', kind: 'group', activities: [a, b], status: 'working' })
+  const next = normalizeBot({ id: 'g', kind: 'group', activities: [b], status: 'working' })
+  assert.deepEqual(workingTransition(next, previous, true, true).indicator?.activities, [b])
+  const empty = normalizeBot({ id: 'g', kind: 'group', activities: [], status: 'idle' })
+  assert.deepEqual(workingTransition(empty, previous, false, true).indicator?.activities, [], 'no ghost while fading')
+  const oldHost = normalizeBot({ id: 'g', kind: 'group', status: 'idle' })
+  assert.equal(workingTransition(oldHost, previous, false, true).indicator, previous, 'legacy exit behavior remains')
+})
+
 test('finished activity keeps its last working bot for 420 ms, then leaves', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const live = working(100)

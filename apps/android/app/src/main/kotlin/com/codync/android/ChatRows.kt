@@ -662,6 +662,26 @@ private class ResendCancel(val busy: Boolean, val cancel: () -> Unit)
     }
 }
 
+/** One independently keyed Host activity in a group chat. */
+@Composable internal fun GroupActivityIndicator(activity: GroupActivity) {
+    val needs = activity.status == "needsYou"
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp, end = 40.dp).clip(RoundedRectangle(18.dp))
+        .background(Palette.bubbleAgent).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (activity.status == "queued") {
+            Symbol("desktopcomputer", size = 16.dp, tint = Palette.secondary)
+        } else {
+            ThinkingOrb(if (needs) ThinkingOrbState.Listening else ThinkingOrbState.Working, 16.dp,
+                if (needs) Palette.warning else Palette.secondary)
+        }
+        Text((if (activity.status == "queued") tr("Queued") + " · " else "") +
+            tr(activity.activity.ifEmpty { activity.title ?: "Working…" }),
+            Modifier.weight(1f), style = Type.subheadline, color = if (needs) Palette.warning else Palette.secondary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        activity.startedAt?.let { Elapsed(it) }
+    }
+}
+
 /** The turn's thinking, narration, tool calls and plan: hugs them, scrolls past 280 dp, and follows new steps until
  *  the reader scrolls up. A turn can have none yet: Claude's thinking text arrives as its thinking ends. */
 @Composable private fun WorkingSteps(steps: List<Entry>) {

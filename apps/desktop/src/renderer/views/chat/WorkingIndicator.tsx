@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { needsYou, type Bot, type Entry } from '@shared/models'
+import { needsYou, type Bot, type Entry, type GroupActivity } from '@shared/models'
 import { Reveal } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
 import { HStack, VStack } from '../../components/Stack'
@@ -18,6 +18,9 @@ export function WorkingIndicator({ bot, steps }: { bot: Bot; steps: Entry[] }) {
   const waiting = needsYou(bot)
   const [expanded, setExpanded] = useState(false)
   const open = details && expanded
+  if (bot.kind === 'group' && bot.activities !== null && bot.activities !== undefined) {
+    return <GroupActivities activities={bot.activities} />
+  }
   const status = (
     <HStack as="span" gap={8} className="working-status">
       <ThinkingOrb state={waiting ? 'listening' : 'working'} size={16} color={waiting ? 'var(--warning)' : 'var(--secondary)'} />
@@ -44,6 +47,31 @@ export function WorkingIndicator({ bot, steps }: { bot: Bot; steps: Entry[] }) {
           <WorkingSteps steps={steps} />
         </Reveal>
       </div>
+    </VStack>
+  )
+}
+
+/** Render the Host's complete group-scoped snapshot; each turn/task has its own stable key and timer. */
+function GroupActivities({ activities }: { activities: GroupActivity[] }) {
+  const tr = useTr()
+  return (
+    <VStack align="flex-start" gap={6} className="agent-inset">
+      {activities.map((item) => {
+        const waiting = item.status === 'needsYou'
+        return (
+          <div key={item.id} className="working">
+          <HStack as="span" gap={8} className="working-status">
+            {item.status === 'queued' ? <Icon name="desktopcomputer" size={16} /> : (
+              <ThinkingOrb state={waiting ? 'listening' : 'working'} size={16} color={waiting ? 'var(--warning)' : 'var(--secondary)'} />
+            )}
+            <Text size="subheadline" tone={waiting ? 'attention' : 'secondary'} truncate grow>
+              {item.status === 'queued' ? `${tr('Queued')} · ` : ''}{tr(item.activity || item.title || 'Working…')}
+            </Text>
+            {item.startedAt ? <Timer since={item.startedAt} /> : null}
+          </HStack>
+          </div>
+        )
+      })}
     </VStack>
   )
 }

@@ -491,6 +491,39 @@ struct WorkingIndicator: View {
     }
 }
 
+/// One independently keyed Host activity in a group chat.
+struct GroupActivityIndicator: View {
+    let activity: GroupActivity
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if activity.status == "queued" {
+                Image(systemName: "desktopcomputer")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+                    .accessibilityHidden(true)
+            } else {
+                ThinkingOrb(state: activity.status == "needsYou" ? .listening : .working, size: 16,
+                            color: activity.status == "needsYou" ? Palette.warning : Palette.secondary)
+            }
+            Text((activity.status == "queued" ? L10n.tr("Queued") + " · " : "")
+                 + L10n.tr(activity.activity.isEmpty ? (activity.title ?? "Working…") : activity.activity))
+                .font(.subheadline)
+                .foregroundStyle(activity.status == "needsYou" ? Palette.warning : Palette.secondary)
+                .lineLimit(1)
+            if let started = activity.startedAt {
+                Text(Date(milliseconds: started), style: .timer)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(Palette.tertiary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.trailing, 40)
+    }
+}
+
 /// The turn's thinking, narration, tool calls and plan: hugs them, scrolls once they're taller than
 /// 280 points, and keeps the newest in view. One scroll view, so what the reader unfolds stays unfolded.
 /// A turn can have none yet: Claude's thinking text arrives as its thinking ends.

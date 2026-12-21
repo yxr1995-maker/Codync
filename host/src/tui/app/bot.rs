@@ -34,6 +34,19 @@ pub struct AgentCommand {
     pub source: CommandSource,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupActivity {
+    pub id: String,
+    pub bot_id: String,
+    pub group_id: String,
+    pub turn_id: Option<i64>,
+    pub task_id: Option<String>,
+    pub status: String,
+    pub activity: String,
+    pub title: Option<String>,
+    pub started_at: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Bot {
     pub id: String,
@@ -137,6 +150,8 @@ pub struct Bot {
     pub agent_commands: Vec<AgentCommand>,
     pub status: Status,
     pub activity: String,
+    /// Host-owned group activities; None is an older host, Some(empty) is authoritative.
+    pub activities: Option<Vec<GroupActivity>>,
     pub started_at: Option<i64>,
     pub unread: i64,
     /// How many of `unread` are cards waiting on the user.
@@ -422,6 +437,24 @@ impl Bot {
             status: status(&v["status"]).unwrap_or(Status::Idle),
             outside: status(&v["outside"]["status"]),
             activity: s("activity"),
+            activities: v.get("activities").and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(GroupActivity {
+                            id: item["id"].as_str()?.to_owned(),
+                            bot_id: item["botId"].as_str()?.to_owned(),
+                            group_id: item["groupId"].as_str()?.to_owned(),
+                            turn_id: item["turnId"].as_i64(),
+                            task_id: item["taskId"].as_str().map(str::to_owned),
+                            status: item["status"].as_str()?.to_owned(),
+                            activity: item["activity"].as_str()?.to_owned(),
+                            title: item["title"].as_str().map(str::to_owned),
+                            started_at: item["startedAt"].as_i64(),
+                        })
+                    })
+                    .collect()
+            }),
             started_at: v["startedAt"].as_i64(),
             unread: v["unread"].as_i64().unwrap_or(0),
             waiting: v["waiting"].as_i64().unwrap_or(0),
@@ -586,6 +619,27 @@ pub fn pressed(scale: Scale, limit: Limit, toggle: bool, d: isize) -> Limit {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn group_activities_distinguish_missing_from_empty_and_replace_by_id() {
+        let old = Bot::parse(&json!({"id":"b","status":"working","activity":"Legacy work"})).unwrap();
+        assert!(old.activities.is_none());
+        let empty = Bot::parse(&json!({"id":"b","status":"working","activity":"Legacy work","activities":[]})).unwrap();
+        assert_eq!(empty.activities, Some(vec![]));
+        let a = json!({"id":"a","botId":"b","groupId":"g","turnId":1,"status":"working","activity":"A","startedAt":10});
+        let b = json!({"id":"b","botId":"b","groupId":"g","turnId":2,"taskId":"task-b","status":"queued","activity":"B","title":"Queued task","startedAt":20});
+        let first = Bot::parse(&json!({"id":"b","activities":[a,b]})).unwrap();
+        assert_eq!(first.activities.as_ref().unwrap()[1].title.as_deref(), Some("Queued task"));
+        assert_eq!(
+            first.activities.as_ref().unwrap().iter().map(|activity| activity.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let next = Bot::parse(&json!({"id":"b","activities":[b]})).unwrap();
+        assert_eq!(
+            next.activities.as_ref().unwrap().iter().map(|activity| activity.id.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
 
     #[test]
     fn a_status_reads_in_todays_words_and_a_host_before_2_57_0s() {

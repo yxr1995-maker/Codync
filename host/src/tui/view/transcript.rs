@@ -76,7 +76,9 @@ pub(super) fn build_chat(app: &App, b: &Bot, width: usize) -> Built {
     let info = turn_info(&entries);
     if entries.is_empty() {
         intro(&mut out, app, b, width);
-        return out;
+        if !b.group || b.activities.is_none() {
+            return out;
+        }
     }
     if !app.history_complete(&b.id) {
         out.lines.push(Line::from(Span::styled(" ↑ older messages load when you scroll up", t.dim)));
@@ -96,7 +98,36 @@ pub(super) fn build_chat(app: &App, b: &Bot, width: usize) -> Built {
     }
     // A turn in flight: who's on it and what they're doing.
     // A message doesn't end the turn: the bot may send several.
-    if app.shows_activity(b) {
+    if b.group && b.activities.is_some() {
+        for activity in b.activities.as_deref().unwrap_or_default().iter().filter(|_| app.online) {
+            gap(&mut out);
+            let place = app.author_name(Some(&activity.group_id));
+            let label = match activity.status.as_str() {
+                "needsYou" => format!(" ◆ Needs you in {place} · ! opens it"),
+                "queued" => format!(
+                    " ◷ Queued in {place}: {}",
+                    activity
+                        .title
+                        .as_deref()
+                        .or_else(|| (!activity.activity.is_empty()).then_some(activity.activity.as_str()))
+                        .unwrap_or("Waiting")
+                ),
+                _ => format!(
+                    " {} {}",
+                    spin(app),
+                    if activity.activity.is_empty() {
+                        activity.title.as_deref().map_or_else(|| format!("Working in {place}"), str::to_owned)
+                    } else {
+                        activity.activity.clone()
+                    }
+                ),
+            };
+            out.lines.push(Line::from(Span::styled(
+                label,
+                if activity.status == "needsYou" { t.amber } else { t.secondary },
+            )));
+        }
+    } else if app.shows_activity(b) {
         super::activity::activity(&mut out, app, b, &entries, width, super::super::details::enabled());
     } else if let Some(group) = b.away().filter(|_| b.busy()) {
         // Busy in a group it's in.

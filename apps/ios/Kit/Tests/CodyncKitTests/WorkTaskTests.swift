@@ -347,6 +347,19 @@ private let traditional: @Sendable (String) -> String = { L10n.tr($0, preference
         #expect(sections(task("w", .waiting)).showsThreads(maxThreads: 2, replying: false), "its free seats")
     }
 
+    @Test func groupActivitiesDistinguishMissingFromExplicitlyEmptyAndReplaceByStableId() throws {
+        let oldHost = try bot(#","status":"working","activity":"Legacy work"#)
+        #expect(oldHost.activities == nil)
+        let empty = try bot(#","status":"working","activity":"Legacy work","activities":[]"#)
+        #expect(empty.activities?.isEmpty == true, "an explicit empty list suppresses the legacy activity")
+        let a = #"{"id":"a","botId":"b1","groupId":"g","turnId":1,"taskId":null,"status":"working","activity":"A","startedAt":10}"#
+        let b = #"{"id":"b","botId":"b1","groupId":"g","turnId":2,"taskId":"task-b","status":"queued","activity":"B","title":"Queued task","startedAt":20}"#
+        let snapshot = try bot(#","activities":[\#(a),\#(b)]"#)
+        #expect(snapshot.activities?.map(\.id) == ["a", "b"])
+        let next = try bot(#","activities":[\#(b)]"#)
+        #expect(next.activities?.map(\.id) == ["b"], "ending a removes only its own row from the full snapshot")
+    }
+
     @Test func aBotCarriesItsGroupChatsAndAnOlderHostNone() throws {
         let replies = try bot(#","groupChats":[{"group":"g1","status":"working","activity":"Reading","startedAt":5},{"group":"g2","status":"needsYou","activity":""},{"group":"g3","status":"sleeping","activity":""},{"status":"working"}]"#).groupChats
         #expect(replies == [

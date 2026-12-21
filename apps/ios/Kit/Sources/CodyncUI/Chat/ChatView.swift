@@ -645,7 +645,13 @@ extension ChatView {
             }
         }
         // Offline, "working" is only what the computer last said; don't show it as live.
-        if let bot, working {
+        if let bot, bot.isGroup, let activities = bot.activities, !model.isOffline {
+            for activity in activities {
+                rows.append(ConversationRow("group-activity-\(activity.id)", isStatus: true) {
+                    GroupActivityIndicator(activity: activity).padding(.top, 6)
+                })
+            }
+        } else if let bot, working {
             rows.append(ConversationRow("working", isStatus: true) {
                 // Each turn starts folded.
                 WorkingIndicator(bot: bot, steps: Entry.workingSteps(model.chat(botId)))

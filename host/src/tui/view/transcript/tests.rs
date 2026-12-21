@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn group_activity_rows_replace_by_id_and_explicit_empty_suppresses_legacy() {
+    use crate::tui::app::Msg;
+    use serde_json::json;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(crate::tui::net::Client::new("http://127.0.0.1:1", Some("fixture")), tx, String::new());
+    app.online = true;
+    let a = json!({"id":"a","botId":"member","groupId":"group","status":"working","activity":"Task A"});
+    let b = json!({"id":"b","botId":"member","groupId":"group","turnId":2,"status":"queued","activity":"Task B","title":"Queued B"});
+    app.on_msg(Msg::Event(json!({"type":"bot", "bot":{"id":"group","kind":"group","name":"Room","activities":[a,b]}})));
+    let text = |app: &App| {
+        build_chat(app, &app.bots["group"], 80).lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    };
+    assert!(text(&app).contains("Task A") && text(&app).contains("Queued B"));
+    app.on_msg(Msg::Event(
+        json!({"type":"bot", "bot":{"id":"group","kind":"group","name":"Room","activity":"Legacy","activities":[b]}}),
+    ));
+    assert!(!text(&app).contains("Task A") && text(&app).contains("Queued B"));
+    app.online = false;
+    assert!(!text(&app).contains("Queued B"), "a stale offline snapshot is not live work");
+    app.online = true;
+    app.on_msg(Msg::Event(json!({"type":"bot", "bot":{"id":"group","kind":"group","name":"Room","status":"working","activity":"Legacy","activities":[]}})));
+    assert!(!text(&app).contains("Legacy") && !text(&app).contains("Working in"));
+}
+
+#[tokio::test]
 async fn generated_files_are_selectable_cards_without_duplicate_fallback_text() {
     use crate::tui::app::Msg;
     use serde_json::json;

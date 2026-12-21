@@ -383,6 +383,8 @@ private fun AppState.chatItems(bot: Bot, routineRuns: Boolean) =
             }
             } }
         }
-        if (working) item("working") { WorkingIndicator(bot, workingSteps(state.entries.filter { it.botId == bot.id }), details) }
+        if (bot.kind == "group" && bot.activities != null && state.connection is LinkState.Ready) {
+            bot.activities.forEach { activity -> item("group-activity-${activity.id}") { GroupActivityIndicator(activity) } }
+        } else if (working) item("working") { WorkingIndicator(bot, workingSteps(state.entries.filter { it.botId == bot.id }), details) }
     }
 }

@@ -8,6 +8,22 @@ class ConversationTest {
     private fun entry(kind: String, final: Boolean = false) = Entry("e", 1, "b", rev = 1, kind = kind,
         data = buildJsonObject { put("text", "message"); put("final", final) })
 
+    @Test fun `group activity snapshots distinguish missing and empty and keep independent ids`() {
+        val oldHost = WireJson.decodeFromString<Bot>("""{"id":"b","status":"working","activity":"Legacy work"}""")
+        assertNull(oldHost.activities)
+        val empty = WireJson.decodeFromString<Bot>("""{"id":"b","status":"working","activity":"Legacy work","activities":[]}""")
+        assertEquals(emptyList<GroupActivity>(), empty.activities)
+        val first = WireJson.decodeFromString<Bot>("""{"id":"b","activities":[
+            {"id":"a","botId":"b","groupId":"g","turnId":1,"status":"working","activity":"A","startedAt":10},
+            {"id":"b","botId":"b","groupId":"g","turnId":2,"taskId":"task-b","status":"queued","activity":"B","title":"Queued task","startedAt":20}
+        ]}""")
+        assertEquals(listOf("a", "b"), first.activities?.map { it.id })
+        val next = WireJson.decodeFromString<Bot>("""{"id":"b","activities":[
+            {"id":"b","botId":"b","groupId":"g","turnId":2,"taskId":"task-b","status":"queued","activity":"B","title":"Queued task","startedAt":20}
+        ]}""")
+        assertEquals(listOf("b"), next.activities?.map { it.id })
+    }
+
     @Test fun `a bot works in the one chat its turn talks in`() {
         val bot = Bot("b", status = "working")
         assertTrue(bot.isWorking("b"))

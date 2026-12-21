@@ -119,6 +119,8 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     public var startedAt: Int64?
     /// Where the running turn talks: the bot's own chat, or a group.
     public var workingChat: String?
+    /// Host-owned work currently happening in this group. Nil means an older host; an empty list is authoritative.
+    public var activities: [GroupActivity]?
     /// The fallback it runs on; nil on its own agent.
     public var agentStep: AgentStep?
     /// Agents of its chain resting now.
@@ -241,6 +243,32 @@ public extension Bot {
     }
 }
 
+/// One Host-owned activity in a group chat. Identity is stable across snapshots so rows end independently.
+public struct GroupActivity: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var botId: String
+    public var groupId: String
+    public var turnId: Int64?
+    public var taskId: String?
+    public var status: String
+    public var activity: String
+    public var title: String?
+    public var startedAt: Int64?
+
+    public init(id: String, botId: String, groupId: String, turnId: Int64? = nil, taskId: String? = nil, status: String,
+                activity: String, title: String? = nil, startedAt: Int64? = nil) {
+        self.id = id
+        self.botId = botId
+        self.groupId = groupId
+        self.turnId = turnId
+        self.taskId = taskId
+        self.status = status
+        self.activity = activity
+        self.title = title
+        self.startedAt = startedAt
+    }
+}
+
 /// Which model of the bot's own agent dreaming runs on: the bot's, the agent's cheapest, or one per agent.
 public enum DreamModelRule: String, Codable, Hashable, Sendable, CaseIterable {
     case same, cheapest, perAgent
@@ -340,6 +368,7 @@ extension Bot {
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? ""
         startedAt = try c.decodeIfPresent(Int64.self, forKey: .startedAt)
         workingChat = try c.decodeIfPresent(String.self, forKey: .workingChat)
+        activities = try? c.decodeIfPresent([GroupActivity].self, forKey: .activities)
         agentStep = try? c.decodeIfPresent(AgentStep.self, forKey: .agentStep)
         resting = (try? c.decodeIfPresent([AgentRest].self, forKey: .resting)) ?? []
         agentCommands = (try? c.decodeIfPresent([AgentCommand].self, forKey: .agentCommands)) ?? []

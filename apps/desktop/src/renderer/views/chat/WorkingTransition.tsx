@@ -16,7 +16,7 @@ export function WorkingTransition({ bot, visible, steps }: { bot: Bot; visible: 
       <div className="chat-working-clip">
         <div className="chat-working-content">
           {/* Each turn starts folded. */}
-          {indicator ? <WorkingIndicator key={indicator.startedAt ?? 0} bot={indicator} steps={steps} /> : null}
+          {indicator ? <WorkingIndicator key={indicator.kind === 'group' && indicator.activities != null ? 'group' : indicator.startedAt ?? 0} bot={indicator} steps={steps} /> : null}
         </div>
       </div>
     </div>

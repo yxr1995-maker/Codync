@@ -11,6 +11,19 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+@Serializable
+data class GroupActivity(
+    val id: String,
+    val botId: String,
+    val groupId: String,
+    val turnId: Long? = null,
+    val taskId: String? = null,
+    val status: String,
+    val activity: String,
+    val title: String? = null,
+    val startedAt: Long? = null,
+)
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class Bot(
@@ -85,6 +98,8 @@ data class Bot(
     val createdAt: Long = 0,
     val startedAt: Long? = null,
     val workingChat: String? = null,
+    /** Host-owned group activities; null is an older host, empty is authoritative. */
+    val activities: List<GroupActivity>? = null,
     val lastMessage: String? = null,
     val lastAt: Long = 0,
     @Serializable(with = BotStatusSerializer::class)

@@ -129,6 +129,8 @@ export interface Bot {
   rev: number
   status: BotStatus | string
   activity: string
+  /** Full Host-scoped group snapshot. Absent on older hosts; an empty list authoritatively clears it. */
+  activities?: GroupActivity[] | null
   startedAt?: number | null
   workingChat?: string | null
   /** Its box (`work.ts`): the live and waiting tasks in dispatch order, then those ended in the last day; none from
@@ -186,6 +188,19 @@ export interface Bot {
   dot: Dot | null
   lastMessage?: string | null
   lastAt: number
+}
+
+/** One activity as scoped and ordered by the Host, not inferred from a member's DM. */
+export interface GroupActivity {
+  id: string
+  botId: string
+  groupId: string
+  turnId?: number | null
+  taskId?: string | null
+  status: 'working' | 'queued' | 'needsYou'
+  title?: string | null
+  activity: string
+  startedAt?: number | null
 }
 
 /** Lenient: a host that is a little newer or older than the app still yields a usable bot. */
@@ -264,6 +279,7 @@ export function normalizeBot(raw: Partial<Bot> & { id: string }): Bot {
     rev: raw.rev ?? 0,
     status: botStatus(raw.status),
     activity: raw.activity ?? '',
+    activities: raw.activities ?? null,
     startedAt: raw.startedAt ?? null,
     workingChat: raw.workingChat ?? null,
     work: normalizeWork(raw.work),

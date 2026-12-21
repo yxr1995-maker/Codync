@@ -2,6 +2,18 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { INLINE_VIDEO_BYTES, isVideoName, loginProfileChoices, draftOf, isChat, isReplyable, normalizeBot, botStatus, quoteOf, showsAsVideo, voiceNoteOf, type Backend, type Entry, type SharedFile } from './models.ts'
 
+test('group activity snapshots are authoritative, independently keyed, and absent on older hosts', () => {
+  assert.equal(normalizeBot({ id: 'g', kind: 'group', status: 'working' }).activities, null)
+  assert.deepEqual(normalizeBot({ id: 'g', kind: 'group', activities: [] }).activities, [])
+  const a = { id: 'turn:g:a:1', botId: 'a', groupId: 'g', turnId: 1, status: 'working' as const, activity: 'A', startedAt: 10 }
+  const b = { id: 'task:b:two', botId: 'b', groupId: 'g', taskId: 'two', status: 'queued' as const, activity: 'B', startedAt: null }
+  const both = normalizeBot({ id: 'g', kind: 'group', activities: [a, b] })
+  const next = normalizeBot({ id: 'g', kind: 'group', activities: [b] })
+  assert.deepEqual(both.activities?.map((item) => item.id), [a.id, b.id])
+  assert.deepEqual(next.activities, [b], 'ending A neither removes B nor leaves A behind')
+  assert.equal(next.activities?.[0]?.status, 'queued')
+})
+
 test('a bot keeps its login profile through the settings draft, and picks among the signed-in ones', () => {
   assert.equal(draftOf(normalizeBot({ id: 'b', backend: 'claude', loginProfile: 'a2' })).loginProfile, 'a2')
   assert.equal(draftOf(normalizeBot({ id: 'b', backend: 'claude' })).loginProfile, null, 'sent as null, so the host clears it')
