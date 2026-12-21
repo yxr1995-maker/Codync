@@ -6,7 +6,8 @@ import { isMine, rowIn, useRowArrivals } from './arrivals'
 import type { ChatItem } from './chat-items'
 import { MacChatButton } from './MacChatButton'
 
-import { applySavedDomChatScroll, captureDomChatScroll, type SavedChatScroll } from './scroll-restore'
+import { applySavedDomChatScroll, captureDomChatScroll, readSavedChatScroll, type SavedChatScroll, writeSavedChatScroll } from './scroll-restore'
+import { applyScrollEvent, beginProgrammaticScroll, beginUserFollowing, beginUserReading, finishProgrammaticScroll, shouldPassivePin, type ScrollLockState } from './scroll-lock'
 
 const PAGE = 40
 const savedScrollByChat = new Map<string, SavedChatScroll>()
@@ -66,14 +67,44 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
   const [following, setFollowingState] = useState(true)
   // Set with the state, not from it: a store change renders before a pending change to it, and would undo it.
   const followingRef = useRef(true)
+  const scrollLockRef = useRef<ScrollLockState>({ following: true, reading: false, programmatic: false, downwardIntent: false })
+  const programmaticClearRef = useRef<number | null>(null)
+  const touchStartY = useRef<number | null>(null)
   const setFollowing = (on: boolean) => {
     followingRef.current = on
+    scrollLockRef.current = on
+      ? { following: true, reading: false, programmatic: false, downwardIntent: false }
+      : { following: false, reading: true, programmatic: false, downwardIntent: false }
     setFollowingState(on)
+  }
+  const clearProgrammatic = () => {
+    if (programmaticClearRef.current !== null) window.cancelAnimationFrame(programmaticClearRef.current)
+    programmaticClearRef.current = null
+  }
+  const beginReading = (downward = false) => {
+    clearProgrammatic()
+    const el = scroller.current
+    if (el && scrollLockRef.current.programmatic) el.scrollTo({ top: el.scrollTop, behavior: 'auto' })
+    scrollLockRef.current = downward
+      ? beginUserFollowing(scrollLockRef.current)
+      : beginUserReading(scrollLockRef.current)
+    followingRef.current = false
+    setFollowingState(false)
+  }
+  const markProgrammatic = () => {
+    clearProgrammatic()
+    scrollLockRef.current = beginProgrammaticScroll(scrollLockRef.current)
+    programmaticClearRef.current = window.requestAnimationFrame(() => {
+      programmaticClearRef.current = window.requestAnimationFrame(() => {
+        programmaticClearRef.current = null
+        scrollLockRef.current = finishProgrammaticScroll(scrollLockRef.current)
+      })
+    })
   }
   const scroller = useRef<HTMLDivElement>(null)
   const lastScrollTop = useRef(0)
   const keepPlace = useRef<number | null>(null)
-  const prePreviewScrollRef = useRef<SavedChatScroll | null>(chatKey ? (savedScrollByChat.get(chatKey) ?? null) : null)
+  const prePreviewScrollRef = useRef<SavedChatScroll | null>(chatKey ? (savedScrollByChat.get(chatKey) ?? readSavedChatScroll(chatKey)) : null)
   const prevPreserveRef = useRef(preserveScroll)
   const restoringFromPreviewRef = useRef(false)
   const preserveScrollRef = useRef(preserveScroll)
@@ -84,7 +115,9 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
 
   const toBottom = (smooth = false) => {
     const el = scroller.current
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+    if (!el) return
+    markProgrammatic()
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
   }
 
   // Restore scroll when returning to this chat from history / preview.
@@ -97,11 +130,14 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
       // Entering preview / covered pane: capture current reading position & entry anchor before width reflow.
       const snap = captureDomChatScroll(el, followingRef.current)
       prePreviewScrollRef.current = snap
-      if (chatKey) savedScrollByChat.set(chatKey, snap)
+      if (chatKey) {
+        savedScrollByChat.set(chatKey, snap)
+        writeSavedChatScroll(chatKey, snap)
+      }
       return
     }
     if (wasPreserving && !preserveScroll) {
-      const saved = prePreviewScrollRef.current ?? (chatKey ? savedScrollByChat.get(chatKey) : undefined)
+      const saved = prePreviewScrollRef.current ?? (chatKey ? (savedScrollByChat.get(chatKey) ?? readSavedChatScroll(chatKey)) : undefined)
       if (!saved) return
       restoringFromPreviewRef.current = true
       if (saved.following) {
@@ -109,6 +145,7 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
         toBottom()
       } else {
         setFollowing(false)
+        markProgrammatic()
         applySavedDomChatScroll(el, saved)
         lastScrollTop.current = el.scrollTop
       }
@@ -117,6 +154,7 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
         if (saved.following) {
           toBottom()
         } else {
+          markProgrammatic()
           applySavedDomChatScroll(scroller.current, saved)
           lastScrollTop.current = scroller.current.scrollTop
         }
@@ -147,7 +185,9 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
     if (!el || !revealing) return
     const target = el.querySelector(`[data-entry-id="${CSS.escape(revealing.entryId)}"]`) as HTMLElement | null
     if (target) {
+      markProgrammatic()
       target.scrollIntoView({ block: 'center' })
+      lastScrollTop.current = el.scrollTop
       target.classList.remove('chat-jump-highlight')
       // Force reflow so consecutive jumps to the same message replay the highlight pulse.
       void target.offsetWidth
@@ -192,9 +232,10 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
     const el = scroller.current
     if (!el) return
     if (keepPlace.current !== null && !followingRef.current) {
+      markProgrammatic()
       el.scrollTop = el.scrollHeight - keepPlace.current
       keepPlace.current = null
-    } else if (followingRef.current) {
+    } else if (shouldPassivePin(scrollLockRef.current)) {
       // A page that came in while following (a short chat filling itself) has no place to keep: one left here would
       // move the reader later, once they scroll up.
       keepPlace.current = null
@@ -214,13 +255,17 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
     if (!el) return
     const observer = new ResizeObserver(() => {
       if (preserveScrollRef.current) return
-      if (followingRef.current) toBottom()
+      if (shouldPassivePin(scrollLockRef.current)) toBottom()
       // Shown again, or grown taller: it may not fill the view any more.
       fill.current()
     })
     observer.observe(el.firstElementChild!)
     observer.observe(el)
     return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => () => {
+    clearProgrammatic()
   }, [])
 
   return (
@@ -231,6 +276,21 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
         role="log"
         data-find-root
         aria-label={tr('Messages')}
+        onWheel={(e) => {
+          if (e.deltaY < 0) beginReading()
+          else if (e.deltaY > 0) beginReading(true)
+        }}
+        onTouchStart={(e) => {
+          touchStartY.current = e.touches[0]?.clientY ?? null
+        }}
+        onTouchMove={(e) => {
+          const start = touchStartY.current
+          const current = e.touches[0]?.clientY
+          if (start !== null && current !== undefined && current > start) beginReading()
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') beginReading()
+        }}
         onScroll={(e) => {
           const el = e.currentTarget
           if (preserveScrollRef.current || restoringFromPreviewRef.current) {
@@ -238,15 +298,23 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
             return
           }
           const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 8
-          const nextFollowing = el.scrollTop < lastScrollTop.current - 1 && !atEnd
-            ? false
-            : atEnd
-              ? true
-              : followingRef.current
-          if (nextFollowing !== followingRef.current) setFollowing(nextFollowing)
+          const nextState = applyScrollEvent(scrollLockRef.current, {
+            atEnd,
+            movedUp: el.scrollTop < lastScrollTop.current - 1,
+            movedDown: el.scrollTop > lastScrollTop.current + 1,
+          })
+          scrollLockRef.current = nextState
+          const nextFollowing = nextState.following
+          if (nextFollowing !== followingRef.current) {
+            followingRef.current = nextFollowing
+            setFollowingState(nextFollowing)
+          }
           const snap = captureDomChatScroll(el, nextFollowing)
           prePreviewScrollRef.current = snap
-          if (chatKey) savedScrollByChat.set(chatKey, snap)
+          if (chatKey) {
+            savedScrollByChat.set(chatKey, snap)
+            writeSavedChatScroll(chatKey, snap)
+          }
           lastScrollTop.current = el.scrollTop
           if (more && el.scrollTop < 200 && !loadingEarlier) void showEarlier()
         }}
@@ -276,6 +344,7 @@ export function ChatLog({ chatKey, items: all, fresh, canLoadOlder, loadOlder, r
             direction={[0, 1]}
             onClick={() => {
               setFollowing(true)
+              scrollLockRef.current = { following: true, reading: false, programmatic: false, downwardIntent: false }
               toBottom(true)
             }}
           />

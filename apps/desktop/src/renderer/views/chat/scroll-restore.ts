@@ -10,6 +10,39 @@ export interface SavedChatScroll {
   anchorOffset: number
 }
 
+const SCROLL_STORAGE_VERSION = 1
+const scrollStorageKey = (chatKey: string) => `codync-chat-scroll-v${SCROLL_STORAGE_VERSION}:${chatKey}`
+
+/** Best-effort cross-session scroll persistence; malformed or unavailable storage is ignored. */
+export function readSavedChatScroll(chatKey: string): SavedChatScroll | null {
+  try {
+    const raw = localStorage.getItem(scrollStorageKey(chatKey))
+    if (!raw) return null
+    const value: unknown = JSON.parse(raw)
+    if (!value || typeof value !== 'object') return null
+    const saved = value as Partial<SavedChatScroll>
+    if (typeof saved.following !== 'boolean' || typeof saved.scrollTop !== 'number' || typeof saved.anchorOffset !== 'number') return null
+    if (saved.anchorId !== null && typeof saved.anchorId !== 'string') return null
+    return {
+      following: saved.following,
+      scrollTop: saved.scrollTop,
+      anchorId: saved.anchorId ?? null,
+      anchorOffset: saved.anchorOffset,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeSavedChatScroll(chatKey: string, saved: SavedChatScroll): boolean {
+  try {
+    localStorage.setItem(scrollStorageKey(chatKey), JSON.stringify(saved))
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Picks the first visible row `[data-entry-id]` inside a viewport as the stable scroll anchor
  * so returning from preview / panel resize lands back on the exact message the user was reading.

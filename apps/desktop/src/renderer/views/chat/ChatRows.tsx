@@ -32,6 +32,8 @@ import type { AttachmentPreviewTarget } from '@shared/preview'
 import { previewLinks } from './preview-panel'
 import { messageCopyItems, textCopyItem, type MessageMenu } from './use-image-actions'
 import { callLength, relativeTime } from './chat-items'
+import { failureNoticeText } from './failure-notice'
+import { useFailureNoticeSuppressed } from './failure-notice-suppressed'
 import { downloadItem } from './file-card'
 import type { VerifiedWorkspaceFile } from '@shared/models'
 import { FileChip } from './FileChip'
@@ -202,8 +204,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
         return <div className="chat-row notice">{change.manual ? <UserSwitchNotice change={change} /> : <AgentSwitchNotice entry={entry} carried={change.carried} />}</div>
       }
       if (entry.data.resend) return <div className="chat-row notice"><ResendNotice entry={entry} resend={entry.data.resend} /></div>
-      if (entry.data.modelFallback) return <div className="chat-row notice"><ModelFallbackNotice change={entry.data.modelFallback} /></div>
-      return <div className="chat-row notice"><NoticeRow entry={entry} addFallback={entry.data.addFallback && openAgent ? () => openAgent(entry.data.author ?? entry.botId) : undefined} /></div>
+      if (entry.kind === 'notice' && entry.data.modelFallback) return <div className="chat-row notice"><ModelFallbackNotice change={entry.data.modelFallback} /></div>
+      return <div className="chat-row notice"><NoticeRow entry={entry} allEntries={store.allEntries(entry.botId)} addFallback={entry.data.addFallback && openAgent ? () => openAgent(entry.data.author ?? entry.botId) : undefined} /></div>
   }
 })
 
@@ -634,9 +636,12 @@ function PluginMessageCard({ entry }: { entry: Entry }) {
   )
 }
 
-export function NoticeRow({ entry, addFallback }: { entry: Entry; addFallback?: () => void }) {
+export function NoticeRow({ entry, addFallback, allEntries }: { entry: Entry; addFallback?: () => void; allEntries?: readonly Entry[] }) {
   const tr = useTr()
-  const text = tr(entry.data.text ?? '')
+  const suppressed = useFailureNoticeSuppressed(allEntries ?? [entry])
+  if (suppressed.has(entry.id)) return null
+  const canonical = failureNoticeText(entry)
+  const text = tr(canonical ?? entry.data.text ?? '')
   if (entry.data.callSeconds !== undefined) {
     return (
       <HStack justify="center" gap={6}>
