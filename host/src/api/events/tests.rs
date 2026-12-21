@@ -44,6 +44,37 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn lagged_event_receiver_resyncs_once_and_closes_before_newer_revisions() {
+    let (tx, rx) = tokio::sync::broadcast::channel(2);
+    let mut events = Box::pin(live_events(Some(rx), |_| false));
+    for rev in 1..=4 {
+        tx.send(json!({"type":"entry", "rev": rev})).unwrap();
+    }
+    assert_eq!(events.next().await, Some(json!({"type":"resync"})));
+    assert_eq!(events.next().await, None, "must not advance past the missing revisions");
+}
+
+#[tokio::test]
+async fn terminal_stream_delivers_exit_and_then_closes() {
+    let (tx, rx) = tokio::sync::broadcast::channel(4);
+    let mut events = Box::pin(terminal_stream(Vec::new(), rx));
+    tx.send(json!({"type":"output", "text":"ready"})).unwrap();
+    tx.send(json!({"type":"exit", "code":0})).unwrap();
+    assert_eq!(events.next().await, Some(json!({"type":"output", "text":"ready"})));
+    assert_eq!(events.next().await, Some(json!({"type":"exit", "code":0})));
+    assert_eq!(events.next().await, None);
+}
+
+#[test]
+fn event_stream_leases_are_bounded_and_released_on_drop() {
+    let leases = crate::api::event_lease::EventLeases::default();
+    let held: Vec<_> = (0..crate::api::event_lease::MAX_EVENT_STREAMS).map(|_| leases.acquire().unwrap()).collect();
+    assert!(leases.acquire().is_err(), "the shared cap rejects another stream immediately");
+    drop(held);
+    assert!(leases.acquire().is_ok(), "dropping a stream lease restores capacity");
+}
+
+#[tokio::test]
 async fn full_sync_removes_a_bot_deleted_while_the_client_was_offline() {
     let f = Fixture::new();
     f.add_bot("deleted");

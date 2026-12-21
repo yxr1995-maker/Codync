@@ -167,6 +167,8 @@ pub struct Hub {
     pub token: String,
     pub port: u16,
     pub events: broadcast::Sender<Value>,
+    /// One admission limit for event/terminal streams over SSE and encrypted channels.
+    pub(crate) event_leases: crate::api::event_lease::EventLeases,
     /// Held across "mutate store + broadcast" so events leave in rev order. A bot's config is also settled and
     /// saved under it: `login_profiles::remove` checks a profile's bots and marks it as being removed under it.
     pub(crate) emit_lock: Mutex<()>,
@@ -342,6 +344,7 @@ impl Hub {
                 token,
                 port,
                 events,
+                event_leases: crate::api::event_lease::EventLeases::default(),
                 emit_lock: Mutex::new(()),
                 actors: Mutex::new(()),
                 bots: Mutex::default(),

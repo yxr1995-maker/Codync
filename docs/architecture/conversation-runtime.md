@@ -78,6 +78,8 @@ for verification rather than guessing a destination. No internal addresses are a
 public task rows or model prompts. `work_scope_blocked` counts refusals without ids or text.
 This does not change explicit @ activation or room response ownership.
 
+**Event streams.** `/events?since=<rev>` subscribes to the live broadcast before building its catch-up, then sends the `hello` snapshot and revision-ordered state changes. Each SSE or encrypted `events`/`term` subscription holds one bounded host lease; lease exhaustion is an explicit `429`, not a wait that can block event publication. A lagged live receiver emits one `resync` marker and closes, so a client never advances its cursor past an unseen terminal event. Terminal streams replay retained output and close only after delivering `exit`; reconnect with the last confirmed cursor or terminal attachment to recover.
+
 The bot sees and steers only its own work (its tasks and runs: `work_status`, `recall_task`,
 `steer_task`, `tell_thread`); a thread the user or an app started is not its.
 

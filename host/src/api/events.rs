@@ -8,24 +8,50 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::sync::{OwnedSemaphorePermit, broadcast};
 use tokio_stream::wrappers::BroadcastStream;
 
 /// Entries a fresh client receives per bot before paging with `history`.
 const CATCH_UP_PER_BOT: i64 = 200;
 
-/// A setup terminal's output: everything so far, then live, ending after `exit`.
-pub fn term_events(hub: &Hub, id: &str) -> Option<impl Stream<Item = Value> + Send + use<>> {
-    let term = hub.terms.get(id)?;
+/// A setup terminal's retained scrollback, then live output, ending immediately after `exit`.
+/// Lag is not recoverable in-place: request a fresh attachment and close, never lose an exit silently.
+pub fn term_events(hub: &Hub, id: &str) -> Result<Option<impl Stream<Item = Value> + Send + use<>>> {
+    let Some(term) = hub.terms.get(id) else { return Ok(None) };
+    let lease = hub.event_leases.acquire()?;
     let (head, rx) = term.attach();
+    Ok(Some(leased(terminal_stream(head, rx), lease)))
+}
+
+fn terminal_stream(head: Vec<Value>, rx: broadcast::Receiver<Value>) -> impl Stream<Item = Value> + Send {
     let done = head.iter().any(|v| v["type"] == "exit");
-    let live = BroadcastStream::new(rx).filter_map(|msg| async move { msg.ok() }).scan(done, |done, v| {
-        let out = (!*done).then(|| {
-            *done = v["type"] == "exit";
-            v
-        });
-        async move { out }
-    });
-    Some(stream::iter(head).chain(live))
+    stream::iter(head).chain(live_events((!done).then_some(rx), |v| v["type"] == "exit"))
+}
+
+/// A bounded broadcast receiver must never advance past a gap. In particular, sending a
+/// newer rev after `resync` could move the client's saved cursor past the missing final entry.
+fn live_events(rx: Option<broadcast::Receiver<Value>>, ends: fn(&Value) -> bool) -> impl Stream<Item = Value> + Send {
+    stream::unfold(rx.map(BroadcastStream::new), move |live| async move {
+        let mut live = live?;
+        match live.next().await? {
+            Ok(v) => {
+                let next = (!ends(&v)).then_some(live);
+                Some((v, next))
+            }
+            Err(_) => Some((json!({"type": "resync"}), None)),
+        }
+    })
+}
+
+/// Keep admission through catch-up as well as live delivery. Cancellation/drop and natural
+/// exhaustion both release the permit, with no task or queue on `Hub::emit_lock`.
+fn leased(
+    events: impl Stream<Item = Value> + Send + 'static,
+    lease: OwnedSemaphorePermit,
+) -> impl Stream<Item = Value> + Send {
+    stream::unfold((Box::pin(events), lease), |(mut events, lease)| async move {
+        events.next().await.map(|v| (v, (events, lease)))
+    })
 }
 
 /// Counts a connected phone (pushes are held while one is connected) for as long as its stream lives.
@@ -58,7 +84,8 @@ pub fn events_stream(
     client: Option<&str>,
     caller: &Caller,
 ) -> Result<impl Stream<Item = Value> + Send + use<>> {
-    let live = BroadcastStream::new(hub.events.subscribe());
+    let lease = hub.event_leases.acquire()?;
+    let live = live_events(Some(hub.events.subscribe()), |_| false);
     let mut catch_up: Vec<Value> = vec![];
     for bot in hub.bots_json(since)? {
         catch_up.push(json!({"type": "bot", "rev": bot["rev"], "bot": bot}));
@@ -103,16 +130,14 @@ pub fn events_stream(
         let key = key.clone();
         async move {
             match msg {
-                Ok(v) if !local && v["type"].as_str().is_some_and(|t| LOCAL_EVENTS.contains(&t)) => None,
+                v if !local && v["type"].as_str().is_some_and(|t| LOCAL_EVENTS.contains(&t)) => None,
                 // A phone gets its alerts as pushes.
-                Ok(v) if phone && v["type"] == "alert" => None,
+                v if phone && v["type"] == "alert" => None,
                 // What a call's voice should say goes to the device holding that call only.
-                Ok(v) if v["type"] == "call" && v["owner"] != key.as_str() => None,
-                Ok(v) => Some(v),
-                // Lagged: tell the client to resync from its last rev.
-                Err(_) => Some(json!({"type": "resync"})),
+                v if v["type"] == "call" && v["owner"] != key.as_str() => None,
+                v => Some(v),
             }
         }
     });
-    Ok(stream::iter(catch_up).chain(tail))
+    Ok(leased(stream::iter(catch_up).chain(tail), lease))
 }
