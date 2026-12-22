@@ -1899,7 +1899,7 @@ async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
         );
         assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 1));
         assert!(room.hub.groups.is_member_current(&lane, epoch, "b", 0));
-        assert!(room.hub.groups.queued_candidates(&room.group, &lane, epoch).is_empty());
+        assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), Vec::<String>::new());
         assert!(room.hub.groups.pending_members(&room.group, epoch).contains("a"));
         assert_eq!(room.hub.store.entry(&queued.id).unwrap().data["status"], "sent");
         room.until(
