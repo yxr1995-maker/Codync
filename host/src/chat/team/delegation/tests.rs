@@ -155,7 +155,7 @@ async fn api_refusals_are_recorded_once_at_the_boundary_that_denies() {
         assert!(event["properties"].get("message").is_none());
     }
     assert!(f.hub.team.open_for("c").is_empty());
-    assert!(f.hub.store.kv_prefix(PREFIX).is_empty());
+    assert_eq!(f.hub.store.kv_prefix(PREFIX), Vec::<String>::new());
 }
 
 #[tokio::test]
