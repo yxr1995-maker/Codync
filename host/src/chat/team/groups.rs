@@ -1,5 +1,6 @@
 //! Group chat tools in the `team` MCP server: `list_groups`, `create_group`, `update_group`, and `message_group`.
 
+use super::group_admission;
 use crate::chat::naming::MAX_NAME_CHARS;
 use crate::chat::profile::{MAX_INSTRUCTIONS_CHARS, checked_instructions, checked_name};
 use crate::hub::Hub;
@@ -89,7 +90,7 @@ pub(super) fn tools() -> [Value; 4] {
         }),
         json!({
             "name": "message_group",
-            "description": "Post a message directly into an existing group chat under your own identity, without leaving your current chat. Use `@name` (or `@name@computer`) in the message or pass `mentions` to wake specific local or cross-computer members (or omit mentions / use `@all` to ask all other members). Only available in your own 1-on-1 chat when you are a member of the group or a lead bot. Post only what you intend the group to see: your private 1-on-1 context is never shared automatically.",
+            "description": "Post a message directly into an existing group chat under your own identity, without leaving your current chat. Omitted mentions select the default single responder; explicit or multiple mentions select the requested members concurrently. Use `@name` (or `@name@computer`) in the message or pass `mentions` to wake specific local or cross-computer members (or `all` to ask all other members). Only available in your own 1-on-1 chat when you are a member of the group or a lead bot. Post only what you intend the group to see: your private 1-on-1 context is never shared automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -101,6 +102,7 @@ pub(super) fn tools() -> [Value; 4] {
                         "items": {"type": "string"},
                         "description": "Optional member IDs, names, remote addresses (e.g. reviewer@desk), or \"all\" to wake in the group.",
                     },
+                    "requestId": {"type": "string", "description": "Optional caller-scoped idempotency key; retries with the same payload replay the original admission."},
                 },
                 "required": ["groupId", "message"],
             },
@@ -247,51 +249,102 @@ pub(super) fn message(hub: &Arc<Hub>, source: &BotConfig, turn: &str, args: &Val
         .store
         .bot(group_id)?
         .filter(|r| !r.deleted && r.config.is_group())
-        .ok_or_else(|| anyhow!("unknown group: {group_id}"))?;
+        .ok_or_else(|| anyhow!("unknown or unavailable group"))?;
 
     let is_member = row.config.members.iter().any(|m| m == &source.id);
     if !is_member && !source.lead {
-        bail!("bot {:?} is not a member of group \"{}\" ({group_id})", source.id, row.config.name);
+        bail!("bot is not a member of this group");
     }
 
     let message = args.get("message").and_then(Value::as_str).unwrap_or_default().trim();
     super::check_message(message)?;
+    let request = group_admission::request(args, &source.id, &row.config.id, message)?;
 
-    let mentions = if args.get("mentions").is_some_and(|v| !v.is_null()) {
-        let raw_mentions = parse_string_array(args, "mentions", false)?;
-        resolve_mentions(hub, source, &row.config, &raw_mentions)?
-    } else {
-        Vec::new()
+    // Replay before mutable alias/member resolution: the original target set is immutable.
+    if let Some(request) = &request
+        && let Some((entry, receipt)) = group_admission::stored(hub, &request.id, &request.fingerprint)?
+    {
+        group_admission::capture(hub, "replayed");
+        crate::chat::group::start_from(hub, &row.config, Lane::main(&row.config.id), entry.seq);
+        return group_admission::response(&entry, &receipt);
+    }
+
+    let raw_mentions = args
+        .get("mentions")
+        .filter(|v| !v.is_null())
+        .map(|_| parse_string_array(args, "mentions", false))
+        .transpose()?;
+    if let Some(raw_mentions) = &raw_mentions {
+        for raw in raw_mentions {
+            if let Err(error) = group_admission::validate_raw_target(raw) {
+                group_admission::capture_request(hub, request.is_some(), "invalid_target");
+                return Err(error);
+            }
+        }
+    }
+    let mentions = match raw_mentions {
+        Some(raw_mentions) => match resolve_mentions(hub, source, &row.config, &raw_mentions) {
+            Ok(mentions) => mentions,
+            Err(error) => {
+                group_admission::capture_request(hub, request.is_some(), "invalid_target");
+                return Err(error);
+            }
+        },
+        None => Vec::new(),
     };
-
     let lane = Lane::main(&row.config.id);
     let turn_num = hub.store.max_turn(&row.config.id) + 1;
-    let mut data = json!({
-        "text": message,
-        "final": true,
-        "author": source.id,
-    });
+    let mut data = json!({"text": message, "final": true, "author": source.id});
     if !mentions.is_empty() {
         data["mentions"] = json!(mentions);
     }
-    crate::chat::visuals::apply_to_entry_data(&mut data);
-    crate::chat::file_refs::apply_for_bot(hub, &row.config.id, &mut data);
-    let entry = hub
-        .add_entry(&lane, EntryKind::Agent, turn_num, &data)
-        .ok_or_else(|| anyhow!("couldn't save group message"))?;
-    hub.emit_bot(&row.config.id);
-    crate::chat::group::start_from(hub, &row.config, lane, entry.seq);
+    crate::chat::group::normalize_route(hub, &row.config, EntryKind::Agent, &mut data);
+    if data["route"]["missing"].as_array().is_some_and(|missing| !missing.is_empty()) {
+        group_admission::capture_request(hub, request.is_some(), "invalid_target");
+        bail!("mention target is not a group member; use a member ID, name, or all");
+    }
+    let routed_targets = match data["route"]["targets"].as_array() {
+        Some(targets) => targets.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>(),
+        None => mentions.clone(),
+    };
+    let Some(admission_guard) = group_admission::admission_guard(hub, &source.id, &routed_targets)? else {
+        group_admission::capture_request(hub, request.is_some(), "cycle");
+        bail!("request would create an active bot-request cycle");
+    };
 
-    Ok(json!({
+    let mut receipt = json!({
         "groupId": row.config.id,
         "groupName": row.config.name,
-        "entryId": entry.id,
-        "seq": entry.seq,
         "author": source.id,
         "mentions": mentions,
         "status": "posted",
         "note": "Posted to the group chat. Replies stay in the group chat rather than returning to your 1-on-1 chat.",
-    }))
+    });
+    if let Some(request) = &request {
+        data["groupRequest"] = group_admission::marker(request, &receipt);
+    }
+    crate::chat::visuals::apply_to_entry_data(&mut data);
+    crate::chat::file_refs::apply_for_bot(hub, &row.config.id, &mut data);
+    let entry = if let Some(request) = &request {
+        let (entry, added) = hub.add_entry_once(&request.id, &lane, EntryKind::Agent, turn_num, &data)?;
+        if !added {
+            let (entry, receipt) = group_admission::stored(hub, &request.id, &request.fingerprint)?
+                .ok_or_else(|| anyhow!("stored group request is incomplete"))?;
+            group_admission::capture(hub, "replayed");
+            return group_admission::response(&entry, &receipt);
+        }
+        group_admission::capture(hub, "admitted");
+        entry
+    } else {
+        hub.add_entry(&lane, EntryKind::Agent, turn_num, &data).ok_or_else(|| anyhow!("couldn't save group message"))?
+    };
+    drop(admission_guard);
+    receipt["entryId"] = entry.id.clone().into();
+    receipt["seq"] = entry.seq.into();
+    hub.emit_bot(&row.config.id);
+    crate::chat::group::start_from(hub, &row.config, lane, entry.seq);
+
+    Ok(receipt)
 }
 
 fn resolve_mentions(hub: &Hub, source: &BotConfig, group: &BotConfig, raw_mentions: &[String]) -> Result<Vec<String>> {
@@ -352,13 +405,13 @@ fn resolve_mentions(hub: &Hub, source: &BotConfig, group: &BotConfig, raw_mentio
         }
 
         if matched.is_empty() {
-            bail!("unknown or non-member mention {raw:?} in group {}", group.id);
+            bail!("mention target is not a group member; use a member ID, name, or all");
         }
 
         let non_self: Vec<&crate::chat::group::GroupMember> =
             matched.iter().copied().filter(|m| m.id != source.id).collect();
         if non_self.is_empty() {
-            bail!("a bot cannot mention itself in message_group");
+            bail!("mention target must be another group member");
         }
         for m in non_self {
             push_unique(&mut resolved, m.id.clone());

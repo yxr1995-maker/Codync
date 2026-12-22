@@ -99,6 +99,12 @@ struct Inner {
 #[derive(Default)]
 pub(crate) struct State {
     inner: Mutex<Inner>,
+    admission: Mutex<()>,
+}
+
+/// Serializes active request graph check-through-persist without nesting the coordinator's state lock.
+pub(crate) fn admission_lock(hub: &Hub) -> std::sync::MutexGuard<'_, ()> {
+    hub.work.request_wait.admission.locked()
 }
 
 fn heartbeat_interval(inner: &Inner) -> Duration {

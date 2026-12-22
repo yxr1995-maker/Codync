@@ -27,6 +27,7 @@ mod cloud_mail;
 pub mod control;
 pub mod conversation;
 mod directory;
+mod group_admission;
 mod groups;
 pub mod hops;
 pub mod limit;
@@ -1326,6 +1327,11 @@ fn message_bot_with_relay(
                 parent_relay.call_chain.join(" -> ")
             );
         }
+        let Some(admission_guard) =
+            group_admission::admission_guard(hub, &source.id, std::slice::from_ref(&target.id))?
+        else {
+            bail!("request would create an active bot-request cycle");
+        };
         let next_relay =
             parent_relay.advance_for_request(&parent_request_id, &target.id, level, max_hops, max_relay_depth)?;
         if crate::chat::work::request_wait::active_for_actor(hub, turn).is_none_or(|(id, ..)| id != parent_request_id) {
@@ -1350,6 +1356,7 @@ fn message_bot_with_relay(
             relay_parent: Some(&parent_request_id),
         };
         lifetime.entry = Some(conversation::open(hub, &conversation.id, &new)?);
+        drop(admission_guard);
         if !crate::chat::work::request_wait::record_child_relay_for_request(
             hub,
             turn,
@@ -1410,7 +1417,12 @@ fn message_bot_with_relay(
     } else {
         None
     };
+    let Some(admission_guard) = group_admission::admission_guard(hub, &source.id, std::slice::from_ref(&target.id))?
+    else {
+        bail!("request would create an active bot-request cycle");
+    };
     let hops = reserve(hub, source, turn, Some(&target))?;
+    // The admission lock remains held through conversation::open below so cycle checks and edge persistence are atomic.
     // The reply comes back where this was asked: a conversation the sender is in, or its own chat.
     let origin = conversation::at(hub, turn).map(|c| c.id);
     // From here on the lifetime gives the reservation back, also when the message can't be saved.
@@ -1437,6 +1449,7 @@ fn message_bot_with_relay(
         relay_parent: None,
     };
     lifetime.entry = Some(conversation::open(hub, &conversation.id, &new)?);
+    drop(admission_guard);
     // Before it can be answered. One refused here gets no reply (its sender hears from this call): close the wait.
     if asker.is_some() {
         thread_reply::sent(hub, turn, &id);

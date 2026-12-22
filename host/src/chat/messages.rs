@@ -31,6 +31,7 @@ pub fn save(hub: &Hub, cfg: &BotConfig, mut data: Value) -> Result<Entry> {
         data["plan"] = true.into();
     }
     let aside = data["side"] == true || data["plan"] == true;
+    crate::chat::group::normalize_route(hub, cfg, EntryKind::User, &mut data);
     // Rule d: a group queues only when its concurrency slots are full or all target bots are busy.
     let queued_group = cfg.is_group() && !aside && crate::chat::group::should_queue_message(hub, cfg, &data);
     data["status"] = (if (cfg.is_group() && !queued_group) || aside { "sent" } else { "queued" }).into();

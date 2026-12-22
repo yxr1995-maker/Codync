@@ -2439,6 +2439,7 @@ mod turbo_tests {
             member_gen: 0,
             fresh: false,
             reply: tx,
+            context: None,
             answers: Vec::new(),
             since: None,
             after_seq: None,

@@ -14,7 +14,7 @@ fn room_line(from: &str, text: &str) -> String {
     logged(&format!("from=\"{from}\">\n{text}"))
 }
 
-fn bot(id: &str, name: &str) -> BotConfig {
+pub(super) fn bot(id: &str, name: &str) -> BotConfig {
     serde_json::from_value(json!({"id": id, "name": name, "backend": "claude", "cwd": "/tmp"})).expect("valid bot")
 }
 
@@ -32,8 +32,46 @@ fn said(text: &str) -> Entry {
     }
 }
 
+fn admitted(members: &[GroupMember], messages: &[Entry], admin: &str, use_default: bool) -> Vec<Entry> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            let kind = if entry.kind == "agent" { EntryKind::Agent } else { EntryKind::User };
+            entry.data["route"] = json!(route::admit(members, kind, &entry.data, admin, use_default));
+            entry
+        })
+        .collect()
+}
+
+// Unit fixtures cross the same admission boundary as Hub writes; production never rescans saved text.
+fn responders<'a>(
+    members: &'a [GroupMember],
+    messages: &[Entry],
+    policy: ReplyPolicy,
+    admin: &str,
+) -> Vec<&'a GroupMember> {
+    super::responders(members, &admitted(members, messages, admin, policy != ReplyPolicy::Mention), policy, admin)
+}
+fn cited<'a>(members: &'a [GroupMember], messages: &[Entry], asked: &HashMap<String, i64>) -> Vec<&'a GroupMember> {
+    super::cited(members, &admitted(members, messages, "", false), asked)
+}
+fn speakers<'a>(
+    members: &'a [GroupMember],
+    messages: &[Entry],
+    late: Option<&[Entry]>,
+    round: usize,
+    asked: &HashMap<String, i64>,
+    policy: ReplyPolicy,
+    admin: &str,
+) -> Vec<&'a GroupMember> {
+    let messages = admitted(members, messages, admin, policy != ReplyPolicy::Mention);
+    let late = late.map(|late| admitted(members, late, admin, false));
+    super::speakers(members, &messages, late.as_deref(), round, asked, policy, admin)
+}
+
 #[test]
-fn mentions_pick_responders_and_no_mention_means_everyone() {
+fn mentions_pick_responders_and_no_mention_means_default() {
     let members = [
         GroupMember::local(bot("a", "Alice Chen")),
         GroupMember::local(bot("b", "Bob")),
@@ -42,7 +80,7 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
     let ids = |m: &[GroupMember], text: &str| -> Vec<String> {
         responders(m, &[said(text)], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect()
     };
-    assert_eq!(ids(&members, "hi all"), ["a", "b", "c"]);
+    assert_eq!(ids(&members, "hi all"), ["a"]);
     assert_eq!(ids(&members, "@bob can you look"), ["b"]);
     assert_eq!(ids(&members, "@alicechen and @Alice"), ["a"]);
     assert_eq!(ids(&members, "@尼采課幫我整理"), ["c"], "CJK names can run into the message");
@@ -53,11 +91,11 @@ fn mentions_pick_responders_and_no_mention_means_everyone() {
         "an absent explicit target is not a broadcast fallback"
     );
     assert_eq!(ids(&members, "@all go"), ["a", "b", "c"]);
-    assert_eq!(ids(&members, "@bob/workspace.rs"), ["a", "b", "c"], "a file path isn't a mention");
-    assert_eq!(ids(&members, "@bob.md"), ["a", "b", "c"], "a file extension isn't a mention");
-    assert_eq!(ids(&members, "@all/index.ts"), ["a", "b", "c"], "a file path isn't @all");
-    assert_eq!(ids(&members, "@all.json"), ["a", "b", "c"], "a file extension isn't @all");
-    assert_eq!(ids(&members, "mail alice@example.com"), ["a", "b", "c"], "an email address isn't a directed mention");
+    assert_eq!(ids(&members, "@bob/workspace.rs"), ["a"], "a file path isn't a mention");
+    assert_eq!(ids(&members, "@bob.md"), ["a"], "a file extension isn't a mention");
+    assert_eq!(ids(&members, "@all/index.ts"), ["a"], "a file path isn't @all");
+    assert_eq!(ids(&members, "@all.json"), ["a"], "a file extension isn't @all");
+    assert_eq!(ids(&members, "mail alice@example.com"), ["a"], "an email address isn't a directed mention");
     assert_eq!(ids(&members, "@Bob."), ["b"], "sentence punctuation still mentions");
     assert_eq!(ids(&members, "@Bob，"), ["b"], "CJK punctuation still mentions");
     assert_eq!(ids(&members, "@Alice Chen please review"), ["a"], "full display names with spaces route");
@@ -94,12 +132,12 @@ fn reply_policy_narrows_only_the_broadcast_fallback() {
     let broadcast = [said("hi everyone")];
     let named = [said("@bob check")];
     // Auto keeps the existing broadcast and mention behavior.
-    assert_eq!(ids(&broadcast, ReplyPolicy::Auto, "b"), ["a", "b", "c"]);
+    assert_eq!(ids(&broadcast, ReplyPolicy::Auto, "b"), ["b"]);
     assert_eq!(ids(&named, ReplyPolicy::Auto, "b"), ["b"]);
     // Admin moderates: an unnamed message goes to the chosen admin; a named one still goes to who was named.
     assert_eq!(ids(&broadcast, ReplyPolicy::Admin, "b"), ["b"], "the admin answers the room");
-    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, ""), ["a", "b", "c"], "no admin keeps auto");
-    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, "outsider"), ["a", "b", "c"], "an unknown admin keeps auto");
+    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, ""), ["a"], "no admin keeps auto");
+    assert_eq!(ids(&broadcast, ReplyPolicy::Admin, "outsider"), ["a"], "an unknown admin keeps auto");
     assert_eq!(ids(&named, ReplyPolicy::Admin, "b"), ["b"]);
     // Mentions only: a broadcast asks nobody; mentions still pick their targets.
     assert_eq!(ids(&broadcast, ReplyPolicy::Mention, "b"), Vec::<String>::new());
@@ -190,12 +228,13 @@ impl Room {
             .unwrap();
             store.save_bot(&cfg).unwrap();
         }
-        let hub = Hub::new(
+        let hub = Hub::with_plugins_root(
             store,
             "test-host".into(),
             crate::remote::identity::Identity::load_or_create(&dir).unwrap(),
             "test-token".into(),
             0,
+            dir.join("plugins"),
         );
         hub.start().unwrap();
         // `a` twice: the roster deduplicates.
@@ -317,6 +356,66 @@ fn hard_safety_cap_notice_distinguishes_round_and_reply_limits() {
 }
 
 #[tokio::test]
+async fn route_admission_recovers_claims_and_never_reactivates_replays() {
+    let room = Room::new();
+    let lane = Lane::main(&room.group);
+    let cfg = group(&room.hub, &room.group).unwrap();
+    let entry = crate::chat::messages::save(&room.hub, &cfg, json!({"text": "@b recover"})).unwrap();
+    room.hub
+        .edit_entry(&entry.id, |entry| {
+            entry.data["routeDispatch"] = json!("claimed");
+            Ok(true)
+        })
+        .unwrap();
+    dispatch_sent(&room.hub, &cfg, lane.clone(), &entry.id);
+    room.until(|| room.asked("b"), "recovered owner receives prompt").await;
+    room.settle().await;
+    let count = || std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap().lines().count();
+    assert_eq!(count(), 1);
+    let before = room.hub.store.entry(&entry.id).unwrap().rev;
+    dispatch_sent(&room.hub, &cfg, lane.clone(), &entry.id);
+    room.settle().await;
+    assert_eq!(count(), 1, "replay does not wake the actor twice");
+    assert_eq!(room.hub.store.entry(&entry.id).unwrap().rev, before);
+    assert!(!room.hub.groups.is_running(&room.group));
+    assert!(admit_dispatch(&room.hub, "missing-entry", || panic!("not durable")).is_none());
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_rules_are_shared_and_context_is_delta_only_until_fresh() {
+    let room = Room::new();
+    let lane = Lane::main(&room.group);
+    let cfg = group(&room.hub, &room.group).unwrap();
+    let roster = members(&room.hub, &cfg);
+    let prompt =
+        |me: &GroupMember, fresh| member_prompt(&room.hub, &cfg, &roster, me, &lane, fresh, None, None, None).unwrap();
+    let (a, context) = prompt(&roster[0], true);
+    let (b, _) = prompt(&roster[1], true);
+    let recipient = "kind=\"group_recipient\"";
+    assert_eq!(a.split(recipient).next(), b.split(recipient).next(), "cacheable prefix is recipient-independent");
+    assert_ne!(a, b);
+    assert!(prompt(&roster[0], false).0.contains("kind=\"members\""), "building a prompt does not acknowledge it");
+    prompt_state::remember(&room.hub, &context).unwrap();
+    let (next, context) = prompt(&roster[0], false);
+    assert!(next.contains("Room context unchanged"));
+    assert!(!next.contains("kind=\"members\""));
+    assert!(prompt(&roster[0], true).0.contains("kind=\"members\""));
+    room.hub
+        .store
+        .kv_set(
+            &format!("group_kanban:{}", cfg.id),
+            &json!({"goal":"new goal", "announcement":"ship today"}).to_string(),
+        )
+        .unwrap();
+    prompt_state::remember(&room.hub, &context).unwrap();
+    let (changed, _) = prompt(&roster[0], false);
+    assert!(changed.contains("ship today"), "acknowledgment cannot absorb changes made after prompt construction");
+    assert!(!changed.contains("kind=\"members\""));
+    room.shutdown().await;
+}
+
+#[tokio::test]
 async fn absent_text_mention_is_visible_and_does_not_broadcast_or_fallback_to_admin() {
     let room = Room::new();
     let lane = Lane::main(&room.group);
@@ -339,7 +438,7 @@ async fn absent_text_mention_is_visible_and_does_not_broadcast_or_fallback_to_ad
         .filter(|e| e.kind == "notice")
         .collect();
     assert_eq!(notices.len(), 1, "one notice per triggering entry");
-    assert!(notices[0].data["text"].as_str().unwrap().contains("@missing"));
+    assert!(notices[0].data["text"].as_str().unwrap().contains("提及无法匹配"));
     assert!(!room.asked("a") && !room.asked("b"));
     room.shutdown().await;
 }
@@ -362,7 +461,7 @@ async fn absent_text_mention_with_mention_policy_has_one_notice() {
         .filter(|entry| entry.kind == "notice")
         .collect();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].data["text"].as_str().unwrap().contains("@missing"));
+    assert!(notices[0].data["text"].as_str().unwrap().contains("提及无法匹配"));
     room.shutdown().await;
 }
 
@@ -382,10 +481,10 @@ async fn room_turns_follow_mentions_and_end_when_everyone_passes() {
     let main = Lane::main(&room.group);
     room.send("hello everyone", None).await;
     room.settle().await;
-    // `a` answers the user; `b` then sees a bot spoke last and passes. Nobody named anyone: no second round.
+    // No mentions: only the default member answers, with no second round.
     assert_eq!(room.replies(&main), [("a".to_owned(), "reply: group".to_owned())]);
     let prompts = |bot: &str| std::fs::read_to_string(room.dir.join(bot).join("prompts.jsonl")).unwrap_or_default();
-    assert_eq!((prompts("a").lines().count(), prompts("b").lines().count()), (1, 1));
+    assert_eq!((prompts("a").lines().count(), prompts("b").lines().count()), (1, 0));
 
     room.send("@b your turn", None).await;
     room.settle().await;
@@ -402,7 +501,7 @@ async fn room_turns_follow_mentions_and_end_when_everyone_passes() {
         prompts("b").lines().last().unwrap().contains(&room_line("a", "@b over to you")),
         "b is asked in round two"
     );
-    assert_eq!(prompts("b").lines().count(), 3);
+    assert_eq!(prompts("b").lines().count(), 2);
     let prompts = prompts("a");
     assert!(prompts.contains("Ship the release) with the user"), "members are told what the room is for: {prompts}");
     // The members' own chats stay private: the room's entries live in the group.
@@ -421,13 +520,13 @@ async fn a_skill_command_reaches_the_members_that_have_the_skill_on() {
     let group = room.hub.store.bot(&room.group).unwrap().unwrap().config;
     assert_eq!(members_skills(&room.hub, &group), ["pdf"], "the skills the room's messages can ask for");
 
-    room.send("/pdf merge these", None).await;
+    room.send("/pdf merge these @a @b", None).await;
     room.settle().await;
     let prompts = |id: &str| std::fs::read_to_string(room.dir.join(id).join("prompts.jsonl")).unwrap();
     let picked = room_line("user", &format!("{}\nThe user picked the \"PDF\" skill", NoteKind::Skill.open()));
     assert!(prompts("a").contains(&picked), "{}", prompts("a"));
     assert!(
-        prompts("b").contains(&room_line("user", "/pdf merge these")),
+        prompts("b").contains(&room_line("user", "/pdf merge these @a @b")),
         "a member without it reads what was typed: {}",
         prompts("b")
     );
@@ -885,8 +984,8 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
     };
     assert_eq!(ids("@coder@laptop check workspace"), ["coder@laptop"]);
     assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
-    // Qualified mention for a different computer must NOT match coder@laptop.
-    assert_eq!(ids("@coder@other hi"), ["owner", "coder@laptop"]);
+    // Qualified mention for a different computer does not match; do not default to the room owner.
+    assert_eq!(ids("@coder@other hi"), Vec::<String>::new());
 }
 
 #[test]
@@ -951,8 +1050,8 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
     assert_eq!(ids("@chief@oracle-sj-node please check"), ["chief@oracle-sj-node"]);
     assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
     assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
-    // Partial `@agent@computer` that is not the full address does not match; everyone is asked.
-    assert_eq!(ids("@tester@server check"), ["a", "chief@oracle-sj-node", "chief@macbook-pro", "tester@server.work"]);
+    // Partial `@agent@computer` is explicit but unmatched; it never degrades to the default responder.
+    assert_eq!(ids("@tester@server check"), Vec::<String>::new());
     assert_eq!(ids("@tester@server.work check"), ["tester@server.work"]);
     assert_eq!(ids("@qa check"), ["tester@server.work"]);
 }
@@ -1298,7 +1397,7 @@ fn a_bot_lists_only_its_own_group_chats_that_work() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("test.db")).unwrap();
     let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
-    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 19222);
+    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 0);
     let at = |group: &str, member: &str, status: BotStatus, started: i64| {
         hub.set_runtime(&chats::id(group, member), |rt| {
             rt.status = status;
@@ -1328,7 +1427,7 @@ async fn a_bot_goes_out_without_a_group_chat_that_is_removed_mid_turn() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::open(&dir.join("test.db")).unwrap();
     let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
-    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 19222);
+    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 0);
     let member = bot("a", "Alice");
     hub.store.save_bot(&member).unwrap();
     let id = chats::id("g", "a");
@@ -1565,9 +1664,12 @@ async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_kee
 #[tokio::test]
 async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
     let room = Room::new();
+    // This is a routing test: give both explicitly named members a slot so the second prompt isn't serialized after
+    // the first member's reply and interpreted by the fixture as a pass.
+    room.hub.store.kv_set(&format!("group_meta:{}", room.group), &json!({"maxConcurrency": 2}).to_string()).unwrap();
     let main = Lane::main(&room.group);
 
-    // Local API send with explicit `mentions` + `directed: true`: even if text mentions `@a`, only `b` wakes.
+    // Local API send with explicit `mentions` + `directed: true`: structured and prose mentions are combined.
     let res = crate::api::dispatch(
         &room.hub,
         &Caller::Local,
@@ -1583,11 +1685,16 @@ async fn group_directed_mentions_route_strictly_without_broadcast_fallback() {
     .unwrap();
     assert_eq!(res["entry"]["data"]["mentions"], json!(["b"]));
     assert_eq!(res["entry"]["data"]["directed"], json!(true));
+    assert_eq!(res["entry"]["data"]["route"]["targets"], json!(["a", "b"]));
+    assert_eq!(res["entry"]["data"]["route"]["explicit"], json!(true));
 
-    room.until(|| room.replies(&main).len() == 1, "only directed member b replies").await;
+    room.until(|| room.replies(&main).len() == 2, "both structured and body-mentioned members reply").await;
     room.settle().await;
-    assert_eq!(room.replies(&main), [("b".to_owned(), "reply: group".to_owned())]);
-    assert!(!room.asked("a"), "directed mention must not bleed to @a in text");
+    let mut replies = room.replies(&main);
+    replies.sort();
+    assert_eq!(replies, [("a".to_owned(), "reply: group".to_owned()), ("b".to_owned(), "reply: group".to_owned())]);
+    assert!(room.asked("a"), "the body mention is also honored alongside structured mentions");
+    assert!(room.asked("b"), "the structured mention is honored alongside body mentions");
 
     // Invalid mention target with `directed: true` fails loudly instead of silently broadcasting.
     let err = crate::api::dispatch(
@@ -1714,18 +1821,112 @@ async fn a_waiting_group_follow_up_is_cancelled_by_the_users_message_or_stop() {
 
 #[tokio::test]
 async fn a_follow_up_set_in_the_group_comes_back_there() {
-    let room = Room::new();
+    let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
-    room.hub.routines.due_for_test(&room.hub, "a", Some(&room.group), "Check the build");
-    room.until(|| !room.replies(&main).is_empty(), "a speaks up in the group").await;
+    room.hub.routines.due_for_test(&room.hub, "b", Some(&room.group), "Check the build");
+    room.until(|| !room.replies(&main).is_empty(), "the owning member speaks up in the group").await;
     room.settle().await;
-    assert_eq!(room.replies(&main), [("a".to_owned(), "Told the room".to_owned())]);
-    let prompts = std::fs::read_to_string(room.dir.join("a").join("prompts.jsonl")).unwrap();
+    assert_eq!(room.replies(&main), [("b".to_owned(), "Told the room".to_owned())]);
+    let prompts = std::fs::read_to_string(room.dir.join("b").join("prompts.jsonl")).unwrap();
     assert!(prompts.contains("Follow-up you set for yourself"), "{prompts}");
     let notices = room.hub.store.history(&room.group, i64::MAX, 100).unwrap();
     assert!(notices.iter().any(|e| e.data["text"] == "Follow-up · Check the build"), "its line is the group's");
     // Its own chat heard nothing of it.
+    assert!(room.hub.store.messages_after(&Lane::main("b"), 0, 100).unwrap().is_empty());
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
+    use crate::concurrency::{Priority, WorkIsolation};
+    use std::future::Future;
+    use std::task::Poll;
+
+    let room = Room::with(&["a", "b", "c"]);
+    let lane = Lane::main(&room.group);
+    room.hub.add_entry(&lane, EntryKind::User, 1, &json!({"text": "@a BLOCK hold"})).unwrap();
+    let (turn, _) = room.hub.groups.start(&lane);
+    let epoch = turn.epoch;
+    let mut asked = HashMap::new();
+    // Step the coordinator while the owner actor stays active; pause its follow-up at the governor.
+    room.hub.groups.set_member_timeout(Duration::from_millis(200));
+    run(&room.hub, &room.group, &lane, &turn, &mut asked).await.unwrap();
+    room.until(|| room.dir.join("a/blocked").exists(), "owner reached the fixture barrier").await;
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working);
+    room.hub.groups.set_member_timeout(WAIT);
+    let queued =
+        room.hub.add_entry(&lane, EntryKind::User, 2, &json!({"text": "@a urgent", "status": "queued"})).unwrap();
+    assert!(room.hub.groups.enqueue_if_running(&lane, &queued.id, false).unwrap().is_empty());
+    assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), std::slice::from_ref(&queued.id));
+    assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 0));
+
+    // Exercise the follow-up while its owner is active in this epoch.
+    room.hub.routines.due_for_test(&room.hub, "a", Some(&room.group), "Check after steering");
+    assert_eq!(room.hub.routines.list("a")["followUps"].as_array().unwrap().len(), 1);
+    let speak = room.hub.groups.take_speak_for_coordinator(&room.group, epoch).unwrap();
+    {
+        let mut permits = Vec::new();
+        while let Some(permit) =
+            room.hub.concurrency.try_acquire(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat)
+        {
+            permits.push(permit);
+        }
+        let speaking = speak::run(&room.hub, &room.group, &lane, epoch, speak, &mut asked);
+        tokio::pin!(speaking);
+        std::future::poll_fn(|cx| {
+            assert!(speaking.as_mut().poll(cx).is_pending(), "follow-up waits for a governor permit");
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(room.hub.concurrency.status().waiting_count, 1);
+        assert!(room.hub.routines.list("a")["followUps"].as_array().unwrap().is_empty(), "consumed once");
+        assert_eq!(room.hub.routines.follow_up_chain("a"), Some(0));
+        let notices = room.hub.store.history(&room.group, i64::MAX, 100).unwrap();
+        assert_eq!(notices.iter().filter(|e| e.data["text"] == "Follow-up · Check after steering").count(), 1);
+        assert!(
+            !std::fs::read_to_string(room.dir.join("a/prompts.jsonl"))
+                .unwrap()
+                .contains("Follow-up you set for yourself")
+        );
+
+        crate::api::dispatch(&room.hub, &Caller::Local, "steer", json!({"botId": room.group, "entryId": queued.id}))
+            .await
+            .unwrap();
+        assert!(room.hub.groups.current(&lane, epoch), "targeted steer must not restart the room");
+        assert!(
+            !room.hub.groups.is_member_current(&lane, epoch, "a", 0),
+            "targeted steer increments only owner generation"
+        );
+        assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 1));
+        assert!(room.hub.groups.is_member_current(&lane, epoch, "b", 0));
+        assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), Vec::<String>::new());
+        assert!(room.hub.groups.pending_members(&room.group, epoch).contains("a"));
+        assert_eq!(room.hub.store.entry(&queued.id).unwrap().data["status"], "sent");
+        room.until(
+            || room.hub.runtime(&room.thread("a")).status == BotStatus::Idle,
+            "steer cancels the old owner turn",
+        )
+        .await;
+        std::fs::write(room.dir.join("a/release"), "go").unwrap();
+        drop(permits);
+        tokio::time::timeout(WAIT, speaking.as_mut()).await.expect("follow-up finishes").unwrap();
+        assert_eq!(room.hub.routines.follow_up_chain("a"), None);
+        let prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
+        assert_eq!(
+            prompts.lines().filter(|line| line.contains("Follow-up you set for yourself")).count(),
+            1,
+            "the consumed follow-up must actually reach its owner's agent: {prompts}"
+        );
+        assert_eq!(room.replies(&lane), [("a".to_owned(), "Told the room".to_owned())]);
+    }
+    run_coordinator(&room.hub, &room.group, &lane, epoch).await.unwrap();
+    room.settle().await;
+    assert!(!room.hub.groups.is_running(&room.group));
+    assert!(room.hub.groups.pending_members(&room.group, epoch).is_empty());
+    assert_eq!(room.hub.groups.inflight_len(&room.group), 0);
+    assert_eq!(room.hub.concurrency.status().waiting_count, 0);
     assert!(room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty());
+    assert!(!room.asked("b") && !room.asked("c"));
     room.shutdown().await;
 }
 
@@ -1786,7 +1987,7 @@ fn group_cited_honors_structured_mentions_in_later_rounds() {
     };
     let picked_directed: Vec<String> =
         cited(&members, &[said("hi"), agent_directed], &asked).into_iter().map(|m| m.id.clone()).collect();
-    assert_eq!(picked_directed, ["b"]);
+    assert_eq!(picked_directed, ["b", "c"]);
 }
 
 #[test]
@@ -1952,16 +2153,21 @@ fn rule_b_steer_target_priority_follows_admin_lead_mention_first_and_never_broad
     ];
 
     // 1. Configured admin wins over lead and @mentions.
-    assert_eq!(resolve_steer_targets(&with_lead, "c", &said("@alice hurry")), ["c"]);
+    let mut entry = said("@alice hurry");
+    entry.data["route"] = json!(route::admit(&with_lead, EntryKind::User, &entry.data, "", false));
+    assert_eq!(resolve_steer_targets(&with_lead, "c", &entry), ["c"]);
     // 2. Missing/invalid admin falls back to lead bot.
-    assert_eq!(resolve_steer_targets(&with_lead, "", &said("@alice hurry")), ["b"]);
-    assert_eq!(resolve_steer_targets(&with_lead, "gone", &said("@alice hurry")), ["b"]);
+    assert_eq!(resolve_steer_targets(&with_lead, "", &entry), ["b"]);
+    assert_eq!(resolve_steer_targets(&with_lead, "gone", &entry), ["b"]);
     // 3. No admin and no lead -> specifically @-mentioned member(s) in this message.
-    assert_eq!(resolve_steer_targets(&without_lead, "", &said("@cara hurry")), ["c"]);
+    let mut entry = said("@cara hurry");
+    entry.data["route"] = json!(route::admit(&without_lead, EntryKind::User, &entry.data, "", false));
+    assert_eq!(resolve_steer_targets(&without_lead, "", &entry), ["c"]);
     let mut directed = said("@a actually c");
     directed.data["mentions"] = json!(["c"]);
     directed.data["directed"] = json!(true);
-    assert_eq!(resolve_steer_targets(&without_lead, "", &directed), ["c"]);
+    directed.data["route"] = json!(route::admit(&without_lead, EntryKind::User, &directed.data, "", false));
+    assert_eq!(resolve_steer_targets(&without_lead, "", &directed), ["a", "c"]);
     // 4. No admin, no lead, and no specific mention (or @all) -> first member only (never all members).
     assert_eq!(resolve_steer_targets(&without_lead, "", &said("change direction")), ["a"]);
     assert_eq!(resolve_steer_targets(&without_lead, "", &said("@all change direction")), ["a"]);
@@ -2076,6 +2282,17 @@ fn ask_priority_promotes_explicit_mentions_replies_and_steers_to_p0() {
         .store
         .insert_entry(&lane, EntryKind::User, 4, &json!({"text": "why?", "replyTo": {"id": "m1", "author": "b"}}))
         .unwrap();
+    for (entry_id, text) in [
+        (&mention_entry.id, "@alice check"),
+        (&broadcast_entry.id, "hello everyone"),
+        (&all_entry.id, "@all please look"),
+        (&reply_entry.id, "why?"),
+    ] {
+        let mut data = hub.store.entry(entry_id).unwrap().data;
+        data["route"] = json!(route::admit(&[member_a.clone(), member_b.clone()], EntryKind::User, &data, "", false));
+        hub.set_entry(entry_id, &data);
+        assert_eq!(data["text"], text);
+    }
 
     let base = |entry_id: Option<&str>| rooms::PendingAsk {
         member_id: "a".into(),
