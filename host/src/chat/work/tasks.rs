@@ -500,6 +500,10 @@ pub(super) struct Task {
     /// Automatic retries already used; capped at two for this task's lifetime.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub auto_retries: u8,
+    /// The owning `BotRequest`'s access, captured at admission so request cleanup cannot change this task's ceiling.
+    /// Rows without a captured value fail closed to Ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_access: Option<codync_network::Access>,
     /// Messages its thread sent to other threads (`peer`), which the user's limit counts.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messaged: u32,
@@ -619,6 +623,7 @@ impl Task {
             parent_request_id: None,
             execution_round: 0,
             auto_retries: 0,
+            request_access: None,
             messaged: 0,
         }
     }

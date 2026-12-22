@@ -71,7 +71,6 @@ struct PendingRequest {
     /// Present only for direct-actor requests (Path A, e.g. `groupchat-...`). `None` for boxed requests
     /// (Path B), whose `thread-<uuid>` retires cleanly once the first turn ends without cancelling the waiter.
     direct_actor_id: Option<String>,
-    access: Access,
     request: Option<BotRequest>,
     main_reply: String,
     children: Vec<ChildSpec>,
@@ -232,16 +231,6 @@ pub(crate) fn record_child(hub: &Hub, actor_id: &str, task_id: &str, title: &str
     Some(active.request_id.clone())
 }
 
-/// Returns the parent request's `Access` ceiling while active or parked, if still known.
-pub(crate) fn access_for_request(hub: &Hub, request_id: &str) -> Option<Access> {
-    let inner = hub.work.request_wait.inner.locked();
-    inner
-        .pending
-        .get(request_id)
-        .map(|p| p.access)
-        .or_else(|| inner.active.values().find(|a| a.request_id == request_id).map(|a| a.access))
-}
-
 /// Finishes `request` immediately when no child tasks or child relays exist (or on failure/stop, cascade-stopping
 /// children and relays), or parks `request` until all derived child tasks and child relays reach terminal states.
 pub(crate) fn finish_or_park(
@@ -305,7 +294,6 @@ pub(crate) fn finish_or_park(
                         PendingRequest {
                             owner_bot: owner_bot.clone(),
                             direct_actor_id,
-                            access: active.access,
                             request: Some(request),
                             main_reply: main_text,
                             children: active.children,

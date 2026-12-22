@@ -92,9 +92,15 @@ servers' methods and always as that thread. So whatever its agent runs, it reach
 its ceiling. Where the sandbox can't hold it, an Auto thread's turns run at Ask (`work::ceiling_of`), where every
 command waits for the user.
 
-A thread that isn't an outside app's has no own ceiling, whatever its agent's mode, so its own turns run at Allow; a
-message from an outside app or a held thread into it holds only the turn that handles that message (`Hold`,
-`work::level`).
+Ordinary user, bot-chat and routine threads have no own ceiling, whatever their agent's mode, so their own turns run
+at Allow. A request task and any `add_task` children instead capture the owning `BotRequest`'s access on the task
+(`Task::request_access`): a trusted request stays at Allow and a restricted request keeps its ceiling even after
+in-memory request coordination ends. Rows missing the captured value fail closed to Ask and report the handled
+`request task access is missing` host error. Non-ended request tasks and their children are discarded at host restart
+(`work::pick_up`), not resumed by this field.
+
+A message from an outside app or a held thread into another thread holds only the turn that handles that message
+(`Hold`, `work::level`).
 
 ## Message levels
 

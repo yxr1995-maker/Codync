@@ -35,19 +35,14 @@ pub fn access_of(hub: &Hub, cfg: &BotConfig) -> Access {
 
 /// [`access_of`], and whether it was held to Ask for want of the sandbox.
 pub fn ceiling_of(hub: &Hub, cfg: &BotConfig) -> (Access, bool) {
-    match super::task_of(&hub.store, cfg) {
-        Some(task) if matches!(task.source, Source::Request { .. }) => {
-            return (hub.work.requests.locked().get(&task.id).map_or(Access::Ask, BotRequest::access), false);
-        }
-        Some(task) if task.parent_request_id.is_some() => {
-            let access = task
-                .parent_request_id
-                .as_deref()
-                .and_then(|req_id| super::request_wait::access_for_request(hub, req_id))
-                .unwrap_or(Access::Ask);
-            return (access, false);
-        }
-        _ => {}
+    if let Some(task) = super::task_of(&hub.store, cfg)
+        && (matches!(task.source, Source::Request { .. }) || task.parent_request_id.is_some())
+    {
+        let access = task.request_access.unwrap_or_else(|| {
+            host_error!(hub, "request task access is missing");
+            Access::Ask
+        });
+        return (access, false);
     }
     let Some(by) = super::external::of_thread(&hub.store, cfg) else { return (Access::Allow, false) };
     let given = by.level.ceiling();
@@ -223,7 +218,11 @@ pub(super) fn add_thread_by(
 /// was cancelled.
 pub fn add_request(hub: &Arc<Hub>, bot: &str, request: BotRequest) {
     let source = Source::Request { id: request.sender().map(str::to_owned) };
-    let task = Task { source, ..Task::waiting(&title(request.quote()), request.prompt(), None, None, 0) };
+    let task = Task {
+        source,
+        request_access: Some(request.access()),
+        ..Task::waiting(&title(request.quote()), request.prompt(), None, None, 0)
+    };
     let (id, source) = (task.id.clone(), task.source.clone());
     hub.work.requests.locked().insert(id.clone(), request);
     if let Err(error) = put(hub, bot, task) {
@@ -502,7 +501,95 @@ pub(super) fn settle_runs(hub: &Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
+    use crate::chat::calls::context::tests::{bot, hub};
+    use crate::chat::team::control::Level;
+    use crate::chat::work::external::StartedBy;
+
+    fn ceiling_for(mut task: Task, task_bot: &str, thread_id: &str) -> (Access, bool) {
+        let hub = hub();
+        let owner = bot(task_bot, "Mika", "/tmp");
+        let cfg = BotConfig { thread_of: Some(owner.id.clone()), ..bot(thread_id, "Mika", "/tmp") };
+        task.status = Status::Working;
+        task.thread = Some(cfg.id.clone());
+        hub.store.save_bot(&owner).expect("save owner");
+        hub.store.save_bot(&cfg).expect("save thread");
+        tasks::change(&hub, &owner.id, |tasks| {
+            tasks.push(task);
+            Ok(())
+        })
+        .expect("save task");
+        assert!(super::super::task_of(&hub.store, &cfg).is_some(), "thread task is stored under its owner");
+        ceiling_of(&hub, &cfg)
+    }
+
+    #[test]
+    fn a_request_task_keeps_its_captured_access_after_request_cleanup() {
+        let task = Task {
+            source: Source::Request { id: None },
+            request_access: Some(Access::Auto),
+            thread: Some("thread".into()),
+            ..Task::waiting("Request", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Auto, false));
+    }
+
+    #[test]
+    fn an_older_request_without_captured_access_fails_closed() {
+        let task = Task {
+            source: Source::Request { id: None },
+            thread: Some("thread".into()),
+            ..Task::waiting("Request", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Ask, false));
+    }
+
+    #[test]
+    fn a_child_thread_keeps_parent_access_after_request_cleanup() {
+        let task = Task {
+            parent_request_id: Some("completed-request".into()),
+            request_access: Some(Access::Allow),
+            thread: Some("thread".into()),
+            ..Task::waiting("Child", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Allow, false));
+    }
+
+    #[test]
+    fn an_older_child_without_captured_parent_access_fails_closed() {
+        let task = Task {
+            parent_request_id: Some("unknown-request".into()),
+            thread: Some("thread".into()),
+            ..Task::waiting("Child", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Ask, false));
+    }
+
+    #[test]
+    fn a_user_started_thread_has_no_request_ceiling() {
+        let task = Task {
+            source: Source::User,
+            thread: Some("thread".into()),
+            ..Task::waiting("User thread", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Allow, false));
+    }
+
+    #[test]
+    fn an_outside_app_thread_keeps_its_explicit_ask_ceiling() {
+        let task = Task {
+            source: Source::User,
+            started_by: Some(StartedBy {
+                client: "outside-app".into(),
+                label: "Outside App".into(),
+                level: Level::Ask,
+                from: "app:outside-app".into(),
+                limit: None,
+            }),
+            thread: Some("thread".into()),
+            ..Task::waiting("App thread", "work", None, None, 0)
+        };
+        assert_eq!(ceiling_for(task, "owner", "thread"), (Access::Ask, false));
+    }
 
     #[test]
     fn auto_holds_only_where_the_sandbox_holds_the_agent() {
@@ -546,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_an_older_host_left_running_in_the_chat_is_interrupted_at_host_start() {
-        let hub = crate::chat::calls::context::tests::hub();
+        let hub = hub();
         let routine = json!({"id": "r", "botId": "b1", "name": "Check", "instruction": "x", "triggers": [],
             "enabled": true, "createdAt": 0, "updatedAt": 0, "nextRuns": [], "webhookKey": "k", "deleted": false});
         let run = json!({"id": "run", "routineId": "r", "botId": "b1", "status": "recovering", "createdAt": 0,
@@ -567,8 +654,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_runs_result_notes_what_the_user_wrote_to_it_while_it_ran() {
-        let hub = crate::chat::calls::context::tests::hub();
-        hub.store.save_bot(&crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp")).expect("saved");
+        let hub = hub();
+        hub.store.save_bot(&bot("b1", "Mika", "/tmp")).expect("saved");
         let routine = json!({"id": "r", "botId": "b1", "name": "Digest", "instruction": "x", "triggers": [],
             "enabled": true, "createdAt": 0, "updatedAt": 0, "nextRuns": [], "webhookKey": "k", "deleted": false});
         let run = json!({"id": "run", "routineId": "r", "botId": "b1", "status": "running", "createdAt": 0,
@@ -595,7 +682,7 @@ mod tests {
     #[test]
     fn a_bots_own_work_is_its_source_outside_a_thread() {
         let store = Store::open(std::path::Path::new(":memory:")).expect("a store");
-        let plain = crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp");
+        let plain = bot("b1", "Mika", "/tmp");
         assert_eq!(source_of(&store, &plain), Source::Bot);
     }
 }
