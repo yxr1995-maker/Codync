@@ -2,7 +2,8 @@ import { test, expect, type Locator, type Page } from '@playwright/test'
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fixtureCommand } from './fixture-command.ts'
-import { api, attach, claudeStatusline, keepPrefs, openDetails, openPage, sandbox, shoot, typeMessage, withUsageShown, workAgent, workBot } from './sandbox.ts'
+import { api, attach, claudeStatusline, openDetails, openPage, sandbox, shoot, typeMessage, withUsageShown, workAgent, workBot } from './sandbox.ts'
+import { localBots } from './app-model.ts'
 
 /** The prompts of the thread working task `title`, as the scripted agent logged them in the bot's folder. */
 const threadPrompts = (botId: string, title: string) =>
@@ -417,15 +418,19 @@ test("what the thread puts in the chat is answered in its open thread too, and a
     // Its thread is told the user may write to it while it runs.
     const prompts = () => readFileSync(join(sandbox().home, 'bots', botId!, 'workspace', 'prompts.jsonl'), 'utf8')
     await expect.poll(() => prompts().includes('The user may also write to you here while you run')).toBe(true)
-    // And it is renamed from its row's menu as any thread is.
+    // The Tasks page shows a routine run as a task record and opens only its existing thread.
     const runId = (await botState(page, botId)).work.find((t) => t.title === 'Digest')!.id
     await openPage(page, 'Tasks')
-    await page.locator('aside.sidebar [data-thread-row="Digest"]').first().click({ button: 'right' })
-    await page.locator('.anchored-panel[data-open]').getByRole('menuitem', { name: 'Rename', exact: true }).click()
-    const rename = page.getByRole('alertdialog', { name: 'Rename thread' })
-    await rename.getByRole('textbox', { name: 'Thread name' }).fill('Digest tonight')
-    await rename.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect.poll(async () => (await botState(page, botId!)).work.find((t) => t.id === runId)?.title).toBe('Digest tonight')
+    await page.locator('aside.tasks-scope').getByRole('button', { name: name, exact: true }).click()
+    await page.locator('aside.tasks-scope').getByRole('button', { name: 'Routine runs', exact: true }).click()
+    const record = page.locator(`[data-task-record][data-task-id="${runId}"]`)
+    await expect(record).toHaveAttribute('data-task-status', 'working')
+    await expect(record.locator('.tasks-meta')).toContainText('Routine')
+    await record.locator('.tasks-title').click()
+    const detail = page.getByTestId('task-detail')
+    await expect(detail).toContainText('Digest')
+    await detail.getByRole('button', { name: 'Open existing thread' }).click()
+    await expect(page.locator('.tasks-page .thread-chat')).toContainText('skip staging tonight')
   } finally {
     await openPage(page, 'Bots').catch(() => {})
     await cleanUp(page, botId)
@@ -785,131 +790,90 @@ test('a working row stops once asked, and a stopped task tries again', async () 
   }
 })
 
-test("the Threads page groups every bot's work as chosen, shows a thread beside the list and starts one", async () => {
+test("the Tasks page filters task records, opens their details and starts a thread from its scope", async () => {
   const { browser, page } = await attach()
-  // It picks a grouping in the list's menu, which the sandbox keeps after the run.
-  const restorePrefs = await keepPrefs(page, ['threadsGroup'])
   const name = `Work all e2e ${Date.now()}`
   let botId: string | undefined
   try {
-    const dot = page.locator('.nav-rail').getByRole('button', { name: 'Threads', exact: true }).locator('[data-dot]')
+    const dot = page.locator('.nav-rail').getByRole('button', { name: 'Tasks', exact: true }).locator('[data-dot]')
     const others = await dot.count()
     botId = await openBot(page, name, 1)
     await addWork(page, botId, 'Long job', HOLD)
     await addWork(page, botId, 'Next job', HOLD)
-    // The rail counts nothing, and work a bot added never notifies (docs/design/notification-dots.md).
+    // Work a bot added never notifies (docs/design/notification-dots.md).
     if (!others) await expect(dot).toHaveCount(0)
 
     await openPage(page, 'Tasks')
-    const list = page.locator('aside.sidebar')
-    // New thread is the header's +; grouped by bot (the list's options), a group per bot.
-    await expect(page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true })).toBeVisible()
-    await page.locator('.sidebar-header .computer-filter').click()
-    const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
-    if ((await byBot.getAttribute('aria-checked')) !== 'true') await byBot.click()
-    await page.keyboard.press('Escape')
-    const section = list.getByRole('group', { name, exact: true })
-    const thread = (title: string) => section.locator(`[data-thread-row="${title}"]`)
-    await expect(section.locator('[data-thread-row]')).toHaveCount(2)
-    await expect(thread('Long job')).toHaveAttribute('data-work-status', 'working')
-    await expect(thread('Next job')).toHaveAttribute('data-work-status', 'waiting')
-    // Each row starts with the coding agent's icon (a custom command's is the terminal), a waiting one's too.
-    for (const title of ['Long job', 'Next job']) await expect(thread(title).locator('.thread-agent > *')).toHaveCount(1)
+    const tasks = page.getByTestId('global-tasks')
+    const scope = tasks.locator('aside.tasks-scope')
+    await scope.getByRole('button', { name, exact: true }).click()
+    const records = tasks.locator('[data-task-record]')
+    await expect(records).toHaveCount(2)
+    const first = records.filter({ hasText: 'Long job' })
+    const next = records.filter({ hasText: 'Next job' })
+    await expect(first).toHaveAttribute('data-task-status', 'working')
+    await expect(next).toHaveAttribute('data-task-status', 'waiting')
+    await expect(first.locator('.tasks-meta')).toContainText(name)
+    await expect(next.locator('.tasks-meta')).toContainText(name)
+    // Search filters actual task records, including the waiting task's bot name.
+    const search = scope.getByRole('textbox', { name: 'Search tasks' })
+    await search.fill(name)
+    await expect(records).toHaveCount(2)
+    await search.fill('Next job')
+    await expect(records).toHaveCount(1)
+    await next.locator('.tasks-title').click()
+    const detail = tasks.getByTestId('task-detail')
+    await expect(detail).toContainText('Next job')
+    await expect(detail).toContainText('Waiting')
+    await expect(detail.getByRole('button', { name: 'Open existing thread' })).toHaveCount(0)
+    await tasks.getByRole('button', { name: 'Back to tasks', exact: true }).click()
+    await search.fill('')
 
-    // Search in the header finds a thread by its bot's name (one waiting has none yet) and picks it in the list.
-    await page.locator('.sidebar-header').getByRole('button', { name: 'Search', exact: true }).click()
-    await page.getByRole('dialog').getByRole('textbox', { name: 'Search', exact: true }).fill(name)
-    await expect(page.getByRole('dialog').getByRole('option')).toHaveText([/^Long job/])
-    await page.keyboard.press('Enter')
-    await expect(page.getByRole('dialog')).toHaveCount(0)
-    await expect(thread('Long job')).toHaveClass(/selected/)
-
-    // A row of an item a task has shows its thread beside the list, in the chat's form: its title and status in the
-    // window's bar, the chat's message box under its messages.
-    await thread('Long job').click()
-    const header = page.locator('.window-bar')
-    const shown = page.locator('.thread-chat')
-    await expect(header).toContainText('Long job')
-    await expect(header).toContainText('Working')
-    await expect(shown.getByRole('textbox')).toHaveAttribute('aria-placeholder', 'Message this thread')
-
-    // The empty box stops what works there. What ends stays in its group, and its thread stays open.
+    // Selecting a record shows metadata without opening or starting a worker.
+    await first.locator('.tasks-title').click()
+    await expect(detail).toContainText('Long job')
+    await expect(detail).toContainText('Working')
+    await expect(tasks.locator('.thread-chat')).toHaveCount(0)
+    await detail.getByRole('button', { name: 'Open existing thread' }).click()
+    const shown = tasks.locator('.thread-chat:not(.new-thread)')
+    await expect(shown.getByRole('textbox', { name: 'Message this thread' })).toBeVisible()
     await shown.getByRole('button', { name: 'Stop', exact: true }).click()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Stop', exact: true }).click()
-    await expect(thread('Long job')).toHaveAttribute('data-work-status', 'stopped')
-    await expect(header).toContainText('Long job')
+    await expect.poll(() => statuses(page, botId!)).toEqual({ 'Long job': 'stopped', 'Next job': 'working' })
 
-    // The `+` on a bot's heading starts a thread with it: its message opens the thread, which shows beside the list.
-    await section.locator('.thread-section-toggle').hover()
-    await section.getByRole('button', { name: 'New thread', exact: true }).click()
-    const start = page.locator('.new-thread')
+    // The scope's + is independent of its bot filter; choose the bot explicitly.
+    await scope.getByRole('button', { name: 'New thread', exact: true }).click()
+    const start = tasks.locator('.new-thread')
+    await start.locator('.thread-option[title="Choose a bot"]').click()
+    await page.getByRole('menuitemradio', { name, exact: true }).click()
     await expect(start).toContainText(`New thread with ${name}`)
-    // What it runs on starts as the bot's own, each a chip in the box's row; how it is approved is in the model's panel.
-    await expect(start.locator('.thread-option')).toHaveCount(3)
     await start.locator('.thread-option[title="Model"]').click()
-    // A custom command lists no modes of its own: its permission control offers Codync's.
     const approval = page.locator('.model-picker-permissions')
     await expect(approval).toContainText('Ask me')
     await approval.click()
     await page.getByRole('menuitemradio', { name: 'Approve automatically' }).click()
-    await expect(approval).toContainText('Approve automatically')
     await page.keyboard.press('Escape')
     await start.getByRole('textbox').fill('Count the files')
     await start.getByRole('textbox').press('Enter')
-    // The bot's one place is taken (Next job works), but a thread the user starts takes none: it runs at once (and,
-    // told nothing that holds it, is done), picked, its thread beside the list.
-    await expect(thread('Count the files')).toHaveClass(/selected/)
-    await expect(thread('Count the files')).toHaveAttribute('data-work-status', 'done')
-    await expect(header).toContainText('Count the files')
-    // Its model panel shows the approvals it was started with, its own, which it may give up for the bot's.
+    // A user-started thread takes no seat even while Next job owns the bot's only one.
+    await expect.poll(async () => (await statuses(page, botId!))['Count the files']).toBe('done')
+    await expect(shown).toContainText('Count the files')
     await shown.locator('.composer-toolbar .thread-option[title="Model"]').click()
     await expect(approval).toContainText('Approve automatically')
     await expect(page.locator('.model-picker-status')).toContainText('Settings picked for this thread')
     await expect(page.locator('.model-picker-status').getByRole('button', { name: "Use the bot's settings" })).toBeVisible()
     await page.keyboard.press('Escape')
+    await tasks.getByRole('button', { name: 'Back to tasks', exact: true }).click()
+    await tasks.locator('[data-task-bucket="done"] .tasks-fold').click()
+    const started = records.filter({ hasText: 'Count the files' })
+    await expect(started).toHaveAttribute('data-task-status', 'done')
+    await started.locator('.tasks-title').click()
+    await expect(detail).toContainText('Count the files')
+    await expect(detail).toContainText('Done')
+    await expect(detail.getByRole('button', { name: 'Open existing thread' })).toBeVisible()
   } finally {
-    await restorePrefs()
     await openPage(page, 'Bots').catch(() => {})
     await cleanUp(page, botId)
-    await browser.close()
-  }
-})
-
-test("grouped by bot, the threads without a bot are one No bot group, whose + starts one with no bot", async () => {
-  test.setTimeout(90_000)
-  const { browser, page } = await attach()
-  // It picks a grouping in the list's menu, which the sandbox keeps after the run.
-  const restorePrefs = await keepPrefs(page, ['threadsGroup'])
-  try {
-    await openPage(page, 'Tasks')
-    await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
-    const start = page.locator('.new-thread')
-    const bots = start.locator('.thread-option[title="Choose a bot"]')
-    if (!(await bots.textContent())?.includes('No bot')) {
-      await bots.click()
-      await page.getByRole('menuitemradio', { name: 'No bot', exact: true }).click()
-    }
-    const title = `No bot e2e ${Date.now()}`
-    await start.getByRole('textbox').fill(title)
-    await start.getByRole('textbox').press('Enter')
-    await expect(page.locator('.thread-chat')).toBeVisible({ timeout: 20_000 })
-
-    await page.locator('.sidebar-header .computer-filter').click()
-    const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
-    if ((await byBot.getAttribute('aria-checked')) !== 'true') await byBot.click()
-    await page.keyboard.press('Escape')
-    // Every computer's threads without a bot share one group.
-    const list = page.locator('aside.sidebar')
-    const group = list.getByRole('group', { name: 'No bot', exact: true })
-    await expect(group).toHaveCount(1)
-    await expect(group.locator('[data-thread-row]').first()).toHaveAttribute('data-thread-row', title)
-    // Its + starts a thread with no bot.
-    await group.locator('.thread-section-toggle').hover()
-    await group.getByRole('button', { name: 'New thread', exact: true }).click()
-    await expect(bots).toContainText('No bot')
-  } finally {
-    await restorePrefs()
-    await openPage(page, 'Bots').catch(() => {})
     await browser.close()
   }
 })
@@ -921,7 +885,7 @@ test('a new thread without a bot starts on the agent the last one did', async ()
     // A thread without a bot on another agent than the default (the stand-in Devin, which answers at once).
     await api(page, 'startThread', { text: `Last choice e2e ${Date.now()}`, setup: { backend: 'devin', loginProfile: '' } })
     await openPage(page, 'Tasks')
-    await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
+    await page.locator('aside.tasks-scope [title="New thread"]').click()
     const start = page.locator('.new-thread')
     const bots = start.locator('.thread-option[title="Choose a bot"]')
     if (!(await bots.textContent())?.includes('No bot')) {
@@ -943,7 +907,7 @@ test('a new thread starts with a picture: it opens with the file, read from the 
   try {
     botId = await openBot(page, name)
     await openPage(page, 'Tasks')
-    await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
+    await page.locator('aside.tasks-scope [title="New thread"]').click()
     const start = page.locator('.new-thread')
     const chip = start.locator('.file-chips').getByRole('button', { name: 'Remove shot.png' })
     // With No bot (where it starts) the box's + is there, as in a chat; a dropped picture waits in it as a chip.
@@ -966,71 +930,11 @@ test('a new thread starts with a picture: it opens with the file, read from the 
     await expect(thread).toContainText('Look at the picture')
     await expect(thread.locator('.work-thread-mine .attachment-image-button img')).toBeVisible()
     // Sent, the picture is gone from the next new thread's box.
-    await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
+    await page.locator('aside.tasks-scope [title="New thread"]').click()
     await expect(start.getByRole('button', { name: 'Add files', exact: true })).toBeVisible()
     await expect(chip).toHaveCount(0)
   } finally {
     await openPage(page, 'Bots').catch(() => {})
-    await cleanUp(page, botId)
-    await browser.close()
-  }
-})
-
-test("a thread's menu, from its … on hover or a right-click, offers what applies to it and does it", async () => {
-  const { browser, page } = await attach()
-  // It picks a grouping in the list's menu, which the sandbox keeps after the run.
-  const restorePrefs = await keepPrefs(page, ['threadsGroup'])
-  const name = `Work menu e2e ${Date.now()}`
-  let botId: string | undefined
-  try {
-    botId = await openBot(page, name, 1)
-    await addWork(page, botId, 'Long job', HOLD)
-    await addWork(page, botId, 'Next job', HOLD)
-    await addWork(page, botId, 'Last job', HOLD)
-    await openPage(page, 'Tasks')
-    const list = page.locator('aside.sidebar')
-    await page.locator('.sidebar-header .computer-filter').click()
-    const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
-    if ((await byBot.getAttribute('aria-checked')) !== 'true') await byBot.click()
-    await page.keyboard.press('Escape')
-    const section = list.getByRole('group', { name, exact: true })
-    const item = (title: string) => section.locator('.thread-item', { has: page.locator(`[data-thread-row="${title}"]`) })
-    // The open menu: one just closed fades out beside it for a moment.
-    const menu = page.locator('.anchored-panel[data-open]').getByRole('menu')
-    const titles = () => menu.getByRole('menuitem').allTextContents()
-
-    // The … shows on hover, in the mark's place, and opens the menu: the last in line can go first.
-    await item('Last job').hover()
-    await item('Last job').getByRole('button', { name: 'More actions for Last job' }).click()
-    expect(await titles()).toEqual(['Rename', 'Open chat', 'New thread', 'First', 'Copy title', 'Drop'])
-    await menu.getByRole('menuitem', { name: 'First' }).click()
-    // Now first in line with every place taken, it can cut in instead.
-    await item('Last job').click({ button: 'right' })
-    expect(await titles()).toEqual(['Rename', 'Open chat', 'New thread', 'Cut in', 'Copy title', 'Drop'])
-    await page.keyboard.press('Escape')
-
-    // A working one stops, asked first; then it can be tried again or dropped.
-    await item('Long job').click({ button: 'right' })
-    const working = await titles()
-    expect(working.slice(0, -1)).toEqual(['Open thread', 'Rename', 'Open chat', 'New thread', 'Stop', 'Copy title'])
-    // Where it works (its folder, or its worktree's branch) over Copy path, in Copy folder path's place.
-    expect(working.at(-1)).toMatch(/.+Copy path$/)
-    await menu.getByRole('menuitem', { name: 'Stop' }).click()
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Stop', exact: true }).click()
-    await expect(section.locator('[data-thread-row="Long job"]')).toHaveAttribute('data-work-status', 'stopped')
-    await item('Long job').click({ button: 'right' })
-    await expect(menu.getByRole('menuitem', { name: 'Try again' })).toBeVisible()
-    await menu.getByRole('menuitem', { name: 'Drop' }).click()
-    await expect(item('Long job')).toHaveCount(0)
-
-    // Open chat goes to the bot's chat on the Bots page.
-    await item('Next job').click({ button: 'right' })
-    await menu.getByRole('menuitem', { name: 'Open chat' }).click()
-    await expect(page.locator('.roster-row.selected', { hasText: name })).toBeVisible()
-  } finally {
-    await restorePrefs()
-    // Open chat may already have gone to Bots, whose entry pressed again would fold the list away.
-    if (!(await page.locator('.nav-rail [data-page="bots"][aria-current="page"]').count())) await openPage(page, 'Bots').catch(() => {})
     await cleanUp(page, botId)
     await browser.close()
   }
@@ -1139,7 +1043,7 @@ test("a group's Limits section stops its room turns at the rounds the user picks
   }
 })
 
-test('near the usage limit a task waits saying why, starts anyway, and its thread menu opens the Limits setting', async () => {
+test('near the usage limit a task waits saying why, and Start anyway bypasses task admission only', async () => {
   const { browser, page } = await attach()
   const name = `Usage guard e2e ${Date.now()}`
   let botId: string | undefined
@@ -1163,31 +1067,58 @@ test('near the usage limit a task waits saying why, starts anyway, and its threa
     await hoverAction(second, 'Start anyway')
     await expect.poll(async () => statuses(page, botId!)).toEqual({ 'First job': 'working', 'Second job': 'working' })
 
-    // The next one waits too; open its thread menu and use the usage-limit setting, then turn it off.
+    // Task admission still holds the next one; this is not the background-work guard.
     await addWork(page, botId, 'Third job', HOLD)
+    await expect(row(details, 'Event box', 'Third job')).toContainText('Waiting: Claude Code usage near limit')
     await openPage(page, 'Tasks')
-    const list = page.locator('aside.sidebar')
-    await page.locator('.sidebar-header .computer-filter').click()
-    const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
-    if ((await byBot.getAttribute('aria-checked')) !== 'true') await byBot.click()
-    await page.keyboard.press('Escape')
-    const section = list.getByRole('group', { name, exact: true })
-    const task = section.locator('[data-thread-row="Third job"]')
-    await task.click({ button: 'right' })
-    const menu = page.locator('.anchored-panel[data-open]').getByRole('menu')
-    await menu.getByRole('menuitem', { name: 'Slow down near usage limit', exact: true }).click()
-    const settings = page.locator('.details-panel')
-    await expect(settings.getByRole('tab', { name: 'Settings', exact: true })).toBeVisible()
-    const limits = settings.locator('.card-section', { has: settings.locator('h3', { hasText: /^Limits$/ }) })
-    const guard = limits.getByRole('switch').filter({ hasText: 'Slow down near usage limit' })
-    await expect(guard).toHaveAttribute('aria-checked', 'true')
-    await guard.click()
-    // It starts: no longer waiting. Saving Settings put the bot on Claude Code itself (only a custom agent keeps a
-    // command), which the sandbox may not have, so how its thread goes on is no part of this.
-    await expect.poll(async () => (await statuses(page, botId!))['Third job']).not.toBe('waiting')
+    await page.locator('aside.tasks-scope').getByRole('button', { name, exact: true }).click()
+    const record = page.locator('[data-task-record]', { hasText: 'Third job' })
+    await expect(record).toHaveAttribute('data-task-status', 'waiting')
+    await record.locator('.tasks-title').click()
+    await expect(page.getByTestId('task-detail')).toContainText('Waiting: Claude Code usage near limit')
+    await expect(page.getByTestId('task-detail').getByRole('button', { name: 'Open existing thread' })).toHaveCount(0)
   } finally {
     await claudeStatusline(5)
     await cleanUp(page, botId)
+    await browser.close()
+  }
+})
+
+test('a scheduled lead check-in past the background usage limit waits, then starts when usage drops', async () => {
+  const { browser, page } = await attach()
+  let leadId: string | undefined
+  let oldLimit: { on: boolean; at: number } | undefined
+  let checkIn: { id: string; name: string; instruction: string; triggers: unknown[]; enabled: boolean; timeoutSeconds: number } | undefined
+  let leadName: string | undefined
+  try {
+    const lead = (await localBots(page)).find((bot) => bot.lead)
+    if (!lead) throw new Error('The sandbox host has no lead bot')
+    leadId = lead.id
+    leadName = lead.name
+    const { routines } = await api<{ routines: typeof checkIn[] }>(page, 'routines', { botId: leadId })
+    checkIn = routines.find((routine) => routine?.name === 'Check in')
+    if (!checkIn) throw new Error('The lead has no Check in routine')
+
+    oldLimit = (await api<{ bot: { limits?: { backgroundNearLimit?: { on: boolean; at: number } } } }>(page, 'updateBot', { id: leadId })).bot.limits?.backgroundNearLimit ?? { on: false, at: 75 }
+    const checkInId = checkIn.id
+    await api(page, 'updateBot', { id: leadId, limits: { backgroundNearLimit: { on: true, at: 75 } } })
+    await api(page, 'saveRoutine', { botId: leadId, id: checkInId, name: checkIn.name, instruction: checkIn.instruction, triggers: [{ type: 'interval', seconds: 1 }], enabled: true, timeoutSeconds: checkIn.timeoutSeconds })
+    await claudeStatusline(91)
+
+    await openPage(page, 'Tasks')
+    await page.locator('aside.tasks-scope').getByRole('button', { name: leadName, exact: true }).click()
+    await page.locator('aside.tasks-scope').getByRole('button', { name: 'Routine runs', exact: true }).click()
+    const records = page.locator('[data-task-record]')
+    await expect.poll(async () => (await api<{ runs: { routineId: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId)?.status).toBe('cancelled')
+    await expect(records.filter({ hasText: 'Check in' })).toHaveCount(0)
+
+    await claudeStatusline(5)
+    await expect.poll(async () => ['running', 'succeeded'].includes((await api<{ runs: { routineId: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId)?.status ?? '')).toBe(true)
+    await expect(records.filter({ hasText: 'Check in' })).toHaveCount(1)
+  } finally {
+    await claudeStatusline(5).catch(() => {})
+    if (leadId && oldLimit) await api(page, 'updateBot', { id: leadId, limits: { backgroundNearLimit: oldLimit } }).catch(() => {})
+    if (leadId && checkIn) await api(page, 'saveRoutine', { botId: leadId, id: checkIn.id, name: checkIn.name, instruction: checkIn.instruction, triggers: checkIn.triggers, enabled: checkIn.enabled, timeoutSeconds: checkIn.timeoutSeconds }).catch(() => {})
     await browser.close()
   }
 })
@@ -1379,9 +1310,9 @@ test("a thread the user starts runs at once past the bot's ceiling, stays out of
     botId = await openBot(page, name, 1)
     await addWork(page, botId, 'Busy job', HOLD)
 
-    // A thread started from the Threads page doesn't wait for that seat: it works at once.
+    // A thread started from the Tasks scope doesn't wait for that seat: it works at once.
     await openPage(page, 'Tasks')
-    await page.locator('aside.sidebar .sidebar-header-action[aria-label="New thread"]').click()
+    await page.locator('aside.tasks-scope [title="New thread"]').click()
     const start = page.locator('.new-thread')
     const chooser = start.locator('.thread-option[title="Choose a bot"]')
     if (await chooser.isEnabled()) {
@@ -1394,7 +1325,7 @@ test("a thread the user starts runs at once past the bot's ceiling, stays out of
     await expect.poll(() => statuses(page, botId!)).toEqual({ 'Busy job': 'working', [`Mine ${HOLD}`]: 'working' })
 
     // The user still writes to it and stops it, from its page.
-    const thread = page.locator('main')
+    const thread = page.locator('.tasks-page .thread-chat:not(.new-thread)')
     const box = thread.getByRole('textbox', { name: 'Message this thread' })
     await box.fill('also check the tests')
     await box.press('Enter')
@@ -1411,7 +1342,11 @@ test("a thread the user starts runs at once past the bot's ceiling, stays out of
     expect(said).not.toContain('Mine')
 
     await openPage(page, 'Tasks')
-    await page.locator('aside.sidebar .thread-row', { hasText: `Mine ${HOLD}` }).first().click()
+    await page.locator('aside.tasks-scope').getByRole('button', { name, exact: true }).click()
+    const record = page.locator('[data-task-record]', { hasText: `Mine ${HOLD}` })
+    await expect(record).toHaveAttribute('data-task-status', 'working')
+    await record.locator('.tasks-title').click()
+    await page.getByTestId('task-detail').getByRole('button', { name: 'Open existing thread' }).click()
     await box.fill('')
     await thread.getByRole('button', { name: 'Stop', exact: true }).click()
     const ask = page.getByRole('alertdialog')

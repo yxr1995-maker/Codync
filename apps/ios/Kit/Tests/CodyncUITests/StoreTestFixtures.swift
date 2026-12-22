@@ -98,6 +98,7 @@ actor FakeRemote: RemoteTransport {
     }
 
     var cancelResult = MailboxCancel.cancelled
+    private(set) var cancelledNonces: [String] = []
 
     /// The `agentModels` answer; by default an empty list, where no test has set one.
     private var agentModelsAnswer = #"{"models":[]}"#
@@ -222,7 +223,10 @@ actor FakeRemote: RemoteTransport {
         if let enqueueError { throw enqueueError }
         enqueued.append(clientNonce)
     }
-    func cancelQueued(clientNonce: String) async -> MailboxCancel { cancelResult }
+    func cancelQueued(clientNonce: String) async -> MailboxCancel {
+        cancelledNonces.append(clientNonce)
+        return cancelResult
+    }
     func listQueued() async throws -> [QueuedItem] { enqueued.map { QueuedItem(nonce: $0, exp: nil, state: "queued") } }
 
     nonisolated func mailboxEvents() -> AsyncStream<MailboxEvent> {
