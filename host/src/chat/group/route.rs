@@ -335,8 +335,14 @@ mod tests {
         );
         assert_eq!(mixed.targets, ["a", "b"], "structured and body mentions are combined");
         assert!(mixed.explicit);
-        assert!(admit(&members, EntryKind::User, &json!({"text":"@coder@other hi"}), "", true).missing.is_empty());
-        assert!(admit(&members, EntryKind::User, &json!({"text":"@tester@server hi"}), "", true).missing.is_empty());
+        assert_eq!(
+            admit(&members, EntryKind::User, &json!({"text":"@coder@other hi"}), "", true).missing,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            admit(&members, EntryKind::User, &json!({"text":"@tester@server hi"}), "", true).missing,
+            Vec::<String>::new()
+        );
         assert_eq!(
             admit(&members, EntryKind::User, &json!({"text":"@Bobby"}), "b", true).targets,
             Vec::<String>::new()

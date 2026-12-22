@@ -985,7 +985,7 @@ fn remote_members_match_full_address_and_bare_agent_without_cross_host_confusion
     assert_eq!(ids("@coder@laptop check workspace"), ["coder@laptop"]);
     assert_eq!(ids("@coder check workspace"), ["coder@laptop"]);
     // Qualified mention for a different computer does not match; do not default to the room owner.
-    assert!(ids("@coder@other hi").is_empty());
+    assert_eq!(ids("@coder@other hi"), Vec::<String>::new());
 }
 
 #[test]
@@ -1051,7 +1051,7 @@ fn remote_mentions_disambiguate_same_name_across_computers() {
     assert_eq!(ids("@Chief@macbook-pro over to you"), ["chief@macbook-pro"]);
     assert_eq!(ids("@chief please check"), ["chief@oracle-sj-node", "chief@macbook-pro"]);
     // Partial `@agent@computer` is explicit but unmatched; it never degrades to the default responder.
-    assert!(ids("@tester@server check").is_empty());
+    assert_eq!(ids("@tester@server check"), Vec::<String>::new());
     assert_eq!(ids("@tester@server.work check"), ["tester@server.work"]);
     assert_eq!(ids("@qa check"), ["tester@server.work"]);
 }
@@ -1857,7 +1857,7 @@ async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
     let queued =
         room.hub.add_entry(&lane, EntryKind::User, 2, &json!({"text": "@a urgent", "status": "queued"})).unwrap();
     assert!(room.hub.groups.enqueue_if_running(&lane, &queued.id, false).unwrap().is_empty());
-    assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), [queued.id.clone()]);
+    assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), std::slice::from_ref(&queued.id));
     assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 0));
 
     // Exercise the follow-up while its owner is active in this epoch.
