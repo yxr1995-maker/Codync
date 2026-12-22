@@ -261,7 +261,7 @@ mod tests {
         let before = rest::record_model(&store, "claude", "opus", Reason::UsageLimit, 1, Some(10_000));
         for (percent, resets) in [(99.5, None), (100.0, Some(1)), (f64::NAN, None), (f64::INFINITY, None)] {
             let windows = [Window::new("seven_day_opus", "Opus", percent, resets)];
-            assert!(reconcile(&store, "claude", None, &windows, 2, 2).is_empty());
+            assert_eq!(reconcile(&store, "claude", None, &windows, 2, 2), [] as [String; 0]);
             assert_eq!(rest::model_resting(&store, "claude", "opus", 2), before);
         }
         assert_eq!(
@@ -284,7 +284,7 @@ mod tests {
         let before = rest::record(&store, "claude", Reason::UsageLimit, 3, Some(10_000));
         assert!(before.expect("a rest").flapped);
         for windows in [windows.to_vec(), vec![Window::new("five_hour", "5-hour", 100.0, Some(5_000))]] {
-            assert!(reconcile(&store, "claude", None, &windows, 4, 4).is_empty());
+            assert_eq!(reconcile(&store, "claude", None, &windows, 4, 4), [] as [String; 0]);
             assert_eq!(rest::get(&store, "claude", 4), before, "neither clear nor retime undoes the debounce");
         }
     }
@@ -306,7 +306,7 @@ mod tests {
                 Window::new("seven_day", "Weekly", 100.0, None),
             ],
         ] {
-            assert!(reconcile(&store, "claude", None, &windows, 2, 2).is_empty());
+            assert_eq!(reconcile(&store, "claude", None, &windows, 2, 2), [] as [String; 0]);
             assert_eq!(rest::get(&store, "claude", 1), before);
         }
         for reason in [
@@ -322,7 +322,7 @@ mod tests {
             let model_before = rest::record_model(&store, "claude", "opus", reason, 1, None);
             let mut recovered = recovered.to_vec();
             recovered.push(Window::new("seven_day_opus", "Opus", 0.0, None));
-            assert!(reconcile(&store, "claude", None, &recovered, 2, 2).is_empty());
+            assert_eq!(reconcile(&store, "claude", None, &recovered, 2, 2), [] as [String; 0]);
             assert_eq!(rest::get(&store, "claude", 1), before, "only usage-limit rests reconcile");
             assert_eq!(rest::model_resting(&store, "claude", "opus", 1), model_before);
         }
