@@ -1443,12 +1443,43 @@ fn report(task: &str, text: &str) -> crate::chat::work::Report {
     serde_json::from_value(json!({"task": task, "title": "Ship the fix", "outcome": {"Ok": text}, "hops": 0})).unwrap()
 }
 
+/// Saves a task row that authorizes this report's claimed destination, or a legacy row without an address.
+fn persist_report(room: &Room, bot: &str, report: &crate::chat::work::Report, group: Option<&str>, address: bool) {
+    let key = format!("work.{bot}");
+    let mut task = json!({
+        "id": report.task,
+        "title": report.title,
+        "brief": "brief",
+        "status": "done",
+        "order": 0,
+        "createdAt": 1,
+        "endedAt": 2,
+        "report": report,
+        "executionRound": report.round,
+    });
+    if let Some(group) = group {
+        task["chat"] = json!({"group": {"id": group, "name": "Crew"}});
+        if address {
+            task["address"] = json!({"scope": "group", "bot": bot, "group": group});
+        }
+    } else if address {
+        task["address"] = json!({"scope": "foreground", "bot": bot});
+    }
+    room.hub.store.kv_set(&key, &json!([task]).to_string()).expect("persist task outbox");
+}
+
+fn persist_group_report(room: &Room, bot: &str, report: &crate::chat::work::Report) {
+    persist_report(room, bot, report, Some(&room.group), true);
+}
+
 #[tokio::test]
 async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
     let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
-    speak::report(&room.hub, "a", &crew, report("t1", "Done. SPEAK_NAME_B"));
+    let first = report("t1", "Done. SPEAK_NAME_B");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
     room.until(|| room.replies(&main).len() >= 2, "a speaks and b answers").await;
     room.settle().await;
     let said = room.replies(&main);
@@ -1463,7 +1494,9 @@ async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
     assert!(room.replies(&main).iter().all(|(_, t)| !t.starts_with("Finished")), "no host line when it spoke");
 
     // Nothing to say: the room still sees the task end, from the host.
-    speak::report(&room.hub, "a", &crew, report("t2", "SPEAK_SILENT"));
+    let silent = report("t2", "SPEAK_SILENT");
+    persist_group_report(&room, "a", &silent);
+    speak::report(&room.hub, "a", &crew, silent);
     room.until(
         || room.hub.store.messages_after(&main, 0, 100).unwrap().iter().any(|e| e.data["groupTask"]["task"] == "t2"),
         "the host's line",
@@ -1475,16 +1508,39 @@ async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
 }
 
 #[tokio::test]
+async fn invalid_group_reports_never_queue_or_write_a_result_line() {
+    let room = Room::with(&["a", "b"]);
+    let cases = [
+        ("cross-group", "a", "a", Some(room.group.as_str()), true, "other-group", 0, 0),
+        ("private", "a", "a", None, true, room.group.as_str(), 0, 0),
+        ("missing-address", "a", "a", Some(room.group.as_str()), false, room.group.as_str(), 0, 0),
+        ("stale-round", "a", "a", Some(room.group.as_str()), true, room.group.as_str(), 0, 1),
+        ("cross-bot", "a", "b", Some(room.group.as_str()), true, room.group.as_str(), 0, 0),
+    ];
+    for (id, owner_bot, routed_bot, task_group, address, target_group, task_round, report_round) in cases {
+        let saved = crate::chat::work::Report { round: task_round, ..report(id, "must not be delivered") };
+        persist_report(&room, owner_bot, &saved, task_group, address);
+        let claimed = crate::chat::work::FromGroup { id: target_group.into(), name: "Crew".into() };
+        let attempted = crate::chat::work::Report { round: report_round, ..saved.clone() };
+        speak::report(&room.hub, routed_bot, &claimed, attempted);
+        assert!(!room.hub.groups.reports_waiting(&claimed.id, routed_bot), "{id} must not be queued");
+        assert!(
+            room.hub.store.messages_after(&Lane::main(&room.group), 0, 100).unwrap().is_empty(),
+            "{id} must not write a result"
+        );
+        let rows: Value =
+            serde_json::from_str(&room.hub.store.kv_read(&format!("work.{owner_bot}")).unwrap().unwrap()).unwrap();
+        assert!(rows[0]["report"].is_object(), "{id} must remain pending");
+    }
+    room.shutdown().await;
+}
+
+#[tokio::test]
 async fn dropped_failed_group_report_stays_in_group_and_acknowledges_only_after_group_line() {
     let room = Room::with(&["a"]);
     let mut failure = report("t-failed", "");
     failure.outcome = Err("Private failure details stay group-scoped".into());
-    let saved = json!([{
-        "id": "t-failed", "title": failure.title, "brief": "brief", "status": "failed", "order": 0,
-        "createdAt": 1, "endedAt": 2, "chat": {"group": {"id": room.group, "name": "Crew"}},
-        "report": failure,
-    }]);
-    room.hub.store.kv_set("work.a", &saved.to_string()).expect("persist group task outbox");
+    persist_group_report(&room, "a", &failure);
     let speak = speak::Speak { member: "a".into(), why: speak::Why::Reports(vec![failure.clone()]) };
     speak::dropped(&room.hub, &room.group, vec![speak]);
     let main = Lane::main(&room.group);
@@ -1539,8 +1595,9 @@ async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_kee
     // `a` holds the room turn (BLOCK) while its report arrives: it waits.
     room.send("@a BLOCK", None).await;
     room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a works").await;
-    speak::report(&room.hub, "a", &crew, report("t1", "Fixed it"));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = report("t1", "Fixed it");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
     assert!(room.replies(&main).is_empty(), "the report waits its turn");
 
     // The user writes: a queued report stays in its owning group as a durable task line.
@@ -1554,11 +1611,17 @@ async fn a_report_waits_for_the_running_room_turn_and_the_users_next_message_kee
     let lines = room.hub.store.messages_after(&main, 0, 100).unwrap();
     assert!(lines.iter().any(|e| e.data["groupTask"]["task"] == "t1" && e.data["groupTask"]["status"] == "done"));
 
-    // A member that left the group: its report goes to its own chat.
+    // A member that left the group: a group-scoped report is not moved into its own chat.
     room.hub.update_bot(&json!({"id": room.group, "members": ["b"]})).unwrap();
     let before = room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().len();
-    speak::report(&room.hub, "a", &crew, report("t2", "Also fixed"));
-    room.until(|| room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().len() > before, "home").await;
+    let orphan = report("t2", "Also fixed");
+    persist_group_report(&room, "a", &orphan);
+    speak::report(&room.hub, "a", &crew, orphan);
+    assert_eq!(
+        room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().len(),
+        before,
+        "group work must not enter the private chat"
+    );
     room.shutdown().await;
 }
 
@@ -1669,7 +1732,9 @@ async fn the_groups_stop_keeps_a_waiting_report_in_its_group() {
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
     room.send("@a BLOCK", None).await;
     room.until(|| room.hub.runtime(&room.thread("a")).status == BotStatus::Working, "a works").await;
-    speak::report(&room.hub, "a", &crew, report("t1", "Fixed it"));
+    let first = report("t1", "Fixed it");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
     stop(&room.hub, &room.group);
     std::fs::write(room.dir.join("a").join("release"), "").unwrap();
     room.settle().await;
@@ -2143,7 +2208,9 @@ async fn speak_report_acquires_and_releases_governor_slot() {
     assert_eq!(room.hub.concurrency.status().active_count, cap);
 
     // speak::report must wait for a Governor slot before starting member `a`.
-    speak::report(&room.hub, "a", &crew, report("t1", "BLOCK hold_speak"));
+    let first = report("t1", "BLOCK hold_speak");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
     room.until(|| room.hub.concurrency.status().waiting_count == 1, "speak waits for governor permit").await;
     assert!(!room.asked("a"), "member must not run while governor slots are saturated");
 
@@ -2166,7 +2233,9 @@ async fn speak_report_acquires_and_releases_governor_slot() {
             .acquire(crate::concurrency::Priority::P0Foreground, crate::concurrency::WorkIsolation::ReadOnlyOrChat)
             .await,
     );
-    speak::report(&room.hub, "a", &crew, report("t2", "BLOCK hold_cancel"));
+    let second = report("t2", "BLOCK hold_cancel");
+    persist_group_report(&room, "a", &second);
+    speak::report(&room.hub, "a", &crew, second);
     room.until(|| room.hub.concurrency.status().waiting_count == 1, "second speak waits for slot").await;
     stop(&room.hub, &room.group);
     let reported_in_group =

@@ -1370,7 +1370,7 @@ mod tests {
         let entry = hub.store.entry(&card.id).expect("handoff card retained for verification");
         assert_eq!(entry.data["handoff"]["status"], json!(handoff::Status::Draft));
         assert_eq!(entry.data["handoff"]["delivery"], json!("needs_verification"));
-        assert!(handoff::pending(&hub.store, &cfg.id).is_none(), "uncertain handoff cannot replay");
+        assert!(handoff::pending(&hub.store, &cfg.id).unwrap().is_none(), "uncertain handoff cannot replay");
         assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("old-session"));
         assert_eq!(actor.session_id.as_deref(), Some("old-session"));
         assert_eq!(
@@ -1435,7 +1435,7 @@ mod tests {
 
         // The user explicitly keeps A, clearing the recovery record so a later rollover can draft B.
         handoff::call(&hub, "keepConversation", &json!({"entryId": a.id})).expect("keep A");
-        assert!(handoff::kept(&hub.store, &cfg.id), "keeping clears the settled recovery record");
+        assert!(handoff::kept(&hub, &cfg.id).unwrap(), "keeping clears the settled recovery record");
 
         // The user's next message takes B, whose provisional session is different.
         let b = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft B");

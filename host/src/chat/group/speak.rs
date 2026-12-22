@@ -4,12 +4,12 @@
 //!
 //! It is a room turn of its own ([`Rooms::speak`](super::Rooms)): right away when none runs, else once the running one
 //! ends; reports that wait for the same member join one turn. A dropped or failed report whose owner group and member
-//! still exist stays as a group task result, acknowledged only after its visible group line is durably stored. A removed
-//! group or departed member has no owning destination; only that case sends a report to the member's own chat. A
-//! follow-up whose member left the group runs in its own chat. The member speaks first; who its words @-mention answer
-//! once, each, and what they say pulls nobody else in. Two bots' conversation uses the same turns for what wakes one
-//! of them there: a request the other side sent, the reply to one it sent from there, and a thread's question. Nobody
-//! else is pulled in after them.
+//! still exist stays as a group task result, acknowledged only after its visible group line is durably stored. When its
+//! group or member has gone, a group-scoped report stays unacknowledged for verification: it never enters the member's
+//! private chat. A follow-up whose member left the group runs in its own chat. The member speaks first; who its words
+//! @-mention answer once, each, and what they say pulls nobody else in. Two bots' conversation uses the same turns for what
+//! wakes one of them there: a request the other side sent, the reply to one it sent from there, and a thread's question.
+//! Nobody else is pulled in after them.
 
 use super::{Answer, Asked, GroupMember, Reply, TurnKind, ask_member, members};
 use crate::agent::bot::Cmd;
@@ -92,9 +92,12 @@ enum Outcome {
     Left,
 }
 
-/// `bot`'s task started in `group` ended with `report`: the bot tells the room ([`run`]), or, when it is no longer
-/// there, its own chat.
+/// `bot`'s task started in `group` ended with `report`: the bot tells the room ([`run`]), or the group receives a
+/// durable task-result line when the turn is unavailable. A group-scoped report never falls back to the member's own chat.
 pub fn report(hub: &Hub, bot: &str, group: &FromGroup, report: Report) {
+    if !work::may_report_to_group(hub, bot, &group.id, &report) {
+        return;
+    }
     let speak = Speak { member: bot.to_owned(), why: Why::Reports(vec![report]) };
     if super::chats::member_of(hub, &group.id, bot) {
         place(hub, &group.id, speak);
@@ -159,10 +162,14 @@ pub(super) fn dropped(hub: &Hub, group: &str, speaks: Vec<Speak>) {
 /// task's line; its follow-up runs in the member's own chat when it left the group, else it is cancelled. A request
 /// is cancelled; a reply and a question go to the member's own chat.
 fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
-    let home = outcome == Outcome::Left || matches!(speak.why, Why::Reports(_) | Why::Reply(_) | Why::Question { .. });
+    let home = outcome == Outcome::Left || matches!(speak.why, Why::Reply(_) | Why::Question { .. });
     captured(hub, speak.kind(), outcome, home, 0);
     match speak.why {
         Why::Reports(reports) => {
+            let reports = reports
+                .into_iter()
+                .filter(|report| work::may_report_to_group(hub, &speak.member, group, report))
+                .collect();
             if super::chats::live(hub, group, &speak.member).is_some() {
                 deliver_group_reports(hub, &speak.member, group, reports);
             } else {
@@ -186,8 +193,14 @@ fn home_cmd(hub: &Hub, bot: &str, cmd: Cmd) {
     }
 }
 
-/// `reports` go to `bot`'s own chat only when their owning group/member is gone.
+/// `reports` stay bound to their owning group. If the group or member has gone, keep the outbox unacknowledged for
+/// verification; a report bound to a group never enters the member's private foreground chat.
 fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
+    let reports: Vec<_> =
+        reports.into_iter().filter(|report| work::may_report_to_group(hub, bot, group, report)).collect();
+    if reports.is_empty() {
+        return;
+    }
     if super::chats::live(hub, group, bot).is_some() {
         deliver_group_reports(hub, bot, group, reports);
         return;
@@ -195,7 +208,6 @@ fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
     for report in reports {
         let outcome = report.outcome.clone();
         let access = report.access();
-        home_cmd(hub, bot, Cmd::TaskReport(report));
         team::conversation::work_over(hub, bot, group, &outcome, access);
     }
 }
@@ -203,6 +215,9 @@ fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
 fn deliver_group_reports(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
     let Some(from) = super::chats::live(hub, group, bot) else { return };
     for report in reports {
+        if !work::may_report_to_group(hub, bot, group, &report) {
+            continue;
+        }
         let outcome = report.outcome.clone();
         let access = report.access();
         let delivered = super::work::ended_report(
@@ -213,7 +228,7 @@ fn deliver_group_reports(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>
             if outcome.is_ok() { super::work::Line::Done } else { super::work::Line::Failed },
         );
         if delivered {
-            work::reported(hub, bot, std::slice::from_ref(&report.task));
+            work::reported(hub, bot, std::slice::from_ref(&report));
         }
         team::conversation::work_over(hub, bot, group, &outcome, access);
     }
@@ -269,10 +284,16 @@ pub(super) async fn run(
     group_id: &str,
     lane: &Lane,
     epoch: u64,
-    speak: Speak,
+    mut speak: Speak,
     asked: &mut HashMap<String, i64>,
 ) -> Result<()> {
     let group = super::group(hub, group_id)?;
+    if let Why::Reports(reports) = &mut speak.why {
+        reports.retain(|report| work::may_report_to_group(hub, &speak.member, group_id, report));
+        if reports.is_empty() {
+            return Ok(());
+        }
+    }
     let Some(member) = members(hub, &group).into_iter().find(|m| m.id == speak.member) else {
         fall_back(hub, group_id, speak, Outcome::Left);
         return Ok(());
@@ -310,7 +331,16 @@ pub(super) async fn run(
             home_cmd(hub, &member.id, Cmd::TaskAnswer { prompt, hops, access, question: Some(asked) });
         }
         Why::Reports(reports) => match &answer {
-            Ok(Answer::Spoke(_)) => work::reported(hub, &member.id, &task_ids(&reports)),
+            Ok(Answer::Spoke(_)) => {
+                let delivered: Vec<_> = reports
+                    .iter()
+                    .filter(|report| work::may_report_to_group(hub, &member.id, group_id, report))
+                    .cloned()
+                    .collect();
+                if !delivered.is_empty() {
+                    work::reported(hub, &member.id, &delivered);
+                }
+            }
             // No visible answer yet: persist a result line before acknowledging the outbox.
             _ => hand_home(hub, &member.id, group_id, reports),
         },
@@ -333,9 +363,6 @@ pub(super) async fn run(
     last.unwrap_or_else(|| Reply::of(&member, text)).alert(hub, group_id, source)
 }
 
-fn task_ids(reports: &[Report]) -> Vec<String> {
-    reports.iter().map(|r| r.task.clone()).collect()
-}
 /// The members `speaker`'s words since `since` (a `seq`) @-mention answer once each, held to the group's limits; their
 /// answers pull nobody else in. How many were asked, and the last reply.
 async fn answer_once(

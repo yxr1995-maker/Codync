@@ -608,10 +608,10 @@ impl Actor {
                     while let Some(Queued::TaskReport(next)) = self.queue.front()
                         && reports.first().is_none_or(|first| first.access() == next.access())
                     {
-                        if let Some(Queued::TaskReport(report)) = self.queue.pop_front() {
-                            if work::may_report_to_foreground(&self.hub, &self.cfg.id, &report) {
-                                reports.push(report);
-                            }
+                        if let Some(Queued::TaskReport(report)) = self.queue.pop_front()
+                            && work::may_report_to_foreground(&self.hub, &self.cfg.id, &report)
+                        {
+                            reports.push(report);
                         }
                     }
                     if reports.is_empty() {
@@ -1052,8 +1052,7 @@ impl Actor {
                 self.notice(&work::report_notice(report), NoticeStyle::Info);
             }
         }
-        let tasks: Vec<String> = reports.into_iter().map(|report| report.task).collect();
-        work::reported(&self.hub, &self.cfg.id, &tasks);
+        work::reported(&self.hub, &self.cfg.id, &reports);
     }
 
     /// The turn is over, however it ended (or never began): a thread's task says how and its bot gets the report;

@@ -421,8 +421,11 @@ mod tests {
             next.as_object_mut().expect("an object").extend(more.as_object().cloned().unwrap_or_default());
             task(&next)
         };
-        let box_of = |tasks: Vec<Task>| {
+        let box_of = |mut tasks: Vec<Task>| {
             tasks::change(&hub, "b1", |all| {
+                for task in &mut tasks {
+                    task.address = all.iter().find(|saved| saved.id == task.id).and_then(|saved| saved.address.clone());
+                }
                 *all = tasks;
                 Ok(())
             })
@@ -434,7 +437,7 @@ mod tests {
         // A thread's first task, or one the user wrote to, has nothing before it to tell of.
         box_of(vec![earlier.clone(), next(&json!({"began": false}))]);
         assert_eq!(went_on(&hub.store, &cfg), None);
-        box_of(vec![earlier, next(&json!({"source": {"kind": "user"}}))]);
+        box_of(vec![earlier, next(&json!({"id": "i2", "source": {"kind": "user"}}))]);
         assert_eq!(went_on(&hub.store, &cfg), None);
     }
 

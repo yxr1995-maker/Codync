@@ -1019,14 +1019,37 @@ fn finished_properties(task: &Task, agent: Option<&str>) -> serde_json::Map<Stri
 /// Final foreground gate, including reports queued by a group's fallback path.
 /// Missing or stale task identity cannot authorize a private-chat turn.
 pub(crate) fn may_report_to_foreground(hub: &Hub, bot: &str, report: &Report) -> bool {
-    let allowed = tasks::load(&hub.store, bot).iter().any(|task| {
+    let tasks = tasks::load(&hub.store, bot);
+    let allowed = tasks.iter().any(|task| {
         task.id == report.task
             && task.execution_round == report.round
-            && matches!(task.address, Some(scope::Address::Foreground { .. }))
+            && matches!(task.address, Some(scope::Address::Foreground { bot: ref owner }) if owner == bot)
             && scope::may_deliver(bot, task)
     });
     if !allowed {
-        analytics::capture(hub, Event::WorkScopeBlocked, Default::default());
+        analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
+    }
+    allowed
+}
+
+/// Final group gate: a report can only reach the group and execution round saved on its pending task.
+/// Missing, legacy, cross-bot, cross-group, or stale task identity fails closed.
+pub(crate) fn may_report_to_group(hub: &Hub, bot: &str, group: &str, report: &Report) -> bool {
+    let tasks = tasks::load(&hub.store, bot);
+    let allowed = tasks.iter().any(|task| {
+        task.id == report.task
+            && task.execution_round == report.round
+            && task.report.as_ref().is_some_and(|pending| pending.task == report.task && pending.round == report.round)
+            && matches!(
+                task.address,
+                Some(scope::Address::Group { bot: ref owner, group: ref owner_group })
+                    if owner == bot && owner_group == group
+            )
+            && task.chat.group().is_some_and(|owner_group| owner_group.id == group)
+            && scope::may_deliver(bot, task)
+    });
+    if !allowed {
+        analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
     }
     allowed
 }
@@ -1038,13 +1061,13 @@ pub(crate) fn may_report_to_foreground(hub: &Hub, bot: &str, report: &Report) ->
 /// next host start.
 fn deliver(hub: &Hub, bot: &str, task: &Task) {
     if !scope::may_deliver(bot, task) {
-        analytics::capture(hub, Event::WorkScopeBlocked, Default::default());
+        analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
         return;
     }
     if let Some(req_id) = task.parent_request_id.as_deref() {
         request_wait::on_child_terminal(hub, req_id, task);
-        if task.report.is_some() {
-            reported(hub, bot, std::slice::from_ref(&task.id));
+        if let Some(report) = &task.report {
+            reported(hub, bot, std::slice::from_ref(report));
         }
         return;
     }
@@ -1059,9 +1082,11 @@ fn deliver(hub: &Hub, bot: &str, task: &Task) {
         } else if let Err(error) = hub.send_cmd(bot, Cmd::TaskReport(report)) {
             tracing::warn!(task = task.id, error = format!("{error:#}"), "couldn't hand a task's report to its bot");
         }
-    } else if sources::deliver(hub, bot, task) && task.report.is_some() {
+    } else if sources::deliver(hub, bot, task)
+        && let Some(report) = &task.report
+    {
         // Nothing of the bot's takes a turn for it: it has arrived.
-        reported(hub, bot, std::slice::from_ref(&task.id));
+        reported(hub, bot, std::slice::from_ref(report));
     }
 }
 
@@ -1136,10 +1161,16 @@ fn age(hub: &Hub, bot: &str) {
 
 /// The reports of these tasks of `bot` arrived: the bot's turn for them is over (they reached the user, from the
 /// bot or as the chat's own notice), or they went where a routine's go.
-pub fn reported(hub: &Hub, bot: &str, delivered: &[String]) {
+pub fn reported(hub: &Hub, bot: &str, delivered: &[Report]) {
     let cleared = tasks::change(hub, bot, |tasks| {
-        for task in tasks.iter_mut().filter(|i| delivered.contains(&i.id)) {
-            task.report = None;
+        for task in tasks {
+            if task.report.as_ref().is_some_and(|pending| {
+                delivered.iter().any(|report| {
+                    report.task == task.id && report.round == pending.round && report.round == task.execution_round
+                })
+            }) {
+                task.report = None;
+            }
         }
         Ok(())
     });
@@ -1617,6 +1648,45 @@ mod tests {
         assert_eq!(routine.result, Some(long), "a routine's message is posted whole");
     }
 
+    #[test]
+    fn an_acknowledgment_of_an_old_execution_round_keeps_the_new_report() {
+        use crate::chat::calls::context::tests::{bot, hub};
+
+        let hub = hub();
+        hub.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member");
+        let mut task = working("t1", "thread-1");
+        task.execution_round = 2;
+        task.report = Some(Report {
+            task: task.id.clone(),
+            title: task.title.clone(),
+            outcome: Ok("round two".into()),
+            round: 2,
+            hops: 0,
+            worktree: None,
+            told: vec![],
+            level: None,
+        });
+        tasks::change(&hub, "b1", |tasks| {
+            tasks.push(task.clone());
+            Ok(())
+        })
+        .expect("save current round");
+
+        let old_round = Report {
+            task: task.id.clone(),
+            title: task.title.clone(),
+            outcome: Ok("round one".into()),
+            round: 1,
+            hops: 0,
+            worktree: None,
+            told: vec![],
+            level: None,
+        };
+        reported(&hub, "b1", std::slice::from_ref(&old_round));
+
+        assert_eq!(tasks::load(&hub.store, "b1")[0].report.as_ref().map(|report| report.round), Some(2));
+    }
+
     #[tokio::test]
     async fn persisted_group_report_replays_after_restart_until_acknowledged() {
         use crate::chat::calls::context::tests::bot;
@@ -1635,9 +1705,11 @@ mod tests {
         let mut rows = [working("b1", "t1")];
         rows[0].chat = tasks::TaskChat::Group(FromGroup { id: "g1".into(), name: "Group".into() });
         let (report_task, _) = end_claimed(&mut rows, "t1", Outcome::Done(Some("finished".into()))).expect("ended");
-        hub.store
-            .kv_set(&tasks::key("b1"), &serde_json::to_string(&[report_task]).expect("task JSON"))
-            .expect("persist report");
+        tasks::change(&hub, "b1", |tasks| {
+            tasks.push(report_task);
+            Ok(())
+        })
+        .expect("persist report through the production box transaction");
         drop(hub);
 
         let hub = open();
@@ -1675,7 +1747,7 @@ mod tests {
             &report,
             crate::chat::group::work::Line::Done,
         ));
-        reported(&restarted, "b1", std::slice::from_ref(&report.task));
+        reported(&restarted, "b1", std::slice::from_ref(&report));
         drop(restarted);
         let acknowledged = open();
         acknowledged.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member remains saved");

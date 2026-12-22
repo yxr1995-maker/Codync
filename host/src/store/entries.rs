@@ -296,10 +296,14 @@ impl Store {
         c.execute("UPDATE entries SET created_at = ?2 WHERE id = ?1", params![id, created_at]).expect("backdate");
     }
 
-    pub fn entry(&self, id: &str) -> Option<Entry> {
+    /// Read one entry without treating a database failure as an absent row.
+    pub fn entry_read(&self, id: &str) -> rusqlite::Result<Option<Entry>> {
         let c = self.db.locked();
-        let row = c.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"), [id], row_entry);
-        logged("entry", row.optional()).flatten()
+        c.query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"), [id], row_entry).optional()
+    }
+
+    pub fn entry(&self, id: &str) -> Option<Entry> {
+        logged("entry", self.entry_read(id)).flatten()
     }
 
     /// Whether `bot_id`'s chat holds a card of artifact `artifact` (`chat::artifacts`).

@@ -412,7 +412,13 @@ impl Actor {
     /// handoff in the chat for the user to review.
     pub(super) fn tend_idle(&mut self) {
         let Some(sid) = self.session_id.clone() else { return };
-        let c = self.settle_kept(&sid);
+        let c = match self.settle_kept(&sid) {
+            Ok(c) => c,
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't settle a handoff before rollover");
+                return;
+            }
+        };
         if c.last_turn == 0 {
             return;
         }
@@ -421,20 +427,29 @@ impl Actor {
         let at = self.threshold();
         if self.compacts_here() && rules::while_idle(&c, at, life, now) == Decision::Compact {
             self.queue.push_back(Queued::Compact { idle: true });
-        } else if rules::rollover_due(&c, at, life, now) && handoff::pending(&self.hub.store, &self.cfg.id).is_none() {
-            let reason = if now - c.last_turn >= life.ms() { handoff::Reason::Cold } else { handoff::Reason::Away };
-            self.draft_handoff(&sid, reason);
+        } else if rules::rollover_due(&c, at, life, now) {
+            match handoff::pending(&self.hub.store, &self.cfg.id) {
+                Ok(None) => {
+                    let reason =
+                        if now - c.last_turn >= life.ms() { handoff::Reason::Cold } else { handoff::Reason::Away };
+                    self.draft_handoff(&sid, reason);
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+                }
+            }
         }
     }
 
     /// The conversation, with the user's choice to carry on over its last handoff card recorded.
-    fn settle_kept(&self, session: &str) -> Conversation {
+    fn settle_kept(&self, session: &str) -> anyhow::Result<Conversation> {
         let mut c = self.conversation(session);
-        if handoff::kept(&self.hub.store, &self.cfg.id) {
+        if handoff::kept(&self.hub, &self.cfg.id)? {
             c.rollover_declined = true;
             self.save_conversation(session, &c);
         }
-        c
+        Ok(c)
     }
 
     /// The user changed when the chat is summarized: a fresh conversation the new setting doesn't call for is
@@ -444,12 +459,19 @@ impl Actor {
             tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't forget the kept conversation");
         }
         let Some(sid) = &self.session_id else { return };
-        let Some((card, _)) = handoff::pending(&self.hub.store, &self.cfg.id) else { return };
-        let (c, at, now) = (self.conversation(sid), self.threshold(), now_ms());
-        if !rules::rollover_due(&c, at, self.cache_life(), now)
-            && self.rollover_reason(rules::at_turn_end(&c, at, now)).is_none()
-        {
-            handoff::withdraw(&self.hub, &self.cfg.id, &card);
+        match handoff::pending(&self.hub.store, &self.cfg.id) {
+            Ok(Some((card, _))) => {
+                let (c, at, now) = (self.conversation(sid), self.threshold(), now_ms());
+                if !rules::rollover_due(&c, at, self.cache_life(), now)
+                    && self.rollover_reason(rules::at_turn_end(&c, at, now)).is_none()
+                {
+                    handoff::withdraw(&self.hub, &self.cfg.id, &card);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+            }
         }
     }
 
@@ -459,8 +481,12 @@ impl Actor {
             self.abandon_taken_handoff();
         }
         self.handoff = None;
-        if let Some((card, _)) = handoff::pending(&self.hub.store, &self.cfg.id) {
-            handoff::withdraw(&self.hub, &self.cfg.id, &card);
+        match handoff::pending(&self.hub.store, &self.cfg.id) {
+            Ok(Some((card, _))) => handoff::withdraw(&self.hub, &self.cfg.id, &card),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+            }
         }
     }
 
@@ -509,8 +535,16 @@ impl Actor {
 
     /// Puts a handoff card in the chat unless one is waiting already; returns whether it did.
     fn draft_handoff(&mut self, session: &str, reason: handoff::Reason) -> bool {
-        if self.rollover_blocked() || handoff::pending(&self.hub.store, &self.cfg.id).is_some() {
+        if self.rollover_blocked() {
             return false;
+        }
+        match handoff::pending(&self.hub.store, &self.cfg.id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return false,
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+                return false;
+            }
         }
         match handoff::draft(&self.hub, &self.cfg, session, reason) {
             Ok(_) => true,
@@ -560,16 +594,31 @@ impl Actor {
         if self.rollover_blocked() {
             return Ok(None);
         }
-        // A rollover that came due since the last tick gets its card now, without the chance to edit it.
-        if let Some(sid) = self.session_id.clone()
-            && handoff::pending(&self.hub.store, &self.cfg.id).is_none()
-        {
-            let c = self.settle_kept(&sid);
-            let life = self.cache_life();
-            if rules::rollover_due(&c, self.threshold(), life, now_ms()) {
-                let reason =
-                    if now_ms() - c.last_turn >= life.ms() { handoff::Reason::Cold } else { handoff::Reason::Away };
-                self.draft_handoff(&sid, reason);
+        if let Some(sid) = self.session_id.clone() {
+            match handoff::pending(&self.hub.store, &self.cfg.id) {
+                Ok(None) => {
+                    let c = match self.settle_kept(&sid) {
+                        Ok(c) => c,
+                        Err(error) => {
+                            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't settle a handoff before the next message");
+                            return Err(error);
+                        }
+                    };
+                    let life = self.cache_life();
+                    if rules::rollover_due(&c, self.threshold(), life, now_ms()) {
+                        let reason = if now_ms() - c.last_turn >= life.ms() {
+                            handoff::Reason::Cold
+                        } else {
+                            handoff::Reason::Away
+                        };
+                        self.draft_handoff(&sid, reason);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+                    return Err(error);
+                }
             }
         }
         let Some((id, text)) = handoff::take(&self.hub, &self.cfg.id)? else { return Ok(None) };
@@ -685,7 +734,7 @@ mod tests {
 
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["delivery"], json!("needs_verification"));
         assert!(
-            handoff::pending(&hub.store, &cfg.id).is_none(),
+            handoff::pending(&hub.store, &cfg.id).unwrap().is_none(),
             "NewSession must not leave a replayable or InFlight card"
         );
         assert!(actor.handoff_card.is_none() && actor.pending_session.is_none());

@@ -3,6 +3,7 @@ use crate::remote::identity::Identity;
 use crate::store::{BotConfig, Store};
 use futures::StreamExt;
 use std::path::PathBuf;
+use tokio::sync::broadcast;
 
 struct Fixture {
     hub: Arc<Hub>,
@@ -45,7 +46,7 @@ impl Drop for Fixture {
 
 #[tokio::test]
 async fn lagged_event_receiver_resyncs_once_and_closes_before_newer_revisions() {
-    let (tx, rx) = tokio::sync::broadcast::channel(2);
+    let (tx, rx) = broadcast::channel(2);
     let mut events = Box::pin(live_events(Some(rx), |_| false));
     for rev in 1..=4 {
         tx.send(json!({"type":"entry", "rev": rev})).unwrap();
@@ -56,7 +57,7 @@ async fn lagged_event_receiver_resyncs_once_and_closes_before_newer_revisions() 
 
 #[tokio::test]
 async fn terminal_stream_delivers_exit_and_then_closes() {
-    let (tx, rx) = tokio::sync::broadcast::channel(4);
+    let (tx, rx) = broadcast::channel(4);
     let mut events = Box::pin(terminal_stream(Vec::new(), rx));
     tx.send(json!({"type":"output", "text":"ready"})).unwrap();
     tx.send(json!({"type":"exit", "code":0})).unwrap();

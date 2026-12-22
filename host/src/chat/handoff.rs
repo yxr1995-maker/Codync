@@ -99,16 +99,16 @@ pub fn summary_key(bot: &str, session: &str) -> String {
 }
 
 /// Loads the recovery record. Legacy pointers and malformed records become unverified, with no replayable package.
-fn record(store: &Store, bot: &str) -> Option<Record> {
-    let raw = store.kv_get(&key(bot)).filter(|raw| !raw.is_empty())?;
+fn record(store: &Store, bot: &str) -> Result<Option<Record>> {
+    let Some(raw) = store.kv_read(&key(bot))?.filter(|raw| !raw.is_empty()) else { return Ok(None) };
     if let Ok(record) = serde_json::from_str::<Record>(&raw) {
-        return Some(record);
+        return Ok(Some(record));
     }
     let card_id = serde_json::from_str::<String>(&raw).unwrap_or_else(|_| raw.trim_matches('\"').to_owned());
-    let card = store.entry(&card_id).filter(|entry| entry.bot_id == bot && entry.data["handoff"].is_object());
-    Some(Record {
+    let card = store.entry_read(&card_id)?.filter(|entry| entry.bot_id == bot && entry.data["handoff"].is_object());
+    Ok(Some(Record {
         card: card_id,
-        session: store.bot(bot).ok().flatten().and_then(|row| row.session_id).unwrap_or_default(),
+        session: store.bot(bot)?.and_then(|row| row.session_id).unwrap_or_default(),
         text: String::new(),
         card_status: card
             .as_ref()
@@ -116,14 +116,14 @@ fn record(store: &Store, bot: &str) -> Option<Record> {
             .unwrap_or(Status::Draft),
         delivery: Delivery::NeedsVerification,
         user_kept: false,
-    })
+    }))
 }
 
 /// Posts a card and its recovery package together. A settled prior record may be replaced; an uncertain one may not.
 pub fn draft(hub: &Hub, cfg: &BotConfig, session: &str, reason: Reason) -> Result<Entry> {
     let _guard = hub.conversations.locked();
     ensure!(
-        record(&hub.store, &cfg.id).is_none_or(|record| record.card_status != Status::Draft),
+        record(&hub.store, &cfg.id)?.is_none_or(|record| record.card_status != Status::Draft),
         "a handoff already needs attention"
     );
     let text = build(&hub.store, &cfg.id, session)?;
@@ -174,7 +174,7 @@ fn build(store: &Store, bot: &str, session: &str) -> Result<String> {
     let requests: Vec<Request> = requests.iter().map(|(date, text)| Request { date, text }).collect();
     let reply = entries.iter().rev().find(|e| e.kind == "agent" && e.data["final"] == true);
     let plan = entries.iter().rev().find(|e| e.kind == "plan").map(|e| plan_text(&e.data));
-    let summary = store.kv_get(&summary_key(bot, session)).map(|s| escape(&s).into_owned());
+    let summary = store.kv_read(&summary_key(bot, session))?.map(|s| escape(&s).into_owned());
     let reply = reply.and_then(|e| e.data["text"].as_str()).map(escape);
     let plan = plan.map(|p| escape(&p).into_owned());
     let bookmark = entries.iter().rev().find(|e| e.kind == user || (e.kind == "agent" && e.data["final"] == true));
@@ -199,35 +199,37 @@ pub(crate) fn plan_text(data: &Value) -> String {
 }
 
 /// The next main-chat message may take a `Ready` draft only when the durable card still has usable text.
-pub fn pending(store: &Store, bot: &str) -> Option<(String, String)> {
-    let record = record(store, bot)?;
+pub fn pending(store: &Store, bot: &str) -> Result<Option<(String, String)>> {
+    let Some(record) = record(store, bot)? else { return Ok(None) };
     if record.delivery != Delivery::Ready || record.card_status != Status::Draft || record.text.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
-    let entry = store.entry(&record.card)?;
+    let Some(entry) = store.entry_read(&record.card)? else { return Ok(None) };
     let card = &entry.data["handoff"];
-    let text = card["text"].as_str()?.trim();
-    (card["status"] == json!(Status::Draft) && !text.is_empty()).then(|| (record.card, text.to_owned()))
+    let Some(text) = card["text"].as_str().map(str::trim) else { return Ok(None) };
+    Ok((entry.bot_id == bot && card["status"] == json!(Status::Draft) && !text.is_empty())
+        .then(|| (record.card, text.to_owned())))
 }
 
 /// Whether the card's delivery is uncertain, or a legacy record has no safe text to replay.
 #[cfg(test)]
-fn needs_verification(store: &Store, bot: &str) -> bool {
-    record(store, bot).is_some_and(|record| matches!(record.delivery, Delivery::InFlight | Delivery::NeedsVerification))
+fn needs_verification(store: &Store, bot: &str) -> Result<bool> {
+    Ok(record(store, bot)?
+        .is_some_and(|record| matches!(record.delivery, Delivery::InFlight | Delivery::NeedsVerification)))
 }
 
 /// Atomically moves a replayable handoff from `Ready` to `InFlight`, before opening or prompting a new session.
 /// Neither the card nor `bots.session_id` is confirmed or changed here.
 pub fn take(hub: &Hub, bot: &str) -> Result<Option<(String, String)>> {
     let _guard = hub.conversations.locked();
-    let Some(mut record) = record(&hub.store, bot) else { return Ok(None) };
+    let Some(mut record) = record(&hub.store, bot)? else { return Ok(None) };
     if record.delivery != Delivery::Ready || record.card_status != Status::Draft {
         return Ok(None);
     }
     if record.text.trim().is_empty() {
         return Ok(None);
     }
-    let Some(mut entry) = hub.store.entry(&record.card) else { return Ok(None) };
+    let Some(mut entry) = hub.store.entry_read(&record.card)? else { return Ok(None) };
     let Some(text) = entry.data["handoff"]["text"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
     };
@@ -246,11 +248,11 @@ pub fn take(hub: &Hub, bot: &str) -> Result<Option<(String, String)>> {
 /// record and main session pointer commit together. The record remains until `kept` observes and clears settlement.
 pub fn mark_sent(hub: &Hub, bot: &str, id: &str, new_sid: &str) -> Result<()> {
     let _guard = hub.conversations.locked();
-    let Some(mut record) = record(&hub.store, bot).filter(|record| record.card == id) else {
+    let Some(mut record) = record(&hub.store, bot)?.filter(|record| record.card == id) else {
         bail!("handoff recovery record missing after prompt acceptance");
     };
     ensure!(record.delivery == Delivery::InFlight && record.card_status == Status::Draft, "handoff was not in flight");
-    let mut entry = hub.store.entry(id).ok_or_else(|| anyhow!("handoff card missing after prompt acceptance"))?;
+    let mut entry = hub.store.entry_read(id)?.ok_or_else(|| anyhow!("handoff card missing after prompt acceptance"))?;
     ensure!(entry.data["handoff"]["status"] == json!(Status::Draft), "handoff card already settled");
     record.card_status = Status::Sent;
     record.delivery = Delivery::Confirmed;
@@ -266,11 +268,11 @@ pub fn mark_sent(hub: &Hub, bot: &str, id: &str, new_sid: &str) -> Result<()> {
 /// The prompt or session start failed after taking the handoff. Preserve the old session and make replay impossible.
 pub fn mark_unverified(hub: &Hub, bot: &str, id: &str) -> Result<()> {
     let _guard = hub.conversations.locked();
-    let Some(mut record) = record(&hub.store, bot).filter(|record| record.card == id) else { return Ok(()) };
+    let Some(mut record) = record(&hub.store, bot)?.filter(|record| record.card == id) else { return Ok(()) };
     if record.delivery != Delivery::InFlight {
         return Ok(());
     }
-    let mut entry = hub.store.entry(id).ok_or_else(|| anyhow!("handoff card missing during recovery"))?;
+    let mut entry = hub.store.entry_read(id)?.ok_or_else(|| anyhow!("handoff card missing during recovery"))?;
     record.delivery = Delivery::NeedsVerification;
     entry.data["handoff"]["delivery"] = json!(Delivery::NeedsVerification);
     let entries = [(id.to_owned(), entry.data)];
@@ -281,12 +283,12 @@ pub fn mark_unverified(hub: &Hub, bot: &str, id: &str) -> Result<()> {
 /// On host start, an interrupted delivery is uncertain: persist that fact before any actor can take a message.
 pub fn recover_in_flight(hub: &Hub, bot: &str) -> Result<bool> {
     let _guard = hub.conversations.locked();
-    let Some(mut record) = record(&hub.store, bot) else { return Ok(false) };
+    let Some(mut record) = record(&hub.store, bot)? else { return Ok(false) };
     if record.delivery != Delivery::InFlight {
         return Ok(false);
     }
     record.delivery = Delivery::NeedsVerification;
-    let entries = hub.store.entry(&record.card).map(|mut entry| {
+    let entries = hub.store.entry_read(&record.card)?.map(|mut entry| {
         entry.data["handoff"]["delivery"] = json!(Delivery::NeedsVerification);
         (entry.id, entry.data)
     });
@@ -296,14 +298,16 @@ pub fn recover_in_flight(hub: &Hub, bot: &str) -> Result<bool> {
 }
 
 /// Whether the user explicitly kept the old conversation. Settled records are cleared after reading.
-pub fn kept(store: &Store, bot: &str) -> bool {
-    let Some(record) = record(store, bot) else { return false };
-    let status = store.entry(&record.card).map(|entry| entry.data["handoff"]["status"].clone());
+pub fn kept(hub: &Hub, bot: &str) -> Result<bool> {
+    let _guard = hub.conversations.locked();
+    let Some(record) = record(&hub.store, bot)? else { return Ok(false) };
+    let status = hub.store.entry_read(&record.card)?.map(|entry| entry.data["handoff"]["status"].clone());
     let user_kept = record.user_kept && status.as_ref() == Some(&json!(Status::Kept));
-    if status.as_ref() != Some(&json!(Status::Draft)) {
-        let _ = store.kv_delete(&key(bot));
+    if status.as_ref() == Some(&json!(Status::Draft)) {
+        return Ok(false);
     }
-    user_kept
+    hub.store.kv_delete(&key(bot))?;
+    Ok(user_kept)
 }
 
 /// The setting that called for the card changed: the old conversation goes on, without counting as the user turning
@@ -314,8 +318,8 @@ pub fn withdraw(hub: &Hub, bot: &str, id: &str) {
 
 fn settle_card(hub: &Hub, bot: &str, id: &str, user_kept: bool) -> Result<Option<Entry>> {
     let _guard = hub.conversations.locked();
-    let Some(mut record) = record(&hub.store, bot).filter(|record| record.card == id) else { return Ok(None) };
-    let Some(mut entry) = hub.store.entry(id) else { return Ok(None) };
+    let Some(mut record) = record(&hub.store, bot)?.filter(|record| record.card == id) else { return Ok(None) };
+    let Some(mut entry) = hub.store.entry_read(id)? else { return Ok(None) };
     let can_settle =
         record.delivery == Delivery::Ready || (user_kept && record.delivery == Delivery::NeedsVerification);
     if entry.data["handoff"]["status"] != json!(Status::Draft) || !can_settle {
@@ -341,13 +345,13 @@ pub fn call(hub: &Hub, method: &str, b: &Value) -> Result<Value> {
             let _guard = hub.conversations.locked();
             let entry = hub
                 .store
-                .entry(id)
+                .entry_read(id)?
                 .filter(|entry| entry.data["handoff"].is_object())
                 .ok_or_else(|| anyhow!("no such card"))?;
             if entry.data["handoff"]["status"] != json!(Status::Draft) {
                 bail!("This conversation already moved on.");
             }
-            let mut record = record(&hub.store, &entry.bot_id)
+            let mut record = record(&hub.store, &entry.bot_id)?
                 .filter(|record| record.card == id)
                 .ok_or_else(|| anyhow!("handoff recovery record missing; card cannot be edited"))?;
             if record.delivery != Delivery::Ready {
@@ -376,7 +380,7 @@ pub fn call(hub: &Hub, method: &str, b: &Value) -> Result<Value> {
         "keepConversation" => {
             let entry = hub
                 .store
-                .entry(id)
+                .entry_read(id)?
                 .filter(|entry| entry.data["handoff"].is_object())
                 .ok_or_else(|| anyhow!("no such card"))?;
             if entry.data["handoff"]["status"] != json!(Status::Draft) {
@@ -415,11 +419,11 @@ mod tests {
         let (taken_id, text) = take(&hub, "b").unwrap().expect("Ready is consumable");
         assert_eq!(taken_id, card.id);
         assert!(!text.is_empty());
-        assert!(pending(&hub.store, "b").is_none(), "InFlight cannot replay");
-        assert!(needs_verification(&hub.store, "b"));
+        assert!(pending(&hub.store, "b").unwrap().is_none(), "InFlight cannot replay");
+        assert!(needs_verification(&hub.store, "b").unwrap());
         assert_eq!(hub.store.bot("b").unwrap().unwrap().session_id, None, "take keeps the old pointer untouched");
         assert!(recover_in_flight(&hub, "b").unwrap());
-        assert!(pending(&hub.store, "b").is_none(), "restart recovery cannot replay");
+        assert!(pending(&hub.store, "b").unwrap().is_none(), "restart recovery cannot replay");
         assert!(!recover_in_flight(&hub, "b").unwrap(), "recovery is idempotent");
         drop(hub);
         std::fs::remove_dir_all(dir).ok();
@@ -454,7 +458,7 @@ mod tests {
         mark_sent(&hub, "b", &card.id, "new-session").unwrap();
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(Status::Sent));
         assert_eq!(hub.store.bot("b").unwrap().unwrap().session_id.as_deref(), Some("new-session"));
-        assert!(pending(&hub.store, "b").is_none());
+        assert!(pending(&hub.store, "b").unwrap().is_none());
         drop(hub);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -467,8 +471,8 @@ mod tests {
         let card = draft(&hub, &cfg, "old-session", Reason::Cold).unwrap();
         take(&hub, "b").unwrap().expect("taken");
         mark_unverified(&hub, "b", &card.id).unwrap();
-        assert!(pending(&hub.store, "b").is_none());
-        assert!(needs_verification(&hub.store, "b"));
+        assert!(pending(&hub.store, "b").unwrap().is_none());
+        assert!(needs_verification(&hub.store, "b").unwrap());
         assert_eq!(hub.store.bot("b").unwrap().unwrap().session_id.as_deref(), Some("old-session"));
         drop(hub);
         std::fs::remove_dir_all(dir).ok();
@@ -486,10 +490,10 @@ mod tests {
         assert!(call(&hub, "keepConversation", &json!({"entryId": card.id})).is_err());
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(Status::Draft));
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["text"], original_text);
-        assert!(needs_verification(&hub.store, "b"), "InFlight cannot be settled by the user");
+        assert!(needs_verification(&hub.store, "b").unwrap(), "InFlight cannot be settled by the user");
         mark_unverified(&hub, "b", &card.id).unwrap();
         call(&hub, "keepConversation", &json!({"entryId": card.id})).unwrap();
-        assert!(kept(&hub.store, "b"), "explicit keep resolves uncertain delivery");
+        assert!(kept(&hub, "b").unwrap(), "explicit keep resolves uncertain delivery");
         assert_eq!(hub.store.bot("b").unwrap().unwrap().session_id.as_deref(), Some("old-session"));
 
         drop(hub);
@@ -506,7 +510,7 @@ mod tests {
 
         assert!(call(&hub, "editHandoff", &json!({"entryId": card.id, "text": "rewritten"})).is_err());
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["text"], original);
-        assert!(pending(&hub.store, "b").is_none());
+        assert!(pending(&hub.store, "b").unwrap().is_none());
 
         // A recovery record belonging to another card must not authorize this one either.
         let other = json!({"card": "other-card", "source": "s1", "text": "other", "status": "draft",
@@ -519,17 +523,97 @@ mod tests {
     }
 
     #[test]
+    fn handoff_reads_propagate_database_failures() {
+        let (dir, hub, cfg) = fixture();
+        hub.store.insert_entry(&Lane::main("b"), EntryKind::User, 1, &json!({"text": "ship the release"})).unwrap();
+        let card = draft(&hub, &cfg, "s1", Reason::Cold).unwrap();
+        let saved = hub.store.kv_read(&key("b")).unwrap();
+        hub.store
+            .with_immediate(|tx| {
+                tx.execute("DROP TABLE entries", [])?;
+                Ok(())
+            })
+            .expect("drop entries table to reproduce a card-read failure");
+        assert!(pending(&hub.store, "b").is_err(), "pending must propagate a card-read failure");
+        assert!(kept(&hub, "b").is_err(), "settlement must propagate a card-read failure");
+        assert_eq!(hub.store.kv_read(&key("b")).unwrap(), saved, "read failure must preserve the recovery record");
+        assert!(take(&hub, "b").is_err(), "taking a handoff must propagate a card-read failure");
+        hub.store.kv_set(&key("b"), &serde_json::to_string(&card.id).unwrap()).unwrap();
+        assert!(record(&hub.store, "b").is_err(), "legacy recovery must propagate a card-read failure");
+
+        hub.store
+            .with_immediate(|tx| {
+                tx.execute("DROP TABLE kv", [])?;
+                Ok(())
+            })
+            .expect("drop kv table to reproduce a KV-read failure");
+        assert!(pending(&hub.store, "b").is_err(), "pending must propagate a KV-read failure");
+        assert!(kept(&hub, "b").is_err(), "settlement must propagate a KV-read failure");
+        assert!(build(&hub.store, "b", "s1").is_err(), "building a handoff must propagate a summary KV-read failure");
+        drop(hub);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn settlement_cleanup_waits_for_the_same_lock_as_a_new_draft() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (dir, hub, cfg) = fixture();
+        hub.store.insert_entry(&Lane::main("b"), EntryKind::User, 1, &json!({"text": "ship the release"})).unwrap();
+        let old = draft(&hub, &cfg, "s1", Reason::Cold).unwrap();
+        withdraw(&hub, "b", &old.id);
+        let guard = hub.conversations.locked();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = std::thread::spawn({
+            let hub = hub.clone();
+            move || {
+                started_tx.send(()).unwrap();
+                done_tx.send(kept(&hub, "b")).unwrap();
+            }
+        });
+        started_rx.recv().unwrap();
+        let blocked = done_rx.recv_timeout(Duration::from_millis(100));
+        // Model draft's atomic replacement while its shared conversations lock is held.
+        let replacement = Record {
+            card: old.id.clone(),
+            session: "s2".into(),
+            text: "new summary".into(),
+            card_status: Status::Draft,
+            delivery: Delivery::Ready,
+            user_kept: false,
+        };
+        let mut entry = hub.store.entry(&old.id).unwrap();
+        entry.data["handoff"]["status"] = json!(Status::Draft);
+        hub.update_handoff(
+            &[(old.id, entry.data)],
+            &[],
+            &[(key("b"), serde_json::to_string(&replacement).unwrap())],
+            None,
+        )
+        .unwrap();
+        drop(guard);
+        reader.join().unwrap();
+        assert!(blocked.is_err(), "cleanup must not read or clear while a draft owns the lock");
+        assert!(!done_rx.recv().unwrap().unwrap());
+        assert_eq!(record(&hub.store, "b").unwrap(), Some(replacement));
+        drop(hub);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn withdraw_is_not_the_user_keeping_the_conversation_but_keep_is() {
         let (dir, hub, cfg) = fixture();
         hub.store.insert_entry(&Lane::main("b"), EntryKind::User, 1, &json!({"text": "ship the release"})).unwrap();
         let card = draft(&hub, &cfg, "s1", Reason::Cold).unwrap();
         withdraw(&hub, "b", &card.id);
         assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(Status::Kept));
-        assert!(!kept(&hub.store, "b"));
+        assert!(!kept(&hub, "b").unwrap());
 
         let card = draft(&hub, &cfg, "s1", Reason::Cold).unwrap();
         call(&hub, "keepConversation", &json!({"entryId": card.id})).unwrap();
-        assert!(kept(&hub.store, "b"));
+        assert!(kept(&hub, "b").unwrap());
         drop(hub);
         std::fs::remove_dir_all(dir).ok();
     }
