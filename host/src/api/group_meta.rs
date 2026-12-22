@@ -65,7 +65,8 @@ fn key(group_id: &str) -> String {
     format!("{KEY_PREFIX}{group_id}")
 }
 
-fn record(hub: &Hub, group_id: &str) -> Result<GroupMeta> {
+/// Read routing metadata without defaulting on corruption; authorization must fail closed.
+pub(crate) fn record(hub: &Hub, group_id: &str) -> Result<GroupMeta> {
     match hub.store.kv_read(&key(group_id))? {
         Some(text) => Ok(serde_json::from_str(&text)?),
         None => Ok(GroupMeta::default()),

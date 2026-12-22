@@ -22,6 +22,9 @@ const RECIPIENT_GONE: &str = "The recipient was deleted or hidden before it coul
 
 /// At host start, after the bots' actors and boxes: replies first, so a request this ends isn't relayed twice.
 pub fn restore(hub: &Arc<Hub>) {
+    if let Err(error) = super::delegation::restore(hub) {
+        host_error!(hub, "couldn't restore isolated group delegations", error = format!("{error:#}"));
+    }
     super::remote::restore_remote_waiters(hub);
     match hub.store.unrelayed_replies() {
         Ok(requests) => requests.iter().for_each(|request| relay(hub, request)),

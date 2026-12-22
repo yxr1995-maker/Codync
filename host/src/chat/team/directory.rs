@@ -71,7 +71,7 @@ fn rows(
     let mut others: Vec<Row> = remote
         .iter()
         .flat_map(|p| {
-            p.agents.iter().map(|a| Row {
+            p.agents.iter().filter(|a| !crate::chat::team::delegation::is_endpoint(&a.id)).map(|a| Row {
                 words: format!("{} {}", a.name, a.about).to_lowercase(),
                 value: json!({
                     "id": format!("{}@{}", a.id, p.name), "name": a.name, "description": a.about, "kind": a.kind,

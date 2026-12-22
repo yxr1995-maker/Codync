@@ -37,7 +37,7 @@ When you send a message, the group runs a round of answers:
 4. **More rounds.** A member brings another into the conversation by @-mentioning it: the next round asks only the members another member @-mentioned that haven't answered or passed since that mention (a member's `@all` or `@everyone` names all the others).
 5. **The end.** The exchange stops after a round in which nobody mentions another member. To stop it sooner, turn on **Limit rounds** (3 unless you change it, 1 to 10) or **Limit replies** (10, 2 to 50) in the group's settings under **Limits**; both are off unless you turn them on. When one stops the exchange, the group shows a note saying so.
 
-The room sees the messages a member sends, or its final reply. Its tool calls, thoughts and approval cards for that turn appear in the group. The member's own chat doesn't show them. In a group a member has the same tools, rules and instructions as in its own chat, with one exception: it can't message other bots privately there, so it @-mentions other members instead and they answer in the room. Files and artifacts it shares go in the room as its messages, and its artifacts are also in its own **Library**. Open **Full conversation** to see its steps.
+The room sees the messages a member sends, or its final reply. Its tool calls, thoughts and approval cards for that turn appear in the group. The member's own chat doesn't show them. In a group a member has the same tools, rules and instructions as in its own chat, with one exception: it can't send ordinary private `message_bot` requests there, so it @-mentions other members instead and they answer in the room. The group's administrator (or its lead bot when no administrator is set) can still send a single-hop isolated task to a Codync bot outside the group: [Delegating outside the group](#delegating-outside-the-group). Files and artifacts it shares go in the room as its messages, and its artifacts are also in its own **Library**. Open **Full conversation** to see its steps.
 
 ## Starting work from a group
 
@@ -63,6 +63,16 @@ Replying to a member's message counts as mentioning it. To reply, long-press the
 You can react to messages in a group. Members see your reactions on the messages they're shown, and they can react too.
 
 Files you attach in a group are available to every member.
+
+## Delegating outside the group
+
+The group's administrator can ask a Codync bot that isn't in the group to take on a self-contained task from the group. If no administrator is set, a member that is your lead bot can do it. Other members @-mention each other in the room instead. A bot already in the group can't be targeted this way, and the request is one new task: it can't be a reply and can't hand the work on again.
+
+- **Isolated execution.** The task runs separately from every bot chat, group session and two-bot conversation. It requires the native Claude agent, a Codync-managed setup with no custom command, and a fully enforced OS sandbox; unsupported agents, custom commands and partial sandboxes are refused instead of running less safely. The runner gets a fresh per-task workspace, home and state under Codync's data folder, with no tools, project files, memory, connectors, MCP servers, saved sessions or history, and a restricted environment. The delegation sandbox policy leaves network access on; isolation here is what the code configures, not a guarantee verified by an end-to-end OS-enforcement test. Include all information needed to answer in the brief, not just a project path. The prompt has a five-minute timeout.
+- **Only the group sees the result.** Status and the final result come back as notices in the originating group, not in a private chat. If a member leaves and rejoins, the group's membership changes, or the group is deleted, the result is dropped. Reading or editing the group doesn't affect it.
+- **Another computer.** The target computer must advertise isolated group delegation, be in a shared network, and allow the request under its network rules (`Allow`); the delegating bot must also be offered to the network. If any of that is missing, nothing is sent; the request doesn't fall back to ordinary bot messaging.
+- **Cancel and retries.** The member who delegated can cancel from the originating group; work already done may remain, and a host restart or seven days without an answer fails an unfinished task with the same caveat. Retrying the same request is safe: the same task and brief are recognized and don't start a second run, while a retry with changed content is rejected. A cancellation is tied to the task, not its text, and one that arrives before the task prevents it from starting.
+- **Private analytics.** The host reports only categorical delegation outcomes (`group_delegation`, plus `sandbox_started` / `sandbox_start_failed` with `kind: delegation`); message content, task and bot identifiers, paths and results are never included.
 
 ## Members never wait on their own chats
 

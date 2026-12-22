@@ -30,6 +30,32 @@ const BOT_COLS: &str = "id, config, rev, deleted, session_id, read_rev";
 const SAVE_BOT: &str = "INSERT INTO bots(id, rev, config) VALUES(?1, ?2, ?3)
      ON CONFLICT(id) DO UPDATE SET rev = ?2, config = ?3 WHERE deleted = 0";
 
+/// Advance only on membership/kind changes. This shares the roster transaction, so leave/rejoin is
+/// observable even when no delegation pump runs between the edits. A corrupt old config fails closed.
+fn group_membership(c: &rusqlite::Transaction<'_>, cfg: &BotConfig, rev: i64) -> Result<()> {
+    let old: Option<String> =
+        c.query_row("SELECT config FROM bots WHERE id = ?1", [&cfg.id], |r| r.get(0)).optional()?;
+    let old = old.map(|raw| serde_json::from_str::<BotConfig>(&raw)).transpose()?;
+    if !cfg.is_group() && old.as_ref().is_none_or(|cfg| !cfg.is_group()) {
+        return Ok(());
+    }
+    let same = old.as_ref().is_some_and(|old| {
+        old.is_group() == cfg.is_group()
+            && old.members.iter().collect::<std::collections::BTreeSet<_>>()
+                == cfg.members.iter().collect::<std::collections::BTreeSet<_>>()
+    });
+    let key = format!("group.membership.{}", cfg.id);
+    c.execute(
+        if same {
+            "INSERT OR IGNORE INTO kv(k, v) VALUES (?1, ?2)"
+        } else {
+            "INSERT INTO kv(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        },
+        params![key, rev.to_string()],
+    )?;
+    Ok(())
+}
+
 /// A chat's badge (`Store::badge`): what it counts, and how many of those are cards waiting on the user, which
 /// turn it amber.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +128,18 @@ impl Store {
     }
 
     pub fn save_bot(&self, cfg: &BotConfig) -> Result<i64> {
-        let c = self.db.locked();
-        let rev = next_rev(&c)?;
-        c.execute(SAVE_BOT, params![cfg.id, rev, serde_json::to_string(cfg)?])?;
+        let mut c = self.db.locked();
+        let tx = c.transaction()?;
+        let rev = next_rev(&tx)?;
+        group_membership(&tx, cfg, rev)?;
+        tx.execute(SAVE_BOT, params![cfg.id, rev, serde_json::to_string(cfg)?])?;
+        tx.commit()?;
         Ok(rev)
+    }
+
+    /// A group's membership generation, unaffected by read marks, messages or workspace edits.
+    pub(crate) fn group_membership_rev(&self, id: &str) -> Result<Option<i64>> {
+        self.kv_read(&format!("group.membership.{id}"))?.map(|value| value.parse().map_err(Into::into)).transpose()
     }
 
     /// Saves several bots in one transaction, each with its own rev: all of them or, on an error, none.
@@ -114,6 +148,7 @@ impl Store {
         let tx = c.transaction()?;
         for cfg in cfgs {
             let rev = next_rev(&tx)?;
+            group_membership(&tx, cfg, rev)?;
             tx.execute(SAVE_BOT, params![cfg.id, rev, serde_json::to_string(cfg)?])?;
         }
         tx.commit()?;
@@ -141,6 +176,7 @@ impl Store {
         let c = db.transaction()?;
         let rev = next_rev(&c)?;
         c.execute("UPDATE bots SET rev = ?2, deleted = 1, session_id = NULL WHERE id = ?1", params![id, rev])?;
+        c.execute("DELETE FROM kv WHERE k = ?1", [format!("group.membership.{id}")])?;
         c.execute("DELETE FROM entries WHERE bot_id = ?1", [id])?;
         // A plan thread's plans (`chat::plan`).
         c.execute("DELETE FROM plans WHERE thread = ?1", [id])?;

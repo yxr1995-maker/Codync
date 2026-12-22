@@ -448,6 +448,9 @@ pub(super) async fn pump(hub: &Arc<Hub>) {
     if hub.store.kv_get("outbox.disabled").as_deref() == Some("1") {
         return;
     }
+    if let Err(error) = super::delegation::pump(hub).await {
+        tracing::warn!(error = format!("{error:#}"), "couldn't pump group delegations");
+    }
     let now = now_ms();
     for key in hub.store.kv_prefix(OUTBOX) {
         let Some(reply_to) = key.strip_prefix(OUTBOX) else { continue };
@@ -980,6 +983,14 @@ pub async fn listen(hub: Arc<Hub>, network: String, mut inbox: mpsc::Receiver<Me
 }
 
 fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
+    if super::delegation::is_endpoint(&m.to) {
+        if already_seen(&hub.store, &m.id) {
+            return Ok(());
+        }
+        super::delegation::take(hub, network, m)?;
+        mark_seen(&hub.store, &m.id);
+        return Ok(());
+    }
     if already_seen(&hub.store, &m.id) {
         tracing::debug!(letter = %m.id, "dropping a letter this computer already took");
         return Ok(());

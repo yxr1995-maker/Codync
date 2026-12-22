@@ -44,6 +44,9 @@ pub async fn side(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: &str, pro
     job(hub, cfg, system, user, Job::Side(profile)).await
 }
 
+mod delegation;
+pub(crate) use delegation::{run as delegation, stop as stop_delegation};
+
 /// Which model a background job runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobModel {
