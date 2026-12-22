@@ -49,7 +49,9 @@ impl Channel {
             ) {
                 Ok(s) => s.boxed(),
                 Err(e) => {
-                    self.send(err(id, 500, &format!("{e:#}"))).await;
+                    let status =
+                        if e.downcast_ref::<api::event_lease::EventLeaseExhausted>().is_some() { 429 } else { 500 };
+                    self.send(err(id, status, &format!("{e:#}"))).await;
                     return;
                 }
             },
@@ -67,11 +69,23 @@ impl Channel {
                 }
             }
             "term" => {
-                let Some(s) = api::term_events(&self.hub, b["term"].as_str().unwrap_or_default()) else {
-                    self.send(err(id, 404, "that terminal is gone")).await;
-                    return;
+                let stream = match api::term_events(&self.hub, b["term"].as_str().unwrap_or_default()) {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => {
+                        self.send(err(id, 404, "that terminal is gone")).await;
+                        return;
+                    }
+                    Err(error) => {
+                        let status = if error.downcast_ref::<api::event_lease::EventLeaseExhausted>().is_some() {
+                            429
+                        } else {
+                            500
+                        };
+                        self.send(err(id, status, &format!("{error:#}"))).await;
+                        return;
+                    }
                 };
-                s.boxed()
+                stream.boxed()
             }
             "browser" => {
                 if let Err(error) = devices::permit(&self.caller, "browserOpen") {

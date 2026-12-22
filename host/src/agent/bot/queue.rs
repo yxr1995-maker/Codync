@@ -483,6 +483,14 @@ impl Actor {
         self.forget_session();
     }
 
+    fn take_handoff_result(&mut self) -> Result<()> {
+        self.handoff = match self.take_handoff()? {
+            Some(handoff) => Some(handoff),
+            None => self.handoff.take(),
+        };
+        Ok(())
+    }
+
     pub(super) async fn next_in_queue(&mut self, done_tx: &mpsc::UnboundedSender<Done>) {
         if self.defer_queue_start {
             return;
@@ -508,8 +516,21 @@ impl Actor {
                 let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
                 // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
                 // for a turn that couldn't start.
-                if lane == main {
-                    self.handoff = self.take_handoff().or_else(|| self.handoff.take());
+                if lane == main
+                    && let Err(error) = self.take_handoff_result()
+                {
+                    // Do not prompt the user without the Ready handoff when its durable InFlight transition failed:
+                    // that would leave the same card replayable by a later message.
+                    tracing::error!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't take the pending handoff");
+                    // `pop_priority_user_batch_with` already removed these messages. Restore them ahead of the rest
+                    // so this failure drops nothing and the user's next wake-up still finds them.
+                    self.queue.extend(batch.into_iter().map(|(entry_id, text)| Queued::User {
+                        lane: lane.clone(),
+                        entry_id,
+                        text,
+                    }));
+                    self.start_failed(&error);
+                    break;
                 }
                 if let Err(e) = self.start_turn(lane, &ids, &text, false, done_tx).await
                     && self.start_error(e, done_tx).await
@@ -587,9 +608,14 @@ impl Actor {
                     while let Some(Queued::TaskReport(next)) = self.queue.front()
                         && reports.first().is_none_or(|first| first.access() == next.access())
                     {
-                        if let Some(Queued::TaskReport(report)) = self.queue.pop_front() {
+                        if let Some(Queued::TaskReport(report)) = self.queue.pop_front()
+                            && work::may_report_to_foreground(&self.hub, &self.cfg.id, &report)
+                        {
                             reports.push(report);
                         }
+                    }
+                    if reports.is_empty() {
+                        continue;
                     }
                     let access = reports.first().map_or(Access::Allow, work::Report::access);
                     self.hub.ceilings.hold(&self.cfg.id, crate::chat::team::Hold::message(access));
@@ -845,6 +871,7 @@ impl Actor {
     }
 
     fn cancel_unstarted_turn(&mut self, shutdown: bool) {
+        self.abandon_taken_handoff();
         if self.turn.is_some() {
             self.report_turn(true, None, "cancelled");
         }
@@ -937,6 +964,7 @@ impl Actor {
     }
 
     pub(super) fn start_failed(&mut self, e: &anyhow::Error) {
+        self.abandon_taken_handoff();
         if self.turn.is_some() {
             self.report_turn(false, Some(e), "start_failed");
         }
@@ -1024,8 +1052,7 @@ impl Actor {
                 self.notice(&work::report_notice(report), NoticeStyle::Info);
             }
         }
-        let tasks: Vec<String> = reports.into_iter().map(|report| report.task).collect();
-        work::reported(&self.hub, &self.cfg.id, &tasks);
+        work::reported(&self.hub, &self.cfg.id, &reports);
     }
 
     /// The turn is over, however it ended (or never began): a thread's task says how and its bot gets the report;
@@ -1425,6 +1452,9 @@ for line in sys.stdin:
             compacting: None,
             raw_prompt: false,
             handoff: None,
+            handoff_card: None,
+            pending_session: None,
+            handoff_tx: None,
             compaction_notice: None,
             dreamer: mpsc::unbounded_channel().0,
             turn_text: None,
@@ -1843,6 +1873,9 @@ for line in sys.stdin:
             compacting: None,
             raw_prompt: false,
             handoff: None,
+            handoff_card: None,
+            pending_session: None,
+            handoff_tx: None,
             compaction_notice: None,
             dreamer: dreamer.clone(),
             turn_text: None,
@@ -2334,7 +2367,9 @@ for line in sys.stdin:
 #[cfg(all(test, unix))]
 mod turbo_tests {
     use super::*;
-    use crate::agent::bot::test_support::{SID, TurboFixture, turbo_cfg, turbo_test_actor};
+    use crate::agent::bot::test_support::{
+        SID, TurboFixture, turbo_cfg, turbo_test_actor, turbo_test_actor_with_prompt_error,
+    };
     use crate::chat::calls::context::tests::hub;
     use crate::chat::group::{Asked, GroupTurn, TurnKind};
     use crate::chat::team::control::Level;
@@ -2901,6 +2936,71 @@ mod turbo_tests {
         assert_eq!(events[0]["properties"]["turbo"], false);
         assert_eq!(events[0]["properties"]["turbo_requested"], true);
         assert_eq!(events[0]["properties"]["ceiling"], "ask");
+    }
+
+    #[tokio::test]
+    async fn a_session_prompt_written_then_rejected_by_json_rpc_does_not_confirm_its_handoff() {
+        crate::agent::init_runtime();
+        let dir = std::env::temp_dir().join(format!("codync-turbo-regression-prompt-error-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create the fixture folder");
+        let cfg = turbo_cfg("turbo-prompt-error", &dir, None, false);
+        let hub = hub();
+        let mut fixture = turbo_test_actor_with_prompt_error(hub.clone(), cfg, &dir, Access::Allow, Some(true)).await;
+        let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel();
+        fixture.actor.handoff_tx = Some(handoff_tx);
+        fixture.actor.session_id = Some("old-session".into());
+        fixture.actor.hub.store.save_bot(&fixture.actor.cfg).expect("save bot");
+        fixture.actor.hub.store.set_session(&fixture.actor.cfg.id, Some("old-session")).expect("save old session");
+        fixture
+            .actor
+            .hub
+            .store
+            .insert_entry(
+                &Lane::main(&fixture.actor.cfg.id),
+                crate::store::EntryKind::User,
+                1,
+                &json!({"text": "ship the release"}),
+            )
+            .expect("insert user request");
+        let card = crate::chat::handoff::draft(
+            &fixture.actor.hub,
+            &fixture.actor.cfg,
+            "old-session",
+            crate::chat::handoff::Reason::Cold,
+        )
+        .expect("draft handoff");
+        crate::chat::handoff::take(&fixture.actor.hub, &fixture.actor.cfg.id).expect("take").expect("Ready");
+        fixture.actor.handoff_card = Some(card.id.clone());
+        fixture.actor.pending_session = Some(SID.to_owned());
+        fixture.actor.handoff = Some("summary".into());
+
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        fixture
+            .actor
+            .start_turn(fixture.actor.lane.clone(), &[], "ship the release", false, &done_tx)
+            .await
+            .expect("turn starts");
+        let log = wait_for_prompts(&fixture.log, 1, "prompt was written to the ACP fixture").await;
+        assert!(log.iter().any(|c| c["method"] == "session/prompt"), "the write happened before the error");
+
+        let (token, accepted) = tokio::time::timeout(PROCESS_EXIT, handoff_rx.recv())
+            .await
+            .expect("the failed response settles the handoff")
+            .expect("handoff completion");
+        assert_eq!(token.card, card.id);
+        assert_eq!(token.session, SID);
+        assert!(!accepted, "a JSON-RPC error is not acceptance");
+        fixture.actor.settle_accepted_handoff(&token, accepted);
+
+        let entry = fixture.actor.hub.store.entry(&card.id).expect("card kept for verification");
+        assert_eq!(entry.data["handoff"]["status"], json!("draft"));
+        assert_eq!(entry.data["handoff"]["delivery"], json!("needs_verification"));
+        assert_eq!(
+            fixture.actor.hub.store.bot(&fixture.actor.cfg.id).unwrap().unwrap().session_id.as_deref(),
+            Some("old-session")
+        );
+        assert_eq!(fixture.actor.session_id.as_deref(), Some("old-session"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

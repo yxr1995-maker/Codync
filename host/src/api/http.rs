@@ -343,8 +343,16 @@ async fn term_stream(
     if !authorized(&hub, &headers, peer) {
         return Err(unauthorized());
     }
-    let events =
-        term_events(&hub, &id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "that terminal is gone".into()))?;
+    let events = term_events(&hub, &id)
+        .map_err(|error| {
+            let status = if error.downcast_ref::<crate::api::event_lease::EventLeaseExhausted>().is_some() {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ApiError(status, format!("{error:#}"))
+        })?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "that terminal is gone".into()))?;
     let events = events.map(|v| Ok(Event::default().data(v.to_string())));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
@@ -381,8 +389,14 @@ async fn events(
     if !authorized(&hub, &headers, peer) {
         return Err(unauthorized());
     }
-    let events = events_stream(&hub, q.since.unwrap_or(0), q.client.as_deref(), &Caller::Local)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let events = events_stream(&hub, q.since.unwrap_or(0), q.client.as_deref(), &Caller::Local).map_err(|error| {
+        let status = if error.downcast_ref::<crate::api::event_lease::EventLeaseExhausted>().is_some() {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        ApiError(status, format!("{error:#}"))
+    })?;
     let events = events.map(|v| Ok(Event::default().data(v.to_string())));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }

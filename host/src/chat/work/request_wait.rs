@@ -159,6 +159,14 @@ pub(crate) fn active_for_actor(hub: &Hub, actor_id: &str) -> Option<(String, Str
     inner.active.get(actor_id).filter(|a| !a.cancelled).map(|a| (a.request_id.clone(), a.owner_bot.clone(), a.access))
 }
 
+/// Whether a direct actor's active request or a request it parked still waits for a child.
+/// A rollover must not erase its pending turn's context.
+pub(crate) fn waits_for_actor(hub: &Hub, actor_id: &str) -> bool {
+    let inner = hub.work.request_wait.inner.locked();
+    inner.active.get(actor_id).is_some_and(|turn| !turn.cancelled)
+        || inner.pending.values().any(|pending| pending.direct_actor_id.as_deref() == Some(actor_id))
+}
+
 /// Whether `actor_id`'s active `BotRequest` turn is live and has already added one or more child tasks or child relays.
 pub(crate) fn has_children_for_actor(hub: &Hub, actor_id: &str) -> bool {
     hub.work

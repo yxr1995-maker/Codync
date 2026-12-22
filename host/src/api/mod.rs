@@ -8,6 +8,7 @@ pub mod devices;
 pub(crate) mod distill;
 mod doc_revisions;
 mod docx_tools;
+pub(crate) mod event_lease;
 mod events;
 mod files;
 mod folders;

@@ -412,7 +412,13 @@ impl Actor {
     /// handoff in the chat for the user to review.
     pub(super) fn tend_idle(&mut self) {
         let Some(sid) = self.session_id.clone() else { return };
-        let c = self.settle_kept(&sid);
+        let c = match self.settle_kept(&sid) {
+            Ok(c) => c,
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't settle a handoff before rollover");
+                return;
+            }
+        };
         if c.last_turn == 0 {
             return;
         }
@@ -421,20 +427,31 @@ impl Actor {
         let at = self.threshold();
         if self.compacts_here() && rules::while_idle(&c, at, life, now) == Decision::Compact {
             self.queue.push_back(Queued::Compact { idle: true });
-        } else if rules::rollover_due(&c, at, life, now) && handoff::pending(&self.hub.store, &self.cfg.id).is_none() {
+        } else if rules::rollover_due(&c, at, life, now) && self.pending_handoff().is_none() {
             let reason = if now - c.last_turn >= life.ms() { handoff::Reason::Cold } else { handoff::Reason::Away };
             self.draft_handoff(&sid, reason);
         }
     }
 
+    /// The handoff waiting for the user's next message, logged and read as none when its record can't be read.
+    fn pending_handoff(&self) -> Option<(String, String)> {
+        match handoff::pending(&self.hub.store, &self.cfg.id) {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+                None
+            }
+        }
+    }
+
     /// The conversation, with the user's choice to carry on over its last handoff card recorded.
-    fn settle_kept(&self, session: &str) -> Conversation {
+    fn settle_kept(&self, session: &str) -> anyhow::Result<Conversation> {
         let mut c = self.conversation(session);
-        if handoff::kept(&self.hub.store, &self.cfg.id) {
+        if handoff::kept(&self.hub, &self.cfg.id)? {
             c.rollover_declined = true;
             self.save_conversation(session, &c);
         }
-        c
+        Ok(c)
     }
 
     /// The user changed when the chat is summarized: a fresh conversation the new setting doesn't call for is
@@ -444,7 +461,7 @@ impl Actor {
             tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't forget the kept conversation");
         }
         let Some(sid) = &self.session_id else { return };
-        let Some((card, _)) = handoff::pending(&self.hub.store, &self.cfg.id) else { return };
+        let Some((card, _)) = self.pending_handoff() else { return };
         let (c, at, now) = (self.conversation(sid), self.threshold(), now_ms());
         if !rules::rollover_due(&c, at, self.cache_life(), now)
             && self.rollover_reason(rules::at_turn_end(&c, at, now)).is_none()
@@ -453,18 +470,66 @@ impl Actor {
         }
     }
 
-    /// The user started a new session themselves: nothing of the old conversation is carried into it, neither a
-    /// card waiting in the chat nor a handoff taken for a turn that couldn't start.
+    /// Drops a handoff: a Ready draft is withdrawn; a taken handoff is marked uncertain before local state is cleared.
     pub(super) fn drop_handoff(&mut self) {
+        if self.handoff_card.is_some() {
+            self.abandon_taken_handoff();
+        }
         self.handoff = None;
-        if let Some((card, _)) = handoff::pending(&self.hub.store, &self.cfg.id) {
+        if let Some((card, _)) = self.pending_handoff() {
             handoff::withdraw(&self.hub, &self.cfg.id, &card);
         }
     }
 
+    /// Work or a user-facing wait means the existing conversation must stay available until it settles.
+    fn rollover_blocked(&self) -> bool {
+        if !self.perms.is_empty()
+            || !self.asked.is_empty()
+            || self.open_card.is_some()
+            || self.has_active_tool()
+            || self.active_request.is_some()
+            || self.question.is_some()
+            || self.queue.iter().any(|q| matches!(q, Queued::TaskAnswer { .. }))
+        {
+            return true;
+        }
+        // Cards such as connection requests and workflow approvals can wait in the main chat without an actor-local
+        // open_card, so the durable wait is checked too. A read failure must not let a rollover proceed.
+        match self.hub.store.waiting_cards(&self.cfg.id) {
+            Ok(cards) if !cards.is_empty() => return true,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read waiting cards");
+                return true;
+            }
+        }
+        // ask-chat and thread-reply waits are keyed by thread id, not the owner bot id; request waits are keyed by
+        // actor id. Check the owner and every side chat belonging to it.
+        let threads = match self.hub.store.thread_bots_of(&self.cfg.id) {
+            Ok(rows) => rows.into_iter().map(|row| row.config.id).collect::<Vec<_>>(),
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read thread bots");
+                return true;
+            }
+        };
+        if std::iter::once(self.cfg.id.as_str()).chain(threads.iter().map(String::as_str)).any(|id| {
+            crate::chat::work::ask_chat::waits(&self.hub, id)
+                || crate::chat::work::request_wait::waits_for_actor(&self.hub, id)
+        }) {
+            return true;
+        }
+        self.active_group.as_ref().is_some_and(|group| {
+            group.asked.kind == crate::chat::group::TurnKind::Request
+                || group.answers.iter().any(|id| self.hub.store.entry(id).is_some_and(|entry| entry.waits_on_user()))
+        })
+    }
+
     /// Puts a handoff card in the chat unless one is waiting already; returns whether it did.
     fn draft_handoff(&mut self, session: &str, reason: handoff::Reason) -> bool {
-        if handoff::pending(&self.hub.store, &self.cfg.id).is_some() {
+        if self.rollover_blocked() {
+            return false;
+        }
+        if self.pending_handoff().is_some() {
             return false;
         }
         match handoff::draft(&self.hub, &self.cfg, session, reason) {
@@ -511,23 +576,41 @@ impl Actor {
 
     /// Before the user's message in the main chat: a handoff waiting for it starts a new conversation. Returns the
     /// handoff to put before the message.
-    pub(super) fn take_handoff(&mut self) -> Option<String> {
-        // A rollover that came due since the last tick gets its card now, without the chance to edit it.
-        if let Some(sid) = self.session_id.clone()
-            && handoff::pending(&self.hub.store, &self.cfg.id).is_none()
-        {
-            let c = self.settle_kept(&sid);
-            let life = self.cache_life();
-            if rules::rollover_due(&c, self.threshold(), life, now_ms()) {
-                let reason =
-                    if now_ms() - c.last_turn >= life.ms() { handoff::Reason::Cold } else { handoff::Reason::Away };
-                self.draft_handoff(&sid, reason);
+    pub(super) fn take_handoff(&mut self) -> anyhow::Result<Option<String>> {
+        if self.rollover_blocked() {
+            return Ok(None);
+        }
+        if let Some(sid) = self.session_id.clone() {
+            match handoff::pending(&self.hub.store, &self.cfg.id) {
+                Ok(None) => {
+                    let c = match self.settle_kept(&sid) {
+                        Ok(c) => c,
+                        Err(error) => {
+                            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't settle a handoff before the next message");
+                            return Err(error);
+                        }
+                    };
+                    let life = self.cache_life();
+                    if rules::rollover_due(&c, self.threshold(), life, now_ms()) {
+                        let reason = if now_ms() - c.last_turn >= life.ms() {
+                            handoff::Reason::Cold
+                        } else {
+                            handoff::Reason::Away
+                        };
+                        self.draft_handoff(&sid, reason);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't read pending handoff");
+                    return Err(error);
+                }
             }
         }
-        let (id, text) = handoff::pending(&self.hub.store, &self.cfg.id)?;
-        handoff::sent(&self.hub, &self.cfg.id, &id);
-        self.forget_session();
-        Some(text)
+        let Some((id, text)) = handoff::take(&self.hub, &self.cfg.id)? else { return Ok(None) };
+        self.handoff_card = Some(id);
+        self.handoff = Some(text.clone());
+        Ok(Some(text))
     }
 }
 
@@ -565,6 +648,89 @@ fn summary_missing(adapter: Adapter, notice: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_waiting_cards_and_thread_waits_block_rollover() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-wait-block", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        assert!(!actor.rollover_blocked(), "an idle bot has no wait");
+
+        // A connection request or workflow approval persisted as a notice waits on the user without an actor-local
+        // open_card.
+        let pending = hub
+            .store
+            .insert_entry(
+                &Lane::main(&cfg.id),
+                EntryKind::Notice,
+                1,
+                &json!({"connectionRequest": {"status": "pending", "kind": "mcp"}}),
+            )
+            .expect("insert pending notice");
+        assert!(actor.rollover_blocked(), "a durable pending user card blocks rollover");
+        assert!(
+            actor.take_handoff().expect("blocked rollover doesn't fail").is_none(),
+            "a blocked rollover takes no handoff"
+        );
+        let mut settled = pending.data;
+        settled["connectionRequest"]["status"] = json!("approved");
+        hub.store.update_entry(&pending.id, &settled).expect("answer the notice");
+        assert!(!actor.rollover_blocked(), "answering the notice unblocks rollover");
+
+        // A thread's reply wait is keyed by the thread id, not the owner bot id.
+        let thread_cfg = crate::chat::calls::context::tests::bot("thread-wait-block", "Thread", "/tmp");
+        let mut thread_cfg = thread_cfg;
+        thread_cfg.thread_of = Some(cfg.id.clone());
+        hub.store.save_bot(&thread_cfg).expect("save thread bot");
+        crate::chat::work::thread_reply::sent(&hub, &thread_cfg.id, "req-1");
+        assert!(actor.rollover_blocked(), "a thread's reply wait blocks the owner's rollover");
+        crate::chat::work::thread_reply::closed(&hub, &thread_cfg.id, "req-1");
+        assert!(!actor.rollover_blocked(), "closing the thread wait unblocks rollover");
+
+        actor.queue.push_back(Queued::TaskAnswer {
+            prompt: "answer".into(),
+            hops: 0,
+            access: codync_network::Access::Allow,
+            question: None,
+        });
+        assert!(actor.rollover_blocked(), "a queued TaskAnswer blocks rollover");
+    }
+
+    #[test]
+    fn dropping_a_taken_handoff_marks_it_unverified_and_keeps_provisional_session_for_cleanup() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-drop-handoff", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+        let card = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft handoff");
+        handoff::take(&hub, &cfg.id).expect("take handoff").expect("Ready handoff");
+
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("new-session".into());
+        actor.pending_session = Some("new-session".into());
+        actor.handoff_card = Some(card.id.clone());
+        actor.handoff = Some("summary".into());
+
+        actor.drop_handoff();
+
+        assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["delivery"], json!("needs_verification"));
+        assert!(
+            handoff::pending(&hub.store, &cfg.id).unwrap().is_none(),
+            "NewSession must not leave a replayable or InFlight card"
+        );
+        assert!(actor.handoff_card.is_none() && actor.pending_session.is_none());
+        assert_eq!(
+            actor.turn_session.as_deref(),
+            Some("new-session"),
+            "the active cancelled turn still owns its provisional session"
+        );
+        assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("old-session"));
+    }
 
     #[test]
     fn only_claudes_compaction_is_missing_a_summary_it_never_sent() {

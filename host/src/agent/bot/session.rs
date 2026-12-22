@@ -387,7 +387,7 @@ impl Actor {
             self.conn.as_ref().map_or(Instructions::FirstMessage, Conn::instructions)
         };
         self.leave_fork_past_ceiling();
-        let current = self.session_for(slot);
+        let current = if slot.is_none() && self.handoff_card.is_some() { None } else { self.session_for(slot) };
         // Taken on every path, so a move left over (no session to reopen, a failed reopen) never forces a later one.
         let moved = std::mem::take(&mut self.model_moved);
         let Some(conn) = self.conn.as_ref() else { bail!("agent not running") };
@@ -555,7 +555,12 @@ impl Actor {
         watch_servers(conn).await;
         self.unfiled.opened(conn.adapter(), &sid);
         self.note_options(&sid, &options, Listing::Session);
-        self.set_session(slot, Some(&sid));
+        if slot.is_none() && self.handoff_card.is_some() {
+            // A rollover session stays provisional until its first prompt is accepted.
+            self.pending_session = Some(sid.clone());
+        } else {
+            self.set_session(slot, Some(&sid));
+        }
         self.session_fresh = true;
         self.turn_session = Some(sid.clone());
         Ok(sid)
@@ -729,6 +734,9 @@ mod tests {
             compacting: None,
             raw_prompt: false,
             handoff: None,
+            handoff_card: None,
+            pending_session: None,
+            handoff_tx: None,
             compaction_notice: None,
             dreamer,
             turn_text: None,

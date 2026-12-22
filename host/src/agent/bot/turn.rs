@@ -3,11 +3,13 @@
 use super::background_work::Left;
 use super::fallback::History;
 use super::held::Held;
-use super::{Actor, Conn, Done, HostTurn, Instructions, NoticeStyle, Queued, Reacted, Seg, SegKind};
+use super::{Actor, Conn, Done, HandoffToken, HostTurn, Instructions, NoticeStyle, Queued, Reacted, Seg, SegKind};
 use crate::analytics::{self, TurboTurn, TurnEnd, TurnOutcome, TurnSource};
-use crate::chat::context::{self, Missing, Snapshot};
-use crate::chat::memory;
 use crate::chat::work::{self, Failure, Outcome, Source};
+use crate::chat::{
+    context::{self, Missing, Snapshot},
+    handoff, memory,
+};
 use crate::hub::BotStatus;
 use crate::prompt::{Element, NoteKind, Tag, note};
 use crate::remote::push::{self, AlertKind, AlertSource};
@@ -21,7 +23,90 @@ use tokio::sync::mpsc;
 /// Leads a `<bot_profile>` sent again after a compaction, so the agent drops an older copy it may still hold.
 const PROFILE_AGAIN: &str = "Your context was summarized. This is your profile and memory again; it replaces any earlier bot profile in this conversation.";
 
+#[derive(Debug)]
+struct PromptCompletionError {
+    accepted: bool,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for PromptCompletionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for PromptCompletionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn prompt_completion(response: Result<Value>) -> Result<Value> {
+    match response {
+        Ok(value) if value.is_object() && value["stopReason"].as_str().is_some() => {
+            acp::codebuddy::prompt_result(value)
+                .map_err(|source| PromptCompletionError { accepted: true, source }.into())
+        }
+        Ok(_) => {
+            Err(PromptCompletionError { accepted: false, source: anyhow!("invalid ACP session/prompt result") }.into())
+        }
+        Err(source) => Err(PromptCompletionError { accepted: false, source }.into()),
+    }
+}
+
+pub(super) fn prompt_was_accepted(done: &Done) -> bool {
+    done.is_ok()
+        || done.as_ref().err().is_some_and(|error| {
+            error.chain().find_map(|cause| cause.downcast_ref::<PromptCompletionError>()).is_some_and(|e| e.accepted)
+        })
+}
+
+/// An abandoned prompt cannot confirm delivery even if the agent accepts it later: mark the taken card uncertain and
+/// keep the old durable pointer. The provisional session stays with the turn so cleanup won't close the old one.
+fn settle_abandoned(hub: &crate::hub::Hub, bot: &str, card: &str) {
+    if let Err(error) = handoff::mark_unverified(hub, bot, card) {
+        tracing::error!(bot = %bot, error = format!("{error:#}"), "couldn't persist uncertain handoff delivery");
+    }
+}
+
 impl Actor {
+    /// Settles only the prompt identified by `token`; a stale response from a dropped handoff is ignored.
+    pub(super) fn settle_accepted_handoff(&mut self, token: &HandoffToken, accepted: bool) {
+        let Some(card) = self.handoff_card.clone() else { return };
+        if card != token.card || self.pending_session.as_deref() != Some(token.session.as_str()) {
+            // The prompt belongs to a handoff that was already dropped (NewSession, cancel, fallback). It was marked
+            // NeedsVerification then; a late answer must never settle the card another turn has since taken.
+            return;
+        }
+        self.handoff_card = None;
+        let pending = self.pending_session.take();
+        self.handoff = None;
+        if accepted && let Some(sid) = pending.as_deref() {
+            match handoff::mark_sent(&self.hub, &self.cfg.id, &card, sid) {
+                Ok(()) => {
+                    self.session_id = Some(sid.to_owned());
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't atomically confirm handoff delivery");
+                }
+            }
+        }
+        if let Err(error) = handoff::mark_unverified(&self.hub, &self.cfg.id, &card) {
+            tracing::error!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't persist uncertain handoff delivery");
+        }
+        // Keep turn_session on the provisional session so failure cleanup never closes the still-authoritative old one.
+    }
+
+    /// A turn was abandoned before the prompt acceptance boundary. It must not be replayed or replace the durable
+    /// main-session pointer; its provisional in-memory session stays with the turn so cleanup won't close the old one.
+    pub(super) fn abandon_taken_handoff(&mut self) {
+        let Some(card) = self.handoff_card.take() else { return };
+        self.pending_session.take();
+        settle_abandoned(&self.hub, &self.cfg.id, &card);
+        self.handoff = None;
+    }
+
     /// This session's frozen instructions (reads memory files when re-rendering).
     pub(super) async fn snapshot(&self, session: &str) -> Result<Snapshot> {
         let (hub, cfg, session) = (self.hub.clone(), self.cfg.clone(), session.to_owned());
@@ -419,7 +504,18 @@ impl Actor {
         self.turn_deadline = Some(Instant::now() + super::turn_timeout());
         // Written before this returns, so a Stop right after is sent after the prompt.
         let sent = SystemTime::now();
-        let answer = acp.session(&sid).prompt(prompt).await?;
+        let answer = match acp.session(&sid).prompt(prompt).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.abandon_taken_handoff();
+                return Err(error);
+            }
+        };
+        let token = self
+            .handoff_card
+            .as_deref()
+            .zip(self.pending_session.as_deref())
+            .map(|(card, session)| HandoffToken { card: card.to_owned(), session: session.to_owned() });
         self.prompt_id = Some(answer.id());
         self.prompt_sent = Some(sent);
         self.last_progress = Some(Instant::now());
@@ -438,8 +534,14 @@ impl Actor {
             tracing::warn!(error = format!("{error:#}"), "could not acknowledge memory update notice");
         }
         let done_tx = done_tx.clone();
+        let handoff_tx = self.handoff_tx.clone();
         tokio::spawn(async move {
-            let _ = done_tx.send(answer.response().await.and_then(acp::codebuddy::prompt_result));
+            let response = answer.response().await;
+            let done = prompt_completion(response);
+            if let (Some(tx), Some(token)) = (handoff_tx, token) {
+                let _ = tx.send((token, prompt_was_accepted(&done)));
+            }
+            let _ = done_tx.send(done);
         });
         Ok(())
     }
@@ -1243,6 +1345,221 @@ fn activity<'a>(tools: &'a [Value], seg: &Seg) -> (Option<&'a str>, Option<SegKi
 mod tests {
     use super::*;
     use crate::LockExt;
+
+    #[test]
+    fn failed_acp_response_after_prompt_write_keeps_handoff_unverified_and_old_session() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-handoff-response-error", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+        let card = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft handoff");
+        handoff::take(&hub, &cfg.id).expect("take handoff").expect("Ready handoff");
+
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("new-session".into());
+        actor.pending_session = Some("new-session".into());
+        actor.handoff_card = Some(card.id.clone());
+        actor.handoff = Some("summary sent in the prompt".into());
+
+        // `prompt()` returned an Answer (the request write succeeded), but its awaited JSON-RPC response failed.
+        let token = HandoffToken { card: card.id.clone(), session: "new-session".into() };
+        // The prompt error is not an accepted ACP response: the old pointer stays, and the card needs verification.
+        let done = prompt_completion(Err(anyhow!("JSON-RPC prompt response rejected")));
+        assert!(!prompt_was_accepted(&done));
+        actor.settle_accepted_handoff(&token, prompt_was_accepted(&done));
+
+        let entry = hub.store.entry(&card.id).expect("handoff card retained for verification");
+        assert_eq!(entry.data["handoff"]["status"], json!(handoff::Status::Draft));
+        assert_eq!(entry.data["handoff"]["delivery"], json!("needs_verification"));
+        assert!(handoff::pending(&hub.store, &cfg.id).unwrap().is_none(), "uncertain handoff cannot replay");
+        assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("old-session"));
+        assert_eq!(actor.session_id.as_deref(), Some("old-session"));
+        assert_eq!(
+            actor.turn_session.as_deref(),
+            Some("new-session"),
+            "cleanup must not close the old authoritative session"
+        );
+        assert!(actor.pending_session.is_none());
+        assert!(actor.handoff.is_none());
+    }
+
+    #[test]
+    fn accepted_handoff_settles_its_card_and_pointer_and_an_unaccepted_one_does_not() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-handoff-accepted", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+        let card = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft handoff");
+        handoff::take(&hub, &cfg.id).expect("take handoff").expect("Ready handoff");
+
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("new-session".into());
+        actor.pending_session = Some("new-session".into());
+        actor.handoff_card = Some(card.id.clone());
+        actor.handoff = Some("summary sent in the prompt".into());
+        let token = HandoffToken { card: card.id.clone(), session: "new-session".into() };
+
+        let done = prompt_completion(Ok(json!({"stopReason": "end_turn"})));
+        assert!(prompt_was_accepted(&done));
+        actor.settle_accepted_handoff(&token, prompt_was_accepted(&done));
+        assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(handoff::Status::Sent));
+        assert_eq!(actor.session_id.as_deref(), Some("new-session"));
+        assert!(actor.handoff_card.is_none() && actor.pending_session.is_none() && actor.handoff.is_none());
+    }
+
+    #[test]
+    fn a_late_completion_from_a_dropped_handoff_cannot_settle_the_next_one() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-late-handoff", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+
+        // A was taken for a cancelled turn, then dropped on NewSession.
+        let a = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft A");
+        handoff::take(&hub, &cfg.id).expect("take A").expect("Ready A");
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("session-a".into());
+        actor.pending_session = Some("session-a".into());
+        actor.handoff_card = Some(a.id.clone());
+        actor.handoff = Some("A".into());
+        let token_a = HandoffToken { card: a.id.clone(), session: "session-a".into() };
+        actor.drop_handoff();
+        assert_eq!(hub.store.entry(&a.id).unwrap().data["handoff"]["delivery"], json!("needs_verification"));
+
+        // The user explicitly keeps A, clearing the recovery record so a later rollover can draft B.
+        handoff::call(&hub, "keepConversation", &json!({"entryId": a.id})).expect("keep A");
+        assert!(handoff::kept(&hub, &cfg.id).unwrap(), "keeping clears the settled recovery record");
+
+        // The user's next message takes B, whose provisional session is different.
+        let b = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft B");
+        handoff::take(&hub, &cfg.id).expect("take B").expect("Ready B");
+        actor.turn_session = Some("session-b".into());
+        actor.pending_session = Some("session-b".into());
+        actor.handoff_card = Some(b.id.clone());
+        actor.handoff = Some("B".into());
+
+        let accepted_a = prompt_completion(Ok(json!({"stopReason": "end_turn"})));
+        actor.settle_accepted_handoff(&token_a, prompt_was_accepted(&accepted_a));
+
+        assert_eq!(hub.store.entry(&b.id).unwrap().data["handoff"]["status"], json!(handoff::Status::Draft));
+        assert_eq!(hub.store.entry(&b.id).unwrap().data["handoff"]["delivery"], json!("in_flight"));
+        assert_eq!(actor.session_id.as_deref(), Some("old-session"), "A's response must not switch the pointer");
+        assert_eq!(actor.handoff_card.as_deref(), Some(b.id.as_str()), "B remains owned by its own prompt");
+        assert_eq!(actor.pending_session.as_deref(), Some("session-b"));
+
+        // B's own accepted response still settles it normally.
+        let token_b = HandoffToken { card: b.id.clone(), session: "session-b".into() };
+        let accepted_b = prompt_completion(Ok(json!({"stopReason": "end_turn"})));
+        actor.settle_accepted_handoff(&token_b, prompt_was_accepted(&accepted_b));
+        assert_eq!(hub.store.entry(&b.id).unwrap().data["handoff"]["status"], json!(handoff::Status::Sent));
+        assert_eq!(actor.session_id.as_deref(), Some("session-b"));
+    }
+
+    #[test]
+    fn a_failed_atomic_confirmation_leaves_the_pointer_old_and_marks_verification() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-handoff-confirm-fails", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+        let card = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft handoff");
+        handoff::take(&hub, &cfg.id).expect("take handoff").expect("Ready handoff");
+        // A different card in the record makes mark_sent refuse to confirm this accepted prompt.
+        hub.store
+            .kv_set(
+                &format!("handoff.{}", cfg.id),
+                &serde_json::to_string(&serde_json::json!({
+                    "card": "another-card", "session": "old-session", "text": "summary",
+                    "cardStatus": "draft", "delivery": "in_flight",
+                }))
+                .unwrap(),
+            )
+            .expect("replace recovery record");
+
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("new-session".into());
+        actor.pending_session = Some("new-session".into());
+        actor.handoff_card = Some(card.id.clone());
+        let token = HandoffToken { card: card.id.clone(), session: "new-session".into() };
+        let accepted = prompt_completion(Ok(json!({"stopReason": "end_turn"})));
+        actor.settle_accepted_handoff(&token, prompt_was_accepted(&accepted));
+
+        assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("old-session"));
+        assert_eq!(actor.session_id.as_deref(), Some("old-session"));
+        assert!(actor.handoff_card.is_none() && actor.pending_session.is_none());
+    }
+
+    #[test]
+    fn malformed_prompt_results_are_not_accepted() {
+        for result in [Value::Null, json!({}), json!({"stopReason": 42})] {
+            let done = prompt_completion(Ok(result));
+            assert!(done.is_err());
+            assert!(!prompt_was_accepted(&done), "malformed prompt result must stay unconfirmed");
+        }
+        let valid = prompt_completion(Ok(json!({"stopReason": "end_turn"})));
+        assert!(prompt_was_accepted(&valid));
+    }
+
+    #[tokio::test]
+    async fn a_settlement_sent_before_completion_is_drained_before_the_turn_ends() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let cfg = crate::chat::calls::context::tests::bot("b-drain-settlement", "TestBot", "/tmp");
+        hub.store.save_bot(&cfg).expect("save bot");
+        hub.store.set_session(&cfg.id, Some("old-session")).expect("save old session");
+        hub.store
+            .insert_entry(&Lane::main(&cfg.id), EntryKind::User, 1, &json!({"text": "ship the release"}))
+            .expect("insert user request");
+        let card = handoff::draft(&hub, &cfg, "old-session", handoff::Reason::Cold).expect("draft handoff");
+        handoff::take(&hub, &cfg.id).expect("take handoff").expect("Ready handoff");
+
+        let mut actor = super::super::fallback::tests::actor_with(cfg.clone(), hub.clone());
+        actor.session_id = Some("old-session".into());
+        actor.turn_session = Some("new-session".into());
+        actor.pending_session = Some("new-session".into());
+        actor.handoff_card = Some(card.id.clone());
+        actor.handoff = Some("summary sent in the prompt".into());
+        let token = HandoffToken { card: card.id.clone(), session: "new-session".into() };
+
+        let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel();
+        handoff_tx.send((token, true)).expect("send settlement before completion");
+
+        // The done branch drains settlement before anything can start the next queued turn or fall back.
+        actor.settle_pending_handoffs(&mut handoff_rx);
+        assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(handoff::Status::Sent));
+        assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("new-session"));
+        assert_eq!(actor.session_id.as_deref(), Some("new-session"));
+        assert!(actor.handoff_card.is_none() && actor.pending_session.is_none());
+        // A later failed turn start cannot re-abandon the already settled handoff.
+        actor.start_error(anyhow!("start failed"), &mpsc::unbounded_channel().0).await;
+        assert_eq!(hub.store.entry(&card.id).unwrap().data["handoff"]["status"], json!(handoff::Status::Sent));
+        assert_eq!(hub.store.bot(&cfg.id).unwrap().unwrap().session_id.as_deref(), Some("new-session"));
+    }
+
+    #[test]
+    fn codebuddy_refusal_error_still_means_the_prompt_was_accepted() {
+        let response = Ok(json!({
+            "stopReason": "refusal",
+            "_meta": {"codebuddy.ai/errorMessage": r#"{"message":"sign in required"}"#}
+        }));
+        let done = prompt_completion(response);
+        assert!(done.is_err(), "CodeBuddy's error is still surfaced to fallback handling");
+        assert!(prompt_was_accepted(&done), "the valid JSON-RPC result confirms protocol acceptance");
+    }
 
     #[test]
     fn a_forced_stop_names_what_the_turn_was_doing() {

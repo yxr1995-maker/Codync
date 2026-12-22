@@ -977,6 +977,8 @@ impl Actor {
         if let Some(cancelled) = error.downcast_ref::<super::PermitWaitCancelled>() {
             return self.handle_permit_cancel(*cancelled).await;
         }
+        // Once taken, even a fallback/retry must not replay a handoff whose prompt acceptance wasn't observed.
+        self.abandon_taken_handoff();
         if !self.stop_requested
             && !self.relay.retrying
             && self.transient_start_retries < super::MAX_TRANSIENT_START_RETRIES
@@ -1209,6 +1211,9 @@ pub(in crate::agent::bot) mod tests {
             compacting: None,
             raw_prompt: false,
             handoff: None,
+            handoff_card: None,
+            pending_session: None,
+            handoff_tx: None,
             compaction_notice: None,
             dreamer,
             turn_text: None,

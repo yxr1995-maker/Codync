@@ -167,6 +167,8 @@ pub struct Hub {
     pub token: String,
     pub port: u16,
     pub events: broadcast::Sender<Value>,
+    /// One admission limit for event/terminal streams over SSE and encrypted channels.
+    pub(crate) event_leases: crate::api::event_lease::EventLeases,
     /// Held across "mutate store + broadcast" so events leave in rev order. A bot's config is also settled and
     /// saved under it: `login_profiles::remove` checks a profile's bots and marks it as being removed under it.
     pub(crate) emit_lock: Mutex<()>,
@@ -342,6 +344,7 @@ impl Hub {
                 token,
                 port,
                 events,
+                event_leases: crate::api::event_lease::EventLeases::default(),
                 emit_lock: Mutex::new(()),
                 actors: Mutex::new(()),
                 bots: Mutex::default(),
@@ -373,6 +376,10 @@ impl Hub {
     }
 
     pub fn start(self: &Arc<Self>) -> Result<()> {
+        // A host restart makes a taken-but-not-confirmed handoff uncertain; persist that before any actor can take a message.
+        for row in self.store.bots()? {
+            crate::chat::handoff::recover_in_flight(self, &row.config.id)?;
+        }
         // Approval and choice cards from a previous run can't be honored anymore; queued messages go on below.
         let expired = self.store.expire_pending()?;
         let left_queued = crate::chat::messages::left_queued(self);
@@ -822,6 +829,33 @@ impl Hub {
         Some(e)
     }
 
+    /// Persists a new entry and its KV recovery record in one transaction, then broadcasts both only after commit.
+    pub(crate) fn add_entry_with_kv(
+        &self,
+        id: &str,
+        lane: &Lane,
+        kind: EntryKind,
+        turn: i64,
+        data: &Value,
+        set: &[(String, String)],
+    ) -> Result<(Entry, bool)> {
+        let (entry, added) = {
+            let _guard = self.emit_lock.locked();
+            let (entry, added) = self.store.insert_entry_with_kv(id, lane, kind, turn, data, set)?;
+            if added {
+                let _ = self.events.send(entry_event(&entry));
+            }
+            (entry, added)
+        };
+        if added {
+            self.order_on_message(&entry);
+            if entry.waits_on_user() {
+                self.cards_changed(&entry.bot_id);
+            }
+        }
+        Ok((entry, added))
+    }
+
     /// Updates entries and kv rows in one write ([`Store::update_entries_kv`]) and broadcasts the entries; a failure
     /// (nothing written) is logged here, like [`Self::set_entry`].
     pub fn set_entries_with_kv(&self, entries: &[(String, Value)], delete: &[String], set: &[(String, String)]) {
@@ -834,6 +868,22 @@ impl Hub {
             }
             Err(error) => tracing::error!(error = format!("{error:#}"), "couldn't update transcript entries"),
         }
+    }
+
+    /// Atomically changes handoff cards, their recovery record and, after acceptance, the main session pointer.
+    pub(crate) fn update_handoff(
+        &self,
+        entries: &[(String, Value)],
+        delete: &[String],
+        set: &[(String, String)],
+        session: Option<(&str, Option<&str>)>,
+    ) -> Result<Vec<Entry>> {
+        let _guard = self.emit_lock.locked();
+        let updated = self.store.update_entries_kv_session(entries, delete, set, session)?;
+        for entry in &updated {
+            let _ = self.events.send(entry_event(entry));
+        }
+        Ok(updated)
     }
 
     /// A card in `chat` began or stopped waiting on the user: its bot's dot, count, task rows and Live Activity follow.

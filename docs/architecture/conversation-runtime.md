@@ -1,5 +1,7 @@
 # Conversation runtime
 
+- **Rollover handoff delivery** (`chat/handoff.rs`, `agent/bot/compaction.rs`): a reviewed card moves durably `Ready → InFlight` before a new main session is opened. The session stays provisional and the main `bots.session_id` pointer remains on the old conversation until the ACP prompt accepts; then one transaction marks the card `Sent`, records `Confirmed`, and switches the pointer. A setup or prompt failure, or a host restart that finds persisted `InFlight`, changes it to `NeedsVerification` and never replays the handoff automatically. Drafting and taking are both blocked while permissions, questions, open user cards, active tools, direct requests, or ask/thread-reply waits remain, so a rollover cannot abandon work that still needs the current conversation.
+
 - **Chat ≠ session**: a bot is one endless transcript (SQLite `entries`, ordered by `seq`); the ACP session underneath is reopened with `session/load`, or `session/resume` on an agent without it (DeepSeek Harness), or replaced by *New session* (the bot's menu, or `/new`). The chat says so only for New session, with a divider the user started; it never says when the session underneath changes otherwise (a model or folder change, a failed resume); only a rollover's handoff card mentions a fresh conversation ([context and memory](../features/context-and-memory.md)), and one line says when another agent takes over or the bot's own comes back, or when the user moves the bot to another agent or login profile (its next message carries a recap: [agent fallbacks](../features/agent-fallback.md)); a move to another folder, or a switch of model on a bot or thread whose actor holds a session, carries the same recap with no line.
 - **Rewind**: the user takes a bot's own chat (or a task's thread they may write to, never a group) back to one of their messages (`rewind`, `agent::bot::rewind`): it and every later entry are marked `removed` + `rewound` and re-emitted, so every client drops them through the usual upsert (no client-side deletion), the session is let go, and the next message opens a new one with a size-capped recap told as a rewind (`Change::Rewind`); with `folder` the bot's own folder goes back to the version its turn started from. What left the chat stays: [rewind](../features/rewind.md).
 - **Agent fallbacks**: when the bot's agent can't answer (out of usage, rate limited, signed out, won't start), the next agent in its list carries the same turn on, told what the last one did; each agent keeps its own session, parked while another answers, and agents rest computer-wide until they recover: [docs/features/agent-fallback.md](../features/agent-fallback.md).
@@ -59,13 +61,26 @@ sessions, so a turn anywhere is keyed by a bot id:
 
 | Source | Waits for a seat | Its result | The user may write to its thread |
 | --- | --- | --- | --- |
-| The bot (`add_task`, from its own chat or its chat in a group) | Yes | A report, which becomes a turn of the chat that added it (`Task::chat`: its own, or its chat in that group, where it speaks up; its own when it left the group) | Yes |
+| The bot (`add_task`, from its own chat or its chat in a group) | Yes | A report bound to the chat that added it; a missing group never falls back to the private foreground chat | Yes |
 | A routine's run | Yes | The routine's message in the chat, with no turn of the bot's | No: read only |
 | The user (`startThread`) | No: starts at once | Stays in the thread | Yes |
 | An outside app over [MCP](../features/mcp-access.md) (`chat/work/external.rs`) | No: a user's thread, marked `startedBy`, its turns held to the app's level (`work::access_of`) | Read by the app (`thread_read`, `thread_wait`), reported nowhere | Yes |
 
 Another bot's `message_bot` request is not a task: it is a turn of the recipient's chat in their conversation, and
 what that turn hands to `add_task` is a task of the first row.
+
+Task reports also carry a host-only logical address in the durable box: foreground bot,
+group + bot, or isolated task. This is independent of transient agent/session ids. New work
+is bound once in the box transaction; later changes cannot change its address or promote
+private work into a group. Report dispatch and the foreground actor both validate the
+address (and the foreground actor checks the execution round). Background sources and
+group fallback paths cannot start a private foreground report turn. An old task without
+an address remains readable but has no delivery authority: its report stays in the box
+for verification rather than guessing a destination. No internal addresses are added to
+public task rows or model prompts. `work_scope_blocked` counts refusals without ids or text.
+This does not change explicit @ activation or room response ownership.
+
+**Event streams.** `/events?since=<rev>` subscribes to the live broadcast before building its catch-up, then sends the `hello` snapshot and revision-ordered state changes. Each SSE or encrypted `events`/`term` subscription holds one bounded host lease; lease exhaustion is an explicit `429`, not a wait that can block event publication. A lagged live receiver emits one `resync` marker and closes, so a client never advances its cursor past an unseen terminal event. Terminal streams replay retained output and close only after delivering `exit`; reconnect with the last confirmed cursor or terminal attachment to recover.
 
 The bot sees and steers only its own work (its tasks and runs: `work_status`, `recall_task`,
 `steer_task`, `tell_thread`); a thread the user or an app started is not its.

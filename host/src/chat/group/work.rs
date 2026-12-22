@@ -71,6 +71,9 @@ pub fn ended(
 
 /// Fallible group-task notification; `false` leaves a persisted report pending for replay.
 pub(crate) fn ended_report(hub: &Hub, bot: &str, group: &FromGroup, report: &Report, line: Line) -> bool {
+    if !crate::chat::work::may_report_to_group(hub, bot, &group.id, report) {
+        return false;
+    }
     let result = match &report.outcome {
         Ok(text) => text,
         Err(why) => why,

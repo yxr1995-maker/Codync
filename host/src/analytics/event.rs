@@ -244,6 +244,8 @@ pub enum Event {
     ElicitationReplied,
     ReactionAdded,
     HandoffAnswered,
+    /// The handoff prompt was accepted and its provisional main session became current; carries no content or ids.
+    HandoffDelivered,
     RoutineSaved,
     RoutineToggled,
     RoutineDeleted,
@@ -290,6 +292,8 @@ pub enum Event {
     FollowUpCancelled,
     /// A bot's `add_task` ended (`outcome`).
     WorkAdded,
+    /// A report's logical scope was unverified or mismatched; never carries ids or content.
+    WorkScopeBlocked,
     /// A task of a bot's box ended (`outcome`).
     WorkFinished,
     /// A thread called a tool only its bot's chat may call (`tool`): one its tool list still offered it.
@@ -778,6 +782,7 @@ impl Event {
             Self::ElicitationReplied => "elicitation_replied",
             Self::ReactionAdded => "reaction_added",
             Self::HandoffAnswered => "handoff_answered",
+            Self::HandoffDelivered => "handoff_delivered",
             Self::RoutineSaved => "routine_saved",
             Self::RoutineToggled => "routine_toggled",
             Self::RoutineDeleted => "routine_deleted",
@@ -801,6 +806,7 @@ impl Event {
             Self::FollowUpFired => "follow_up_fired",
             Self::FollowUpCancelled => "follow_up_cancelled",
             Self::WorkAdded => "work_added",
+            Self::WorkScopeBlocked => "work_scope_blocked",
             Self::WorkFinished => "work_finished",
             Self::ThreadToolRefused => "thread_tool_refused",
             Self::WorkSteered => "work_steered",
