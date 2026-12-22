@@ -166,10 +166,7 @@ fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
     captured(hub, speak.kind(), outcome, home, 0);
     match speak.why {
         Why::Reports(reports) => {
-            let reports = reports
-                .into_iter()
-                .filter(|report| work::may_report_to_group(hub, &speak.member, group, report))
-                .collect();
+            // Its own filter: what no longer matches its task stays pending, wherever this goes.
             if super::chats::live(hub, group, &speak.member).is_some() {
                 deliver_group_reports(hub, &speak.member, group, reports);
             } else {
@@ -196,8 +193,6 @@ fn home_cmd(hub: &Hub, bot: &str, cmd: Cmd) {
 /// `reports` stay bound to their owning group. If the group or member has gone, keep the outbox unacknowledged for
 /// verification; a report bound to a group never enters the member's private foreground chat.
 fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
-    let reports: Vec<_> =
-        reports.into_iter().filter(|report| work::may_report_to_group(hub, bot, group, report)).collect();
     if reports.is_empty() {
         return;
     }
@@ -206,9 +201,10 @@ fn hand_home(hub: &Hub, bot: &str, group: &str, reports: Vec<Report>) {
         return;
     }
     for report in reports {
-        let outcome = report.outcome.clone();
-        let access = report.access();
-        team::conversation::work_over(hub, bot, group, &outcome, access);
+        if !work::may_report_to_group(hub, bot, group, &report) {
+            continue;
+        }
+        team::conversation::work_over(hub, bot, group, &report.outcome, report.access());
     }
 }
 

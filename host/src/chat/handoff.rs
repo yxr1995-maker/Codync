@@ -540,16 +540,29 @@ mod tests {
         assert!(take(&hub, "b").is_err(), "taking a handoff must propagate a card-read failure");
         hub.store.kv_set(&key("b"), &serde_json::to_string(&card.id).unwrap()).unwrap();
         assert!(record(&hub.store, "b").is_err(), "legacy recovery must propagate a card-read failure");
+        drop(hub);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
+    #[test]
+    fn a_handoff_summary_read_failure_is_not_mistaken_for_no_summary() {
+        let (dir, hub, cfg) = fixture();
+        hub.store.insert_entry(&Lane::main("b"), EntryKind::User, 1, &json!({"text": "ship the release"})).unwrap();
+        hub.store.kv_set(&summary_key("b", "s1"), "what came before").unwrap();
+        assert!(build(&hub.store, "b", "s1").unwrap().contains("what came before"), "the summary is read");
+        // Only the summary's row goes unreadable: `entries` still reads, so a failure here is the summary read's own.
         hub.store
             .with_immediate(|tx| {
                 tx.execute("DROP TABLE kv", [])?;
                 Ok(())
             })
-            .expect("drop kv table to reproduce a KV-read failure");
-        assert!(pending(&hub.store, "b").is_err(), "pending must propagate a KV-read failure");
-        assert!(kept(&hub, "b").is_err(), "settlement must propagate a KV-read failure");
+            .expect("drop kv table to reproduce a summary-read failure");
+        assert!(hub.store.history("b", i64::MAX, READ).is_ok(), "entries still read");
         assert!(build(&hub.store, "b", "s1").is_err(), "building a handoff must propagate a summary KV-read failure");
+        assert!(
+            draft(&hub, &cfg, "s1", Reason::Cold).is_err(),
+            "a handoff with no readable summary is not drafted as one without it"
+        );
         drop(hub);
         std::fs::remove_dir_all(dir).ok();
     }

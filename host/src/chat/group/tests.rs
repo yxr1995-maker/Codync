@@ -1511,7 +1511,7 @@ async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
 async fn invalid_group_reports_never_queue_or_write_a_result_line() {
     let room = Room::with(&["a", "b"]);
     let cases = [
-        ("cross-group", "a", "a", Some(room.group.as_str()), true, "other-group", 0, 0),
+        ("cross-group", "a", "a", Some("other-group"), true, room.group.as_str(), 0, 0),
         ("private", "a", "a", None, true, room.group.as_str(), 0, 0),
         ("missing-address", "a", "a", Some(room.group.as_str()), false, room.group.as_str(), 0, 0),
         ("stale-round", "a", "a", Some(room.group.as_str()), true, room.group.as_str(), 0, 1),
@@ -1522,11 +1522,19 @@ async fn invalid_group_reports_never_queue_or_write_a_result_line() {
         persist_report(&room, owner_bot, &saved, task_group, address);
         let claimed = crate::chat::work::FromGroup { id: target_group.into(), name: "Crew".into() };
         let attempted = crate::chat::work::Report { round: report_round, ..saved.clone() };
-        speak::report(&room.hub, routed_bot, &claimed, attempted);
+        speak::report(&room.hub, routed_bot, &claimed, attempted.clone());
         assert!(!room.hub.groups.reports_waiting(&claimed.id, routed_bot), "{id} must not be queued");
+
+        // The fallback path too: a dropped turn hands its reports on, and an invalid one stays pending there as well.
+        let speak = speak::Speak { member: routed_bot.into(), why: speak::Why::Reports(vec![attempted]) };
+        speak::dropped(&room.hub, &room.group, vec![speak]);
         assert!(
             room.hub.store.messages_after(&Lane::main(&room.group), 0, 100).unwrap().is_empty(),
             "{id} must not write a result"
+        );
+        assert!(
+            room.hub.store.messages_after(&Lane::main(routed_bot), 0, 100).unwrap().is_empty(),
+            "{id} must not reach the member's own chat"
         );
         let rows: Value =
             serde_json::from_str(&room.hub.store.kv_read(&format!("work.{owner_bot}")).unwrap().unwrap()).unwrap();

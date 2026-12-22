@@ -1019,24 +1019,20 @@ fn finished_properties(task: &Task, agent: Option<&str>) -> serde_json::Map<Stri
 /// Final foreground gate, including reports queued by a group's fallback path.
 /// Missing or stale task identity cannot authorize a private-chat turn.
 pub(crate) fn may_report_to_foreground(hub: &Hub, bot: &str, report: &Report) -> bool {
-    let tasks = tasks::load(&hub.store, bot);
-    let allowed = tasks.iter().any(|task| {
+    let allowed = tasks::load(&hub.store, bot).iter().any(|task| {
         task.id == report.task
             && task.execution_round == report.round
             && matches!(task.address, Some(scope::Address::Foreground { bot: ref owner }) if owner == bot)
             && scope::may_deliver(bot, task)
     });
-    if !allowed {
-        analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
-    }
+    note_scope_blocked(hub, allowed);
     allowed
 }
 
 /// Final group gate: a report can only reach the group and execution round saved on its pending task.
 /// Missing, legacy, cross-bot, cross-group, or stale task identity fails closed.
 pub(crate) fn may_report_to_group(hub: &Hub, bot: &str, group: &str, report: &Report) -> bool {
-    let tasks = tasks::load(&hub.store, bot);
-    let allowed = tasks.iter().any(|task| {
+    let allowed = tasks::load(&hub.store, bot).iter().any(|task| {
         task.id == report.task
             && task.execution_round == report.round
             && task.report.as_ref().is_some_and(|pending| pending.task == report.task && pending.round == report.round)
@@ -1048,10 +1044,15 @@ pub(crate) fn may_report_to_group(hub: &Hub, bot: &str, group: &str, report: &Re
             && task.chat.group().is_some_and(|owner_group| owner_group.id == group)
             && scope::may_deliver(bot, task)
     });
+    note_scope_blocked(hub, allowed);
+    allowed
+}
+
+/// `work_scope_blocked` for a report one of the gates above refused.
+fn note_scope_blocked(hub: &Hub, allowed: bool) {
     if !allowed {
         analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
     }
-    allowed
 }
 
 /// Sends what `task` came to where its source reads it: the bot's own work, as a turn in the chat it was started
@@ -1061,7 +1062,7 @@ pub(crate) fn may_report_to_group(hub: &Hub, bot: &str, group: &str, report: &Re
 /// next host start.
 fn deliver(hub: &Hub, bot: &str, task: &Task) {
     if !scope::may_deliver(bot, task) {
-        analytics::capture(hub, Event::WorkScopeBlocked, serde_json::Map::default());
+        note_scope_blocked(hub, false);
         return;
     }
     if let Some(req_id) = task.parent_request_id.as_deref() {
@@ -1656,33 +1657,24 @@ mod tests {
         hub.store.save_bot(&bot("b1", "Member", "/tmp")).expect("member");
         let mut task = working("t1", "thread-1");
         task.execution_round = 2;
-        task.report = Some(Report {
+        let report_of = |round: u32, text: &str| Report {
             task: task.id.clone(),
             title: task.title.clone(),
-            outcome: Ok("round two".into()),
-            round: 2,
+            outcome: Ok(text.into()),
+            round,
             hops: 0,
             worktree: None,
             told: vec![],
             level: None,
-        });
+        };
+        task.report = Some(report_of(2, "round two"));
         tasks::change(&hub, "b1", |tasks| {
             tasks.push(task.clone());
             Ok(())
         })
         .expect("save current round");
 
-        let old_round = Report {
-            task: task.id.clone(),
-            title: task.title.clone(),
-            outcome: Ok("round one".into()),
-            round: 1,
-            hops: 0,
-            worktree: None,
-            told: vec![],
-            level: None,
-        };
-        reported(&hub, "b1", std::slice::from_ref(&old_round));
+        reported(&hub, "b1", std::slice::from_ref(&report_of(1, "round one")));
 
         assert_eq!(tasks::load(&hub.store, "b1")[0].report.as_ref().map(|report| report.round), Some(2));
     }
