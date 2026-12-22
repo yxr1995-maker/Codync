@@ -422,7 +422,7 @@ test("what the thread puts in the chat is answered in its open thread too, and a
     const runId = (await botState(page, botId)).work.find((t) => t.title === 'Digest')!.id
     await openPage(page, 'Tasks')
     await page.locator('aside.tasks-scope').getByRole('button', { name: name, exact: true }).click()
-    await page.locator('aside.tasks-scope').getByRole('button', { name: 'Routine runs', exact: true }).click()
+    await page.locator('aside.tasks-scope').getByRole('button', { name: /^Routine runs/ }).click()
     const record = page.locator(`[data-task-record][data-task-id="${runId}"]`)
     await expect(record).toHaveAttribute('data-task-status', 'working')
     await expect(record.locator('.tasks-meta')).toContainText('Routine')
@@ -1072,7 +1072,8 @@ test('near the usage limit a task waits saying why, and Start anyway bypasses ta
     await expect(row(details, 'Event box', 'Third job')).toContainText('Waiting: Claude Code usage near limit')
     await openPage(page, 'Tasks')
     await page.locator('aside.tasks-scope').getByRole('button', { name, exact: true }).click()
-    const record = page.locator('[data-task-record]', { hasText: 'Third job' })
+    const thirdTask = (await botState(page, botId)).work.find((task) => task.title === 'Third job')!
+    const record = page.locator(`[data-task-record][data-task-id="${thirdTask.id}"]`)
     await expect(record).toHaveAttribute('data-task-status', 'waiting')
     await record.locator('.tasks-title').click()
     await expect(page.getByTestId('task-detail')).toContainText('Waiting: Claude Code usage near limit')
@@ -1102,19 +1103,37 @@ test('a scheduled lead check-in past the background usage limit waits, then star
     oldLimit = (await api<{ bot: { limits?: { backgroundNearLimit?: { on: boolean; at: number } } } }>(page, 'updateBot', { id: leadId })).bot.limits?.backgroundNearLimit ?? { on: false, at: 75 }
     const checkInId = checkIn.id
     await api(page, 'updateBot', { id: leadId, limits: { backgroundNearLimit: { on: true, at: 75 } } })
-    await api(page, 'saveRoutine', { botId: leadId, id: checkInId, name: checkIn.name, instruction: checkIn.instruction, triggers: [{ type: 'interval', seconds: 1 }], enabled: true, timeoutSeconds: checkIn.timeoutSeconds })
+    const beforeRunIds = new Set((await api<{ runs: { id: string }[] }>(page, 'routines', { botId: leadId })).runs.map((run) => run.id))
     await claudeStatusline(91)
+    await api(page, 'saveRoutine', { botId: leadId, id: checkInId, name: checkIn.name, instruction: checkIn.instruction, triggers: [{ type: 'interval', seconds: 1 }], enabled: true, timeoutSeconds: checkIn.timeoutSeconds })
 
     await openPage(page, 'Tasks')
     await page.locator('aside.tasks-scope').getByRole('button', { name: leadName, exact: true }).click()
-    await page.locator('aside.tasks-scope').getByRole('button', { name: 'Routine runs', exact: true }).click()
-    const records = page.locator('[data-task-record]')
-    await expect.poll(async () => (await api<{ runs: { routineId: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId)?.status).toBe('cancelled')
-    await expect(records.filter({ hasText: 'Check in' })).toHaveCount(0)
+    // Choosing the global view clears the bot filter; the accessible name includes the live count.
+    await page.locator('aside.tasks-scope').getByRole('button', { name: /^Routine runs/ }).click()
+    const firstNewRun = async (excluded: Set<string>) => (await api<{ runs: { id: string; routineId: string; status: string; event: unknown | null }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId && !excluded.has(run.id))
+    await expect.poll(async () => firstNewRun(beforeRunIds), { timeout: 20_000 }).toBeDefined()
+    const cancelledRun = (await firstNewRun(beforeRunIds))!
+    expect(cancelledRun.event).toBeNull()
+    await expect.poll(async () => (await api<{ runs: { id: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === cancelledRun.id)?.status).toBe('cancelled')
+    await expect.poll(async () => (await botState(page, leadId!)).work.some((task) => task.id === cancelledRun.id)).toBe(false)
+    await expect(page.locator(`[data-task-record][data-task-id="${cancelledRun.id}"]`)).toHaveCount(0)
 
+    const beforeResumeRunIds = new Set((await api<{ runs: { id: string }[] }>(page, 'routines', { botId: leadId })).runs.map((run) => run.id))
     await claudeStatusline(5)
-    await expect.poll(async () => ['running', 'succeeded'].includes((await api<{ runs: { routineId: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId)?.status ?? '')).toBe(true)
-    await expect(records.filter({ hasText: 'Check in' })).toHaveCount(1)
+    await expect.poll(async () => firstNewRun(beforeResumeRunIds), { timeout: 20_000 }).toBeDefined()
+    const resumedRun = (await firstNewRun(beforeResumeRunIds))!
+    expect(resumedRun.id).not.toBe(cancelledRun.id)
+    const resumedStatus = async () => (await api<{ runs: { id: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === resumedRun.id)?.status
+    await expect.poll(resumedStatus, { timeout: 20_000 }).toMatch(/^(running|succeeded)$/)
+    const record = page.locator(`[data-task-record][data-task-id="${resumedRun.id}"]`)
+    await expect(record).toHaveAttribute('data-task-status', /^(running|done)$/)
+    if (await record.getAttribute('data-task-status') === 'done') {
+      const doneBucket = page.locator('[data-task-bucket="done"]')
+      await doneBucket.locator('button.tasks-fold').click()
+    }
+    await expect(record).toBeVisible()
+    await expect(record.locator('.tasks-meta')).toContainText('Routine')
   } finally {
     await claudeStatusline(5).catch(() => {})
     if (leadId && oldLimit) await api(page, 'updateBot', { id: leadId, limits: { backgroundNearLimit: oldLimit } }).catch(() => {})
