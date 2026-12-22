@@ -1838,45 +1838,96 @@ async fn a_follow_up_set_in_the_group_comes_back_there() {
 
 #[tokio::test]
 async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
-    let room = Room::with(&["a", "b", "c"]);
-    let main = Lane::main(&room.group);
-    room.send("@a BLOCK hold", None).await;
-    room.until(|| room.dir.join("a/blocked").exists(), "a reached the fixture barrier").await;
-    std::fs::write(room.dir.join("b/release"), "go").unwrap();
-    let queued = room.send("@b urgent", None).await;
-    assert_eq!(queued.data["status"], "queued");
-    crate::api::dispatch(&room.hub, &Caller::Local, "steer", json!({"botId": room.group, "entryId": queued.id}))
-        .await
-        .unwrap();
-    room.until(|| room.replies(&main).iter().any(|(who, _)| who == "b"), "b answers the steer").await;
-    std::fs::write(room.dir.join("a/release"), "go").unwrap();
-    room.settle().await;
+    use crate::concurrency::{Priority, WorkIsolation};
+    use std::future::Future;
+    use std::task::Poll;
 
-    // This regression exercises one schedule only. It does not reproduce the reported owner-wake failure;
-    // leave the real incident root cause unresolved until an isolated reproduction is available.
-    room.hub.routines.due_for_test(&room.hub, "b", Some(&room.group), "Check after steering");
-    room.until(
-        || {
-            room.hub
-                .store
-                .history(&room.group, i64::MAX, 100)
+    let room = Room::with(&["a", "b", "c"]);
+    let lane = Lane::main(&room.group);
+    room.hub.add_entry(&lane, EntryKind::User, 1, &json!({"text": "@a BLOCK hold"})).unwrap();
+    let (turn, _) = room.hub.groups.start(&lane);
+    let epoch = turn.epoch;
+    let mut asked = HashMap::new();
+    // Step the coordinator explicitly so the real owner actor can outlive its room wait, while the
+    // following speak is paused at the governor rather than relying on a scheduler race or a sleep.
+    room.hub.groups.set_member_timeout(Duration::from_millis(200));
+    run(&room.hub, &room.group, &lane, &turn, &mut asked).await.unwrap();
+    room.until(|| room.dir.join("a/blocked").exists(), "owner reached the fixture barrier").await;
+    assert_eq!(room.hub.runtime(&room.thread("a")).status, BotStatus::Working);
+    room.hub.groups.set_member_timeout(WAIT);
+    let queued =
+        room.hub.add_entry(&lane, EntryKind::User, 2, &json!({"text": "@a urgent", "status": "queued"})).unwrap();
+    assert!(room.hub.groups.enqueue_if_running(&lane, &queued.id, false).unwrap().is_empty());
+    assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), [queued.id.clone()]);
+    assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 0));
+
+    // The coordinator owns the running epoch; due follow-ups are queued behind its active owner.
+    room.hub.routines.due_for_test(&room.hub, "a", Some(&room.group), "Check after steering");
+    assert_eq!(room.hub.routines.list("a")["followUps"].as_array().unwrap().len(), 1);
+    let speak = room.hub.groups.take_speak_for_coordinator(&room.group, epoch).unwrap();
+    {
+        let mut permits = Vec::new();
+        while let Some(permit) =
+            room.hub.concurrency.try_acquire(Priority::P0Foreground, &WorkIsolation::ReadOnlyOrChat)
+        {
+            permits.push(permit);
+        }
+        let speaking = speak::run(&room.hub, &room.group, &lane, epoch, speak, &mut asked);
+        tokio::pin!(speaking);
+        std::future::poll_fn(|cx| {
+            assert!(speaking.as_mut().poll(cx).is_pending(), "follow-up waits for a governor permit");
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(room.hub.concurrency.status().waiting_count, 1);
+        assert!(room.hub.routines.list("a")["followUps"].as_array().unwrap().is_empty(), "consumed once");
+        assert_eq!(room.hub.routines.follow_up_chain("a"), Some(0));
+        let notices = room.hub.store.history(&room.group, i64::MAX, 100).unwrap();
+        assert_eq!(notices.iter().filter(|e| e.data["text"] == "Follow-up · Check after steering").count(), 1);
+        assert!(
+            !std::fs::read_to_string(room.dir.join("a/prompts.jsonl"))
                 .unwrap()
-                .iter()
-                .any(|e| e.data["text"] == "Follow-up · Check after steering")
-        },
-        "the follow-up notice must be visible",
-    )
-    .await;
-    room.until(
-        || room.replies(&main).iter().any(|(who, text)| who == "b" && text == "Told the room"),
-        "the notice must be followed by its owner's actual turn",
-    )
-    .await;
+                .contains("Follow-up you set for yourself")
+        );
+
+        crate::api::dispatch(&room.hub, &Caller::Local, "steer", json!({"botId": room.group, "entryId": queued.id}))
+            .await
+            .unwrap();
+        assert!(room.hub.groups.current(&lane, epoch), "targeted steer must not restart the room");
+        assert!(
+            !room.hub.groups.is_member_current(&lane, epoch, "a", 0),
+            "targeted steer increments only owner generation"
+        );
+        assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 1));
+        assert!(room.hub.groups.is_member_current(&lane, epoch, "b", 0));
+        assert!(room.hub.groups.queued_candidates(&room.group, &lane, epoch).is_empty());
+        assert!(room.hub.groups.pending_members(&room.group, epoch).contains("a"));
+        assert_eq!(room.hub.store.entry(&queued.id).unwrap().data["status"], "sent");
+        room.until(
+            || room.hub.runtime(&room.thread("a")).status == BotStatus::Idle,
+            "steer cancels the old owner turn",
+        )
+        .await;
+        std::fs::write(room.dir.join("a/release"), "go").unwrap();
+        drop(permits);
+        tokio::time::timeout(WAIT, speaking.as_mut()).await.expect("follow-up finishes").unwrap();
+        assert_eq!(room.hub.routines.follow_up_chain("a"), None);
+        let prompts = std::fs::read_to_string(room.dir.join("a/prompts.jsonl")).unwrap();
+        assert_eq!(
+            prompts.lines().filter(|line| line.contains("Follow-up you set for yourself")).count(),
+            1,
+            "the consumed follow-up must actually reach its owner's agent: {prompts}"
+        );
+        assert_eq!(room.replies(&lane), [("a".to_owned(), "Told the room".to_owned())]);
+    }
+    run_coordinator(&room.hub, &room.group, &lane, epoch).await.unwrap();
     room.settle().await;
-    let prompts = std::fs::read_to_string(room.dir.join("b/prompts.jsonl")).unwrap();
-    assert!(prompts.contains("Follow-up you set for yourself"));
-    assert!(room.hub.store.messages_after(&Lane::main("b"), 0, 100).unwrap().is_empty());
-    assert!(!room.asked("c"));
+    assert!(!room.hub.groups.is_running(&room.group));
+    assert!(room.hub.groups.pending_members(&room.group, epoch).is_empty());
+    assert_eq!(room.hub.groups.inflight_len(&room.group), 0);
+    assert_eq!(room.hub.concurrency.status().waiting_count, 0);
+    assert!(room.hub.store.messages_after(&Lane::main("a"), 0, 100).unwrap().is_empty());
+    assert!(!room.asked("b") && !room.asked("c"));
     room.shutdown().await;
 }
 
