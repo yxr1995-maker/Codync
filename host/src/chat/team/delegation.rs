@@ -137,7 +137,9 @@ pub(crate) fn is_group_turn(hub: &Hub, turn: &str) -> bool {
 
 /// Revalidated at both MCP owner resolution and dispatch. A stale actor is never an own-chat caller.
 pub(crate) fn authorize(hub: &Hub, turn: &str, member: &str) -> Result<()> {
-    let room = chats::answering(hub, turn).ok_or_else(|| anyhow!("no live group turn; nothing was sent"))?;
+    let room = chats::answering(hub, turn).ok_or_else(|| {
+        anyhow!("message_bot isn't available in a group chat: @-mention the room's members instead")
+    })?;
     let cfg = hub.store.bot(turn)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("group actor was deleted"))?.config;
     ensure!(cfg.owner() == member, "group actor does not belong to this caller");
     let group = chats::group(&hub.store, &room.id).ok_or_else(|| anyhow!("group was deleted"))?;
