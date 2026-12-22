@@ -183,7 +183,7 @@ mod tests {
         ] {
             rest::record_model(&store, login, model, Reason::UsageLimit, 1, Some(5_000));
         }
-        let auth = rest::record_model(&store, &profile, "gpt-oss", Reason::ProviderAuth, 1, None);
+        let other_reason = rest::record_model(&store, &profile, "gpt-oss", Reason::OutOfCredits, 1, None);
         let login_rest = rest::record(&store, &profile, Reason::NotStarting, 1, None);
         let windows = [
             Window::new("claude_five_hour", "Claude", 0.0, None),
@@ -197,7 +197,7 @@ mod tests {
             assert!(rest::model_resting(&store, login, "claude-sonnet-4.5", 1).is_some());
         }
         assert!(rest::model_resting(&store, &profile, "unknown", 1).is_some(), "no matching window");
-        assert_eq!(rest::model_resting(&store, &profile, "gpt-oss", 1), auth);
+        assert_eq!(rest::model_resting(&store, &profile, "gpt-oss", 1), other_reason);
         assert_eq!(rest::get(&store, &profile, 1), login_rest);
     }
 
@@ -236,12 +236,12 @@ mod tests {
         rest::record_model(&store, &custom, "opus", Reason::UsageLimit, 10, Some(5_000));
         rest::record(&store, "claude", Reason::UsageLimit, 10, Some(5_000));
         rest::record(&store, &work, Reason::UsageLimit, 10, Some(5_000));
-        rest::record(&store, "claude", Reason::ProviderAuth, 10, None);
+        rest::record(&store, "claude", Reason::OutOfCredits, 10, None);
         assert!(
             reconcile(&store, "claude", None, &[Window::new("five_hour", "5-hour", 0.0, None)], 11, 11).is_empty(),
             "login-wide recovery cannot clear an unmatched model rest"
         );
-        assert!(rest::get(&store, "claude", 11).is_some(), "newer auth cooldown is preserved");
+        assert!(rest::get(&store, "claude", 11).is_some(), "newer non-usage cooldown is preserved");
         assert!(rest::get(&store, &work, 11).is_some(), "default login does not clear a profile");
 
         rest::record(&store, "claude", Reason::UsageLimit, 20, Some(5_000));
@@ -310,7 +310,7 @@ mod tests {
             assert_eq!(rest::get(&store, "claude", 1), before);
         }
         for reason in [
-            Reason::ProviderAuth,
+            Reason::OutOfCredits,
             Reason::SignedOut,
             Reason::NotStarting,
             Reason::RateLimited,

@@ -44,7 +44,7 @@ mod tests {
         rest::record_model(&hub.store, "claude", "opus", Reason::UsageLimit, now, None);
         rest::record_model(&hub.store, "claude", "sonnet", Reason::UsageLimit, now, None);
         rest::record_model(&hub.store, "claude", "haiku", Reason::UsageLimit, now, None);
-        rest::record_model(&hub.store, "claude", "fable", Reason::ProviderAuth, now, None);
+        rest::record_model(&hub.store, "claude", "fable", Reason::OutOfCredits, now, None);
         let other = login::key("claude", None, Some("other"));
         rest::record_model(&hub.store, &other, "opus", Reason::UsageLimit, now, None);
         land_reading(
@@ -61,7 +61,7 @@ mod tests {
         assert!(rest::model_resting(&hub.store, "claude", "haiku", now).is_some(), "no matching window");
         assert_eq!(
             rest::model_resting(&hub.store, "claude", "fable", now).map(|r| r.reason),
-            Some(Reason::ProviderAuth)
+            Some(Reason::OutOfCredits)
         );
         assert!(rest::model_resting(&hub.store, &other, "opus", now).is_some(), "another login stays");
     }

@@ -433,7 +433,11 @@ async fn read(hub: &Hub, readers: Vec<&'static Reader>) {
             readings.push(Box::pin(async move {
                 let started_at = crate::store::now_ms();
                 let outcome = (reader.read)(hub).await;
-                let name = outcome.name();
+                let name = match &outcome {
+                    Outcome::Read(_) => "read",
+                    Outcome::Skipped => "skipped",
+                    Outcome::Failed => "failed",
+                };
                 let reading = match outcome {
                     Outcome::Read(windows) => Reading::All(windows),
                     // Skipped while the agent is being read already, whose reading lands instead, or on purpose.

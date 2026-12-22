@@ -12,7 +12,7 @@ mod model;
 mod usage;
 
 pub use flap::{note_return, returning};
-pub use model::{clear_model, clear_refused, model_key, model_resting, model_rests, record_model};
+pub use model::{clear_model, model_key, model_resting, model_rests, record_model};
 
 use super::{Reason, login};
 use crate::LockExt;
@@ -156,25 +156,6 @@ pub fn reconcile_usage(
     now: i64,
 ) -> Vec<String> {
     usage::reconcile(store, backend, profile, windows, started_at, now)
-}
-
-/// Usage-limit rests whose login's windows (`usage`, just read) now give a reset time other than their own end take
-/// it, so a rest guessed at an hour (no reset known when it began) ends when the limit really resets. The logins whose
-/// rest changed.
-pub fn retime(store: &Store, usage: &Usage, now: i64) -> Vec<String> {
-    let _guard = REST_LOCK.locked();
-    let mut changed = Vec::new();
-    for (login, mut rest) in all(store).filter(|(_, r)| r.until > now && r.reason == Reason::UsageLimit) {
-        let Some(resets) = reset_time(usage, login::backend_of(&login), login::login_profile(&login), None, now) else {
-            continue;
-        };
-        if resets != rest.until {
-            rest.until = resets;
-            save(store, &key(&login), &rest);
-            changed.push(login);
-        }
-    }
-    changed
 }
 
 /// The logins whose rest (theirs, or one of their models') ended after `after` and by `now`.
