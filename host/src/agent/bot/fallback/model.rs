@@ -143,12 +143,10 @@ impl Actor {
         let resets =
             fallback::reason::parse_resets_at(&error.to_string(), now).filter(|until| *until > now).or_else(|| {
                 let model = rest::model_key(&self.cfg.backend, self.cfg.model.as_deref());
-                self.model_window_reset().or_else(|| {
-                    let profile = Login::of(&self.hub.store, &self.cfg).profile;
-                    let usage = self.hub.usage.locked();
-                    let windows = usage.windows(&self.cfg.backend, profile.as_deref())?;
-                    model_window_reset(&self.cfg.backend, &model, windows, now)
-                })
+                let profile = Login::of(&self.hub.store, &self.cfg).profile;
+                let usage = self.hub.usage.locked();
+                let windows = usage.windows(&self.cfg.backend, profile.as_deref())?;
+                model_window_reset(&self.cfg.backend, &model, windows, now)
             });
         self.record_model_rest(reason, now, resets)
     }

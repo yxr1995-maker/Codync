@@ -213,14 +213,10 @@ pub fn end_outage(store: &Store, since: i64) -> Vec<String> {
 
 /// The agent answered (or the user asked for it again): its rest and backoff are over. Whether it was resting.
 pub fn clear(store: &Store, login: &str) -> bool {
-    let _guard = REST_LOCK.locked();
-    if store.kv_get(&key(login)).is_none() {
-        return false;
-    }
-    if let Err(error) = store.kv_delete(&key(login)) {
+    store.with_immediate(|tx| clear_key(tx, &key(login))).unwrap_or_else(|error| {
         tracing::warn!(login, error = format!("{error:#}"), "couldn't clear the agent's rest");
-    }
-    true
+        false
+    })
 }
 
 /// Shared by explicit clears and usage reconciliation inside its read/check/write transaction. Return markers
