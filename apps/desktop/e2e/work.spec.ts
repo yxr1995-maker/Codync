@@ -419,7 +419,7 @@ test("what the thread puts in the chat is answered in its open thread too, and a
     await expect.poll(() => prompts().includes('The user may also write to you here while you run')).toBe(true)
     // And it is renamed from its row's menu as any thread is.
     const runId = (await botState(page, botId)).work.find((t) => t.title === 'Digest')!.id
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('aside.sidebar [data-thread-row="Digest"]').first().click({ button: 'right' })
     await page.locator('.anchored-panel[data-open]').getByRole('menuitem', { name: 'Rename', exact: true }).click()
     const rename = page.getByRole('alertdialog', { name: 'Rename thread' })
@@ -800,7 +800,7 @@ test("the Threads page groups every bot's work as chosen, shows a thread beside 
     // The rail counts nothing, and work a bot added never notifies (docs/design/notification-dots.md).
     if (!others) await expect(dot).toHaveCount(0)
 
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     const list = page.locator('aside.sidebar')
     // New thread is the header's +; grouped by bot (the list's options), a group per bot.
     await expect(page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true })).toBeVisible()
@@ -881,7 +881,7 @@ test("grouped by bot, the threads without a bot are one No bot group, whose + st
   // It picks a grouping in the list's menu, which the sandbox keeps after the run.
   const restorePrefs = await keepPrefs(page, ['threadsGroup'])
   try {
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
     const start = page.locator('.new-thread')
     const bots = start.locator('.thread-option[title="Choose a bot"]')
@@ -920,7 +920,7 @@ test('a new thread without a bot starts on the agent the last one did', async ()
   try {
     // A thread without a bot on another agent than the default (the stand-in Devin, which answers at once).
     await api(page, 'startThread', { text: `Last choice e2e ${Date.now()}`, setup: { backend: 'devin', loginProfile: '' } })
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
     const start = page.locator('.new-thread')
     const bots = start.locator('.thread-option[title="Choose a bot"]')
@@ -942,7 +942,7 @@ test('a new thread starts with a picture: it opens with the file, read from the 
   let botId: string | undefined
   try {
     botId = await openBot(page, name)
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('.sidebar-header').getByRole('button', { name: 'New thread', exact: true }).click()
     const start = page.locator('.new-thread')
     const chip = start.locator('.file-chips').getByRole('button', { name: 'Remove shot.png' })
@@ -987,7 +987,7 @@ test("a thread's menu, from its … on hover or a right-click, offers what appli
     await addWork(page, botId, 'Long job', HOLD)
     await addWork(page, botId, 'Next job', HOLD)
     await addWork(page, botId, 'Last job', HOLD)
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     const list = page.locator('aside.sidebar')
     await page.locator('.sidebar-header .computer-filter').click()
     const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
@@ -1119,11 +1119,10 @@ test("a group's Limits section stops its room turns at the rounds the user picks
     groupId = (await api<{ bot: { id: string } }>(page, 'createBot', { name: groupName, kind: 'group', members: [botId] })).bot.id
     const group = async () => (await api<{ bot: BotState }>(page, 'updateBot', { id: groupId })).bot
     await page.locator('.roster-row', { hasText: groupName }).click()
-    // A group's details panel is its members, with no tabs; Add Member opens the group's editor.
     const details = page.locator('.details-panel')
     if (!(await details.isVisible())) await page.locator('.title-pill').click()
-    await details.locator('.details-members .member-row', { hasText: 'Add Member' }).click()
-    const limits = page.locator('.card-section', { has: page.locator('h3', { hasText: /^Limits$/ }) })
+    // The group's Limits section is directly in its sidebar and saves each switch/value as it changes.
+    const limits = details.locator('.group-limits-section')
     const rounds = limits.getByRole('switch').filter({ hasText: 'Limit rounds' })
     await expect(rounds).toHaveAttribute('aria-checked', 'false')
     await expect(limits.getByRole('switch').filter({ hasText: 'Limit replies' })).toHaveAttribute('aria-checked', 'false')
@@ -1131,7 +1130,6 @@ test("a group's Limits section stops its room turns at the rounds the user picks
     const atMost = limits.locator('.value-row', { hasText: 'At most' })
     await expect(atMost.locator('.stepper-value')).toHaveText('3')
     await atMost.getByRole('button', { name: 'Increase' }).click()
-    await page.getByRole('button', { name: 'Save' }).click()
     await expect.poll(async () => (await group()).limits?.groupRounds).toEqual({ on: true, at: 4 })
     expect((await group()).limits?.groupReplies).toEqual({ on: false, at: 10 })
   } finally {
@@ -1141,7 +1139,7 @@ test("a group's Limits section stops its room turns at the rounds the user picks
   }
 })
 
-test('near the usage limit a task waits saying why, starts anyway, and the gear opens the setting that lets it run', async () => {
+test('near the usage limit a task waits saying why, starts anyway, and its thread menu opens the Limits setting', async () => {
   const { browser, page } = await attach()
   const name = `Usage guard e2e ${Date.now()}`
   let botId: string | undefined
@@ -1165,10 +1163,23 @@ test('near the usage limit a task waits saying why, starts anyway, and the gear 
     await hoverAction(second, 'Start anyway')
     await expect.poll(async () => statuses(page, botId!)).toEqual({ 'First job': 'working', 'Second job': 'working' })
 
-    // The next one waits too; its gear lands on the switch, and turning it off starts it.
+    // The next one waits too; open its thread menu and use the usage-limit setting, then turn it off.
     await addWork(page, botId, 'Third job', HOLD)
-    await hoverAction(row(details, 'Event box', 'Third job'), 'Slow down near usage limit')
-    const guard = details.getByRole('switch').filter({ hasText: 'Slow down near usage limit' })
+    await openPage(page, 'Tasks')
+    const list = page.locator('aside.sidebar')
+    await page.locator('.sidebar-header .computer-filter').click()
+    const byBot = page.getByRole('menuitemradio', { name: 'Group by bot', exact: true })
+    if ((await byBot.getAttribute('aria-checked')) !== 'true') await byBot.click()
+    await page.keyboard.press('Escape')
+    const section = list.getByRole('group', { name, exact: true })
+    const task = section.locator('[data-thread-row="Third job"]')
+    await task.click({ button: 'right' })
+    const menu = page.locator('.anchored-panel[data-open]').getByRole('menu')
+    await menu.getByRole('menuitem', { name: 'Slow down near usage limit', exact: true }).click()
+    const settings = page.locator('.details-panel')
+    await expect(settings.getByRole('tab', { name: 'Settings', exact: true })).toBeVisible()
+    const limits = settings.locator('.card-section', { has: settings.locator('h3', { hasText: /^Limits$/ }) })
+    const guard = limits.getByRole('switch').filter({ hasText: 'Slow down near usage limit' })
     await expect(guard).toHaveAttribute('aria-checked', 'true')
     await guard.click()
     // It starts: no longer waiting. Saving Settings put the bot on Claude Code itself (only a custom agent keeps a
@@ -1369,7 +1380,7 @@ test("a thread the user starts runs at once past the bot's ceiling, stays out of
     await addWork(page, botId, 'Busy job', HOLD)
 
     // A thread started from the Threads page doesn't wait for that seat: it works at once.
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('aside.sidebar .sidebar-header-action[aria-label="New thread"]').click()
     const start = page.locator('.new-thread')
     const chooser = start.locator('.thread-option[title="Choose a bot"]')
@@ -1399,7 +1410,7 @@ test("a thread the user starts runs at once past the bot's ceiling, stays out of
     expect(said).toContain('Busy job')
     expect(said).not.toContain('Mine')
 
-    await openPage(page, 'Threads')
+    await openPage(page, 'Tasks')
     await page.locator('aside.sidebar .thread-row', { hasText: `Mine ${HOLD}` }).first().click()
     await box.fill('')
     await thread.getByRole('button', { name: 'Stop', exact: true }).click()

@@ -8,8 +8,7 @@ export function deliveryPhase(entry: Entry, filesAvailable: boolean): DeliveryPh
     case 'sending': return 'sending'
     case 'waiting':
     case 'held':
-    case 'delivering':
-    case 'queued': return 'unconfirmed'
+    case 'delivering': return 'unconfirmed'
     case 'failed': return filesAvailable ? 'failed' : 'missingAttachments'
     default: return null
   }
