@@ -21,7 +21,7 @@ const PREFIX: &str = "group.delegation.";
 const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ReturnAddress {
+pub(crate) struct ReturnAddress {
     group: String,
     member: String,
     /// Only membership changes invalidate it; reading the room must not discard a result.
@@ -58,7 +58,7 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     id: String,
     back: Back,
@@ -73,10 +73,6 @@ pub(crate) struct Record {
 
 fn key(id: &str) -> String {
     format!("{PREFIX}{id}")
-}
-
-pub(crate) fn is_delegation(hub: &Hub, id: &str) -> Result<bool> {
-    Ok(load(hub, id)?.is_some())
 }
 
 fn load(hub: &Hub, id: &str) -> Result<Option<Record>> {
@@ -97,6 +93,7 @@ fn change(hub: &Hub, id: &str, edit: impl Fn(&mut Record) -> bool) -> Result<Opt
     }
 }
 
+#[cfg(test)]
 fn save_new(hub: &Hub, row: &Record) -> Result<bool> {
     hub.store.with_immediate(|tx| {
         Ok(tx
@@ -121,7 +118,8 @@ fn admit(hub: &Hub, row: &Record, limit: Option<usize>) -> Result<()> {
         }
         ensure!(limit.is_none_or(|limit| active < limit), "too many group delegations are still waiting");
         ensure!(
-            tx.execute("INSERT OR IGNORE INTO kv(k, v) VALUES (?1, ?2)", (key(&row.id), serde_json::to_string(row)?))? == 1,
+            tx.execute("INSERT OR IGNORE INTO kv(k, v) VALUES (?1, ?2)", (key(&row.id), serde_json::to_string(row)?))?
+                == 1,
             "request identity already exists"
         );
         Ok(())
@@ -212,13 +210,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, from: &str, turn: &str, args: &Value) -
     let id = uuid::Uuid::new_v4().simple().to_string();
     let row = Record {
         id: id.clone(),
-        back: Back::Group {
-            address: ReturnAddress {
-                group: room.id.clone(),
-                member: from.into(),
-                membership_rev,
-            },
-        },
+        back: Back::Group { address: ReturnAddress { group: room.id.clone(), member: from.into(), membership_rev } },
         target,
         brief: brief.into(),
         phase: Phase::Queued,
@@ -285,11 +277,11 @@ fn publish(hub: &Hub, row: &Record) -> Result<()> {
 
 fn prompt(brief: &str) -> String {
     Element::new(Tag::BotRequest)
-        .ours("Do this self-contained, single-hop task. You have a fresh session, no private-chat or group history, no memory and no Codync connectors. Do not recover private conversations or contact other bots. Return your result in your final answer; it goes only to the originating group. The task workspace is empty; use only explicit project paths in the brief.")
+        .ours("Do this self-contained, single-hop task. You have a fresh session, no tools, no project files, no private-chat or group history, no memory and no Codync connectors. Do not claim to have read or changed files, or contact other bots. Return your result in your final answer; it goes only to the originating group. The brief must contain all information needed to answer.")
         .data(brief).to_string()
 }
 
-fn finish(hub: &Hub, id: &str, phase: Phase, result: &str) -> Result<()> {
+fn finish(hub: &Hub, id: &str, phase: Phase, result: &str) -> Result<bool> {
     let text = codync_agent::acp::truncate(result, super::MAX_REPLY_BYTES);
     if let Some(row) = change(hub, id, |row| {
         if row.phase.terminal() {
@@ -310,8 +302,26 @@ fn finish(hub: &Hub, id: &str, phase: Phase, result: &str) -> Result<()> {
             route(&row),
             if phase == Phase::Failed { "execution" } else { "none" },
         );
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
+}
+
+/// Acknowledges a duplicate terminal response (or cancel delivery) without changing its stored result.
+fn mark_delivered(hub: &Hub, id: &str, expected_phase: Phase) -> Result<bool> {
+    Ok(change(hub, id, |row| {
+        if row.phase != expected_phase || row.delivered {
+            return false;
+        }
+        row.delivered = true;
+        true
+    })?
+    .is_some())
+}
+
+fn cancel_pending(row: &Record) -> bool {
+    row.phase == Phase::Cancelled && !row.delivered && matches!(row.target, Target::Remote { .. })
 }
 
 fn records(hub: &Hub) -> Result<Vec<Record>> {
@@ -331,7 +341,10 @@ async fn start(hub: &Arc<Hub>, row: Record) -> Result<()> {
         Target::Local { bot } => {
             let cfg = match super::visible_bot(hub, bot) {
                 Ok(cfg) => cfg,
-                Err(_) => return finish(hub, &row.id, Phase::Failed, "The recipient is no longer available."),
+                Err(_) => {
+                    finish(hub, &row.id, Phase::Failed, "The recipient is no longer available.")?;
+                    return Ok(());
+                }
             };
             let Some(row) = change(hub, &row.id, |r| {
                 if r.phase != Phase::Queued {
@@ -358,7 +371,8 @@ async fn start(hub: &Arc<Hub>, row: Record) -> Result<()> {
                         )
                     }
                 };
-                if let Err(error) = finish(&hub, &row.id, phase, &text) {
+                let changed = finish(&hub, &row.id, phase, &text);
+                if let Err(error) = changed {
                     tracing::error!(error = format!("{error:#}"), "couldn't persist group delegation result");
                 }
             });
@@ -382,18 +396,30 @@ pub(crate) async fn cancel(hub: &Arc<Hub>, from: &str, turn: &str, id: &str) -> 
         "this delegation belongs to another group"
     );
     ensure!(live_return(hub, address)?, "the originating group membership changed");
-    finish(hub, id, Phase::Cancelled, "Cancelled. Partial work may have happened.")?;
-    if let Some(row) = load(hub, id)? {
-        transport::send_cancel(hub, &row).await?;
+    let changed = finish(hub, id, Phase::Cancelled, "Cancelled. Partial work may have happened.")?;
+    let row = load(hub, id)?.ok_or_else(|| anyhow!("delegation disappeared"))?;
+    if row.phase == Phase::Cancelled {
+        if matches!(row.target, Target::Local { .. }) && changed {
+            crate::chat::oneshot::stop_delegation(id).await;
+        }
+        if matches!(row.target, Target::Remote { .. }) && changed {
+            transport::send_cancel(hub, &row).await?;
+        }
     }
-    Ok(Some(json!({"requestId": id, "status": "cancelled"})))
+    Ok(Some(json!({"requestId": id, "status": serde_json::to_value(row.phase)?})))
 }
 
 /// No local task is replayed after a crash: it may already have changed files. Remote requests retain their address.
 pub(crate) fn restore(hub: &Hub) -> Result<()> {
     for row in records(hub)? {
         if !row.phase.terminal() && matches!(row.target, Target::Local { .. }) {
-            finish(hub, &row.id, Phase::Failed, "Host restarted; partial work may have happened.")?;
+            let changed = finish(hub, &row.id, Phase::Failed, "Host restarted; partial work may have happened.")?;
+            if changed {
+                let request_id = row.id.clone();
+                tokio::spawn(async move {
+                    crate::chat::oneshot::stop_delegation(&request_id).await;
+                });
+            }
         } else {
             publish(hub, &row)?;
         }
@@ -404,8 +430,14 @@ pub(crate) fn restore(hub: &Hub) -> Result<()> {
 pub(crate) async fn pump(hub: &Arc<Hub>) -> Result<()> {
     for row in records(hub)? {
         if !row.phase.terminal() && now_ms() - row.created_at > MAX_AGE_MS {
-            finish(hub, &row.id, Phase::Failed, "No answer before the delegation expired.")?;
-        } else if row.phase == Phase::Cancelled {
+            let changed = finish(hub, &row.id, Phase::Failed, "No answer before the delegation expired.")?;
+            if changed && matches!(row.target, Target::Local { .. }) {
+                let request_id = row.id.clone();
+                tokio::spawn(async move {
+                    crate::chat::oneshot::stop_delegation(&request_id).await;
+                });
+            }
+        } else if cancel_pending(&row) {
             transport::send_cancel(hub, &row).await?;
         } else if !row.phase.terminal() && matches!(row.target, Target::Remote { .. }) {
             transport::send_request(hub, &row).await?;

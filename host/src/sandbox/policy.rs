@@ -128,9 +128,114 @@ fn user_run_dir() -> PathBuf {
 /// In `.ssh`: what `ssh` and `git` read to check a host, never a key.
 const SSH_READABLE: &[&str] = &[".ssh/known_hosts", ".ssh/config"];
 
-/// In Codync's data folder: what an agent's process runs or reads (Codync's Node, the agents it installed, its
+/// In Codync's data folder: what a regular agent's process runs or reads (Codync's Node, the agents it installed, its
 /// shims and skills, `/side`'s folder). The token, the database and other bots' folders stay hidden.
 const DATA_READABLE: &[&str] = &["agents", "node", "opencode", "shims", "skills", "pi", "background"];
+
+/// A delegation gets only installed executables and runtime shims; no shared skills, side folders or background state.
+const DELEGATION_DATA_READABLE: &[&str] = &["agents", "node", "shims"];
+
+/// Non-secret process environment needed to start tools in addition to the variables explicitly passed to the agent.
+const DELEGATION_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_*",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+/// Launch variables a delegation may keep besides its own sign-in: the validated per-run paths, and the flags that
+/// turn off the agent's own memory and updater. Any other variable from the host or the launch environment is
+/// dropped.
+const DELEGATION_LAUNCH_ENV: &[&str] = &[
+    "HOME",
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "npm_config_cache",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CODEBUDDY_DISABLE_AUTO_MEMORY",
+    "CODYNC_AGENT_OUTER_SANDBOX",
+    "DISABLE_AUTOUPDATER",
+];
+
+const DELEGATION_SIGN_IN_PREFIX: &str = "ANTHROPIC_";
+
+fn plain_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The environment a delegation inherits: non-secret runtime basics, and only those launch variables in `env` that
+/// are its validated per-run paths, its own sign-in, or a controlled flag. Everything else, inherited or explicitly
+/// passed, is dropped. `isolated` is false when the per-run paths didn't validate: then no launch variable is kept.
+fn delegation_env(env: &[(String, String)], isolated: bool) -> EnvFilter {
+    let mut keep: Vec<String> = DELEGATION_ENV.iter().map(|name| (*name).to_owned()).collect();
+    if isolated {
+        for (name, _) in env {
+            if !plain_env_name(name) {
+                continue;
+            }
+            let upper = name.to_ascii_uppercase();
+            let allowed = DELEGATION_LAUNCH_ENV.iter().any(|allowed| (*allowed).eq_ignore_ascii_case(&upper))
+                || upper.starts_with(DELEGATION_SIGN_IN_PREFIX);
+            if allowed && !keep.iter().any(|kept| kept.eq_ignore_ascii_case(&upper)) {
+                keep.push(name.clone());
+            }
+        }
+    }
+    EnvFilter { drop: vec!["*".into()], keep }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DelegationDirs {
+    pub(crate) workspace: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) npm_cache: PathBuf,
+}
+
+/// The exact per-request folders a delegation may reopen under Codync's otherwise-hidden data directory.
+pub(crate) fn delegation_dirs(cfg: &BotConfig, env: &[(String, String)]) -> Option<DelegationDirs> {
+    let data = crate::service::data_dir();
+    delegation_dirs_under(&data, Path::new(&cfg.cwd), env)
+}
+
+fn delegation_dirs_under(data: &Path, workspace: &Path, env: &[(String, String)]) -> Option<DelegationDirs> {
+    let value = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| PathBuf::from(value));
+    let state = value("CLAUDE_CONFIG_DIR")?.canonicalize().ok()?;
+    let workspace = workspace.canonicalize().ok()?;
+    let home = value("HOME")?.canonicalize().ok()?;
+    let npm_cache = real(&value("npm_config_cache")?);
+    let root = state.parent()?;
+    if root.parent()? != data.canonicalize().ok()?.join("delegation")
+        || workspace != root.join("workspace")
+        || home != root.join("home")
+        || state != root.join("state")
+        || npm_cache != state.join("npm-cache")
+    {
+        return None;
+    }
+    for (key, leaf) in
+        [("XDG_CONFIG_HOME", "xdg-config"), ("XDG_CACHE_HOME", "xdg-cache"), ("XDG_STATE_HOME", "xdg-state")]
+    {
+        if let Some(path) = value(key) {
+            if real(&path) != state.join(leaf) {
+                return None;
+            }
+        }
+    }
+    Some(DelegationDirs { workspace, home, state, npm_cache })
+}
 
 /// The policy `cfg`'s agent runs under with `profile`, started with launch environment `env` (the variables Codync
 /// sets for it, which are kept even when they look like secrets: they are its sign-in). Read only but for the agent's
@@ -138,33 +243,76 @@ const DATA_READABLE: &[&str] = &["agents", "node", "opencode", "shims", "skills"
 /// `original`: the user's folder a throwaway copy was made from, hidden: the agent works on the copy, and the
 /// original is in a temporary folder the sandbox leaves writable.
 pub(crate) fn build(profile: Profile, cfg: &BotConfig, env: &[(String, String)], original: Option<&Path>) -> Policy {
-    let data = crate::service::data_dir();
-    let home = dirs::home_dir().unwrap_or_default();
+    build_under(&crate::service::data_dir(), &dirs::home_dir().unwrap_or_default(), profile, cfg, env, original)
+}
+
+/// [`build`] against explicit Codync data and user home folders: lets tests use a fresh fixture without touching the
+/// real data directory or home.
+fn build_under(
+    data: &Path,
+    home: &Path,
+    profile: Profile,
+    cfg: &BotConfig,
+    env: &[(String, String)],
+    original: Option<&Path>,
+) -> Policy {
+    let delegation_dirs =
+        if profile == Profile::Delegation { delegation_dirs_under(data, Path::new(&cfg.cwd), env) } else { None };
     let agent = footprint::footprint(&cfg.backend, env);
     let mut policy = Policy::read_only();
     policy.network = Network::On;
-    policy.keyring = agent.keyring;
-    policy.env = EnvFilter::secrets()
-        .keeping(env.iter().map(|(k, _)| k.clone()))
-        .keeping(agent.sign_in.iter().map(|name| (*name).to_owned()));
+    policy.keyring = profile != Profile::Delegation && agent.keyring;
+    policy.env = if profile == Profile::Delegation {
+        delegation_env(env, delegation_dirs.is_some())
+    } else {
+        EnvFilter::secrets()
+            .keeping(env.iter().map(|(k, _)| k.clone()))
+            .keeping(agent.sign_in.iter().map(|name| (*name).to_owned()))
+    };
 
-    policy.writable.extend(writable_roots(&cfg.backend, env));
-    policy.locked.extend(agent.locked);
-    // A shell rc file is hidden instead (`SHELL_RC`).
-    policy.locked.extend(footprint::HOME_LOCKED.iter().filter(|p| !SHELL_RC.contains(p)).map(|p| home.join(p)));
+    if profile == Profile::Delegation {
+        if let Some(dirs) = &delegation_dirs {
+            policy.writable.extend([
+                dirs.workspace.clone(),
+                dirs.home.clone(),
+                dirs.state.clone(),
+                dirs.npm_cache.clone(),
+            ]);
+        }
+    } else {
+        policy.writable.extend(writable_roots(&cfg.backend, env, profile));
+    }
+    if profile != Profile::Delegation {
+        policy.locked.extend(agent.locked);
+        // A shell rc file is hidden instead (`SHELL_RC`).
+        policy.locked.extend(footprint::HOME_LOCKED.iter().filter(|p| !SHELL_RC.contains(p)).map(|p| home.join(p)));
+    }
 
-    policy.hidden.push(data.clone());
-    policy.hidden.extend(original.map(Path::to_path_buf));
+    policy.hidden.push(data.to_path_buf());
+    if profile == Profile::Delegation && !home.as_os_str().is_empty() {
+        policy.hidden.push(home.to_path_buf());
+    }
+    if let Some(original) = original {
+        policy.hidden.push(original.to_path_buf());
+    }
     policy.hidden.extend(CREDENTIALS.iter().map(|p| home.join(p)));
-    policy.hidden.extend(shell_rc(&home, dirs::document_dir(), std::env::var_os("ZDOTDIR")));
+    policy.hidden.extend(shell_rc(home, dirs::document_dir(), std::env::var_os("ZDOTDIR")));
     // Other agents' logins: a plan thread on one agent never reads another's.
     policy.hidden.extend(footprint::others_credentials(&cfg.backend, &agent.state));
     #[cfg(unix)]
     policy.hidden.extend(DAEMON_SOCKETS.iter().map(PathBuf::from));
     policy.hidden.extend(HOME_DAEMON_SOCKETS.iter().map(|p| home.join(p)));
     policy.hidden.extend(runtime_dirs());
-    policy.readable.extend(SSH_READABLE.iter().map(|p| home.join(p)));
-    policy.readable.extend(DATA_READABLE.iter().map(|p| data.join(p)));
+    if profile != Profile::Delegation {
+        policy.readable.extend(SSH_READABLE.iter().map(|p| home.join(p)));
+    }
+    if profile == Profile::Delegation {
+        let Some(dirs) = delegation_dirs else { return policy };
+        policy.readable.extend(DELEGATION_DATA_READABLE.iter().map(|p| data.join(p)));
+        policy.readable.extend([dirs.workspace, dirs.home, dirs.state, dirs.npm_cache]);
+    } else {
+        policy.readable.extend(DATA_READABLE.iter().map(|p| data.join(p)));
+    }
     if let Ok(exe) = std::env::current_exe() {
         policy.readable.push(exe);
     }
@@ -174,7 +322,7 @@ pub(crate) fn build(profile: Profile, cfg: &BotConfig, env: &[(String, String)],
     if profile != Profile::Delegation {
         policy.readable.push(PathBuf::from(&cfg.cwd));
         policy.readable.push(data.join("bots").join(cfg.owner()));
-        policy.readable.push(crate::chat::memory::files::folder(None));
+        policy.readable.push(data.join("shared-memory"));
     }
     let cwd = PathBuf::from(&cfg.cwd);
     let git = if profile == Profile::Delegation { None } else { git_dir(&cwd) };
@@ -256,10 +404,25 @@ fn real(path: &Path) -> PathBuf {
 
 /// The folders agent `backend` may write under the plan sandbox, besides the temporary folders: its own state and the
 /// sandbox's npm cache.
-pub(crate) fn writable_roots(backend: &str, env: &[(String, String)]) -> Vec<PathBuf> {
-    let mut roots = footprint::footprint(backend, env).state;
-    roots.push(npm_cache());
+pub(crate) fn writable_roots(backend: &str, env: &[(String, String)], profile: Profile) -> Vec<PathBuf> {
+    let mut roots = if profile == Profile::Delegation {
+        let Some(dirs) = delegation_dirs_from_env(env) else { return Vec::new() };
+        vec![dirs.workspace, dirs.home, dirs.state, dirs.npm_cache]
+    } else {
+        footprint::footprint(backend, env).state
+    };
+    if profile != Profile::Delegation {
+        roots.push(npm_cache());
+    }
     roots
+}
+
+fn delegation_dirs_from_env(env: &[(String, String)]) -> Option<DelegationDirs> {
+    let value = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| PathBuf::from(value));
+    let state = value("CLAUDE_CONFIG_DIR")?;
+    let workspace = state.parent()?.join("workspace");
+    let data = crate::service::data_dir();
+    delegation_dirs_under(&data, &workspace, env)
 }
 
 /// The npm cache sandboxed agents use (`npm_config_cache`), so `npx` can start an agent or an MCP server inside: never
@@ -561,5 +724,245 @@ mod tests {
         assert!(!policy.writable.contains(&root), "nothing else of the repository");
         assert!(policy.locked.contains(&folder.join(".git")), "no `.git` of its own planted for the next start");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    struct DelegationFixture {
+        data: PathBuf,
+        home: PathBuf,
+        original: PathBuf,
+        dirs: DelegationDirs,
+        cfg: BotConfig,
+        env: Vec<(String, String)>,
+    }
+
+    /// A fresh, unique fixture under the temp folder. Nothing is deleted: every test run gets its own folder and the
+    /// policy is built against this fixture's synthetic data and home, never the real Codync data directory.
+    fn delegation_fixture(label: &str) -> DelegationFixture {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("codync-delegation-policy-{label}-{}-{stamp}-{n}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let data = root.join("data");
+        let home = root.join("home");
+        let original = root.join("original");
+        let run = data.join("delegation/req-1");
+        let workspace = run.join("workspace");
+        let private_home = run.join("home");
+        let state = run.join("state");
+        let npm_cache = state.join("npm-cache");
+        for dir in [&home, &original, &workspace, &private_home, &state, &npm_cache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [
+            data.join("agents/claude/bin"),
+            data.join("node/bin"),
+            data.join("shims"),
+            data.join("bots/other/workspace"),
+            data.join("bots/b1/workspace"),
+            data.join("shared-memory"),
+            data.join("delegation/req-2/workspace"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(data.join("codync.db"), b"host database").unwrap();
+        std::fs::write(data.join("bots/other/workspace/secret.txt"), b"other bot").unwrap();
+        std::fs::write(data.join("bots/b1/workspace/notes.txt"), b"recipient workspace").unwrap();
+        std::fs::write(data.join("shared-memory/private.md"), b"shared memory").unwrap();
+        std::fs::write(data.join("delegation/req-2/workspace/secret.txt"), b"other request").unwrap();
+        std::fs::write(original.join("project.txt"), b"original project").unwrap();
+        std::fs::write(home.join("notes.txt"), b"real home").unwrap();
+
+        let mut cfg = crate::chat::calls::context::tests::bot("b1", "Mika", &workspace.to_string_lossy());
+        cfg.backend = "claude".into();
+        let env = vec![
+            ("HOME".to_owned(), private_home.to_string_lossy().into_owned()),
+            ("CLAUDE_CONFIG_DIR".to_owned(), state.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".to_owned(), state.join("xdg-config").to_string_lossy().into_owned()),
+            ("XDG_CACHE_HOME".to_owned(), state.join("xdg-cache").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".to_owned(), state.join("xdg-state").to_string_lossy().into_owned()),
+            ("npm_config_cache".to_owned(), npm_cache.to_string_lossy().into_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "test-only-key".to_owned()),
+            ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "test-only-token".to_owned()),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()),
+            ("CODEBUDDY_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()),
+            ("CODYNC_AGENT_OUTER_SANDBOX".to_owned(), "1".to_owned()),
+            ("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "must-drop".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "must-drop".to_owned()),
+            ("RANDOM_PRIVATE_VAR".to_owned(), "must-drop".to_owned()),
+            ("ANTHROPIC_*".to_owned(), "must-drop".to_owned()),
+        ];
+        let dirs = delegation_dirs_under(&data, &workspace, &env).expect("valid per-run paths");
+        DelegationFixture { data, home, original, dirs, cfg, env }
+    }
+
+    #[test]
+    fn a_delegation_policy_opens_only_its_per_run_folders_and_runtime() {
+        let f = delegation_fixture("policy");
+        let policy = build_under(&f.data, &f.home, Profile::Delegation, &f.cfg, &f.env, Some(&f.original));
+        assert!(!policy.keyring);
+        for dir in [&f.dirs.workspace, &f.dirs.home, &f.dirs.state, &f.dirs.npm_cache] {
+            assert!(policy.writable.contains(dir), "writable {dir:?}");
+            assert!(policy.readable.contains(dir), "readable {dir:?}");
+            assert!(policy.reads(&dir.join("file")), "reads under {dir:?}");
+        }
+        // The runtime executables it needs under the hidden data folder stay readable.
+        for path in [f.data.join("agents/claude/bin"), f.data.join("node/bin"), f.data.join("shims")] {
+            assert!(policy.reads(&path), "runtime {path:?}");
+        }
+        // The real home, the data folder, its DB, memory, another bot and another request stay hidden.
+        assert!(policy.hidden.contains(&f.home));
+        assert!(policy.hidden.contains(&f.data));
+        assert!(policy.hidden.contains(&f.original));
+        for path in [
+            f.home.join("notes.txt"),
+            f.home.join(".ssh/id_rsa"),
+            f.data.join("codync.db"),
+            f.data.join("bots/other/workspace/secret.txt"),
+            f.data.join("bots/b1/workspace/notes.txt"),
+            f.data.join("shared-memory/private.md"),
+            f.data.join("delegation/req-2/workspace/secret.txt"),
+            f.original.join("project.txt"),
+        ] {
+            assert!(!policy.reads(&path), "must stay hidden: {path:?}");
+        }
+        // No broad root of the real home or the host data was reopened.
+        assert!(!policy.readable.contains(&f.home));
+        assert!(!policy.readable.contains(&f.data));
+        assert!(!policy.readable.iter().any(|p| p == &f.data.join("bots")));
+        assert!(!policy.readable.iter().any(|p| p == &f.data.join("shared-memory")));
+        // The only writable paths besides the sandbox's temp folders are the four per-run folders.
+        let expected = [&f.dirs.workspace, &f.dirs.home, &f.dirs.state, &f.dirs.npm_cache];
+        let temp = codync_sandbox::temp_folders();
+        let extra: Vec<_> = policy
+            .writable
+            .iter()
+            .filter(|path| !expected.iter().any(|dir| *dir == *path) && !temp.iter().any(|dir| dir == *path))
+            .collect();
+        assert!(extra.is_empty(), "unexpected writable paths: {extra:?}");
+    }
+
+    #[test]
+    fn a_delegation_keeps_only_its_own_sign_in_paths_and_runtime_environment() {
+        let f = delegation_fixture("env");
+        let policy = build_under(&f.data, &f.home, Profile::Delegation, &f.cfg, &f.env, None);
+        for kept in [
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "HOME",
+            "CLAUDE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "npm_config_cache",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CODEBUDDY_DISABLE_AUTO_MEMORY",
+            "CODYNC_AGENT_OUTER_SANDBOX",
+            "DISABLE_AUTOUPDATER",
+        ] {
+            assert!(!policy.env.drops(std::ffi::OsStr::new(kept)), "should keep {kept}");
+        }
+        for dropped in [
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "RANDOM_PRIVATE_VAR",
+            "ANTHROPIC_SECRET_FROM_HOST",
+            "OPENAI_API_KEY",
+            "XDG_RUNTIME_DIR",
+            "ANTHROPIC_*",
+        ] {
+            assert!(policy.env.drops(std::ffi::OsStr::new(dropped)), "should drop {dropped}");
+        }
+    }
+
+    #[test]
+    fn a_delegation_refuses_paths_that_are_not_its_own_and_reveals_nothing() {
+        let f = delegation_fixture("invalid");
+        let mut bad = f.env.clone();
+        for (name, value) in &mut bad {
+            if name == "HOME" {
+                *value = f.home.to_string_lossy().into_owned();
+            }
+        }
+        assert!(delegation_dirs_under(&f.data, &f.dirs.workspace, &bad).is_none());
+        let policy = build_under(&f.data, &f.home, Profile::Delegation, &f.cfg, &bad, None);
+        for dir in [&f.dirs.workspace, &f.dirs.home, &f.dirs.state, &f.dirs.npm_cache] {
+            assert!(!policy.writable.contains(dir), "no writable {dir:?}");
+            assert!(!policy.readable.contains(dir), "no readable {dir:?}");
+        }
+        assert!(policy.hidden.contains(&f.data) && policy.hidden.contains(&f.home));
+        assert!(!policy.reads(&f.data.join("agents/claude/bin")), "no runtime reopened without valid isolation");
+        assert!(!policy.reads(&f.dirs.workspace.join("file")));
+        assert!(policy.env.drops(std::ffi::OsStr::new("HOME")), "path variables drop when isolation is invalid");
+        assert!(policy.env.drops(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
+    }
+
+    #[test]
+    fn a_delegation_accepts_only_exact_per_run_paths() {
+        let f = delegation_fixture("paths");
+        assert!(delegation_dirs_under(&f.data, &f.dirs.workspace, &f.env).is_some());
+        let replace = |key: &str, value: &str| {
+            let mut env = f.env.clone();
+            for (name, current) in &mut env {
+                if name == key {
+                    *current = value.to_owned();
+                }
+            }
+            env
+        };
+        // Another request's workspace, state or cache is not this request's.
+        let other = f.data.join("delegation/req-2");
+        assert!(delegation_dirs_under(&f.data, &other.join("workspace"), &f.env).is_none());
+        assert!(
+            delegation_dirs_under(
+                &f.data,
+                &f.dirs.workspace,
+                &replace("CLAUDE_CONFIG_DIR", &other.join("state").to_string_lossy())
+            )
+            .is_none()
+        );
+        assert!(
+            delegation_dirs_under(
+                &f.data,
+                &f.dirs.workspace,
+                &replace("npm_config_cache", &f.dirs.state.join("other-cache").to_string_lossy())
+            )
+            .is_none()
+        );
+        assert!(
+            delegation_dirs_under(
+                &f.data,
+                &f.dirs.workspace,
+                &replace("XDG_CONFIG_HOME", &f.home.join(".config").to_string_lossy())
+            )
+            .is_none()
+        );
+        assert!(delegation_dirs_under(&f.data, &f.data.join("delegation/missing/workspace"), &f.env).is_none());
+        #[cfg(unix)]
+        {
+            let link = f.data.parent().unwrap().join("workspace-link");
+            std::os::unix::fs::symlink(&f.original, &link).unwrap();
+            assert!(delegation_dirs_under(&f.data, &link, &f.env).is_none(), "a link out of the run folder");
+        }
+    }
+
+    #[test]
+    fn other_profiles_keep_their_own_environment_and_folders() {
+        let f = delegation_fixture("plan");
+        let policy = build_under(&f.data, &f.home, Profile::PlanReadOnly, &f.cfg, &f.env, None);
+        assert!(policy.writable.contains(&f.dirs.state), "the agent's configured state stays writable");
+        assert!(policy.readable.contains(&f.data.join("shared-memory")));
+        assert!(!policy.hidden.contains(&f.home), "a plan thread still reads the user's home");
+        assert!(!policy.env.drops(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
+        assert!(!policy.env.drops(std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")));
+        assert!(policy.env.drops(std::ffi::OsStr::new("RANDOM_TOKEN")));
     }
 }

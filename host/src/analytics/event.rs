@@ -460,7 +460,7 @@ pub enum Event {
     /// (`spoke`, `silent`, `failed`, `dropped`, `left`), `fellBack` (a report that went to the bot's own chat
     /// instead), `asked` (the members its words @-mentioned, each asked once).
     GroupSpoke,
-    /// A bot called `message_bot` in a group chat, which refused it (it @-mentions there instead).
+    /// Legacy analytics event retained for historical naming; current group `message_bot` refusals are selective.
     GroupMessageBotRefused,
     /// Isolated group delegation: categorical outcome, route and reason only.
     GroupDelegation,

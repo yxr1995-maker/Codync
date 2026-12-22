@@ -70,7 +70,7 @@ quotes itself.
   (one that passed after seeing the mention isn't asked again). Nobody named,
   and the room turn ends after the round: a member brings a teammate in by naming it, and a
   `(pass)` costs no extra rounds. Members speak one at a time; each round starts one member later.
-- A member's chat in the group lists every tool of its own chat. `message_bot` is refused there on every target route—local bots, network peers, coding-agent sessions and cloud-assistant mailboxes—and asks it to use a group `@` mention instead. A valid `replyTo` in an active two-bot conversation remains a reply. An `@` that names no present member shows a room notice and does not broadcast or fall back to the admin. `send_file` and `publish_artifact` post in the room as the bot's messages, like `send_message` (the artifact is the bot's, in its Library; a file is saved with the bot's, `readFile` reads it from the room). Members @-mention each other ([bot collaboration](bot-collaboration.md)).
+- A member's chat in the group lists every tool of its own chat. Ordinary `message_bot` requests are refused there on every target route—local bots, network peers, coding-agent sessions and cloud-assistant mailboxes—and ask it to use a group `@` mention instead. A valid `replyTo` in an active two-bot conversation remains a reply. The controlled exception is a new, single-hop task to a Codync bot outside the group from the valid administrator (or the lead bot when no administrator is set): [isolated group delegation](bot-collaboration.md#isolated-group-delegation). An `@` that names no present member shows a room notice and does not broadcast or fall back to the admin. `send_file` and `publish_artifact` post in the room as the bot's messages, like `send_message` (the artifact is the bot's, in its Library; a file is saved with the bot's, `readFile` reads it from the room). Members @-mention each other ([bot collaboration](bot-collaboration.md)).
   `follow_up` works and comes back to the group ([follow-ups](follow-ups.md)); `add_task` and the rest of the box's
   tools work as in its own chat ([starting work from a group](#starting-work-from-a-group)). A dropped or failed report
   for a task started here stays in this group while the group and member remain: the host writes a `groupTask` result
@@ -92,7 +92,7 @@ quotes itself.
   chat](bot-collaboration.md#how-a-conversations-session-begins).
   It carries the bot's own chat instructions (`context::render_bot`) with the `GROUP` paragraph in place of the
   own chat's "Other conversations" one: it is the bot's chat in one group, beside its own chat; how turns read; who
-  sees what; `(pass)`; @-mention, not `message_bot`; work and follow-ups come back here; and what to keep in memory
+  sees what; `(pass)`; @-mention, not ordinary `message_bot` (except the controlled isolated delegation outside the group); work and follow-ups come back here; and what to keep in memory
   ([context and memory](context-and-memory.md#memory)). It runs on the bot's own agent and settings, copied from the bot
   before each room turn and as soon as the bot's setup changes (an approval turned to Ask holds at once), with the
   `team` and `routines` servers mounted as in the own chat; it gets computer use and Manage the team when the bot has

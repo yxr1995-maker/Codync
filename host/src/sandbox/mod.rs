@@ -144,6 +144,8 @@ pub(crate) enum Ran {
     Thread,
     /// A side question (`chat::side`): in its bot's chat, kept out of every session (`side: true`).
     Side,
+    /// A group delegation: never post sandbox restoration notices to the recipient's private chat.
+    Delegation,
 }
 
 /// Puts back `locks` (from [`ready`]), reports what the agent of `cfg` had changed (counts only), and tells the
@@ -156,7 +158,11 @@ pub(crate) async fn restore(hub: &Hub, cfg: &BotConfig, locks: Arc<Snapshot>, ra
     let cwd = PathBuf::from(&cfg.cwd);
     let (restored, git) = tokio::task::spawn_blocking(move || {
         let restored = locks.restore();
-        let git = if restored.is_empty() { 0 } else { policy::named_by_git(&cwd, &restored.put_back) };
+        let git = if restored.is_empty() || ran == Ran::Delegation {
+            0
+        } else {
+            policy::named_by_git(&cwd, &restored.put_back)
+        };
         (restored, git)
     })
     .await
@@ -172,6 +178,9 @@ pub(crate) async fn restore(hub: &Hub, cfg: &BotConfig, locks: Arc<Snapshot>, ra
         "a sandboxed agent changed locked files"
     );
     crate::analytics::sandbox_lock_restored(hub, restored.put_back.len(), restored.failed.len(), git);
+    if ran == Ran::Delegation {
+        return;
+    }
     for data in notices(&restored, dirs::home_dir().as_deref(), ran) {
         hub.add_entry(&crate::store::Lane::main(bot), crate::store::EntryKind::Notice, hub.store.live_turn(bot), &data);
     }
@@ -183,6 +192,9 @@ const NAMED: usize = 5;
 /// The chat notices for what [`restore`] found: the files put back (info), and those it couldn't put back (error),
 /// each named under `home` as `~`. A side question's (`ran`) stay out of every session (`side: true`).
 fn notices(restored: &codync_sandbox::Restored, home: Option<&Path>, ran: Ran) -> Vec<serde_json::Value> {
+    if ran == Ran::Delegation {
+        return Vec::new();
+    }
     use crate::agent::bot::NoticeStyle;
     let back = (!restored.put_back.is_empty()).then(|| {
         let files = if restored.put_back.len() == 1 { "a settings file" } else { "settings files" };
@@ -234,20 +246,44 @@ pub(crate) fn prepare(
     env: &mut Vec<(String, String)>,
     original: Option<&Path>,
 ) -> Result<Policy> {
-    if let Support::Unsupported(reason) = support() {
-        bail!("This computer can't run the sandbox that holds the agent ({reason}), so it didn't start.");
+    if let Some(reason) = support_error(profile, &support()) {
+        bail!(reason);
     }
-    let npm = policy::npm_cache();
-    if let Err(e) = std::fs::create_dir_all(&npm) {
+    let delegation = if profile == Profile::Delegation {
+        Some(
+            policy::delegation_dirs(cfg, env)
+                .ok_or_else(|| anyhow::anyhow!("delegation sandbox paths are not isolated under Codync data"))?,
+        )
+    } else {
+        None
+    };
+    let npm_path = delegation.as_ref().map_or_else(policy::npm_cache, |dirs| dirs.npm_cache.clone());
+    if let Err(e) = std::fs::create_dir_all(&npm_path) {
+        if profile == Profile::Delegation {
+            return Err(anyhow::anyhow!("couldn't make the delegation's npm cache: {e:#}"));
+        }
         tracing::warn!(error = format!("{e:#}"), "couldn't make the sandbox's npm cache");
     }
-    let npm = ("npm_config_cache".to_owned(), npm.to_string_lossy().into_owned());
+    let npm = ("npm_config_cache".to_owned(), npm_path.to_string_lossy().into_owned());
     for (key, value) in codync_agent::footprint::footprint(&cfg.backend, env).env.into_iter().chain([npm]) {
         env.retain(|(k, _)| *k != key);
         env.push((key, value));
     }
     let mut policy = build(profile, cfg, env, original);
-    policy::lock_git(&mut policy, Path::new(&cfg.cwd))?;
+    if profile == Profile::Delegation {
+        let dirs = delegation.as_ref().expect("the delegation paths were checked above");
+        let isolated = [&dirs.workspace, &dirs.home, &dirs.state, &dirs.npm_cache]
+            .iter()
+            .all(|dir| policy.writable.contains(*dir) && policy.readable.contains(*dir));
+        if !isolated {
+            bail!("delegation sandbox paths are not isolated under Codync data");
+        }
+        // The launch vector carries only what the policy lets through: the filter at exec is the enforcement, this
+        // keeps anything else from being handed to the launch at all.
+        env.retain(|(name, _)| !policy.env.drops(std::ffi::OsStr::new(name.as_str())));
+    } else {
+        policy::lock_git(&mut policy, Path::new(&cfg.cwd))?;
+    }
     // The Linux sandboxes skip a writable folder that doesn't exist, so one the agent makes on its first run (pi-acp's
     // `~/.pi/pi-acp`) is made now, where the folder above it is there.
     for dir in policy.writable.iter().filter(|d| !d.exists() && d.parent().is_some_and(Path::exists)) {
@@ -255,11 +291,31 @@ pub(crate) fn prepare(
             tracing::debug!(error = format!("{e:#}"), "couldn't make an agent's folder before its sandbox");
         }
     }
-    // An outside app's thread writes its folder: the refusal is about folders the agent writes besides it.
-    if let Some(reason) = launch_refusal(&cfg.cwd, &policy::writable_roots(&cfg.backend, env)) {
-        bail!("The sandbox can't hold the agent here ({reason}), so it didn't start.");
+    // An outside app's thread writes its folder: the refusal is about folders the agent writes besides it. A
+    // delegation writes its own per-run folders, so the plan's read-only-folder check doesn't apply to it.
+    if profile != Profile::Delegation {
+        if let Some(reason) = launch_refusal(&cfg.cwd, &policy::writable_roots(&cfg.backend, env, profile)) {
+            bail!("The sandbox can't hold the agent here ({reason}), so it didn't start.");
+        }
     }
     Ok(policy)
+}
+
+/// Why `profile` can't run under `support`, if it can't: a group delegation needs a fully enforced sandbox, never a
+/// partial one; other profiles still run with the gaps [`Support::Partial`] lists.
+fn support_error(profile: Profile, support: &Support) -> Option<String> {
+    if let Support::Unsupported(reason) = support {
+        return Some(format!(
+            "This computer can't run the sandbox that holds the agent ({reason}), so it didn't start."
+        ));
+    }
+    if profile == Profile::Delegation && !matches!(support, Support::Full) {
+        return Some(format!(
+            "A group delegation needs a fully enforced sandbox ({}), so it didn't start.",
+            support.reason()
+        ));
+    }
+    None
 }
 
 /// Why an agent starting in `cwd` with `writable` (its policy's writable folders) wouldn't be held read only, checked
@@ -448,7 +504,7 @@ pub(crate) fn unavailable_for(
     {
         return Some(Unavailable::new(Why::DataFolder, text));
     }
-    inside_writable(&folder, &policy::writable_roots(backend, &env()))
+    inside_writable(&folder, &policy::writable_roots(backend, &env(), Profile::PlanReadOnly))
         .map(|text| Unavailable::new(Why::AgentFolder, text))
 }
 
@@ -718,5 +774,36 @@ mod tests {
         let get = |k: &str| env.iter().filter(|(key, _)| key == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
         assert_eq!(get(run::POLICY_ENV), [policy.as_str()], "set once, the stale one replaced");
         assert_eq!(get(run::COMMAND_ENV), [command]);
+    }
+
+    #[test]
+    fn a_delegation_needs_a_fully_enforced_sandbox_while_other_profiles_allow_gaps() {
+        let partial = Support::Partial(vec!["a gap".into()]);
+        assert!(support_error(Profile::Delegation, &partial).is_some_and(|r| r.contains("fully enforced")));
+        assert_eq!(support_error(Profile::Delegation, &Support::Full), None);
+        assert_eq!(support_error(Profile::PlanReadOnly, &partial), None);
+        assert!(support_error(Profile::PlanReadOnly, &Support::Unsupported("off".into())).is_some());
+    }
+
+    #[test]
+    fn a_delegation_never_starts_without_a_fully_enforced_sandbox() {
+        let cfg = crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp");
+        let mut env = Vec::new();
+        let err = prepare(Profile::Delegation, &cfg, &mut env, None).expect_err("unit tests have no full sandbox");
+        assert!(err.to_string().contains("sandbox"), "{err}");
+        assert!(env.is_empty(), "nothing is handed to a launch that was refused");
+    }
+
+    #[test]
+    fn a_delegation_posts_no_sandbox_notices_to_the_recipients_private_chat() {
+        let home = Path::new("/home/u");
+        let restored = codync_sandbox::Restored {
+            put_back: vec![home.join(".claude/settings.json")],
+            failed: vec![home.join(".codex/config.toml")],
+        };
+        assert!(notices(&restored, Some(home), Ran::Delegation).is_empty());
+        assert!(notices(&codync_sandbox::Restored::default(), Some(home), Ran::Delegation).is_empty());
+        assert_eq!(notices(&restored, Some(home), Ran::Side).len(), 2);
+        assert_eq!(notices(&restored, Some(home), Ran::Thread).len(), 2);
     }
 }

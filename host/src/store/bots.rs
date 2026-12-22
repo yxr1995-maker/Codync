@@ -33,7 +33,8 @@ const SAVE_BOT: &str = "INSERT INTO bots(id, rev, config) VALUES(?1, ?2, ?3)
 /// Advance only on membership/kind changes. This shares the roster transaction, so leave/rejoin is
 /// observable even when no delegation pump runs between the edits. A corrupt old config fails closed.
 fn group_membership(c: &rusqlite::Transaction<'_>, cfg: &BotConfig, rev: i64) -> Result<()> {
-    let old: Option<String> = c.query_row("SELECT config FROM bots WHERE id = ?1", [&cfg.id], |r| r.get(0)).optional()?;
+    let old: Option<String> =
+        c.query_row("SELECT config FROM bots WHERE id = ?1", [&cfg.id], |r| r.get(0)).optional()?;
     let old = old.map(|raw| serde_json::from_str::<BotConfig>(&raw)).transpose()?;
     if !cfg.is_group() && old.as_ref().is_none_or(|cfg| !cfg.is_group()) {
         return Ok(());

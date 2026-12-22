@@ -76,11 +76,23 @@ impl Fixture {
             delivered: false,
         }
     }
-}
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).unwrap();
+    fn remote_row(&self) -> Record {
+        Record {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            back: Back::Remote {
+                network: "network".into(),
+                computer: "computer".into(),
+                sender: "sender".into(),
+                recipient: endpoint("c"),
+            },
+            target: Target::Local { bot: "c".into() },
+            brief: "self-contained remote task".into(),
+            phase: Phase::Queued,
+            result: None,
+            created_at: now_ms(),
+            delivered: false,
+        }
     }
 }
 
@@ -164,4 +176,97 @@ async fn results_are_public_idempotent_not_private_mail() {
         assert!(super::super::conversation::take_news(&f.hub.store, chat).is_none());
     }
     assert!(f.hub.store.bots().unwrap().iter().all(|row| row.config.conversation.is_none()));
+}
+
+#[test]
+fn duplicate_remote_request_is_idempotent_and_changed_body_is_rejected() {
+    let f = Fixture::new();
+    let row = f.remote_row();
+    assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Start);
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), row);
+
+    let mut duplicate = row.clone();
+    duplicate.created_at += 1;
+    duplicate.phase = Phase::Completed;
+    duplicate.result = Some("other result".into());
+    assert_eq!(transport::save_request(&f.hub, &duplicate).unwrap(), transport::RequestDisposition::Duplicate);
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), row);
+
+    let mut changed = row.clone();
+    changed.brief = "changed task".into();
+    assert_eq!(
+        transport::save_request(&f.hub, &changed).unwrap_err().to_string(),
+        "group task body changed after it was saved"
+    );
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), row);
+
+    let mut empty = row.clone();
+    empty.brief.clear();
+    let error = transport::save_request(&f.hub, &empty).unwrap_err().to_string();
+    assert!(error.contains("message must be nonempty"), "{error}");
+    let mut oversized = row.clone();
+    oversized.brief = "x".repeat(super::super::MAX_MESSAGE_BYTES + 1);
+    let error = transport::save_request(&f.hub, &oversized).unwrap_err().to_string();
+    assert!(error.contains("message must be nonempty"), "{error}");
+
+    let mut rebound = row.clone();
+    rebound.target = Target::Local { bot: "a".into() };
+    assert_eq!(transport::save_request(&f.hub, &rebound).unwrap_err().to_string(), "request identity is already bound");
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), row);
+}
+
+#[test]
+fn duplicate_remote_terminal_result_preserves_result_and_does_not_duplicate_notice() {
+    let f = Fixture::new();
+    let mut row = f.row();
+    row.target = Target::Remote {
+        network: "network".into(),
+        computer: "computer".into(),
+        agent: "recipient".into(),
+        sender: "sender".into(),
+    };
+    assert!(save_new(&f.hub, &row).unwrap());
+    assert!(finish(&f.hub, &row.id, Phase::Completed, "canonical result").unwrap());
+    let notices_before = f.hub.store.history("delegation-room", i64::MAX, 100).unwrap();
+    assert_eq!(notices_before.len(), 1);
+
+    transport::receive_result(&f.hub, &row.id, Phase::Completed, "late duplicate body").unwrap();
+    let saved = load(&f.hub, &row.id).unwrap().unwrap();
+    assert_eq!(saved.phase, Phase::Completed);
+    assert_eq!(saved.result.as_deref(), Some("canonical result"));
+    assert!(saved.delivered);
+    for invalid in [String::new(), "x".repeat(super::super::MAX_MESSAGE_BYTES + 1)] {
+        assert!(transport::receive_result(&f.hub, &row.id, Phase::Failed, &invalid).is_err());
+        assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), saved);
+    }
+    transport::receive_result(&f.hub, &row.id, Phase::Completed, "another duplicate").unwrap();
+    transport::receive_result(&f.hub, &row.id, Phase::Failed, "conflicting terminal result").unwrap();
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), saved);
+    assert_eq!(f.hub.store.history("delegation-room", i64::MAX, 100).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_ignores_brief_and_tombstone_blocks_a_later_request() {
+    let f = Fixture::new();
+    let row = f.remote_row();
+    assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Start);
+    transport::receive_cancel(&f.hub, &row.id, row.back.clone(), "c".into()).unwrap();
+    let cancelled = load(&f.hub, &row.id).unwrap().unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled);
+    assert_eq!(cancelled.brief, row.brief);
+    assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Duplicate);
+    assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), cancelled);
+
+    let delayed = f.remote_row();
+    transport::receive_cancel(&f.hub, &delayed.id, delayed.back.clone(), "c".into()).unwrap();
+    let tombstone = load(&f.hub, &delayed.id).unwrap().unwrap();
+    assert_eq!(tombstone.phase, Phase::Cancelled);
+    assert_eq!(tombstone.brief, "");
+    assert_eq!(
+        transport::save_request(&f.hub, &delayed).unwrap_err().to_string(),
+        "group task body changed after it was saved"
+    );
+    assert_eq!(load(&f.hub, &delayed.id).unwrap().unwrap(), tombstone);
+    transport::receive_cancel(&f.hub, &delayed.id, delayed.back.clone(), "c".into()).unwrap();
+    assert_eq!(load(&f.hub, &delayed.id).unwrap().unwrap(), tombstone);
 }

@@ -7,7 +7,7 @@ use crate::chat::side::cards::{Outcome, Waiting};
 use crate::hub::Hub;
 use crate::sandbox::Profile;
 use crate::store::BotConfig;
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail};
 use codync_agent::acp::{self, Acp, Incoming};
 use codync_agent::events::{Event, Update};
 use codync_agent::modes::{Modes, Switch};
@@ -44,18 +44,8 @@ pub async fn side(hub: &Arc<Hub>, cfg: &BotConfig, system: &str, user: &str, pro
     job(hub, cfg, system, user, Job::Side(profile)).await
 }
 
-/// Runs a group delegation only when the dedicated isolated runner is available.
-/// It deliberately refuses to reuse the ordinary background/side jobs: those can see the
-/// recipient's workspace or launch environment. Until the isolated runner is wired, fail closed.
-pub async fn delegation(_hub: &Arc<Hub>, cfg: &BotConfig, _user: &str, _request_id: &str) -> Result<String> {
-    ensure!(cfg.command.as_deref().is_none_or(str::is_empty), "group delegation refuses custom commands");
-    match crate::sandbox::support() {
-        codync_sandbox::Support::Full => {
-            bail!("dedicated group delegation runner is not available")
-        }
-        support => bail!("group delegation requires a fully enforced sandbox: {}", support.reason()),
-    }
-}
+mod delegation;
+pub(crate) use delegation::{run as delegation, stop as stop_delegation};
 
 /// Which model a background job runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

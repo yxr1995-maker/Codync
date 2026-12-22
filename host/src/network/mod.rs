@@ -742,17 +742,19 @@ pub fn publish(hub: &Hub) {
     let (offered, kept_off): (Vec<_>, Vec<_>) = bots.iter().partition(|b| b.offered_to_network);
     let task_endpoints: Vec<_> = offered
         .iter()
-        .filter_map(|b| handles.handle(&b.id).map(|id| {
-            (
-                Agent {
-                    id: crate::chat::team::delegation::endpoint(&id),
-                    name: "isolated group delegation".into(),
-                    about: "Versioned single-hop group task endpoint".into(),
-                    kind: AgentKind::Other,
-                },
-                Reach::App,
-            )
-        }))
+        .filter_map(|b| {
+            handles.handle(&b.id).map(|id| {
+                (
+                    Agent {
+                        id: crate::chat::team::delegation::endpoint(&id),
+                        name: "isolated group delegation".into(),
+                        about: "Versioned single-hop group task endpoint".into(),
+                        kind: AgentKind::Other,
+                    },
+                    Reach::App,
+                )
+            })
+        })
         .collect();
     let agents: Vec<(Agent, Reach)> = offered
         .into_iter()
@@ -776,7 +778,8 @@ pub fn publish(hub: &Hub) {
             (agent, Reach::Mailbox { session: s.key.clone() })
         });
         slot.node.set_managers(managers.clone());
-        slot.node.set_agents(agents.iter().cloned().chain(task_endpoints.iter().cloned()).chain(opened).collect::<Vec<_>>());
+        slot.node
+            .set_agents(agents.iter().cloned().chain(task_endpoints.iter().cloned()).chain(opened).collect::<Vec<_>>());
     }
 }
 
