@@ -55,7 +55,7 @@ pub(super) fn resolve(hub: &Hub, target: &crate::network::Target, source: &str) 
     })
 }
 
-fn meta(op: Operation) -> serde_json::Value {
+fn meta(op: &Operation) -> serde_json::Value {
     json!({"groupDelegationV1": op})
 }
 
@@ -63,7 +63,7 @@ pub(super) async fn send_request(hub: &Arc<Hub>, row: &Record) -> Result<()> {
     let Target::Remote { network, computer, agent, sender } = &row.target else { return Ok(()) };
     let slot = hub.network.slot(Some(network))?;
     let mut letter = Letter::new(sender, Address { agent: endpoint(agent), computer: computer.clone() }, &row.brief)
-        .meta(meta(Operation::Request));
+        .meta(meta(&Operation::Request));
     letter.id.clone_from(&row.id);
     // A queued/offline request retains exactly this id and destination on every pump/restart.
     if let Err(error) = slot.node.send(letter).await {
@@ -77,7 +77,7 @@ pub(super) async fn send_cancel(hub: &Arc<Hub>, row: &Record) -> Result<()> {
     let Target::Remote { network, computer, agent, sender } = &row.target else { return Ok(()) };
     let slot = hub.network.slot(Some(network))?;
     let mut letter = Letter::new(sender, Address { agent: endpoint(agent), computer: computer.clone() }, "")
-        .meta(meta(Operation::Cancel { request: row.id.clone() }));
+        .meta(meta(&Operation::Cancel { request: row.id.clone() }));
     letter.id = format!("{}-cancel", row.id);
     let result = slot.node.send(letter).await;
     if matches!(result, Ok(Sent::Delivered)) {
@@ -100,7 +100,7 @@ pub(super) async fn send_result(hub: &Arc<Hub>, row: &Record) -> Result<()> {
         Address { agent: endpoint(sender), computer: computer.clone() },
         row.result.as_deref().unwrap_or_default(),
     )
-    .meta(meta(Operation::Result { request: row.id.clone(), phase: row.phase }));
+    .meta(meta(&Operation::Result { request: row.id.clone(), phase: row.phase }));
     letter.id = format!("{}-result", row.id);
     if matches!(slot.node.send(letter).await, Ok(Sent::Delivered)) {
         super::mark_delivered(hub, &row.id, row.phase)?;
@@ -161,7 +161,7 @@ pub(crate) fn take(hub: &Arc<Hub>, network: &str, m: &Message) -> Result<()> {
             };
             ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid task identity");
             if cancelled {
-                receive_cancel(hub, &id, back, bot)?;
+                receive_cancel(hub, &id, &back, &bot)?;
                 return Ok(());
             }
             let row = Record {
@@ -241,13 +241,13 @@ pub(super) fn cancel_disposition(existing: Option<&Record>) -> CancelDisposition
     }
 }
 
-pub(super) fn receive_cancel(hub: &Hub, id: &str, back: Back, bot: String) -> Result<()> {
-    let target = Target::Local { bot: bot.clone() };
+pub(super) fn receive_cancel(hub: &Hub, id: &str, back: &Back, bot: &str) -> Result<()> {
+    let target = Target::Local { bot: bot.to_owned() };
     let changed = hub.store.with_immediate(|tx| {
         let old =
             tx.query_row("SELECT v FROM kv WHERE k = ?1", [super::key(id)], |r| r.get::<_, String>(0)).optional()?;
         let Some(old) = old else {
-            let row = tombstone(id, back.clone(), bot.clone());
+            let row = tombstone(id, back.clone(), bot.to_owned());
             if tx.execute(
                 "INSERT OR IGNORE INTO kv(k, v) VALUES (?1, ?2)",
                 (super::key(id), serde_json::to_string(&row)?),
@@ -258,7 +258,7 @@ pub(super) fn receive_cancel(hub: &Hub, id: &str, back: Back, bot: String) -> Re
             // A uniqueness race must still validate the stored winner before changing it.
             let winner: String = tx.query_row("SELECT v FROM kv WHERE k = ?1", [super::key(id)], |r| r.get(0))?;
             let mut row: Record = serde_json::from_str(&winner)?;
-            ensure!(row.back == back && row.target == target, "request identity is already bound");
+            ensure!(row.back == *back && row.target == target, "request identity is already bound");
             if cancel_disposition(Some(&row)) != CancelDisposition::Finish {
                 return Ok(None);
             }
@@ -274,7 +274,7 @@ pub(super) fn receive_cancel(hub: &Hub, id: &str, back: Back, bot: String) -> Re
             return Ok(Some(row));
         };
         let mut row: Record = serde_json::from_str(&old)?;
-        ensure!(row.back == back && row.target == target, "request identity is already bound");
+        ensure!(row.back == *back && row.target == target, "request identity is already bound");
         if cancel_disposition(Some(&row)) != CancelDisposition::Finish {
             return Ok(None);
         }

@@ -167,7 +167,7 @@ fn canonical_recipient(hub: &Hub, to: &str) -> Result<Recipient> {
             let (handle, _) = crate::network::split_address(&id);
             Ok(Recipient::Here(hub.network.bot_for(handle).unwrap_or(id)))
         }
-        remote => Ok(remote),
+        remote @ Recipient::There(_) => Ok(remote),
     }
 }
 
@@ -339,12 +339,9 @@ async fn start(hub: &Arc<Hub>, row: Record) -> Result<()> {
     match &row.target {
         Target::Remote { .. } => transport::send_request(hub, &row).await,
         Target::Local { bot } => {
-            let cfg = match super::visible_bot(hub, bot) {
-                Ok(cfg) => cfg,
-                Err(_) => {
-                    finish(hub, &row.id, Phase::Failed, "The recipient is no longer available.")?;
-                    return Ok(());
-                }
+            let Ok(cfg) = super::visible_bot(hub, bot) else {
+                finish(hub, &row.id, Phase::Failed, "The recipient is no longer available.")?;
+                return Ok(());
             };
             let Some(row) = change(hub, &row.id, |r| {
                 if r.phase != Phase::Queued {

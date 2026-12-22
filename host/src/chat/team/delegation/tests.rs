@@ -77,7 +77,7 @@ impl Fixture {
         }
     }
 
-    fn remote_row(&self) -> Record {
+    fn remote_row() -> Record {
         Record {
             id: uuid::Uuid::new_v4().simple().to_string(),
             back: Back::Remote {
@@ -181,7 +181,7 @@ async fn results_are_public_idempotent_not_private_mail() {
 #[test]
 fn duplicate_remote_request_is_idempotent_and_changed_body_is_rejected() {
     let f = Fixture::new();
-    let row = f.remote_row();
+    let row = Fixture::remote_row();
     assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Start);
     assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), row);
 
@@ -248,17 +248,17 @@ fn duplicate_remote_terminal_result_preserves_result_and_does_not_duplicate_noti
 #[tokio::test]
 async fn cancel_ignores_brief_and_tombstone_blocks_a_later_request() {
     let f = Fixture::new();
-    let row = f.remote_row();
+    let row = Fixture::remote_row();
     assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Start);
-    transport::receive_cancel(&f.hub, &row.id, row.back.clone(), "c".into()).unwrap();
+    transport::receive_cancel(&f.hub, &row.id, &row.back, "c").unwrap();
     let cancelled = load(&f.hub, &row.id).unwrap().unwrap();
     assert_eq!(cancelled.phase, Phase::Cancelled);
     assert_eq!(cancelled.brief, row.brief);
     assert_eq!(transport::save_request(&f.hub, &row).unwrap(), transport::RequestDisposition::Duplicate);
     assert_eq!(load(&f.hub, &row.id).unwrap().unwrap(), cancelled);
 
-    let delayed = f.remote_row();
-    transport::receive_cancel(&f.hub, &delayed.id, delayed.back.clone(), "c".into()).unwrap();
+    let delayed = Fixture::remote_row();
+    transport::receive_cancel(&f.hub, &delayed.id, &delayed.back, "c").unwrap();
     let tombstone = load(&f.hub, &delayed.id).unwrap().unwrap();
     assert_eq!(tombstone.phase, Phase::Cancelled);
     assert_eq!(tombstone.brief, "");
@@ -267,6 +267,6 @@ async fn cancel_ignores_brief_and_tombstone_blocks_a_later_request() {
         "group task body changed after it was saved"
     );
     assert_eq!(load(&f.hub, &delayed.id).unwrap().unwrap(), tombstone);
-    transport::receive_cancel(&f.hub, &delayed.id, delayed.back.clone(), "c".into()).unwrap();
+    transport::receive_cancel(&f.hub, &delayed.id, &delayed.back, "c").unwrap();
     assert_eq!(load(&f.hub, &delayed.id).unwrap().unwrap(), tombstone);
 }

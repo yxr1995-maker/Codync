@@ -54,7 +54,7 @@ pub fn acting_as(hub: &Hub, bot: &str, what: &str) -> Result<String> {
             .and_then(|group| crate::chat::team::conversation::get(&hub.store, group));
         if what == MESSAGE_BOT && conversation.is_none() {
             // Authorization is rechecked at team dispatch; split into the task-only route here.
-            crate::chat::team::delegation::authorize(hub, bot, &cfg.owner())?;
+            crate::chat::team::delegation::authorize(hub, bot, cfg.owner())?;
             return Ok(cfg.owner().to_owned());
         }
         return Ok(cfg.owner().to_owned());

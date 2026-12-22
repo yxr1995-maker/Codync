@@ -192,10 +192,10 @@ const NAMED: usize = 5;
 /// The chat notices for what [`restore`] found: the files put back (info), and those it couldn't put back (error),
 /// each named under `home` as `~`. A side question's (`ran`) stay out of every session (`side: true`).
 fn notices(restored: &codync_sandbox::Restored, home: Option<&Path>, ran: Ran) -> Vec<serde_json::Value> {
+    use crate::agent::bot::NoticeStyle;
     if ran == Ran::Delegation {
         return Vec::new();
     }
-    use crate::agent::bot::NoticeStyle;
     let back = (!restored.put_back.is_empty()).then(|| {
         let files = if restored.put_back.len() == 1 { "a settings file" } else { "settings files" };
         let text = format!(
@@ -293,10 +293,10 @@ pub(crate) fn prepare(
     }
     // An outside app's thread writes its folder: the refusal is about folders the agent writes besides it. A
     // delegation writes its own per-run folders, so the plan's read-only-folder check doesn't apply to it.
-    if profile != Profile::Delegation {
-        if let Some(reason) = launch_refusal(&cfg.cwd, &policy::writable_roots(&cfg.backend, env, profile)) {
-            bail!("The sandbox can't hold the agent here ({reason}), so it didn't start.");
-        }
+    if profile != Profile::Delegation
+        && let Some(reason) = launch_refusal(&cfg.cwd, &policy::writable_roots(&cfg.backend, env, profile))
+    {
+        bail!("The sandbox can't hold the agent here ({reason}), so it didn't start.");
     }
     Ok(policy)
 }
@@ -801,8 +801,11 @@ mod tests {
             put_back: vec![home.join(".claude/settings.json")],
             failed: vec![home.join(".codex/config.toml")],
         };
-        assert!(notices(&restored, Some(home), Ran::Delegation).is_empty());
-        assert!(notices(&codync_sandbox::Restored::default(), Some(home), Ran::Delegation).is_empty());
+        assert_eq!(notices(&restored, Some(home), Ran::Delegation), [] as [serde_json::Value; 0]);
+        assert_eq!(
+            notices(&codync_sandbox::Restored::default(), Some(home), Ran::Delegation),
+            [] as [serde_json::Value; 0]
+        );
         assert_eq!(notices(&restored, Some(home), Ran::Side).len(), 2);
         assert_eq!(notices(&restored, Some(home), Ran::Thread).len(), 2);
     }

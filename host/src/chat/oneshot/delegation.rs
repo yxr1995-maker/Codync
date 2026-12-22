@@ -209,7 +209,7 @@ async fn execute(
                 );
             }
             grants.held_by(&acp);
-            let result = async {
+            async {
                 let metadata = codync_agent::acp::claude::job_meta(SYSTEM, serde_json::Map::new(), None);
                 let response = acp
                     .request("session/new", json!({"cwd": isolated.cwd, "mcpServers": [], "_meta": metadata}))
@@ -253,8 +253,7 @@ async fn execute(
                 }
                 reply(answer, out)
             }
-            .await;
-            result
+            .await
         }
         .await;
         acp.kill().await;

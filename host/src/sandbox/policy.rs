@@ -228,10 +228,10 @@ fn delegation_dirs_under(data: &Path, workspace: &Path, env: &[(String, String)]
     for (key, leaf) in
         [("XDG_CONFIG_HOME", "xdg-config"), ("XDG_CACHE_HOME", "xdg-cache"), ("XDG_STATE_HOME", "xdg-state")]
     {
-        if let Some(path) = value(key) {
-            if real(&path) != state.join(leaf) {
-                return None;
-            }
+        if let Some(path) = value(key)
+            && real(&path) != state.join(leaf)
+        {
+            return None;
         }
     }
     Some(DelegationDirs { workspace, home, state, npm_cache })
@@ -841,7 +841,7 @@ mod tests {
         let extra: Vec<_> = policy
             .writable
             .iter()
-            .filter(|path| !expected.iter().any(|dir| *dir == *path) && !temp.iter().any(|dir| dir == *path))
+            .filter(|path| !expected.contains(path) && !temp.iter().any(|dir| dir == *path))
             .collect();
         assert!(extra.is_empty(), "unexpected writable paths: {extra:?}");
     }
