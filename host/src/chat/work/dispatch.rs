@@ -188,9 +188,13 @@ pub(super) fn thread_state(hub: &Hub, thread: &str, over: Option<&str>) -> Threa
 
 /// What `cfg`'s waiting tasks can count on now. `tasks`: its box.
 pub(super) fn capacity(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>) -> Capacity {
-    let stopping = stopping(hub, cfg, tasks, over);
-    let running = tasks::working(tasks) + stopping;
-    let free = seats_left(cfg, tasks, stopping);
+    capacity_in_pool(hub, cfg, tasks, over, true)
+}
+
+pub(super) fn capacity_in_pool(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>, own: bool) -> Capacity {
+    let stopping = stopping_in_pool(hub, cfg, tasks, over, own);
+    let running = tasks.iter().filter(|task| task.chat.is_own() == own && task.status.live()).count() + stopping;
+    let free = seats_left(cfg, tasks, stopping, own);
     // A turn the last host process left cut off is resumed by the bot's actor: it runs, though nothing says so yet.
     // A card left open past the chat's turn runs nothing.
     let chat_free = over == Some(cfg.id.as_str())
@@ -214,25 +218,27 @@ pub(super) fn guarded_agent(hub: &Hub, cfg: &BotConfig) -> String {
 
 /// How many more of `cfg`'s threads may work at once now (`tasks`: its box), past those working or still stopping.
 pub(super) fn free_seats(hub: &Hub, cfg: &BotConfig, tasks: &[Task]) -> usize {
-    seats_left(cfg, tasks, stopping(hub, cfg, tasks, None))
+    capacity_in_pool(hub, cfg, tasks, None, true).free
 }
 
-/// `cfg`'s threads told to stop (their task stopped, gave way or was replaced) whose turn still runs: each still
-/// works until it ends. `over`: the turn that just ended, which runs no more.
-fn stopping(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>) -> usize {
+/// Threads with no remaining task still hold the seat of the pool they were started from.
+fn stopping_in_pool(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>, own: bool) -> usize {
     of(&hub.store, &cfg.id)
         .iter()
-        .filter(|thread| tasks::of_thread(tasks, &thread.id).is_none() && turn_runs(hub, &thread.id, over))
+        .filter(|thread| {
+            thread.group_origin.is_some() != own
+                && tasks::of_thread(tasks, &thread.id).is_none()
+                && turn_runs(hub, &thread.id, over)
+        })
         .count()
 }
 
-/// The seats under `cfg`'s ceiling no task and none of its `stopping` threads takes. A thread waiting on the user (a
-/// card, a sign-in) keeps its seat: its answer would take it past the ceiling. No ceiling (`maxThreads` null or 0):
-/// every waiting task may start.
-fn seats_left(cfg: &BotConfig, tasks: &[Task], stopping: usize) -> usize {
-    cfg.max_threads
-        .filter(|&most| most > 0)
-        .map_or(usize::MAX, |most| usize::from(most).saturating_sub(tasks::in_seats(tasks) + stopping))
+/// The remaining seats under this pool's ceiling. No ceiling (`maxThreads` null or 0) is unlimited.
+fn seats_left(cfg: &BotConfig, tasks: &[Task], stopping: usize, own: bool) -> usize {
+    cfg.max_threads.filter(|&most| most > 0).map_or(usize::MAX, |most| {
+        usize::from(most)
+            .saturating_sub(tasks::in_seats(tasks, if own { tasks::Pool::Own } else { tasks::Pool::Group }) + stopping)
+    })
 }
 
 /// What the usage guard did (`usage_guard`'s `action`).
@@ -369,7 +375,7 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
     let mut plan = Plan::default();
     // A run whose routine was paused or deleted while it waited, a request the last host process took with it.
     tasks.retain(|i| i.status != Status::Waiting || !sources::withdrawn(hub, i));
-    let seated = tasks::in_seats(tasks);
+    let seated = [tasks::in_seats(tasks, tasks::Pool::Own), tasks::in_seats(tasks, tasks::Pool::Group)];
     let initial_recovery_epoch = hub.concurrency.recovery_epoch();
     let mut planned_folders: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut deferred_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -378,18 +384,25 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
     let mut deferred_by_governor = false;
 
     loop {
-        let capacity = capacity(hub, cfg, tasks, over);
         let standings = {
             let all: &[Task] = tasks;
-            standings(
-                all,
-                &capacity,
-                |thread| thread_state(hub, thread, over),
-                |task| deferred_ids.contains(&task.id) || held(hub, task) || super::plan::held(all, task),
-            )
+            let mut grouped = Vec::new();
+            for own in [true, false] {
+                let pool: Vec<Task> = all.iter().filter(|task| task.chat.is_own() == own).cloned().collect();
+                let capacity = capacity_in_pool(hub, cfg, all, over, own);
+                grouped.extend(standings(
+                    &pool,
+                    &capacity,
+                    |thread| thread_state(hub, thread, over),
+                    |task| deferred_ids.contains(&task.id) || held(hub, task) || super::plan::held(all, task),
+                ));
+            }
+            grouped.sort_by_key(|(id, _)| all.iter().find(|task| task.id == *id).map_or(i64::MAX, |task| task.order));
+            grouped
         };
         let mut deferred_this_round = false;
         let mut has_seat_waiter = false;
+        let mut seat_waiter_by_pool = [false; 2];
         for (id, standing) in standings {
             if standing == Standing::Wait(Wait::Usage)
                 && let Some(task) = tasks.iter_mut().find(|i| i.id == id && !i.usage_held)
@@ -399,6 +412,9 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
             }
             if matches!(standing, Standing::Wait(Wait::Next | Wait::Behind { .. })) && !deferred_ids.contains(&id) {
                 has_seat_waiter = true;
+                if let Some(task) = tasks.iter().find(|task| task.id == id) {
+                    seat_waiter_by_pool[usize::from(!task.chat.is_own())] = true;
+                }
             }
             if matches!(standing, Standing::Wait(_)) {
                 continue;
@@ -507,12 +523,18 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
                 plan.start.push((thread, task.clone()));
             }
         }
-        if !deferred_this_round || !has_seat_waiter {
+        if !deferred_this_round || !has_seat_waiter || !seat_waiter_by_pool.into_iter().any(|waiting| waiting) {
             break;
         }
     }
-    if let Some(over) = seated_past(seated, tasks::in_seats(tasks), cfg.max_threads) {
-        tasks::note_over_ceiling(hub, over, tasks::OverCeiling::Dispatch);
+    for (before, own) in seated.into_iter().zip([true, false]) {
+        if let Some(over) = seated_past(
+            before,
+            tasks::in_seats(tasks, if own { tasks::Pool::Own } else { tasks::Pool::Group }),
+            cfg.max_threads,
+        ) {
+            tasks::note_over_ceiling(hub, over, tasks::OverCeiling::Dispatch);
+        }
     }
     plan.settle = worktree::over(tasks, |thread| turn_runs(hub, thread, over));
     for thread in of(&hub.store, &cfg.id) {
@@ -770,6 +792,84 @@ mod tests {
 
     fn of(standings: &[(String, Standing)]) -> Vec<(&str, &Standing)> {
         standings.iter().map(|(id, s)| (id.as_str(), s)).collect()
+    }
+
+    fn in_group(mut task: Task, id: &str) -> Task {
+        task.chat = TaskChat::Group(FromGroup { id: id.into(), name: id.into() });
+        task
+    }
+
+    #[test]
+    fn own_and_group_have_independent_seats_and_queue_positions() {
+        let hub = hub();
+        let cfg = BotConfig { max_threads: Some(1), ..bot("member", "Member", "/tmp") };
+        let tasks = [
+            task("own", Status::Working, 0),
+            task("o1", Status::Waiting, 1),
+            in_group(task("g1", Status::Waiting, 2), "a"),
+            in_group(task("g2", Status::Waiting, 3), "b"),
+            task("o2", Status::Waiting, 4),
+        ];
+        let own = tasks.iter().filter(|task| task.chat.is_own()).cloned().collect::<Vec<_>>();
+        let group = tasks.iter().filter(|task| !task.chat.is_own()).cloned().collect::<Vec<_>>();
+        let own_rows = stand(&own, capacity_in_pool(&hub, &cfg, &tasks, None, true), ThreadState::Gone);
+        let group_rows = stand(&group, capacity_in_pool(&hub, &cfg, &tasks, None, false), ThreadState::Gone);
+        assert_eq!(
+            of(&own_rows),
+            [("o1", &Standing::Wait(Wait::Next)), ("o2", &Standing::Wait(Wait::Behind { ahead: 1 }))]
+        );
+        assert_eq!(of(&group_rows), [("g1", &Standing::Start), ("g2", &Standing::Wait(Wait::Next)),]);
+        assert_eq!(capacity_in_pool(&hub, &cfg, &tasks, None, true).free, 0, "group tasks do not consume the own seat");
+        assert_eq!(
+            capacity_in_pool(&hub, &cfg, &tasks, None, false).free,
+            1,
+            "own tasks do not consume the group seat"
+        );
+    }
+
+    #[test]
+    fn mixed_own_and_group_tasks_compete_for_one_global_slot() {
+        let env_lock = crate::concurrency::TEST_ENV_LOCK.locked();
+        let _env = crate::concurrency::EnvGuard::set(&env_lock, crate::concurrency::ENV_GLOBAL_MAX, Some("1"));
+        let dir = std::env::temp_dir().join(format!("codync-dispatch-mixed-global-{}", uuid::Uuid::new_v4()));
+        let own_dir = dir.join("own");
+        let group_dir = dir.join("group");
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        std::fs::create_dir_all(&group_dir).expect("mkdir group");
+        let hub = hub();
+        hub.concurrency.set_honor_env_overrides(true);
+        let cfg = BotConfig { max_threads: Some(1), ..bot("mixed", "Mixed", dir.to_str().expect("dir str")) };
+        hub.store.save_bot(&cfg).expect("saved bot");
+        let mut group = in_group(task("group", Status::Waiting, 1), "room");
+        group.setup.cwd = Some(group_dir.to_string_lossy().into_owned());
+        let own = Task {
+            setup: Setup { cwd: Some(own_dir.to_string_lossy().into_owned()), ..Setup::default() },
+            ..task("own", Status::Waiting, 0)
+        };
+        hub.store
+            .kv_set(&format!("{}mixed", tasks::PREFIX), &serde_json::to_string(&[own, group]).expect("json"))
+            .expect("saved tasks");
+
+        let planned = tasks::change(&hub, "mixed", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.iter().map(|(_, task)| task.id.as_str()).collect::<Vec<_>>(), ["own"]);
+        assert_eq!(
+            tasks::load(&hub.store, "mixed").iter().find(|task| task.id == "group").map(|task| task.status),
+            Some(Status::Waiting)
+        );
+        assert_eq!(hub.concurrency.status().active_count, 0, "planning never leases a global slot");
+
+        // Once the admitted own turn has acquired the only global slot, the group side must wait;
+        // releasing that slot must let the other bucket through on the next dispatch pass.
+        let own_permit = hub
+            .concurrency
+            .try_acquire(crate::concurrency::Priority::P0Foreground, &crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+            .expect("the admitted own turn takes the only global slot");
+        let blocked = tasks::change(&hub, "mixed", |tasks| plan(&hub, &cfg, tasks, None)).expect("blocked plan");
+        assert!(blocked.start.is_empty(), "group work waits while own work holds global cap 1");
+        drop(own_permit);
+        let admitted = tasks::change(&hub, "mixed", |tasks| plan(&hub, &cfg, tasks, None)).expect("released plan");
+        assert_eq!(admitted.start.iter().map(|(_, task)| task.id.as_str()).collect::<Vec<_>>(), ["group"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

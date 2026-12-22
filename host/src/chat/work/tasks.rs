@@ -113,7 +113,21 @@ pub enum TaskChat {
     Group(FromGroup),
 }
 
+/// All groups of a bot share one thread ceiling, separate from the bot's private work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pool {
+    Own,
+    Group,
+}
+
 impl TaskChat {
+    pub(super) const fn pool(&self) -> Pool {
+        match self {
+            Self::Own => Pool::Own,
+            Self::Group(_) => Pool::Group,
+        }
+    }
+
     pub const fn group(&self) -> Option<&FromGroup> {
         match self {
             Self::Group(group) => Some(group),
@@ -807,8 +821,8 @@ pub(super) fn last(tasks: &[Task]) -> i64 {
 }
 
 /// How many of `tasks` a thread works on.
-pub(super) fn working(tasks: &[Task]) -> usize {
-    tasks.iter().filter(|i| i.status == Status::Working).count()
+pub(super) fn working(tasks: &[Task], pool: Pool) -> usize {
+    tasks.iter().filter(|i| i.chat.pool() == pool && i.status.live()).count()
 }
 
 /// Why more of a bot's work than its `maxThreads` takes seats (`work_over_ceiling`'s `cause`).
@@ -845,10 +859,9 @@ pub(super) fn note_over_ceiling(hub: &Hub, over: usize, cause: OverCeiling) {
     );
 }
 
-/// The working tasks of `tasks` that take one of the bot's seats under `maxThreads`: all but threads the user started.
-/// One whose thread waits on the user (a card, a sign-in) keeps its seat.
-pub(super) fn in_seats(tasks: &[Task]) -> usize {
-    tasks.iter().filter(|i| i.status == Status::Working && i.source.seated()).count()
+/// Working tasks that take a seat in the private or shared group pool. User-started threads take no seat.
+pub(super) fn in_seats(tasks: &[Task], pool: Pool) -> usize {
+    tasks.iter().filter(|task| task.chat.pool() == pool && task.status.live() && task.source.seated()).count()
 }
 
 /// The task `id`.

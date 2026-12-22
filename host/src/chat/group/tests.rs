@@ -1460,6 +1460,14 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
     hub.store.save_bot(&member).unwrap();
     crate::chat::work::put_working_for_test(&hub.store, "a", "thread-busy");
     let _busy_rx = hub.attach_bot_for_test("thread-busy");
+    // Private and group work have separate ceilings; occupy the group seat explicitly so this test still exercises
+    // queued group work rather than relying on the private task to block it.
+    let mut tasks: Vec<Value> = serde_json::from_str(&hub.store.kv_get("work.a").unwrap()).unwrap();
+    tasks.push(json!({
+        "id": "group-busy", "title": "Group work", "brief": "x", "status": "working", "order": 0,
+        "createdAt": 0, "thread": "group-thread", "chat": {"group": {"id": "g", "name": "Crew"}}
+    }));
+    hub.store.kv_set("work.a", &serde_json::to_string(&tasks).unwrap()).unwrap();
     let group: BotConfig =
         serde_json::from_value(json!({"id": "g", "kind": "group", "name": "Crew", "members": ["a"], "cwd": "/tmp"}))
             .unwrap();
@@ -1488,7 +1496,7 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
     assert_eq!(row["group"], json!({"id": "g", "name": "Crew"}));
     assert!(row["source"].is_null(), "still the bot's own work");
     let status = crate::chat::work::call(&hub, &id, "work_status", &json!({})).await.expect("its box");
-    assert!(status["tasks"].as_array().is_some_and(|t| t.len() == 3), "{status}");
+    assert!(status["tasks"].as_array().is_some_and(|t| t.len() == 4), "{status}");
     let steer = json!({"task": then["taskId"], "how": "first"});
     crate::chat::work::call(&hub, &id, "steer_task", &steer).await.expect("steered from the group chat");
     crate::chat::work::call(&hub, "a", "steer_task", &json!({"task": task, "how": "first"}))

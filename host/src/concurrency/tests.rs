@@ -274,6 +274,52 @@ async fn async_priority_queue_wakes_p0_then_p1_then_p2_then_p3() {
     assert_eq!(*order.locked(), vec!["p0", "p1", "p2", "p3"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_and_group_waiters_both_wake_when_global_slot_is_released() {
+    let probe = MockProbe::new(snap(4, 16));
+    let gov = Governor::with_probe(probe, fast_config());
+    let mut holders = Vec::new();
+    for _ in 0..MAX_CONCURRENCY {
+        holders.push(gov.acquire(Priority::P0Foreground, WorkIsolation::ReadOnlyOrChat).await);
+    }
+
+    let own = tokio::spawn({
+        let gov = gov.clone();
+        async move {
+            let permit = gov.acquire(Priority::P1Interactive, WorkIsolation::ReadOnlyOrChat).await;
+            tokio::task::yield_now().await;
+            drop(permit);
+            "own"
+        }
+    });
+    let group = tokio::spawn({
+        let gov = gov.clone();
+        async move {
+            let permit = gov.acquire(Priority::P1Interactive, WorkIsolation::ReadOnlyOrChat).await;
+            tokio::task::yield_now().await;
+            drop(permit);
+            "group"
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gov.status().waiting_count < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both own and group waiters registered");
+
+    drop(holders);
+    let (own, group) = tokio::time::timeout(Duration::from_secs(2), async { tokio::try_join!(own, group) })
+        .await
+        .expect("both buckets wake after the shared slot is released")
+        .expect("both waiters join");
+    assert_eq!(std::collections::HashSet::from([own, group]), std::collections::HashSet::from(["own", "group"]));
+    assert_eq!(gov.status().waiting_count, 0, "no cross-bucket waiter remains stuck");
+    assert_eq!(gov.status().active_count, 0, "both cross-bucket permits are released");
+}
+
 #[tokio::test]
 async fn cancelled_high_priority_waiter_unblocks_lower_priority_waiter() {
     let probe = MockProbe::new(snap(1, 4));

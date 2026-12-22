@@ -190,7 +190,8 @@ pub(super) fn send(
             reopen(hub, &owner, task, &mut thread)?;
             // A thread the user started takes no seat.
             let seated = task.source.seated();
-            let over = tasks::over_ceiling(tasks::in_seats(tasks), owner.max_threads);
+            let pool = if tasks::find(tasks, id)?.chat.is_own() { tasks::Pool::Own } else { tasks::Pool::Group };
+            let over = tasks::over_ceiling(tasks::in_seats(tasks, pool), owner.max_threads);
             if let Some(over) = over.filter(|_| seated) {
                 tasks::note_over_ceiling(hub, over, tasks::OverCeiling::Reopened);
             }

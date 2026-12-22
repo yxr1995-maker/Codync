@@ -355,7 +355,10 @@ async fn dispatch_member_inner(
         Some(sem) => acquire_permit(&sem, &gate).await,
         None => None,
     };
-    let _global_permit = if permit.is_none() {
+    // A local member's group actor acquires the governor permit for its actual turn. Holding a second
+    // permit here would deadlock when the global cap is one: this dispatcher would wait for the actor
+    // while occupying the only slot. Remote members have no local actor, so their request keeps this permit.
+    let _global_permit = if permit.is_none() && matches!(member.kind, MemberKind::Remote { .. }) {
         let global = ctx.hub.concurrency.acquire(priority, crate::concurrency::WorkIsolation::ReadOnlyOrChat).await;
         Some(GroupPermitGuard { hub: Arc::clone(&ctx.hub), permit: Some(global) })
     } else {

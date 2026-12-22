@@ -105,11 +105,14 @@ fn give_way(hub: &Hub, tasks: &mut [Task], id: &str, gives_way: Option<&str>) ->
 /// own work in one of its seats gives way: it starts again later, which a routine run or a request never does, and a
 /// thread the user started frees no seat. Never `followed`, the work the task was to go on after: it cuts in to run
 /// beside it.
-fn giver(tasks: &mut [Task], instead_of: Option<&str>, followed: Option<&str>) -> Result<Option<String>> {
+fn giver(tasks: &mut [Task], instead_of: Option<&str>, followed: Option<&str>, own: bool) -> Result<Option<String>> {
     let Some(named) = instead_of else {
-        let working = tasks
-            .iter()
-            .filter(|i| i.status == Status::Working && i.source.is_bot() && Some(i.id.as_str()) != followed);
+        let working = tasks.iter().filter(|i| {
+            i.chat.is_own() == own
+                && i.status == Status::Working
+                && i.source.is_bot()
+                && Some(i.id.as_str()) != followed
+        });
         return Ok(working.max_by_key(|i| i.started_at).map(|i| i.id.clone()));
     };
     let task = find(tasks, named)?;
@@ -152,8 +155,9 @@ fn cut_in_box(
     let before = standing(hub, cfg, tasks, id, None);
     let follows = before == Some(Standing::Wait(Wait::After));
     let followed = find(tasks, id)?.after.clone().filter(|_| follows);
-    let full = dispatch::capacity(hub, cfg, tasks, None).free == 0;
-    let gives_way = giver(tasks, instead_of, followed.as_deref())?.filter(|_| full);
+    let own = find(tasks, id)?.chat.is_own();
+    let full = dispatch::capacity_in_pool(hub, cfg, tasks, None, own).free == 0;
+    let gives_way = giver(tasks, instead_of, followed.as_deref(), own)?.filter(|_| full);
     // Tried on a copy first: a session is only closed, and what it follows let go, for a task that then starts.
     let mut freed = tasks.to_vec();
     if follows {
@@ -196,9 +200,11 @@ fn start_anyway_box(hub: &Hub, cfg: &BotConfig, tasks: &mut [Task], id: &str) ->
 /// Where waiting task `id` of `tasks` stands once the bot's own turn is over (`closed`: a thread that gave it way, still
 /// stopping).
 fn standing(hub: &Hub, cfg: &BotConfig, tasks: &[Task], id: &str, closed: Option<&str>) -> Option<Standing> {
-    let capacity = Capacity { chat_free: true, ..dispatch::capacity(hub, cfg, tasks, closed) };
+    let own = tasks.iter().find(|task| task.id == id)?.chat.is_own();
+    let pool: Vec<Task> = tasks.iter().filter(|task| task.chat.is_own() == own).cloned().collect();
+    let capacity = Capacity { chat_free: true, ..dispatch::capacity_in_pool(hub, cfg, tasks, closed, own) };
     let standings = dispatch::standings(
-        tasks,
+        &pool,
         &capacity,
         |thread| dispatch::thread_state(hub, thread, None),
         |task| dispatch::held(hub, task),
@@ -246,6 +252,7 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
     let cfg = config(hub, bot).ok()?;
     let mut tasks = tasks::load(&hub.store, bot);
     let task = tasks.iter().find(|i| i.id == id && i.status == Status::Waiting)?;
+    let task_own = task.chat.is_own();
     if dispatch::held(hub, task) {
         return Some(HELD.into());
     }
@@ -262,12 +269,15 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
         Standing::Wait(Wait::LimitReset { .. }) => LIMIT_RESET,
         // A thread that gave way, or was told to stop, still ends its turn.
         Standing::Wait(Wait::Next | Wait::Behind { .. })
-            if dispatch::capacity(hub, &cfg, &tasks, None).running > tasks::working(&tasks) =>
+            if dispatch::capacity_in_pool(hub, &cfg, &tasks, None, task_own).running
+                > tasks::working(&tasks, if task_own { tasks::Pool::Own } else { tasks::Pool::Group }) =>
         {
             STOPPING
         }
         // Its own work could give way, yet one seat freed would leave none: more works than the ceiling.
-        Standing::Wait(Wait::Next | Wait::Behind { .. }) if giver(&mut tasks, None, None).ok()?.is_some() => OVER,
+        Standing::Wait(Wait::Next | Wait::Behind { .. }) if giver(&mut tasks, None, None, task_own).ok()?.is_some() => {
+            OVER
+        }
         Standing::Wait(Wait::Next | Wait::Behind { .. }) => NO_GIVER,
     };
     Some(note.into())
@@ -538,18 +548,26 @@ mod tests {
     #[test]
     fn the_users_thread_never_gives_way() {
         let mut tasks = [working("a", 1, "bot"), working("u", 2, "user")];
-        assert_eq!(giver(&mut tasks, None, None).expect("picked").as_deref(), Some("a"), "it holds no seat to free");
-        assert!(giver(&mut tasks, Some("u"), None).is_err(), "not when named either");
-        assert_eq!(giver(&mut tasks, Some("a"), None).expect("named").as_deref(), Some("a"));
+        assert_eq!(
+            giver(&mut tasks, None, None, true).expect("picked").as_deref(),
+            Some("a"),
+            "it holds no seat to free"
+        );
+        assert!(giver(&mut tasks, Some("u"), None, true).is_err(), "not when named either");
+        assert_eq!(giver(&mut tasks, Some("a"), None, true).expect("named").as_deref(), Some("a"));
     }
 
     #[test]
     fn the_work_a_task_follows_never_gives_way_to_it() {
         let mut tasks = [working("a", 1, "bot"), working("b", 2, "bot")];
-        assert_eq!(giver(&mut tasks, None, Some("b")).expect("picked").as_deref(), Some("a"), "not the last started");
-        let refused = giver(&mut tasks, Some("b"), Some("b")).expect_err("named");
+        assert_eq!(
+            giver(&mut tasks, None, Some("b"), true).expect("picked").as_deref(),
+            Some("a"),
+            "not the last started"
+        );
+        let refused = giver(&mut tasks, Some("b"), Some("b"), true).expect_err("named");
         assert!(refused.to_string().contains("the work it follows"), "{refused}");
-        assert_eq!(giver(&mut tasks[1..], None, Some("b")).expect("none").as_deref(), None);
+        assert_eq!(giver(&mut tasks[1..], None, Some("b"), true).expect("none").as_deref(), None);
     }
 
     #[test]
