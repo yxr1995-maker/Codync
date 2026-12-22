@@ -60,6 +60,7 @@ mod watch;
 mod worktree;
 
 pub use dispatch::{Wait, as_side, dispatch};
+pub(crate) use group_activity::group_origin_for_task_thread;
 pub use group_activity::{group_for_task_thread, group_task_activities};
 pub use prompts::Writer;
 pub use prompts::{BRIEF, EACH_TURN, asked, in_thread, relayed, report_notice, report_prompt};

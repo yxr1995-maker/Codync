@@ -692,6 +692,7 @@ fn thread_bot(hub: &Hub, cfg: &BotConfig, task: &Task) -> BotConfig {
     };
     let id = format!("{THREAD_PREFIX}{}", uuid::Uuid::new_v4());
     let mut thread = as_side(cfg, base, id, now_ms());
+    thread.group_origin = task.chat.group().map(|group| group.id.clone());
     if task.setup.login_profile.is_none()
         && let Some(profile) = super::rotate::pick(hub, &thread, &thread.id, std::time::Instant::now())
     {
@@ -742,6 +743,7 @@ pub fn as_side(cfg: &BotConfig, base: BotConfig, id: String, created_at: i64) ->
 mod tests {
     use super::*;
     use crate::chat::calls::context::tests::{bot, hub};
+    use crate::chat::work::{FromGroup, tasks::TaskChat};
 
     fn task(id: &str, status: Status, order: i64) -> Task {
         serde_json::from_value(json!({
@@ -768,6 +770,18 @@ mod tests {
 
     fn of(standings: &[(String, Standing)]) -> Vec<(&str, &Standing)> {
         standings.iter().map(|(id, s)| (id.as_str(), s)).collect()
+    }
+
+    #[test]
+    fn a_group_task_thread_keeps_its_group_origin() {
+        let hub = hub();
+        let cfg = bot("group-member", "Member", "/tmp");
+        let mut task = task("group-task", Status::Waiting, 0);
+        task.chat = TaskChat::Group(FromGroup { id: "group-a".into(), name: "Group A".into() });
+
+        let thread = thread_bot(&hub, &cfg, &task);
+
+        assert_eq!(thread.group_origin.as_deref(), Some("group-a"));
     }
 
     #[test]

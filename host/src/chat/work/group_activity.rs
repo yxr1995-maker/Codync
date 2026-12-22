@@ -27,6 +27,40 @@ pub fn group_for_task_thread(store: &crate::store::Store, thread: &str) -> Optio
     tasks::of_thread(&tasks, thread)?.chat.group().map(|group| group.id.clone())
 }
 
+/// Resolve the current task before completed/archived work, including a private continuation of a group thread.
+/// Unlike activity summaries this is an authorization input: unreadable metadata must not become private scope.
+pub(crate) fn group_origin_for_task_thread(
+    store: &crate::store::Store,
+    cfg: &crate::store::BotConfig,
+) -> anyhow::Result<Option<String>> {
+    let Some(owner) = cfg.thread_of.as_deref().filter(|_| cfg.in_box()) else { return Ok(None) };
+    let tasks: Vec<Task> =
+        store.kv_read(&tasks::key(owner))?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
+    let latest = tasks
+        .iter()
+        .filter(|task| task.thread.as_deref() == Some(&cfg.id))
+        .max_by_key(|task| (task.status == Status::Working, task.started_at, task.ended_at, task.order));
+    if let Some(task) = latest {
+        return task_group_origin(owner, task);
+    }
+    if let Some(raw) = store.archived_by_thread(owner, &cfg.id)?.first() {
+        return task_group_origin(owner, &serde_json::from_str(raw)?);
+    }
+    // The creation marker retains scope even if the task record was removed. Normal continuations keep their
+    // immutable TaskChat/Address through completion, parking and reopening and therefore take precedence above.
+    Ok(cfg.group_origin.clone())
+}
+
+fn task_group_origin(owner: &str, task: &Task) -> anyhow::Result<Option<String>> {
+    if let Some(address) = &task.address {
+        anyhow::ensure!(
+            *address == super::scope::Address::of(owner, task),
+            "task scope does not match its logical address"
+        );
+    }
+    Ok(task.chat.group().map(|group| group.id.clone()))
+}
+
 /// Every queued or working task in `member_id`'s box that reports back to exactly `group_id`.
 pub fn group_task_activities(hub: &Hub, member_id: &str, group_id: &str) -> Vec<GroupTaskActivity> {
     let mut activities = tasks::load(&hub.store, member_id)
@@ -101,6 +135,91 @@ mod tests {
         hub.store
             .kv_set(&format!("{}{}", tasks::PREFIX, member), &serde_json::to_string(tasks).expect("tasks serialize"))
             .expect("tasks saved");
+    }
+
+    #[test]
+    fn task_thread_origin_tracks_current_task_and_last_archived_task() {
+        let hub = test_hub();
+        let member = bot("member", "Member", "/tmp");
+        let thread = BotConfig {
+            id: "thread-origin".into(),
+            thread_of: Some(member.id.clone()),
+            group_origin: Some("group-old".into()),
+            ..member.clone()
+        };
+        hub.store.save_bot(&member).expect("member saved");
+        hub.store.save_bot(&thread).expect("thread saved");
+
+        let mut active = Task::waiting("active", "work", None, None, 1);
+        active.status = Status::Working;
+        active.thread = Some(thread.id.clone());
+        active.chat = tasks::TaskChat::Group(super::super::FromGroup { id: "group-new".into(), name: "New".into() });
+        super::super::scope::seal(&member.id, &[], std::slice::from_mut(&mut active)).unwrap();
+        save_tasks(&hub, &member.id, &[serde_json::to_value(&active).unwrap()]);
+        assert_eq!(group_origin_for_task_thread(&hub.store, &thread).unwrap().as_deref(), Some("group-new"));
+
+        let archived = Task { status: Status::Done, ended_at: Some(5), ..active.clone() };
+        hub.store
+            .archive_tasks(
+                &member.id,
+                &[(archived.id.clone(), archived.thread.clone(), 5, serde_json::to_string(&archived).unwrap())],
+            )
+            .unwrap();
+        save_tasks(&hub, &member.id, &[]);
+        assert_eq!(group_origin_for_task_thread(&hub.store, &thread).unwrap().as_deref(), Some("group-new"));
+        hub.store.park_thread(&thread).unwrap();
+        let parked = hub.store.parked_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(group_origin_for_task_thread(&hub.store, &parked).unwrap().as_deref(), Some("group-new"));
+        hub.store.unpark_thread(&thread.id).unwrap();
+
+        let mut own = Task {
+            id: "private-next".into(),
+            chat: tasks::TaskChat::Own,
+            address: None,
+            started_at: Some(6),
+            ..active
+        };
+        super::super::scope::seal(&member.id, &[], std::slice::from_mut(&mut own)).unwrap();
+        save_tasks(&hub, &member.id, &[serde_json::to_value(&own).unwrap()]);
+        assert_eq!(
+            group_origin_for_task_thread(&hub.store, &thread).unwrap(),
+            None,
+            "a current private task overrides the creation marker"
+        );
+        own.status = Status::Done;
+        own.ended_at = Some(7);
+        save_tasks(&hub, &member.id, &[serde_json::to_value(&own).unwrap()]);
+        assert_eq!(
+            group_origin_for_task_thread(&hub.store, &thread).unwrap(),
+            None,
+            "completion preserves private scope"
+        );
+        hub.store
+            .archive_tasks(&member.id, &[(own.id.clone(), own.thread.clone(), 7, serde_json::to_string(&own).unwrap())])
+            .unwrap();
+        save_tasks(&hub, &member.id, &[]);
+        hub.store.park_thread(&thread).unwrap();
+        assert_eq!(
+            group_origin_for_task_thread(&hub.store, &thread).unwrap(),
+            None,
+            "archived private continuation overrides an older group"
+        );
+        hub.store.unpark_thread(&thread.id).unwrap();
+        own.status = Status::Working;
+        save_tasks(&hub, &member.id, &[serde_json::to_value(&own).unwrap()]);
+        assert_eq!(group_origin_for_task_thread(&hub.store, &thread).unwrap(), None, "reopening keeps its scope");
+
+        own.chat = tasks::TaskChat::Group(super::super::FromGroup { id: "other".into(), name: String::new() });
+        save_tasks(&hub, &member.id, &[serde_json::to_value(&own).unwrap()]);
+        assert!(
+            group_origin_for_task_thread(&hub.store, &thread).is_err(),
+            "inconsistent logical address fails closed"
+        );
+        hub.store.kv_set(&tasks::key(&member.id), "invalid").unwrap();
+        assert!(
+            group_origin_for_task_thread(&hub.store, &thread).is_err(),
+            "unreadable box never authorizes private routing"
+        );
     }
 
     #[test]

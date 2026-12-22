@@ -97,6 +97,83 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn api_refusals_are_recorded_once_at_the_boundary_that_denies() {
+    let f = Fixture::new();
+    f.hub.analytics.set_enabled(&f.hub.store, true).unwrap();
+    let thread: BotConfig = serde_json::from_value(json!({
+        "id": "thread-task", "threadOf": "b", "name": "b", "backend": "fixture", "cwd": f.dir
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&thread).unwrap();
+    f.hub
+        .store
+        .kv_set(
+            "work.b",
+            &json!([{
+                "id": "task", "title": "Work", "brief": "x", "status": "working", "order": 0,
+                "createdAt": 0, "thread": thread.id, "chat": {"group": {"id": "delegation-room", "name": "Room"}},
+                "address": {"scope": "group", "bot": "b", "group": "delegation-room"}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+    for actor in [Fixture::turn("b"), thread.id.clone()] {
+        let error = crate::api::dispatch(
+            &f.hub,
+            &crate::api::devices::Caller::Local,
+            "teamCall",
+            json!({
+                "botId": actor, "name": "message_bot", "arguments": {"botId": "c", "message": "task"}
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("only this group's valid administrator"), "{error}");
+    }
+    f.admin("b");
+    // Both checks succeed. The later bad-arguments refusal must not become an authority event.
+    let error = crate::api::dispatch(
+        &f.hub,
+        &crate::api::devices::Caller::Local,
+        "teamCall",
+        json!({
+            "botId": Fixture::turn("b"), "name": "message_bot",
+            "arguments": {"botId": "c", "message": "task", "replyTo": "private-request"}
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("not a private reply"), "{error}");
+    let events = analytics::tests::drained(&f.hub);
+    let refusals: Vec<_> = events.iter().filter(|event| event["event"] == "group_delegation").collect();
+    assert_eq!(refusals.len(), 2, "one event for each denied API attempt: {events:?}");
+    for event in refusals {
+        assert_eq!(event["properties"]["outcome"], "refused");
+        assert_eq!(event["properties"]["route"], "none");
+        assert_eq!(event["properties"]["reason"], "authority");
+        assert!(event["properties"].get("botId").is_none());
+        assert!(event["properties"].get("message").is_none());
+    }
+    assert!(f.hub.team.open_for("c").is_empty());
+    assert!(f.hub.store.kv_prefix(PREFIX).is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_lead_admin_or_actor_cannot_delegate() {
+    let f = Fixture::new();
+    f.admin("a");
+    let mut group = f.hub.store.bot("delegation-room").unwrap().unwrap().config;
+    group.members.retain(|member| member != "a");
+    f.hub.store.save_bot(&group).unwrap();
+    assert!(authorize(&f.hub, &Fixture::turn("a"), "a").unwrap_err().to_string().contains("no longer a member"));
+    group.members.push("a".into());
+    f.hub.store.save_bot(&group).unwrap();
+    f.hub.store.delete_bot(&Fixture::turn("a")).unwrap();
+    assert!(is_group_turn(&f.hub, &Fixture::turn("a")));
+    assert!(authorize(&f.hub, &Fixture::turn("a"), "a").unwrap_err().to_string().contains("actor was deleted"));
+}
+
+#[tokio::test]
 async fn lead_without_admin_and_selected_admin_are_authorized() {
     let f = Fixture::new();
     assert!(authorize(&f.hub, &Fixture::turn("a"), "a").is_ok());
