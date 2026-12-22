@@ -418,7 +418,7 @@ mod tests {
         let card = draft(&hub, &cfg, "s1", Reason::Cold).unwrap();
         let (taken_id, text) = take(&hub, "b").unwrap().expect("Ready is consumable");
         assert_eq!(taken_id, card.id);
-        assert!(!text.is_empty());
+        assert_ne!(text, "");
         assert!(pending(&hub.store, "b").unwrap().is_none(), "InFlight cannot replay");
         assert!(needs_verification(&hub.store, "b").unwrap());
         assert_eq!(hub.store.bot("b").unwrap().unwrap().session_id, None, "take keeps the old pointer untouched");
