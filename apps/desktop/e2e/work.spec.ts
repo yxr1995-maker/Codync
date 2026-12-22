@@ -1103,30 +1103,43 @@ test('a scheduled lead check-in past the background usage limit waits, then star
     oldLimit = (await api<{ bot: { limits?: { backgroundNearLimit?: { on: boolean; at: number } } } }>(page, 'updateBot', { id: leadId })).bot.limits?.backgroundNearLimit ?? { on: false, at: 75 }
     const checkInId = checkIn.id
     await api(page, 'updateBot', { id: leadId, limits: { backgroundNearLimit: { on: true, at: 75 } } })
-    const beforeRunIds = new Set((await api<{ runs: { id: string }[] }>(page, 'routines', { botId: leadId })).runs.map((run) => run.id))
     await claudeStatusline(91)
+    const beforeRunIds = new Set((await api<{ runs: { id: string }[] }>(page, 'routines', { botId: leadId })).runs.map((run) => run.id))
     await api(page, 'saveRoutine', { botId: leadId, id: checkInId, name: checkIn.name, instruction: checkIn.instruction, triggers: [{ type: 'interval', seconds: 1 }], enabled: true, timeoutSeconds: checkIn.timeoutSeconds })
 
     await openPage(page, 'Tasks')
     await page.locator('aside.tasks-scope').getByRole('button', { name: leadName, exact: true }).click()
     // Choosing the global view clears the bot filter; the accessible name includes the live count.
     await page.locator('aside.tasks-scope').getByRole('button', { name: /^Routine runs/ }).click()
-    const firstNewRun = async (excluded: Set<string>) => (await api<{ runs: { id: string; routineId: string; status: string; event: unknown | null }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.routineId === checkInId && !excluded.has(run.id))
-    await expect.poll(async () => firstNewRun(beforeRunIds), { timeout: 20_000 }).toBeDefined()
-    const cancelledRun = (await firstNewRun(beforeRunIds))!
-    expect(cancelledRun.event).toBeNull()
-    await expect.poll(async () => (await api<{ runs: { id: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === cancelledRun.id)?.status).toBe('cancelled')
-    await expect.poll(async () => (await botState(page, leadId!)).work.some((task) => task.id === cancelledRun.id)).toBe(false)
-    await expect(page.locator(`[data-task-record][data-task-id="${cancelledRun.id}"]`)).toHaveCount(0)
+    const firstNewRun = async (excluded: Set<string>) => {
+      const { runs } = await api<{ runs: { id: string; routineId: string; status: string; event: unknown | null }[] }>(page, 'routines', { botId: leadId })
+      // The host lists newest first; choose the earliest unseen run, not the latest one observed by a poll.
+      return [...runs].reverse().find((run) => run.routineId === checkInId && !excluded.has(run.id))
+    }
+    let cancelledRun: { id: string; routineId: string; status: string; event: unknown | null } | undefined
+    await expect.poll(async () => {
+      cancelledRun ??= await firstNewRun(beforeRunIds)
+      return cancelledRun
+    }, { timeout: 20_000 }).toBeDefined()
+    expect(cancelledRun).toBeDefined()
+    const cancelledRunId = cancelledRun!.id
+    await expect.poll(async () => (await api<{ runs: { id: string; status: string; event: unknown | null }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === cancelledRunId)).toMatchObject({ status: 'cancelled', event: null })
+    await expect.poll(async () => (await botState(page, leadId!)).work.some((task) => task.id === cancelledRunId)).toBe(false)
+    await expect(page.locator(`[data-task-record][data-task-id="${cancelledRunId}"]`)).toHaveCount(0)
 
     const beforeResumeRunIds = new Set((await api<{ runs: { id: string }[] }>(page, 'routines', { botId: leadId })).runs.map((run) => run.id))
     await claudeStatusline(5)
-    await expect.poll(async () => firstNewRun(beforeResumeRunIds), { timeout: 20_000 }).toBeDefined()
-    const resumedRun = (await firstNewRun(beforeResumeRunIds))!
-    expect(resumedRun.id).not.toBe(cancelledRun.id)
-    const resumedStatus = async () => (await api<{ runs: { id: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === resumedRun.id)?.status
+    let resumedRun: { id: string; routineId: string; status: string; event: unknown | null } | undefined
+    await expect.poll(async () => {
+      resumedRun ??= await firstNewRun(beforeResumeRunIds)
+      return resumedRun
+    }, { timeout: 20_000 }).toBeDefined()
+    expect(resumedRun).toBeDefined()
+    const resumedRunId = resumedRun!.id
+    expect(resumedRunId).not.toBe(cancelledRunId)
+    const resumedStatus = async () => (await api<{ runs: { id: string; status: string }[] }>(page, 'routines', { botId: leadId })).runs.find((run) => run.id === resumedRunId)?.status
     await expect.poll(resumedStatus, { timeout: 20_000 }).toMatch(/^(running|succeeded)$/)
-    const record = page.locator(`[data-task-record][data-task-id="${resumedRun.id}"]`)
+    const record = page.locator(`[data-task-record][data-task-id="${resumedRunId}"]`)
     await expect(record).toHaveAttribute('data-task-status', /^(running|done)$/)
     if (await record.getAttribute('data-task-status') === 'done') {
       const doneBucket = page.locator('[data-task-bucket="done"]')
