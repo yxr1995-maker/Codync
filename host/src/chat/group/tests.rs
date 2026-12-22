@@ -1848,8 +1848,7 @@ async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
     let (turn, _) = room.hub.groups.start(&lane);
     let epoch = turn.epoch;
     let mut asked = HashMap::new();
-    // Step the coordinator explicitly so the real owner actor can outlive its room wait, while the
-    // following speak is paused at the governor rather than relying on a scheduler race or a sleep.
+    // Step the coordinator while the owner actor stays active; pause its follow-up at the governor.
     room.hub.groups.set_member_timeout(Duration::from_millis(200));
     run(&room.hub, &room.group, &lane, &turn, &mut asked).await.unwrap();
     room.until(|| room.dir.join("a/blocked").exists(), "owner reached the fixture barrier").await;
@@ -1861,7 +1860,7 @@ async fn a_group_follow_up_wakes_its_owner_after_a_targeted_steer() {
     assert_eq!(room.hub.groups.queued_candidates(&room.group, &lane, epoch), [queued.id.clone()]);
     assert!(room.hub.groups.is_member_current(&lane, epoch, "a", 0));
 
-    // The coordinator owns the running epoch; due follow-ups are queued behind its active owner.
+    // Exercise the follow-up while its owner is active in this epoch.
     room.hub.routines.due_for_test(&room.hub, "a", Some(&room.group), "Check after steering");
     assert_eq!(room.hub.routines.list("a")["followUps"].as_array().unwrap().len(), 1);
     let speak = room.hub.groups.take_speak_for_coordinator(&room.group, epoch).unwrap();
