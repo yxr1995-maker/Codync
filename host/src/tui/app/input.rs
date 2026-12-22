@@ -384,17 +384,12 @@ impl App {
             KeyCode::Char('P') => self.open_pair(),
             KeyCode::Char('N') => self.open_network(),
             KeyCode::Char('s') => {
-                if let Some(b) = self.bot() {
-                    if matches!(b.status, Status::Working | Status::NeedsYou) {
-                        let id = b.id.clone();
-                        self.call("stop", json!({"botId": id}), After::Nothing);
-                        self.flash("Stopping…");
-                    } else {
-                        // A turn waiting for a limit to reset is the one to stop.
-                        let id = b.id.clone();
-                        if !self.cancel_resend(&id) {
-                            self.flash("Not working right now");
-                        }
+                if !self.stop_selected_turn()
+                    && let Some(id) = self.bot().map(|b| b.id.clone())
+                {
+                    // A turn waiting for a limit to reset is the one to stop.
+                    if !self.cancel_resend(&id) {
+                        self.flash("Not working right now");
                     }
                 }
             }

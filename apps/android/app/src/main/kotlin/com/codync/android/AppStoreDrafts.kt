@@ -31,7 +31,10 @@ fun AppStore.removeDraftFile(botId: String, file: OutgoingFile) = action("draft-
     updateDraft(current.copy(files = current.files - file))
     draftWriter?.join()
     check(savedDrafts.values.none { draft -> draft.files.any { it.key == file.key } }) { "Couldn't save the attachment removal. Retry before leaving this chat." }
-    if (state.value.pending.none { send -> send.files.any { it.path == file.path } }) withContext(Dispatchers.IO) { attachments.discard(file) }
+    if (state.value.pending.none { send -> send.files.any { it.path == file.path } }
+        && state.value.drafts.values.none { draft -> draft.files.any { it.path == file.path } }) {
+        withContext(Dispatchers.IO) { attachments.discard(file) }
+    }
 }
 
 internal fun AppStore.updateDraft(draft: ComposerDraft) {
@@ -59,6 +62,13 @@ internal fun AppStore.persistDrafts() {
     }
 }
 
+/** Waits for the auto-save to land, then checks that [draft] is the copy on disk. A draft must never be lost to Remove. */
+internal suspend fun AppStore.confirmDraftSaved(draft: ComposerDraft) {
+    persistDrafts()
+    draftWriter?.join()
+    check(savedDrafts[draft.botId] == draft) { "Couldn't save this draft. Retry before removing the message." }
+}
+
 /** Sends draft `key` (the chat's, or one of its artifacts') to chat `botId`, quoting `replyTo` when there is one. */
 fun AppStore.sendDraft(key: String, botId: String, text: String, replyTo: ReplyQuote?, onQueued: () -> Unit) {
     editDraft(key, text)
@@ -68,9 +78,7 @@ fun AppStore.sendDraft(key: String, botId: String, text: String, replyTo: ReplyQ
     action("draft-send:$key") {
         // Persist its nonce before the pending commit. Recovery removes a draft
         // already represented by a pending or confirmed send with this nonce.
-        persistDrafts()
-        draftWriter?.join()
-        check(savedDrafts[key] == draft) { "Couldn't save this draft. Retry to send it." }
+        confirmDraftSaved(draft)
         val send = PendingSend(draft.nonce, botId, draft.text.trim(), System.currentTimeMillis(), files = draft.files, replyTo = replyTo,
             pasted = draft.pasted)
         lastSentNonce = send.nonce

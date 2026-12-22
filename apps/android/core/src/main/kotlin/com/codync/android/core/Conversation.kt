@@ -51,6 +51,13 @@ data class Entry(
     val artifact: ArtifactCard? get() = (data["artifact"] as? JsonObject)?.let { runCatching { WireJson.decodeFromJsonElement<ArtifactCard>(it) }.getOrNull() }
     /** A message of the user's waiting behind the bot's work: the computer hasn't given it to the agent yet. */
     val isQueued: Boolean get() = kind == "user" && status == "queued"
+    /**
+     * A queued row Send now may steer: words the user typed, not a host relay, a task passed on, a report or an
+     * outside app's message. Those stay in the transcript while the bot works.
+     */
+    val isUserQueuedForSteer: Boolean get() = isQueued && data.text("from") != "host"
+        && data["mcp"] !is JsonObject && data["relay"]?.jsonPrimitive?.booleanOrNull != true
+        && data["fromThread"] !is JsonObject && data["task"] == null
     /** A queued message the user took back (`unqueue`): the app's state leaves it out (`withRemovals`). */
     val isRemoved: Boolean get() = data["removed"]?.jsonPrimitive?.booleanOrNull == true
     /** A queued message Send now handed to the agent, which hasn't said yet whether it takes it: its buttons wait. */

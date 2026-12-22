@@ -51,6 +51,7 @@ import { BotSections } from './bot-sections'
 import { DevServerCommands } from './dev-servers'
 import { BotSync, sleep } from './bot-sync'
 import { fileSize, filesToResend, type OutgoingFile } from './outgoing-files.ts'
+import { deliveryPhase } from './delivery-phase.ts'
 import { canRecall, canRecallStopped, refusalText, stopNotice, type RecallAnswer } from '@shared/recall'
 import { emitPluginSettingsChanged } from '../views/plugin-sandbox'
 import { refilled } from '@shared/rewind'
@@ -176,6 +177,7 @@ export class BotStore extends BotSync {
     if ((!trimmed && !files.length && !replyTo) || this.retired) return false
     this.lastSentNonce = nonce
     const data: Entry['data'] = { text: trimmed, status: 'sending', clientNonce: nonce }
+    if (pasted.length) data.pasted = pasted
     if (call) data.call = call
     if (replyTo) data.replyTo = replyTo
     if (files.length) {
@@ -218,13 +220,39 @@ export class BotStore extends BotSync {
     })
   }
 
+  deliveryPhase(entry: Entry) {
+    return deliveryPhase(entry, filesToResend(entry, this.outgoingFiles) !== null)
+  }
+
+  /** Only a still-failed local row can be recovered: a stale click must never remove a host receipt. */
+  restoreFailed(entry: Entry, { draftKey, thread, restoreReply }: {
+    draftKey: string; thread?: ThreadRef; restoreReply?: (quote: ReplyQuote) => void
+  }): boolean {
+    const list = thread ? this.threadEntriesOf(entry.botId) : this.entries.get(entry.botId) ?? []
+    const current = list.find((e) => e.id === entry.id)
+    if (!current || current.rev !== 0 || current.id !== localEntryId(current.data.clientNonce ?? '') || current.data.status !== 'failed') return false
+    const files = filesToResend(current, this.outgoingFiles)
+    const text = refilled(current.data.text ?? '', this.composerDrafts.get(draftKey))
+    this.composerDrafts.set(draftKey, text)
+    if (files?.length) this.draftFiles.set(draftKey, [...files, ...this.draftFiles.get(draftKey)])
+    if (current.data.pasted?.length) this.recalledPasted.set(draftKey, [...current.data.pasted, ...(this.recalledPasted.get(draftKey) ?? [])])
+    if (current.data.replyTo && !thread) restoreReply?.(current.data.replyTo)
+    this.lastRecall = { draftKey, at: Date.now(), text, via: 'button' }
+    if (thread) this.discardFromThread(current)
+    else this.discard(current)
+    if (files === null) this.setError(trNow('Text restored. Some attachments are unavailable on this device; attach them again before sending.'))
+    analytics.track({ event: 'failed_send_restored', scope: thread ? 'thread' : 'chat', outcome: files === null ? 'missing_attachments' : 'restored' })
+    this.changed()
+    return true
+  }
+
   retry(entry: Entry) {
     const files = filesToResend(entry, this.outgoingFiles)
     if (!files) return this.setError(trNow("This message's files aren't on this device anymore. Delete it and attach them again."))
     const text = entry.data.text ?? ''
     if (!text && !files.length && !entry.data.replyTo) return
     this.dropEntry(entry)
-    this.send(text, entry.botId, { files, nonce: entry.data.clientNonce, replyTo: entry.data.replyTo })
+    this.send(text, entry.botId, { files, nonce: entry.data.clientNonce, replyTo: entry.data.replyTo, pasted: entry.data.pasted, call: entry.data.call })
   }
 
   discard(entry: Entry) {
@@ -675,6 +703,7 @@ export class BotStore extends BotSync {
   /** Has a queued message handled now (`steer`): the computer's update takes it out of the queue. One in a
    *  `thread` is named by its bot and task, never by its own id. */
   steer(entry: Entry, thread?: ThreadRef) {
+    if (this.isOffline || entry.data.steering) return
     this.answer(entry, 'steer', (c) => c.call('steer', { botId: thread?.botId ?? entry.botId, taskId: thread?.taskId, entryId: entry.id }))
   }
 
@@ -753,6 +782,7 @@ export class BotStore extends BotSync {
 
   /** Takes back a queued message (`unqueue`): gone at once, back if the computer refuses. */
   unqueue(entry: Entry, thread?: ThreadRef) {
+    if (this.isOffline || this.answering.has(entry.id) || entry.data.steering) return
     const show = (e: Entry) => {
       if (thread) this.mergeThread(entry.botId, [e])
       else this.upsert(e)

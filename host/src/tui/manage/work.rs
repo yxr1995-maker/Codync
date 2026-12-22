@@ -363,8 +363,8 @@ impl App {
     }
 
     pub(in crate::tui) fn stop_work(&mut self, bot: &str, task: &str) {
-        self.call("stopWork", json!({"botId": bot, "taskId": task}), After::Nothing);
-        self.flash("Stopping…");
+        let context = super::super::stop_route::StopContext::Work { bot: bot.to_owned(), task: task.to_owned() };
+        self.stop_in(&context, None);
     }
 
     pub(in crate::tui) fn cut_in_key(&mut self, mut c: CutIn, k: KeyEvent) -> Option<Overlay> {

@@ -3,9 +3,10 @@ import type { Bot, Entry } from '@shared/models'
 import { usePresence } from '../../components/Overlay'
 import { WorkingIndicator } from './WorkingIndicator'
 import { workingExitMs, workingTransition } from './working-transition'
+import type { ActivityScope } from './activity-presentation'
 
 /** Keep the activity and its space alive until the exit finishes, including a quick restart. */
-export function WorkingTransition({ bot, visible, steps }: { bot: Bot; visible: boolean; steps: Entry[] }) {
+export function WorkingTransition({ bot, visible, steps, scope }: { bot: Bot; visible: boolean; steps: Entry[]; scope?: ActivityScope | null }) {
   // Matches --working-duration; initial history appears without an entrance animation.
   const presence = usePresence(visible, workingExitMs, false)
   const lastActive = useRef(bot)
@@ -16,7 +17,7 @@ export function WorkingTransition({ bot, visible, steps }: { bot: Bot; visible: 
       <div className="chat-working-clip">
         <div className="chat-working-content">
           {/* Each turn starts folded. */}
-          {indicator ? <WorkingIndicator key={indicator.kind === 'group' && indicator.activities != null ? 'group' : indicator.startedAt ?? 0} bot={indicator} steps={steps} /> : null}
+          {indicator ? <WorkingIndicator key={indicator.kind === 'group' && indicator.activities != null ? 'group' : indicator.startedAt ?? 0} bot={indicator} steps={steps} scope={scope} /> : null}
         </div>
       </div>
     </div>

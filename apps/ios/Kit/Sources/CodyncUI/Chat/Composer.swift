@@ -337,7 +337,13 @@ struct Composer: View {
         // A queued message brought back here: its quote returns, and the box's outline flashes once.
         .onChange(of: model.lastRecall) { _, recall in
             guard let recall, recall.draftKey == draftKey else { return }
-            if let reply = recall.reply, thread == nil, start == nil, artifact == nil { replyingTo = reply }
+            if recall.appliesReply, thread == nil, start == nil, artifact == nil {
+                if let reply = recall.reply {
+                    if !recall.preserveNewerReply || replyingTo == nil { replyingTo = reply }
+                } else if !recall.preserveNewerReply {
+                    replyingTo = nil
+                }
+            }
             focused = true
             recallFlash += 1
         }

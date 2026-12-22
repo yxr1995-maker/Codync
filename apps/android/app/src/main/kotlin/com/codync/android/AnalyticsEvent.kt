@@ -253,6 +253,10 @@ internal sealed class AnalyticsEvent(val name: String) {
     data class DraftFilesRestoreFailed(val files: Int) : AnalyticsEvent("draft_files_restore_failed") {
         override val properties get() = mapOf("files" to JsonPrimitive(files))
     }
+    /** A failed outgoing message was put back in its box, never sent; [scope] and [outcome] are catalog values only. */
+    data class FailedSendRestored(val scope: String, val outcome: String) : AnalyticsEvent("failed_send_restored") {
+        override val properties get() = mapOf("scope" to JsonPrimitive(scope), "outcome" to JsonPrimitive(outcome))
+    }
     /** Find in a conversation opened (iOS `conversationFindOpened`). */
     data object ConversationFindOpened : AnalyticsEvent("conversation_find_opened")
     /** A search in the find bar settled: whether it found anything, never the text (iOS `conversationFindSearched`). */

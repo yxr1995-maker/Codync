@@ -158,6 +158,8 @@ public enum AnalyticsEvent: Equatable, Sendable {
     case composerFilesPasted(PasteFrom, files: Int, failure: PasteFailure? = nil)
     /// A message box's saved draft came back without `files` of its files: their kept copies were gone or unreadable.
     case draftFilesRestoreFailed(files: Int)
+    /// A failed local send was restored to a composer; scope is `chat` or `thread`, outcome is `restored` or `missing_attachments`.
+    case failedSendRestored(scope: String, outcome: String)
 
     public enum Notifications: String, Sendable { case allowed, denied, notAsked = "not_asked" }
     public enum OnboardingStep: String, Sendable { case welcome, choose, install, scan, cloud }
@@ -467,6 +469,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
         case .shareSent: "share_sent"
         case .composerFilesPasted: "composer_files_pasted"
         case .draftFilesRestoreFailed: "draft_files_restore_failed"
+        case .failedSendRestored: "failed_send_restored"
         }
     }
 
@@ -569,6 +572,7 @@ public enum AnalyticsEvent: Equatable, Sendable {
             return p
         case let .screenViewed(screen), let .remoteScreenPaused(screen): return ["screen": .string(screen.rawValue)]
         case let .draftFilesRestoreFailed(files): return ["files": .int(files)]
+        case let .failedSendRestored(scope, outcome): return ["scope": .string(scope), "outcome": .string(outcome)]
         case let .composerFilesPasted(from, files, failure):
             var p: [String: Analytics.Value] = ["from": .string(from.rawValue), "files": .int(files),
                                                 "outcome": .string(failure == nil ? "attached" : "failed")]

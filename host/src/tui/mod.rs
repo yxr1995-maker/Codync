@@ -13,6 +13,7 @@ mod md;
 pub(crate) mod net;
 mod routine_runs;
 mod sheets;
+mod stop_route;
 mod view;
 
 use anyhow::{Context, Result};

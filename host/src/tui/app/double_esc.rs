@@ -1,8 +1,7 @@
 //! Double Esc in the terminal, as in the apps: Esc twice within [`DOUBLE_ESC`] stops the running turn, a single Esc
 //! keeping its own meaning.
 
-use super::{After, App, Status};
-use serde_json::json;
+use super::{App, Status};
 use std::time::{Duration, Instant};
 
 /// How close two presses of Esc come to stop the running turn.
@@ -16,8 +15,8 @@ impl App {
         let working =
             self.bot().filter(|b| matches!(b.status, Status::Working | Status::NeedsYou)).map(|b| b.id.clone());
         if second && let Some(id) = working {
-            self.call("stop", json!({"botId": id, "via": "doubleEsc"}), After::Nothing);
-            self.flash("Stopping…");
+            let context = self.selected_stop_context().unwrap_or(super::StopContext::Chat(id));
+            self.stop_in(&context, Some("doubleEsc"));
             return true;
         }
         self.esc_at = Some(now);
@@ -29,6 +28,7 @@ impl App {
 mod tests {
     use super::super::{Msg, test_app};
     use super::*;
+    use serde_json::json;
 
     fn chat(status: &str) -> App {
         let mut app = test_app();

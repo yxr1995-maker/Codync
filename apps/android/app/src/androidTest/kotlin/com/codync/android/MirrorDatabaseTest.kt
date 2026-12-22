@@ -170,6 +170,24 @@ class MirrorDatabaseTest {
         assertEquals(1, mirror.snapshot().entries.size)
     }
 
+    @Test fun restoreRemovesOnlyTheExactPendingRowAndNeverTheAuthoritativeEntry() {
+        val failed = PendingSend("stable", "bot", text = "message", createdAt = 1, status = SendStatus.Failed, error = "Failed")
+        mirror.save(failed)
+        // The same nonce from a later tap is a different row: a stale restore must not remove it.
+        val newer = failed.copy(text = "changed", error = "Failed again")
+        mirror.save(newer)
+        assertFalse(mirror.discardPending(failed))
+        assertEquals(listOf("changed"), mirror.snapshot().pending.map { it.text })
+        assertTrue(mirror.discardPending(newer))
+        assertTrue(mirror.snapshot().pending.isEmpty())
+        // A final entry with the same nonce is authoritative; no pending row is left to remove.
+        mirror.save(failed)
+        mirror.apply(MirrorEvent.EntryChanged(entry(4, nonce = failed.nonce)))
+        assertTrue(mirror.snapshot().pending.isEmpty())
+        assertFalse(mirror.discardPending(failed))
+        assertEquals(1, mirror.snapshot().entries.size)
+    }
+
     @Test fun boundedSnapshotKeepsResidentChatsWholeAndPreviewsTheRest() {
         val keep = (1L..40L).map { chat("keep", it) }
         val previewed = (1L..40L).map { chat("drop", it) }

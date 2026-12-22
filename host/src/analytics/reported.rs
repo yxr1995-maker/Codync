@@ -51,6 +51,11 @@ pub enum Reported {
         /// How many of its files were left out (0: the whole store of kept files couldn't be read).
         files: u32,
     },
+    /// A failed local send was restored to a draft, without its message or identity.
+    FailedSendRestored {
+        scope: FailedSendScope,
+        outcome: FailedSendRestoreOutcome,
+    },
     OnboardingCompleted {
         #[serde(skip_serializing_if = "Option::is_none")]
         signed_in: Option<bool>,
@@ -463,6 +468,26 @@ pub enum PlanPickedAt {
     Menu,
     /// The `/` list's Plan, or a bare `/plan` sent.
     Command,
+    #[serde(other)]
+    Other,
+}
+
+/// Where a failed send was restored (`Reported::FailedSendRestored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedSendScope {
+    Chat,
+    Thread,
+    #[serde(other)]
+    Other,
+}
+
+/// Whether a restored send still had all its files (`Reported::FailedSendRestored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedSendRestoreOutcome {
+    Restored,
+    MissingAttachments,
     #[serde(other)]
     Other,
 }
@@ -1229,6 +1254,10 @@ mod tests {
             (json!({"event": "window_opened", "app": "desktop"}), Event::WindowOpened),
             (json!({"event": "composer_pageup_scrolled_chat", "app": "desktop"}), Event::ComposerPageupScrolledChat),
             (json!({"event": "draft_files_restore_failed", "app": "tui", "files": 2}), Event::DraftFilesRestoreFailed),
+            (
+                json!({"event": "failed_send_restored", "app": "desktop", "scope": "thread", "outcome": "missing_attachments"}),
+                Event::FailedSendRestored,
+            ),
             (
                 json!({"event": "onboarding_completed", "app": "desktop", "signed_in": false}),
                 Event::OnboardingCompleted,

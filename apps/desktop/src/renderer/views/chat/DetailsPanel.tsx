@@ -17,6 +17,7 @@ import { Icon } from '../../components/Icon'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
+import { useWorkProcess } from '../../store/work-process'
 import { ConcurrencyStatusValueRow, useConcurrencyStatus } from '../ConcurrencyStatusRow'
 import { BotSettingsPanel } from '../bots/BotEditorView'
 import { GroupLimitsSection } from '../bots/Limits'
@@ -449,6 +450,7 @@ function Identity({ bot }: { bot: Bot }) {
 function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: string; editGroup: () => void }) {
   const tr = useTr()
   const store = useStore()
+  const process = useWorkProcess(store.process)
   const [meta, setMeta] = useState<GroupMeta | null>(null)
   const [conflictNotice, setConflictNotice] = useState(false)
   const pending = useRef<GroupMeta | null>(null)
@@ -556,10 +558,15 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
         const groupChat = bot.groupChats.find((chat) => chat.group === group.id)
         const out = outsideStatus(bot)
         const activeCounts = workCounts(bot.work, tr)
+        const fresh = process.get(bot.id)
+        const activity = fresh?.activities
+          ? fresh.activities.find((item) => item.botId === bot.id && item.activity)?.activity ?? fresh.activity
+          : fresh?.activity ?? bot.activity
+        const working = isWorking(bot) || (fresh?.activities?.length ?? 0) > 0
         const memberBusyText = groupChat
           ? groupChatLine(groupChat, tr)
-          : isWorking(bot)
-            ? tr(bot.activity || 'Working…')
+          : working && activity
+            ? tr(activity || 'Working…')
             : out === 'needsYou'
               ? tr('Needs you')
               : out === 'working'

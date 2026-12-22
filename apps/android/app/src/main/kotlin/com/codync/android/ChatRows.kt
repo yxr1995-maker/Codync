@@ -356,34 +356,39 @@ private val unresolvedReported = mutableSetOf<String>()
     }
 }
 
-/** A message this phone is still delivering: the same bubble, with how far it got. A failed one goes again ([retry]) or is dropped ([discard]): the chat's own sends unless said. */
+/** A message this phone is still delivering: the same bubble, with how far it got. A failed one goes again ([retry]),
+ * goes back to the box ([restore]) or is dropped ([discard]): the chat's own sends unless said. */
 @Composable internal fun PendingBubble(send: PendingSend, groupStart: Boolean, state: AppState, store: AppStore,
-    retry: () -> Unit = { store.retry(send) }, discard: () -> Unit = { store.discard(send) }) {
+    retry: () -> Unit = { store.retry(send) }, discard: () -> Unit = { store.discard(send) },
+    restore: (() -> Unit)? = null, phase: DeliveryPhase? = deliveryPhase(send.status, send)) {
     Column(Modifier.fillMaxWidth().padding(top = if (groupStart) 12.dp else 4.dp).padding(start = 56.dp),
         horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for (file in send.files) Text(file.name + " · " + formatBytes(file.size), Modifier.clip(RoundedRectangle(14.dp))
             .background(Palette.surface).padding(horizontal = 12.dp, vertical = 8.dp), style = Type.footnote, color = Palette.text)
         if (send.text.isNotEmpty() || send.replyTo != null) Box(Modifier.clip(RoundedRectangle(18.dp))) { UserText(send.text, send.replyTo) }
-        when (send.status) {
-            SendStatus.Sending -> Text(state.uploadProgress[send.nonce]?.let { "Uploading files · $it%" } ?: "Sending…",
+        when (phase) {
+            DeliveryPhase.Sending -> Text(state.uploadProgress[send.nonce]?.let { "Uploading files · $it%" } ?: "Sending…",
                 style = Type.caption2, color = Palette.tertiary)
-            SendStatus.Delivering -> Text("Delivered to the computer", style = Type.caption2, color = Palette.tertiary)
-            SendStatus.Waiting, SendStatus.Held -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Waiting for the computer to come online", style = Type.caption2, color = Palette.tertiary)
-                Box(Modifier.clickable(role = Role.Button) { store.cancelQueued(send) }.semantics { contentDescription = "Don't send" }) {
-                    Symbol("xmark.circle", size = 14.dp, tint = Palette.tertiary)
+            DeliveryPhase.Unconfirmed -> when (send.status) {
+                SendStatus.Delivering -> Text("Delivered to the computer", style = Type.caption2, color = Palette.tertiary)
+                else -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(tr("Delivery unconfirmed"), style = Type.caption2, color = Palette.tertiary)
+                    Box(Modifier.clickable(role = Role.Button) { store.cancelQueued(send) }.semantics { contentDescription = "Don't send" }) {
+                        Symbol("xmark.circle", size = 14.dp, tint = Palette.tertiary)
+                    }
                 }
             }
-            SendStatus.Failed -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DeliveryPhase.Failed, DeliveryPhase.MissingAttachments -> Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 // A refusal is a sentence: it wraps and leaves the buttons their room.
-                Text(send.error ?: "Failed to send", Modifier.weight(1f, fill = false), style = Type.caption2.bold, color = Palette.danger)
-                Box(Modifier.clickable(role = Role.Button, onClick = retry).semantics { contentDescription = "Resend" }) {
-                    Symbol("arrow.clockwise", size = 14.dp, tint = Palette.text)
-                }
-                Box(Modifier.clickable(role = Role.Button, onClick = discard).semantics { contentDescription = "Delete" }) {
-                    Symbol("trash", size = 14.dp, tint = Palette.text)
-                }
+                val missing = phase == DeliveryPhase.MissingAttachments
+                Text(if (missing) tr("Attachments unavailable — restore and attach again") else send.error ?: tr("Failed to send"),
+                    Modifier.weight(1f, fill = false), style = Type.caption2.bold, color = Palette.danger)
+                IconButton("Resend", "arrow.clockwise", enabled = !missing, action = retry)
+                if (restore != null) IconButton("Restore to draft", "arrow.uturn.backward", action = restore)
+                IconButton("Dismiss", "trash", action = discard)
             }
+            null -> Unit
         }
     }
 }

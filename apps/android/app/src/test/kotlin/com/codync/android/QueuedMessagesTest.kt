@@ -80,6 +80,20 @@ class QueuedMessagesTest {
         assertEquals(emptyList<Entry>(), queuedMessages(chat, working = false))
     }
 
+    @Test fun `only user-origin queue rows are offered to Send now`() {
+        val relay = user("relay", 2, "queued").copy(data = buildJsonObject {
+            put("text", "relay"); put("status", "queued"); put("from", "host"); put("relay", true)
+        })
+        val thread = user("thread", 3, "queued").copy(data = buildJsonObject {
+            put("text", "thread"); put("status", "queued")
+            put("fromThread", buildJsonObject { put("taskId", "t7"); put("title", "Refactor") })
+        })
+        val passedOn = listOf(user("mine", 1, "queued"), relay, thread)
+        assertEquals(listOf("mine"), queuedMessages(passedOn, working = true).map { it.id })
+        assertTrue(passedOn.first().isUserQueuedForSteer)
+        assertFalse(relay.isUserQueuedForSteer)
+    }
+
     @Test fun `the chat leaves out what waits above the composer`() {
         val entries = listOf(user("sent", 1), user("waiting", 2, "queued"))
         assertEquals(listOf("sent"), ids(chatItems(entries, emptyList(), busy = true)))

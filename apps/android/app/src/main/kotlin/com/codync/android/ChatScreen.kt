@@ -293,7 +293,7 @@ private fun AppState.chatEntries(bot: Bot) = entries.filter { it.botId == bot.id
 
 /** [bot]'s rows. A call's message that failed to send stays here, to be sent again; messages waiting behind the bot's
  *  work show above the composer instead; routines' run lines only while [routineRuns] (Show routine runs). */
-private fun AppState.chatItems(bot: Bot, routineRuns: Boolean) =
+internal fun AppState.chatItems(bot: Bot, routineRuns: Boolean) =
     chatItems(chatEntries(bot).filter { routineRuns || !it.isRoutineStatus }, pending.filter { it.botId == bot.id && (it.call == null || it.status == SendStatus.Failed) }, busy = bot.isWorking)
 
 /** The messages: all this phone has, earlier ones from the computer near the top, following the newest. */
@@ -378,7 +378,8 @@ private fun AppState.chatItems(bot: Bot, routineRuns: Boolean) =
                             openQuote(id)
                         }, openGroupTask = { link -> openGroupTask(state, link) })
                 }
-                is ChatItem.Pending -> PendingBubble(item.send, item.groupStart, state, store)
+                is ChatItem.Pending -> PendingBubble(item.send, item.groupStart, state, store,
+                    restore = { store.restoreFailedChat(item.send, bot.id, replyTo, { quote -> replyId = quote.id; replyPart = quote.text.takeIf { _ -> quote.part } }) })
                 is ChatItem.Conversation -> ConversationLinkRow(item.entries, state, store)
             }
             } }

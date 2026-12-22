@@ -383,6 +383,7 @@ export class BotSync extends BotMirror {
         break
       case 'bot':
         this.putHostBot(event.bot)
+        this.process.put(event.bot)
         this.bump(event.bot.rev)
         this.onRosterChanged?.()
         if (unseen(event.bot) > 0) this.acknowledgeVisible(event.bot.id)
@@ -501,6 +502,7 @@ export class BotSync extends BotMirror {
     this.applyIcons({})
     this.clearDrafts()
     this.bots = new Map()
+    this.process.clear()
     this.entries = keptEntries(this.entries, (e) => e.id.startsWith('local-'))
     this.selection = null
     this.onRosterChanged?.()

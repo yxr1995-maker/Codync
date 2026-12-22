@@ -32,6 +32,8 @@ import type { AttachmentPreviewTarget } from '@shared/preview'
 import { previewLinks } from './preview-panel'
 import { messageCopyItems, textCopyItem, type MessageMenu } from './use-image-actions'
 import { callLength, relativeTime } from './chat-items'
+import { failureNoticeText } from './failure-notice'
+import { useFailureNoticeSuppressed } from './failure-notice-suppressed'
 import { downloadItem } from './file-card'
 import type { VerifiedWorkspaceFile } from '@shared/models'
 import { FileChip } from './FileChip'
@@ -75,7 +77,7 @@ export function reactionPick(store: BotStore, entry: Entry): ReactionPick {
 }
 
 /** One chat-visible entry, with what can be done to it. */
-export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onSideQuestion, onRewind, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: {
+export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrace, onReply, onRestoreReply, onSideQuestion, onRewind, openAgent, openArtifact, openPreview, openAttachmentPreview, openPluginSlot, onComposerDraft, onSendText, onExpandVisual, onAnnotateVisual, sentPickCards, onMarkPickSent }: {
   entry: Entry
   groupStart: boolean
   chat: Bot | null
@@ -83,6 +85,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
   openTrace?: () => void
   /** Quotes this message in the composer, or the part of it that is selected; absent where the computer can't take replies. */
   onReply?: (quote: ReplyQuote) => void
+  /** A failed send's quote fills only an empty composer quote. */
+  onRestoreReply?: (quote: ReplyQuote) => void
   /** Starts a `/side` question quoting this message (or the part selected in it). */
   onSideQuestion?: (quote: ReplyQuote) => void
   /** Asks to rewind the chat to one of the user's messages; absent where the chat can't be rewound (a group, an older computer). */
@@ -164,7 +168,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
     case 'user':
       return (
         <VStack align="flex-end" gap={4} className={groupStart ? 'chat-row group-start' : 'chat-row'} onPointerDownCapture={selected.keep} onFocus={selected.keepFocused}>
-          <UserBubble entry={entry} reply={reply} sideQuestion={sideQuestion} rewind={onRewind && rewindable(entry) ? () => onRewind(entry) : undefined} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
+          <UserBubble entry={entry} restore={() => store.restoreFailed(entry, { draftKey: chat?.id ?? entry.botId, restoreReply: onRestoreReply })} reply={reply} sideQuestion={sideQuestion} rewind={onRewind && rewindable(entry) ? () => onRewind(entry) : undefined} openAttachmentPreview={openAttachmentPreview} pluginMenuItems={pluginMenuItems} />
           {openPreview && previewTargets.length ? <div className="chat-preview-links">{previewTargets.map((item) => <button key={item.target} type="button" onClick={() => openPreview(item.target)}>{item.label}</button>)}</div> : null}
           <ReactionsRow entry={entry} />
         </VStack>
@@ -200,8 +204,8 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
         return <div className="chat-row notice">{change.manual ? <UserSwitchNotice change={change} /> : <AgentSwitchNotice entry={entry} carried={change.carried} />}</div>
       }
       if (entry.data.resend) return <div className="chat-row notice"><ResendNotice entry={entry} resend={entry.data.resend} /></div>
-      if (entry.data.modelFallback) return <div className="chat-row notice"><ModelFallbackNotice change={entry.data.modelFallback} /></div>
-      return <div className="chat-row notice"><NoticeRow entry={entry} addFallback={entry.data.addFallback && openAgent ? () => openAgent(entry.data.author ?? entry.botId) : undefined} /></div>
+      if (entry.kind === 'notice' && entry.data.modelFallback) return <div className="chat-row notice"><ModelFallbackNotice change={entry.data.modelFallback} /></div>
+      return <div className="chat-row notice"><NoticeRow entry={entry} allEntries={store.allEntries(entry.botId)} addFallback={entry.data.addFallback && openAgent ? () => openAgent(entry.data.author ?? entry.botId) : undefined} /></div>
   }
 })
 
@@ -341,7 +345,7 @@ function SessionDivider({ text }: { text: string }) {
 
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentPreview, pluginMenuItems }: { entry: Entry; reply?: () => void; sideQuestion?: () => void; rewind?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
+export function UserBubble({ entry, restore, reply, sideQuestion, rewind, openAttachmentPreview, pluginMenuItems }: { entry: Entry; restore?: () => void; reply?: () => void; sideQuestion?: () => void; rewind?: () => void; openAttachmentPreview?: (target: AttachmentPreviewTarget) => void; pluginMenuItems?: () => MenuItem[] }) {
   const store = useStore()
   const [hovering, setHovering] = useState(false)
   const status = entry.data.status
@@ -374,7 +378,7 @@ export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentP
           </Bubble>
         ) : null}
         <PluginMessageCard entry={entry} />
-        {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}
+        {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} restore={restore} /> : null}
         {/* Beside the bubble, inside its hover region: showing them never changes the height. */}
         <MessageActions className="leading" visible={hovering} reactions={reactionPick(store, entry)} reply={reply} rewind={rewind} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} />
       </div>
@@ -382,18 +386,23 @@ export function UserBubble({ entry, reply, sideQuestion, rewind, openAttachmentP
   )
 }
 
-function UserStatus({ entry, hovering }: { entry: Entry; hovering: boolean }) {
+function UserStatus({ entry, hovering, restore }: { entry: Entry; hovering: boolean; restore?: () => void }) {
   const tr = useTr()
   const store = useStore()
-  switch (entry.data.status) {
+  const phase = store.deliveryPhase(entry)
+  switch (phase ?? entry.data.status) {
     case 'sending':
       return <Text size="caption2" tone="tertiary">{tr(`Sending…`)}</Text>
+    case 'unconfirmed':
+      return <Text size="caption2" tone="tertiary">{tr('Delivery unconfirmed')}</Text>
+    case 'missingAttachments':
     case 'failed':
       return (
         <HStack as="span" gap={2}>
-          <Text size="caption2" weight="semibold" tone="danger" className="user-status-error">{tr(`Failed to send`)}</Text>
-          <IconButton title="Resend" icon="arrow.clockwise" size={24} onClick={() => store.retry(entry)} />
-          <IconButton title="Delete" icon="trash" size={24} onClick={() => store.discard(entry)} />
+          <Text size="caption2" weight="semibold" tone="danger" className="user-status-error">{tr(phase === 'missingAttachments' ? 'Attachments unavailable — restore and attach again' : 'Failed to send')}</Text>
+          <IconButton title="Resend" icon="arrow.clockwise" size={24} disabled={phase === 'missingAttachments'} onClick={() => store.retry(entry)} />
+          {restore ? <IconButton title="Restore to draft" icon="arrow.uturn.backward" size={24} onClick={restore} /> : null}
+          <IconButton title="Dismiss" icon="xmark" size={24} onClick={() => store.discard(entry)} />
         </HStack>
       )
     case 'cancelled':
@@ -627,9 +636,12 @@ function PluginMessageCard({ entry }: { entry: Entry }) {
   )
 }
 
-export function NoticeRow({ entry, addFallback }: { entry: Entry; addFallback?: () => void }) {
+export function NoticeRow({ entry, addFallback, allEntries }: { entry: Entry; addFallback?: () => void; allEntries?: readonly Entry[] }) {
   const tr = useTr()
-  const text = tr(entry.data.text ?? '')
+  const suppressed = useFailureNoticeSuppressed(allEntries ?? [entry])
+  if (suppressed.has(entry.id)) return null
+  const canonical = failureNoticeText(entry)
+  const text = tr(canonical ?? entry.data.text ?? '')
   if (entry.data.callSeconds !== undefined) {
     return (
       <HStack justify="center" gap={6}>
