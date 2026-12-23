@@ -27,9 +27,19 @@ enum PeerIdentity {
         #"anchor apple generic and certificate leaf[subject.OU] = "\#(team)" and identifier "codync-host""#
     }
 
-    /// Build-time-injected leaf certificate SHA-256 (`CodyncForkSigningCertSHA256` in Info.plist); never hardcoded.
-    static var forkCertSetting: String? {
-        Bundle.main.object(forInfoDictionaryKey: "CodyncForkSigningCertSHA256") as? String
+    enum ForkCertSetting {
+        case absent
+        case invalid
+        case valid([UInt8])
+    }
+
+    /// Build-time-injected leaf certificate SHA-256; missing preserves upstream validation,
+    /// while a present malformed/non-string value fails closed.
+    static var forkCertSetting: ForkCertSetting {
+        let object = Bundle.main.object(forInfoDictionaryKey: "CodyncForkSigningCertSHA256")
+        guard let object else { return .absent }
+        guard let raw = object as? String, let parsed = parseCertSHA256(raw) else { return .invalid }
+        return .valid(parsed)
     }
 
     /// Exactly 64 hex digits (case-insensitive) -> 32 bytes; nil for missing/wrong-length/non-hex input.
@@ -57,8 +67,12 @@ enum PeerIdentity {
     /// Whether the peer of `fd` is codync-host: from our pinned fork certificate when injected,
     /// otherwise from our Apple team (100% original upstream check).
     static func checkHost(_ fd: Int32) -> PeerRefusal? {
-        if let raw = forkCertSetting {
-            guard let expected = parseCertSHA256(raw) else { return .wrongSignature }
+        switch forkCertSetting {
+        case .absent:
+            break
+        case .invalid:
+            return .wrongSignature
+        case let .valid(expected):
             return checkPinnedCert(fd, identifier: "codync-host", certSHA256: expected)
         }
         guard let team else { return .unidentified }
