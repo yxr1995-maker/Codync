@@ -41,9 +41,12 @@ function store() {
   return s
 }
 
-test('delivery phases are presentation-only and missing files are distinct', () => {
+test('delivery phases preserve in-flight states and leave queued messages actionable', () => {
   assert.equal(deliveryPhase({ ...failed('x', { status: 'sending' }) }, false), 'sending')
+  assert.equal(deliveryPhase({ ...failed('x', { status: 'waiting' }) }, false), 'unconfirmed')
   assert.equal(deliveryPhase({ ...failed('x', { status: 'held' }) }, false), 'unconfirmed')
+  assert.equal(deliveryPhase({ ...failed('x', { status: 'delivering' }) }, false), 'unconfirmed')
+  assert.equal(deliveryPhase({ ...failed('x', { status: 'queued' }) }, false), null)
   assert.equal(deliveryPhase(failed('x'), true), 'failed')
   assert.equal(deliveryPhase(failed('x', { attachments: [{ id: 'f', name: 'f', size: 1 }] }), false), 'missingAttachments')
 })

@@ -190,6 +190,7 @@ extension BotStore {
 
     /// Takes a waiting message back out of the mailbox, unless the computer already has it.
     public func cancelQueued(_ entry: Entry) {
+        guard entry.id.hasPrefix("local-") else { return }
         if computer.cloud == nil || entry.data.status == "held" {
             // No relay holds it: it only waits on this phone.
             discard(entry)
@@ -284,7 +285,7 @@ extension BotStore {
     public func deliveryPhase(_ entry: Entry) -> DeliveryPhase? {
         switch entry.data.status {
         case "sending": return .sending
-        case "waiting", "held", "delivering", "queued": return .unconfirmed
+        case "waiting", "held", "delivering": return .unconfirmed
         case "failed": return filesGone(entry) ? .missingAttachments : .failed
         default: return nil
         }

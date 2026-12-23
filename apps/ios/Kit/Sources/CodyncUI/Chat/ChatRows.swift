@@ -284,10 +284,12 @@ struct UserBubble: View {
         case .unconfirmed:
             HStack(spacing: 10) {
                 Text(L10n.tr("Delivery unconfirmed")).foregroundStyle(Palette.tertiary)
-                Button(L10n.tr("Cancel"), systemImage: "xmark.circle") { model.cancelQueued(entry) }
-                    .labelStyle(.iconOnly)
-                    .help("Don't send")
-                    .accessibilityLabel("Don't send")
+                if entry.id.hasPrefix("local-") {
+                    Button(L10n.tr("Cancel"), systemImage: "xmark.circle") { model.cancelQueued(entry) }
+                        .labelStyle(.iconOnly)
+                        .help("Don't send")
+                        .accessibilityLabel("Don't send")
+                }
             }
             .buttonStyle(.plain)
             .font(.caption2)

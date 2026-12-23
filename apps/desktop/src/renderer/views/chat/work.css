@@ -1,11 +1,11 @@
 /* A bot's work: the capsule above the composer (WorkCapsule.tsx), the tasks on its Details
    (WorkTimeline.tsx) and the dialogs they ask with (WorkDialogs.tsx). */
-/* The composer's own box (its column and 14px side padding), so the capsule is as wide as the composer under it. */
+/* The composer's own box (its column and 16px side padding), so the capsule is as wide as the composer under it. */
 .work-capsule-slot {
   width: 100%;
   max-width: var(--column);
   margin: 0 auto;
-  padding: 0 14px 8px;
+  padding: 0 16px 8px;
 }
 .work-capsule {
   width: 100%;

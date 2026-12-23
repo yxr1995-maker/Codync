@@ -110,6 +110,55 @@ private func failedEntry(id: String, nonce: String, botId: String = "b1", text: 
     #expect(await fake.sent.isEmpty)
 }
 
+@MainActor @Test func hostAuthoritativeAcceptedQueuedThreadMessageIsNotMarkedUnconfirmedOrCancellable() async throws {
+    let (storage, suite) = context()
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let fake = FakeRemote(.ready(.direct))
+    let store = BotStore(computer: randomComputer("Mac"), storage: storage) { _ in fake }
+    defer { store.retire() }
+    store.setActive(true)
+    #expect(await until { await fake.subscribed })
+    await fake.emit(#"{"type":"bot","bot":{"id":"b1","name":"Bot","rev":1,"work":[{"id":"task-1","title":"Fix login","status":"working","thread":"thread-1","talk":true}]}}"#)
+    #expect(await until { store.bots["b1"]?.work.first?.talk == true })
+
+    let thread = WorkThread(botId: "b1", taskId: "task-1", threadId: "thread-1")
+    let accepted = Entry(id: "host-thread-entry", seq: 4, botId: thread.threadId, rev: 4, kind: "user", turn: 2,
+                        data: EntryData(text: "Already accepted", status: "queued", clientNonce: "accepted-nonce"),
+                        createdAt: 1, updatedAt: 4)
+    store.putThreadEntry(accepted, thread: thread.threadId)
+
+    #expect(store.deliveryPhase(accepted) == nil)
+    await fake.setCancelResult(.cancelled)
+    store.cancelQueued(accepted)
+    #expect(store.threadEntries[thread.threadId]?.map(\.id) == [accepted.id])
+    #expect(await fake.cancelledNonces.isEmpty)
+    #expect(await fake.sent.isEmpty)
+}
+
+@MainActor @Test func aLocalMailboxSendRemainsUnconfirmedAndCancellable() async throws {
+    let (storage, suite) = context()
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let fake = FakeRemote(.hostOffline(lastSeen: nil))
+    let store = BotStore(computer: randomComputer("Mac"), storage: storage) { _ in fake }
+    defer { store.retire() }
+    store.setActive(true)
+    #expect(await until { store.connection == .computerOffline(lastSeen: nil) })
+
+    store.send("Waiting locally", to: "b1")
+    #expect(await until { await fake.enqueued.count == 1 })
+    let waiting = try #require(store.chat("b1").first)
+    let nonce = try #require(waiting.data.clientNonce)
+    #expect(waiting.id == "local-\(nonce)")
+    #expect(waiting.data.status == "waiting")
+    #expect(store.deliveryPhase(waiting) == .unconfirmed)
+
+    store.cancelQueued(waiting)
+
+    #expect(await until { store.chat("b1").isEmpty })
+    #expect(await fake.cancelledNonces == [nonce])
+    #expect(await fake.sent.isEmpty)
+}
+
 @MainActor @Test func restoringAThreadFailedSendKeepsItsDraftAndReply() async throws {
     let (storage, suite) = context()
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
