@@ -48,7 +48,7 @@
   min-width: 0;
 }
 
-.session-flow-goal .value-row-label {
+.session-flow-goal .value-row > :first-child {
   white-space: nowrap;
   flex-shrink: 0;
 }

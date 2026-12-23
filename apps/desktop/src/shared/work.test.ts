@@ -140,6 +140,20 @@ test('a group member presence ignores stale group-chat rows and uses current act
     activity: '',
     activeTaskCount: 0,
   })
+  assert.deepEqual(groupMemberPresence(member, 'g', [{ id: 'queued', botId: 'member', groupId: 'g', status: 'queued', activity: 'Next task' }]), {
+    status: 'idle',
+    activity: '',
+    activeTaskCount: 0,
+  }, 'queued work is not an active turn')
+  assert.deepEqual(groupMemberPresence(member, 'g', [
+    { id: 'turn', botId: 'member', groupId: 'g', status: 'working', activity: 'Running' },
+    { id: 'task:1', botId: 'member', groupId: 'g', taskId: 'task-1', status: 'working', activity: 'Running task' },
+    { id: 'queued', botId: 'member', groupId: 'g', status: 'queued', activity: 'Next task' },
+  ]), {
+    status: 'working',
+    activity: 'Running',
+    activeTaskCount: 2,
+  }, 'only live group turns and tasks count')
 })
 
 test('a roster row says the most pressing thing first', () => {

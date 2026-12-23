@@ -11,16 +11,24 @@ test('group activity disclosure controls expose expand and collapse state', () =
   assert.match(source, /<Reveal show=\{open\}>/)
 })
 
+test('jump to latest stays out of the centered activity bubble hit area', () => {
+  const css = readFileSync(new URL('./chat-controls.css', import.meta.url), 'utf8')
+  assert.match(css, /\.jump-to-latest\s*\{[\s\S]*right:\s*16px;[\s\S]*left:\s*auto;/)
+  assert.doesNotMatch(css, /transform:\s*translateX\(-50%\)/)
+})
+
 test('group member avatars use group-scoped presence instead of global bot status', () => {
   const details = readFileSync(new URL('./DetailsPanel.tsx', import.meta.url), 'utf8')
   const avatar = readFileSync(new URL('../../components/Avatar.tsx', import.meta.url), 'utf8')
   assert.match(details, /<BotAvatar bot=\{bot\} size=\{32\} animated=\{!remote\} mood=\{presence\.status\} \/>/)
+  assert.match(details, /presence\.activeTaskCount > 1 \? '\{count\} active' : 'Working…'/)
+  assert.doesNotMatch(details, /workCounts\(memberLiveTasks, tr\)/)
   assert.match(avatar, /mood=\{mood \?\? moodOf\(bot, animated && !bot\.customIcon\)\}/)
 })
 
 test('group goal keeps its label fixed and value on one left-aligned line', () => {
   const css = readFileSync(new URL('./session-flow.css', import.meta.url), 'utf8')
-  assert.match(css, /\.session-flow-goal \.value-row-label\s*\{[\s\S]*white-space:\s*nowrap;[\s\S]*flex-shrink:\s*0;/)
+  assert.match(css, /\.session-flow-goal \.value-row > :first-child\s*\{[\s\S]*white-space:\s*nowrap;[\s\S]*flex-shrink:\s*0;/)
   assert.match(css, /\.session-flow-goal-value\s*\{[\s\S]*white-space:\s*nowrap;[\s\S]*text-align:\s*left;/)
 })
 

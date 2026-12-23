@@ -828,7 +828,7 @@ export function groupMemberPresence(member: Bot, groupId: string, activities: re
   activity: string
   activeTaskCount: number
 } {
-  const current = activities?.filter((item) => item.groupId === groupId && item.botId === member.id) ?? []
+  const current = activities?.filter((item) => item.groupId === groupId && item.botId === member.id && item.status !== 'queued') ?? []
   const liveTasks = member.work.filter((item) => item.group?.id === groupId && isLive(item))
   const needsYou = current.some((item) => item.status === 'needsYou') || liveTasks.some((item) => item.status === 'needsYou')
   const activity = current.find((item) => item.activity)?.activity

@@ -4,7 +4,7 @@ import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@share
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import { closeView, conversationTab, isConversationTab, isPlanTab, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, planTab, showView, threadTab, toggleSplit, type ConversationTab, type MultiView, type PanelView, type ThreadTab } from '@shared/panel-layout'
 import { isGroup, type Bot } from '@shared/models'
-import { groupMemberPresence, workCounts } from '@shared/work'
+import { groupMemberPresence } from '@shared/work'
 import type { WorkTask } from '@shared/work'
 import { createContext, type ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
@@ -553,13 +553,11 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
       ) : null}
       {members.map((bot) => {
         const remote = store.remoteMember(bot.id)
-        const memberLiveTasks = bot.work.filter((item) => item.group?.id === group.id && (item.status === 'working' || item.status === 'needsYou'))
         const currentActivities = (group.activities ?? []).filter((item) => item.groupId === group.id && item.botId === bot.id)
         const presence = groupMemberPresence(bot, group.id, currentActivities)
         const activity = presence.activity
-        const activeCounts = memberLiveTasks.length > 0 ? workCounts(memberLiveTasks, tr) : ''
         const memberBusyText = presence.status !== 'idle'
-          ? tr(activity || (presence.status === 'needsYou' ? 'Needs you' : activeCounts || 'Working…'))
+          ? tr(activity || (presence.status === 'needsYou' ? 'Needs you' : presence.activeTaskCount > 1 ? '{count} active' : 'Working…')).replaceAll('{count}', String(presence.activeTaskCount))
           : null
         const content = (
           <>
