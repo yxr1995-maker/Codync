@@ -80,16 +80,27 @@ enum Follows<'a> {
     Nothing,
     /// What it follows isn't finished, or that thread is on another task.
     Unfinished,
+    /// What it follows belongs to another chat (its own chat against a group's, or one group's against another's): the
+    /// thread it would go on in isn't this task's to take. A row from before the admission check, it waits, never
+    /// starts on its own.
+    Foreign,
     Thread(&'a str),
 }
 
-fn follows<'a>(tasks: &'a [Task], task: &Task, thread: &impl Fn(&str) -> ThreadState) -> Follows<'a> {
-    let Some(before) = task.after.as_deref().and_then(|id| tasks.iter().find(|i| i.id == id)) else {
+/// Where `task` stands against what it follows. `all`: the whole box, so a row naming a task of another pool (a legacy
+/// one) is answered from that task, never as ordinary work.
+fn follows<'a>(all: &'a [Task], task: &Task, thread: &impl Fn(&str) -> ThreadState) -> Follows<'a> {
+    let Some(before) = task.after.as_deref().and_then(|id| all.iter().find(|i| i.id == id)) else {
         return Follows::Nothing;
     };
+    // A task goes on in the thread of the one it follows, and that thread is a thread of its own chat. A successor of
+    // another chat's task has no such thread: it waits for a person to settle it, rather than take a stranger's.
+    if before.chat != task.chat {
+        return Follows::Foreign;
+    }
     match (before.status, before.thread.as_deref()) {
         (Status::Waiting | Status::Working | Status::NeedsYou, _) => Follows::Unfinished,
-        (Status::Done, Some(id)) if tasks::of_thread(tasks, id).is_some() => Follows::Unfinished,
+        (Status::Done, Some(id)) if tasks::of_thread(all, id).is_some() => Follows::Unfinished,
         (Status::Done, Some(id)) => match thread(id) {
             ThreadState::Idle => Follows::Thread(id),
             ThreadState::Busy => Follows::Unfinished,
@@ -104,6 +115,7 @@ fn follows<'a>(tasks: &'a [Task], task: &Task, thread: &impl Fn(&str) -> ThreadS
 /// place the tasks behind it could use.
 pub(super) fn standings(
     tasks: &[Task],
+    all: &[Task],
     capacity: &Capacity,
     thread: impl Fn(&str) -> ThreadState,
     held: impl Fn(&Task) -> bool,
@@ -120,7 +132,7 @@ pub(super) fn standings(
             if held(task) {
                 return Some(Standing::Wait(Wait::Next));
             }
-            match follows(tasks, task, &thread) {
+            match follows(all, task, &thread) {
                 Follows::Nothing => None,
                 Follows::Thread(id) if !taken.contains(&id) => {
                     taken.push(id);
@@ -132,7 +144,7 @@ pub(super) fn standings(
                     running += 1;
                     Some(Standing::Join(id.to_owned()))
                 }
-                Follows::Thread(_) | Follows::Unfinished => Some(Standing::Wait(Wait::After)),
+                Follows::Thread(_) | Follows::Unfinished | Follows::Foreign => Some(Standing::Wait(Wait::After)),
             }
         })
         .collect();
@@ -186,11 +198,8 @@ pub(super) fn thread_state(hub: &Hub, thread: &str, over: Option<&str>) -> Threa
     }
 }
 
-/// What `cfg`'s waiting tasks can count on now. `tasks`: its box.
-pub(super) fn capacity(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>) -> Capacity {
-    capacity_in_pool(hub, cfg, tasks, over, true)
-}
-
+/// What one pool of `cfg`'s waiting tasks can count on now. `tasks`: its box; `own`: its own chat's work or its group
+/// chats'.
 pub(super) fn capacity_in_pool(hub: &Hub, cfg: &BotConfig, tasks: &[Task], over: Option<&str>, own: bool) -> Capacity {
     let stopping = stopping_in_pool(hub, cfg, tasks, over, own);
     let running = tasks.iter().filter(|task| task.chat.is_own() == own && task.status.live()).count() + stopping;
@@ -216,7 +225,7 @@ pub(super) fn guarded_agent(hub: &Hub, cfg: &BotConfig) -> String {
     starts_on(hub, cfg).backend
 }
 
-/// How many more of `cfg`'s threads may work at once now (`tasks`: its box), past those working or still stopping.
+/// How many more of `cfg`'s own threads may work at once now (`tasks`: its box), past those working or still stopping.
 pub(super) fn free_seats(hub: &Hub, cfg: &BotConfig, tasks: &[Task]) -> usize {
     capacity_in_pool(hub, cfg, tasks, None, true).free
 }
@@ -392,6 +401,7 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
                 let capacity = capacity_in_pool(hub, cfg, all, over, own);
                 grouped.extend(standings(
                     &pool,
+                    all,
                     &capacity,
                     |thread| thread_state(hub, thread, over),
                     |task| deferred_ids.contains(&task.id) || held(hub, task) || super::plan::held(all, task),
@@ -608,9 +618,14 @@ fn seated_past(before: usize, after: usize, most: Option<u8>) -> Option<usize> {
 /// Whether a waiting task of `tasks` goes on in `thread` once a seat is free: it follows the task that thread finished.
 /// The thread stays meanwhile, so that task goes on in its session.
 fn followed_in(tasks: &[Task], thread: &str) -> bool {
-    let finished_there =
-        |id: &str| tasks.iter().any(|i| i.id == id && i.status == Status::Done && i.thread.as_deref() == Some(thread));
-    tasks.iter().any(|i| i.status == Status::Waiting && i.after.as_deref().is_some_and(finished_there))
+    let finished_there = |waiting: &Task| {
+        waiting.after.as_deref().is_some_and(|id| {
+            tasks.iter().any(|i| {
+                i.id == id && i.status == Status::Done && i.thread.as_deref() == Some(thread) && i.chat == waiting.chat
+            })
+        })
+    };
+    tasks.iter().any(|i| i.status == Status::Waiting && finished_there(i))
 }
 
 /// Hands `task` of `bot` to `thread` as its next turn. `first`: the thread is new, and starts here. A routine run's
@@ -787,7 +802,7 @@ mod tests {
     }
 
     fn stand(tasks: &[Task], capacity: Capacity, thread: ThreadState) -> Vec<(String, Standing)> {
-        standings(tasks, &capacity, |_| thread, |_| false)
+        standings(tasks, tasks, &capacity, |_| thread, |_| false)
     }
 
     fn of(standings: &[(String, Standing)]) -> Vec<(&str, &Standing)> {
@@ -1017,11 +1032,11 @@ mod tests {
         let five_hour = json!({"used_percentage": 91, "resets_at": resets});
         crate::usage::ingest_statusline(&hub, None, &json!({"rate_limits": {"five_hour": five_hour}}));
         let full_speed = BotConfig { backend: "claude".into(), ..bot("b", "Bot", "/tmp") };
-        assert!(!super::capacity(&hub, &full_speed, &[], None).near_limit, "off unless turned on");
+        assert!(!capacity_in_pool(&hub, &full_speed, &[], None, true).near_limit, "off unless turned on");
         let slows = BotConfig { slow_near_limit: true, ..full_speed };
-        assert!(super::capacity(&hub, &slows, &[], None).near_limit);
+        assert!(capacity_in_pool(&hub, &slows, &[], None, true).near_limit);
         let later = BotConfig { slow_near_limit_percent: 95, ..slows };
-        assert!(!super::capacity(&hub, &later, &[], None).near_limit, "the user's percent, not 75");
+        assert!(!capacity_in_pool(&hub, &later, &[], None, true).near_limit, "the user's percent, not 75");
     }
 
     #[test]
@@ -1050,11 +1065,87 @@ mod tests {
         assert_eq!(of(&standings), [("b", &Standing::Wait(Wait::After)), ("a", &Standing::Start)]);
     }
 
+    #[tokio::test]
+    async fn a_task_after_its_predecessor_in_the_same_chat_goes_on_in_that_thread() {
+        let hub = hub();
+        let dir = std::env::temp_dir().join(format!("codync-after-join-{}", uuid::Uuid::new_v4()));
+        let own_dir = dir.join("own");
+        let group_dir = dir.join("group");
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        std::fs::create_dir_all(&group_dir).expect("mkdir group");
+        let cfg = BotConfig { max_threads: None, ..bot("b-join", "Join", dir.to_str().expect("dir")) };
+        hub.store.save_bot(&cfg).expect("bot");
+        for thread in ["own-thread", "group-thread"] {
+            hub.store
+                .save_bot(&BotConfig { id: thread.into(), thread_of: Some("b-join".into()), ..cfg.clone() })
+                .expect("thread");
+            hub.attach_bot_for_test(thread);
+        }
+        let cwd = |dir: &std::path::Path| Setup { cwd: Some(dir.to_string_lossy().into_owned()), ..Setup::default() };
+        let own_before = Task { setup: cwd(&own_dir), ..on("own-thread", task("own-a", Status::Done, 0)) };
+        let own_next = Task { setup: cwd(&own_dir), ..after("own-b", 1, "own-a") };
+        let group_before =
+            Task { setup: cwd(&group_dir), ..in_group(on("group-thread", task("group-a", Status::Done, 2)), "g1") };
+        let group_next = Task { setup: cwd(&group_dir), ..in_group(after("group-b", 3, "group-a"), "g1") };
+        hub.store
+            .kv_set(
+                &format!("{}b-join", tasks::PREFIX),
+                &serde_json::to_string(&[own_before, own_next, group_before, group_next]).expect("json"),
+            )
+            .expect("tasks");
+
+        let planned = tasks::change(&hub, "b-join", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        let mut joined: Vec<(&str, &str)> =
+            planned.join.iter().map(|(thread, task)| (thread.as_str(), task.id.as_str())).collect();
+        joined.sort_unstable();
+        assert_eq!(joined, [("group-thread", "group-b"), ("own-thread", "own-b")]);
+        assert!(planned.start.is_empty(), "both go on in a thread of their own chat");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_after_across_chats_waits_and_leaves_its_pool_working() {
+        let hub = hub();
+        let dir = std::env::temp_dir().join(format!("codync-after-legacy-{}", uuid::Uuid::new_v4()));
+        let own_dir = dir.join("own");
+        let group_dir = dir.join("group");
+        std::fs::create_dir_all(&own_dir).expect("mkdir own");
+        std::fs::create_dir_all(&group_dir).expect("mkdir group");
+        let cfg = BotConfig { max_threads: None, ..bot("b-legacy", "Legacy", dir.to_str().expect("dir")) };
+        hub.store.save_bot(&cfg).expect("bot");
+        hub.store
+            .save_bot(&BotConfig { id: "group-thread".into(), thread_of: Some("b-legacy".into()), ..cfg.clone() })
+            .expect("thread");
+        hub.attach_bot_for_test("group-thread");
+        // Saved before admission refused cross-chat after: it names a group task, from the own chat, ahead of a task
+        // with nothing to wait for.
+        let cwd = |dir: &std::path::Path| Setup { cwd: Some(dir.to_string_lossy().into_owned()), ..Setup::default() };
+        let done =
+            Task { setup: cwd(&group_dir), ..in_group(on("group-thread", task("group-done", Status::Done, 0)), "g1") };
+        let legacy = Task { setup: cwd(&own_dir), ..after("own-legacy", 1, "group-done") };
+        let ordinary = Task { setup: cwd(&own_dir), ..task("own-ok", Status::Waiting, 2) };
+        hub.store
+            .kv_set(
+                &format!("{}b-legacy", tasks::PREFIX),
+                &serde_json::to_string(&[done, legacy, ordinary]).expect("json"),
+            )
+            .expect("tasks");
+
+        let planned = tasks::change(&hub, "b-legacy", |tasks| plan(&hub, &cfg, tasks, None)).expect("planned");
+        assert_eq!(planned.start.iter().map(|(_, task)| task.id.as_str()).collect::<Vec<_>>(), ["own-ok"]);
+        assert!(planned.join.is_empty(), "it never joins the other chat's thread");
+        let stored = tasks::load(&hub.store, "b-legacy");
+        let legacy = stored.iter().find(|task| task.id == "own-legacy").expect("kept");
+        assert_eq!(legacy.status, Status::Waiting, "a foreign after waits for a person to settle it");
+        assert!(legacy.thread.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_task_that_cant_start_yet_leaves_its_place_to_the_ones_behind_it() {
         // A routine's next runs wait for the one under way: the bot's ordinary task behind them starts.
         let tasks = [task("r1", Status::Waiting, 0), task("r2", Status::Waiting, 1), task("b", Status::Waiting, 2)];
-        let standings = standings(&tasks, &capacity(1, 1), |_| ThreadState::Gone, |i| i.id.starts_with('r'));
+        let standings = standings(&tasks, &tasks, &capacity(1, 1), |_| ThreadState::Gone, |i| i.id.starts_with('r'));
         assert_eq!(
             of(&standings),
             [("r1", &Standing::Wait(Wait::Next)), ("r2", &Standing::Wait(Wait::Next)), ("b", &Standing::Start)]
@@ -1210,9 +1301,9 @@ mod tests {
         hub.store.save_bot(&thread).expect("saved");
         hub.set_runtime("thread-1", |rt| rt.status = BotStatus::Working);
         let replaced = [on("thread-1", task("a", Status::Stopped, 0)), task("b", Status::Waiting, 1)];
-        let p = super::capacity(&hub, &cfg, &replaced, None);
+        let p = capacity_in_pool(&hub, &cfg, &replaced, None, true);
         assert_eq!((p.free, p.running), (0, 1), "the replacement waits for it");
-        assert_eq!(super::capacity(&hub, &cfg, &replaced, Some("thread-1")).free, 1, "its turn is over");
+        assert_eq!(capacity_in_pool(&hub, &cfg, &replaced, Some("thread-1"), true).free, 1, "its turn is over");
     }
 
     #[test]
@@ -1225,18 +1316,18 @@ mod tests {
             (0..5).map(|n| on(&format!("thread-{n}"), task(&format!("w{n}"), Status::Working, n))).collect();
         box_.push(task("next", Status::Waiting, 9));
         hub.set_runtime("thread-2", |rt| rt.status = BotStatus::NeedsYou);
-        let p = super::capacity(&hub, &cfg, &box_, None);
+        let p = capacity_in_pool(&hub, &cfg, &box_, None, true);
         assert_eq!((p.free, p.running), (0, 5), "every seat is taken, the asking thread's too");
         assert_eq!(stand(&box_, p, ThreadState::Gone), [("next".to_owned(), Standing::Wait(Wait::Next))]);
         // A thread the user started takes no seat, asking or not.
         box_[4].source = Source::User;
-        assert_eq!(super::capacity(&hub, &cfg, &box_, None).free, 1);
+        assert_eq!(capacity_in_pool(&hub, &cfg, &box_, None, true).free, 1);
         // A lower ceiling than what works starts nothing.
         let lowered = BotConfig { max_threads: Some(3), ..cfg };
-        assert_eq!(super::capacity(&hub, &lowered, &box_, None).free, 0);
+        assert_eq!(capacity_in_pool(&hub, &lowered, &box_, None, true).free, 0);
         // No ceiling: always room.
         let unlimited = BotConfig { max_threads: None, ..lowered };
-        assert_eq!(super::capacity(&hub, &unlimited, &box_, None).free, usize::MAX);
+        assert_eq!(capacity_in_pool(&hub, &unlimited, &box_, None, true).free, usize::MAX);
     }
 
     #[test]
@@ -1514,7 +1605,7 @@ mod tests {
         let cfg = BotConfig { max_threads: Some(0), ..bot("b-zero", "Zero", dir.to_str().unwrap()) };
         hub.store.save_bot(&cfg).expect("saved");
 
-        assert_eq!(super::capacity(&hub, &cfg, &[], None).free, usize::MAX);
+        assert_eq!(capacity_in_pool(&hub, &cfg, &[], None, true).free, usize::MAX);
         assert_eq!(tasks::over_ceiling(2, Some(0)), None);
 
         let box_: Vec<Task> = subs

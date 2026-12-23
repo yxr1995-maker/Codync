@@ -205,6 +205,7 @@ fn standing(hub: &Hub, cfg: &BotConfig, tasks: &[Task], id: &str, closed: Option
     let capacity = Capacity { chat_free: true, ..dispatch::capacity_in_pool(hub, cfg, tasks, closed, own) };
     let standings = dispatch::standings(
         &pool,
+        tasks,
         &capacity,
         |thread| dispatch::thread_state(hub, thread, None),
         |task| dispatch::held(hub, task),

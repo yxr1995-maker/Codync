@@ -899,22 +899,29 @@ pub(super) fn shown(hub: &Hub, cfg: &BotConfig) -> Vec<Shown> {
     let tasks = load(&hub.store, &cfg.id);
     let mut waits: HashMap<String, Wait> = HashMap::new();
     if tasks.iter().any(|i| i.status == Status::Waiting) {
-        let capacity = dispatch::capacity(hub, cfg, &tasks, None);
-        let standings = dispatch::standings(
-            &tasks,
-            &capacity,
-            |thread| dispatch::thread_state(hub, thread, None),
-            |task| dispatch::held(hub, task),
-        );
-        waits.extend(standings.into_iter().map(|(id, standing)| {
-            let wait = match standing {
-                Standing::Wait(wait) => wait,
-                // About to start, or to be taken.
-                Standing::Start => Wait::Next,
-                Standing::Join(_) => Wait::After,
-            };
-            (id, wait)
-        }));
+        // Rank own-chat and group-chat waiters against their own pool capacity.
+        for own in [true, false] {
+            let pool: Vec<Task> = tasks.iter().filter(|task| task.chat.is_own() == own).cloned().collect();
+            if !pool.iter().any(|task| task.status == Status::Waiting) {
+                continue;
+            }
+            let capacity = dispatch::capacity_in_pool(hub, cfg, &tasks, None, own);
+            let standings = dispatch::standings(
+                &pool,
+                &tasks,
+                &capacity,
+                |thread| dispatch::thread_state(hub, thread, None),
+                |task| dispatch::held(hub, task),
+            );
+            waits.extend(standings.into_iter().map(|(id, standing)| {
+                let wait = match standing {
+                    Standing::Wait(wait) => wait,
+                    Standing::Start => Wait::Next,
+                    Standing::Join(_) => Wait::After,
+                };
+                (id, wait)
+            }));
+        }
     }
     let now = now_ms();
     let (mut live, mut ended): (Vec<Task>, Vec<Task>) =
@@ -1418,6 +1425,50 @@ mod tests {
             .pop()
             .expect("legacy task");
         assert_eq!((task.execution_round, task.auto_retries), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn work_status_ranks_own_and_group_waiters_against_their_own_pool() {
+        use crate::chat::calls::context::tests::{bot, hub};
+        use crate::chat::work::FromGroup;
+        let hub = hub();
+        let cfg = BotConfig { max_threads: Some(1), ..bot("ranks", "Ranks", "/tmp") };
+        hub.store.save_bot(&cfg).expect("bot");
+        let own_running = Task {
+            status: Status::Working,
+            thread: Some("own-t".into()),
+            ..Task::waiting("own-run", "x", None, None, 0)
+        };
+        let group_running = Task {
+            status: Status::Working,
+            thread: Some("group-t".into()),
+            chat: TaskChat::Group(FromGroup { id: "g1".into(), name: "G".into() }),
+            ..Task::waiting("group-run", "x", None, None, 0)
+        };
+        let own_first = Task { order: 1, ..Task::waiting("own-1", "x", None, None, 0) };
+        let own_second = Task { order: 2, ..Task::waiting("own-2", "x", None, None, 0) };
+        let group_waiting = Task {
+            order: 3,
+            chat: TaskChat::Group(FromGroup { id: "g1".into(), name: "G".into() }),
+            ..Task::waiting("group-1", "x", None, None, 0)
+        };
+        for task in [own_running, group_running, own_first, own_second, group_waiting] {
+            change(&hub, "ranks", |tasks| {
+                tasks.push(task.clone());
+                Ok(())
+            })
+            .expect("saved");
+        }
+        let waits: HashMap<String, Value> = wire(&hub, &cfg)
+            .as_array()
+            .expect("rows")
+            .iter()
+            // `Task::waiting` ids are uuids: key the rows by their titles.
+            .map(|row| (row["title"].as_str().unwrap_or_default().to_owned(), row["wait"].clone()))
+            .collect();
+        assert_eq!(waits["own-1"]["kind"], "next", "first in the own queue");
+        assert_eq!(waits["own-2"]["ahead"], 1, "one own waiter ahead");
+        assert_eq!(waits["group-1"]["kind"], "next", "the group queue ranks on its own, never behind the own waiters");
     }
 
     #[test]

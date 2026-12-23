@@ -319,10 +319,26 @@ fn place_task(tasks: &mut Vec<Task>, mut task: Task, cap: Option<usize>) -> Resu
         );
         return Err((Admission::Full, why));
     }
-    if let Some(after) = &task.after
-        && !tasks.iter().any(|i| i.id == *after && !i.status.ended())
-    {
-        return Err((Admission::Invalid, anyhow!("after names no task that is working or waiting: see work_status")));
+    if let Some(after) = &task.after {
+        let before = tasks.iter().find(|i| i.id == *after).filter(|i| !i.status.ended());
+        let Some(before) = before else {
+            return Err((
+                Admission::Invalid,
+                anyhow!("after names no task that is working or waiting: see work_status"),
+            ));
+        };
+        // It goes on in what it follows' thread, which is a thread of that chat: the two must be the same chat (its
+        // own, or one group's), or the successor would start on its own before what it follows finished.
+        if before.chat != task.chat {
+            return Err((
+                Admission::Invalid,
+                anyhow!(
+                    "after must name a task of this same chat: one of your own chat can't follow a task started in a \
+                     group (or another group), and the other way round. Add it in the chat that task was started in, \
+                     or without after"
+                ),
+            ));
+        }
     }
     task.order = tasks::last(tasks);
     let id = task.id.clone();
@@ -640,6 +656,44 @@ mod tests {
 
     fn waiting(after: Option<&str>) -> Task {
         Task::waiting("Fix login", "x", None, after, 1)
+    }
+
+    fn in_group(mut task: Task, id: &str) -> Task {
+        task.chat = tasks::TaskChat::Group(tasks::FromGroup { id: id.into(), name: id.into() });
+        task
+    }
+
+    #[test]
+    fn after_from_the_own_chat_to_a_group_task_is_refused() {
+        let mut tasks = vec![in_group(waiting(None), "g1")];
+        let before = tasks[0].id.clone();
+        let (outcome, why) = place_task(&mut tasks, waiting(Some(&before)), None).expect_err("another chat");
+        assert_eq!(outcome, Admission::Invalid);
+        assert!(why.to_string().contains("same chat"), "{why}");
+        assert_eq!(tasks.len(), 1, "nothing reaches the box");
+    }
+
+    #[test]
+    fn after_from_a_group_to_a_task_of_the_own_chat_is_refused() {
+        let mut tasks = vec![waiting(None)];
+        let before = tasks[0].id.clone();
+        let (outcome, _) =
+            place_task(&mut tasks, in_group(waiting(Some(&before)), "g1"), None).expect_err("another chat");
+        assert_eq!(outcome, Admission::Invalid);
+        assert_eq!(tasks.len(), 1, "nothing reaches the box");
+    }
+
+    #[test]
+    fn after_across_two_groups_is_refused_and_the_same_group_is_taken() {
+        let mut tasks = vec![in_group(waiting(None), "g1")];
+        let before = tasks[0].id.clone();
+        let (outcome, _) =
+            place_task(&mut tasks, in_group(waiting(Some(&before)), "g2"), None).expect_err("another group");
+        assert_eq!(outcome, Admission::Invalid);
+        assert_eq!(tasks.len(), 1, "nothing reaches the box");
+        place_task(&mut tasks, in_group(waiting(Some(&before)), "g1"), None)
+            .unwrap_or_else(|(_, why)| panic!("the same group goes on in it: {why}"));
+        assert_eq!(tasks.len(), 2);
     }
 
     #[test]
