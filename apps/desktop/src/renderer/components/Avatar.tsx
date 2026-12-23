@@ -234,9 +234,9 @@ export function moodOf(bot: Bot, animated = true): Mood {
   return status === 'needsYou' ? 'needsYou' : status === 'working' ? 'working' : 'idle'
 }
 
-export function BotAvatar({ bot, size = 40, animated = true }: { bot: Bot; size?: number; animated?: boolean }) {
+export function BotAvatar({ bot, size = 40, animated = true, mood }: { bot: Bot; size?: number; animated?: boolean; mood?: Mood }) {
   return <CustomIcon icon={bot.customIcon} size={size} color={avatarColor(bot.avatarColor)} fallback={
-    <CharacterAvatar shape={bot.avatarShape} color={bot.avatarColor} size={size} mood={moodOf(bot, animated && !bot.customIcon)} />
+    <CharacterAvatar shape={bot.avatarShape} color={bot.avatarColor} size={size} mood={mood ?? moodOf(bot, animated && !bot.customIcon)} />
   } />
 }
 

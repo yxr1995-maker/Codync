@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { draftOf, normalizeBot, type Entry } from './models.ts'
 import { contextLine, contextPercent, normalizeGroupChats, planLine, groupChatLine, wireMaxThreads, withLastChoice } from './work.ts'
-import { agentOf, backgroundLabel, threadSections, NO_BOT_GROUP, botStatusGroup, canCutIn, canRetry, waitsForUsage, capsuleLabel, gitState, givesWay, taskLine, normalizeWork, outsideStatus, worksOutside, cardAsk, readOnlyReason, rosterLine, showsThreads, summaryLine, cardsLast, threadEntries, threadFallback, waitText, whereLine, wherePath, workCounts, workSections, workStatusWord, type ThreadGrouping, type WorkTask, type WorkStatus, startedByLine, groupLine } from './work.ts'
+import { agentOf, backgroundLabel, threadSections, NO_BOT_GROUP, botStatusGroup, canCutIn, canRetry, waitsForUsage, capsuleLabel, gitState, givesWay, taskLine, normalizeWork, outsideStatus, worksOutside, cardAsk, readOnlyReason, rosterLine, showsThreads, summaryLine, cardsLast, threadEntries, threadFallback, waitText, whereLine, wherePath, workCounts, workSections, workStatusWord, type ThreadGrouping, type WorkTask, type WorkStatus, startedByLine, groupLine, groupMemberPresence } from './work.ts'
 
 const same = (text: string) => text
 const task = (id: string, status: WorkStatus = 'working', change: Partial<WorkTask> = {}): WorkTask => ({
@@ -120,6 +120,26 @@ test('the counts leave out a part at none', () => {
   assert.equal(workCounts([], same), '')
   assert.equal(workCounts([task('a', 'needsYou'), task('b', 'done')], same), '')
   assert.equal(workCounts([task('a'), task('b', 'waiting'), task('c', 'waiting')], same), '1 working · 2 waiting')
+})
+
+test('a group member presence ignores stale group-chat rows and uses current activity snapshots', () => {
+  const member = normalizeBot({ id: 'member', status: 'idle', groupChats: [{ group: 'g', status: 'working', activity: 'Old tool', startedAt: 1 }] })
+  assert.deepEqual(groupMemberPresence(member, 'g', []), { status: 'idle', activity: '', activeTaskCount: 0 })
+  assert.deepEqual(groupMemberPresence(member, 'g', [{ id: 'activity-1', botId: 'member', groupId: 'g', status: 'working', activity: 'Current tool' }]), {
+    status: 'working',
+    activity: 'Current tool',
+    activeTaskCount: 1,
+  })
+  assert.deepEqual(groupMemberPresence({ ...member, work: [task('live', 'working', { group: { id: 'g', name: 'Group' } })] }, 'g', []), {
+    status: 'working',
+    activity: 'Working',
+    activeTaskCount: 1,
+  })
+  assert.deepEqual(groupMemberPresence({ ...member, work: [task('private-live', 'working')] }, 'g', []), {
+    status: 'idle',
+    activity: '',
+    activeTaskCount: 0,
+  })
 })
 
 test('a roster row says the most pressing thing first', () => {

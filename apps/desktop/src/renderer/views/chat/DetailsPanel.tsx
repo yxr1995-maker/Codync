@@ -3,8 +3,8 @@ import { fill } from '@shared/fill'
 import { extractGroupDetailsTabs, type PluginGroupDetailsTabEntry } from '@shared/plugin-slots'
 import { PluginSlotFrame } from '../PluginSlotFrame'
 import { closeView, conversationTab, isConversationTab, isPlanTab, isThreadTab, multiView, nextSharedLayout, PANEL_VIEWS, panelLayout, planTab, showView, threadTab, toggleSplit, type ConversationTab, type MultiView, type PanelView, type ThreadTab } from '@shared/panel-layout'
-import { isGroup, isWorking, type Bot } from '@shared/models'
-import { groupChatLine, outsideStatus, workCounts } from '@shared/work'
+import { isGroup, type Bot } from '@shared/models'
+import { groupMemberPresence, workCounts } from '@shared/work'
 import type { WorkTask } from '@shared/work'
 import { createContext, type ReactNode } from 'react'
 import { AgentIcon } from '../../components/AgentIcon'
@@ -17,7 +17,6 @@ import { Icon } from '../../components/Icon'
 import { HStack, Spacer, VStack } from '../../components/Stack'
 import { Text } from '../../components/Text'
 import { useStore } from '../../store/context'
-import { useWorkProcess } from '../../store/work-process'
 import { ConcurrencyStatusValueRow, useConcurrencyStatus } from '../ConcurrencyStatusRow'
 import { BotSettingsPanel } from '../bots/BotEditorView'
 import { GroupLimitsSection } from '../bots/Limits'
@@ -450,7 +449,6 @@ function Identity({ bot }: { bot: Bot }) {
 function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: string; editGroup: () => void }) {
   const tr = useTr()
   const store = useStore()
-  const process = useWorkProcess(store.process)
   const [meta, setMeta] = useState<GroupMeta | null>(null)
   const [conflictNotice, setConflictNotice] = useState(false)
   const pending = useRef<GroupMeta | null>(null)
@@ -555,26 +553,17 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
       ) : null}
       {members.map((bot) => {
         const remote = store.remoteMember(bot.id)
-        const groupChat = bot.groupChats.find((chat) => chat.group === group.id)
-        const out = outsideStatus(bot)
-        const activeCounts = workCounts(bot.work, tr)
-        const fresh = process.get(bot.id)
-        const activity = fresh?.activities
-          ? fresh.activities.find((item) => item.botId === bot.id && item.activity)?.activity ?? fresh.activity
-          : fresh?.activity ?? bot.activity
-        const working = isWorking(bot) || (fresh?.activities?.length ?? 0) > 0
-        const memberBusyText = groupChat
-          ? groupChatLine(groupChat, tr)
-          : working && activity
-            ? tr(activity || 'Working…')
-            : out === 'needsYou'
-              ? tr('Needs you')
-              : out === 'working'
-                ? (activeCounts || tr('Working…'))
-                : null
+        const memberLiveTasks = bot.work.filter((item) => item.group?.id === group.id && (item.status === 'working' || item.status === 'needsYou'))
+        const currentActivities = (group.activities ?? []).filter((item) => item.groupId === group.id && item.botId === bot.id)
+        const presence = groupMemberPresence(bot, group.id, currentActivities)
+        const activity = presence.activity
+        const activeCounts = memberLiveTasks.length > 0 ? workCounts(memberLiveTasks, tr) : ''
+        const memberBusyText = presence.status !== 'idle'
+          ? tr(activity || (presence.status === 'needsYou' ? 'Needs you' : activeCounts || 'Working…'))
+          : null
         const content = (
           <>
-            <BotAvatar bot={bot} size={32} animated={!remote} />
+            <BotAvatar bot={bot} size={32} animated={!remote} mood={presence.status} />
             <VStack as="span" gap={1} grow>
               <span className="member-name">{bot.name}</span>
               {remote ? (
@@ -584,7 +573,7 @@ function GroupMembersList({ group, botId, editGroup }: { group: Bot; botId: stri
               ) : memberBusyText ? (
                 <Text
                   size="compactSecondary"
-                  tone={groupChat?.status === 'needsYou' || bot.status === 'needsYou' || out === 'needsYou' ? 'attention' : 'secondary'}
+                  tone={presence.status === 'needsYou' ? 'attention' : 'secondary'}
                   className="member-name"
                 >
                   {memberBusyText}

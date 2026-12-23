@@ -56,21 +56,31 @@ export function WorkingIndicator({ bot, steps, scope }: { bot: Bot; steps: Entry
 function GroupActivities({ activities, scope }: { activities: readonly GroupActivity[]; scope: ActivityScope }) {
   const tr = useTr()
   const state = useActivityPresentation(activities, scope)
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   return (
     <VStack align="flex-start" gap={6} className="agent-inset">
       {state.shown.map((item) => {
         const waiting = item.status === 'needsYou'
+        const open = expanded[item.id] === true
         return (
-          <div key={item.id} className="working">
-          <HStack as="span" gap={8} className="working-status">
-            {item.status === 'queued' ? <Icon name="desktopcomputer" size={16} /> : (
-              <ThinkingOrb state={waiting ? 'listening' : 'working'} size={16} color={waiting ? 'var(--warning)' : 'var(--secondary)'} />
-            )}
-            <Text size="subheadline" tone={waiting ? 'attention' : 'secondary'} truncate grow>
-              {item.status === 'queued' ? `${tr('Queued')} · ` : ''}{tr(item.activity || item.title || 'Working…')}
-            </Text>
-            {item.startedAt ? <Timer since={item.startedAt} /> : null}
-          </HStack>
+          <div key={item.id} className={open ? 'working expanded' : 'working'}>
+            <button className="working-toggle" onClick={() => setExpanded((value) => ({ ...value, [item.id]: !open }))} aria-expanded={open} title={tr(open ? 'Hide steps' : 'Show steps')}>
+              <HStack as="span" gap={8} className="working-status">
+                {item.status === 'queued' ? <Icon name="desktopcomputer" size={16} /> : (
+                  <ThinkingOrb state={waiting ? 'listening' : 'working'} size={16} color={waiting ? 'var(--warning)' : 'var(--secondary)'} />
+                )}
+                <Text size="subheadline" tone={waiting ? 'attention' : 'secondary'} truncate grow>
+                  {item.status === 'queued' ? `${tr('Queued')} · ` : ''}{tr(item.activity || item.title || 'Working…')}
+                </Text>
+                {item.startedAt ? <Timer since={item.startedAt} /> : null}
+                <span className={`disclosure-chevron${open ? ' open' : ''}`}>
+                  <Icon name="chevron.right" size={10} weight="semibold" />
+                </span>
+              </HStack>
+            </button>
+            <Reveal show={open}>
+              <GroupActivitySteps item={item} />
+            </Reveal>
           </div>
         )
       })}
@@ -78,7 +88,15 @@ function GroupActivities({ activities, scope }: { activities: readonly GroupActi
   )
 }
 
-/** One timer per visible group: deadlines are absolute, so a render delay can't restart an 800 ms hold. */
+function GroupActivitySteps({ item }: { item: GroupActivity }) {
+  const tr = useTr()
+  return (
+    <div className="working-steps">
+      <Text tone="tertiary">{tr(item.title || item.activity || 'Nothing yet.')}</Text>
+    </div>
+  )
+}
+
 function useActivityPresentation(snapshot: readonly GroupActivity[] | null, scope: ActivityScope): ActivityPresentation {
   const scoped = useMemo(() => scopeActivities(snapshot, scope), [
     snapshot,
