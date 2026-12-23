@@ -270,9 +270,37 @@ impl Actor {
         self.show_card(title, approval_card(title, detail), Answer::Codync(reply));
     }
 
+    /// Whether this task thread has a fail-closed group origin, even when that group is unavailable.
+    fn is_group_task_thread(&self) -> bool {
+        self.cfg.in_box()
+            && !matches!(crate::chat::work::group_origin_for_task_thread(&self.hub.store, &self.cfg), Ok(None))
+    }
+
     /// An entry the user must see or act on, in the running turn: in its lane, or, from a thread, where the user is,
     /// its bot's chat, named by the task it works on.
     pub(super) fn add_for_user(&self, kind: EntryKind, mut data: Value) -> Option<Entry> {
+        // Work performed by a thread created from a group belongs to that group, never its owner's private chat.
+        if self.cfg.in_box() {
+            match crate::chat::work::group_origin_for_task_thread(&self.hub.store, &self.cfg) {
+                Ok(Some(group_id)) => {
+                    let row = self.hub.store.bot(&group_id).ok().flatten().filter(|row| {
+                        !row.deleted
+                            && row.config.is_group()
+                            && row.config.members.iter().any(|member| member == self.cfg.owner())
+                    })?;
+                    let turn = self.hub.store.max_turn(&row.config.id);
+                    if let Some(mark) = crate::chat::work::mark(&self.hub.store, &self.cfg) {
+                        mark.apply(&mut data);
+                    }
+                    return self.hub.add_entry(&Lane::main(&group_id), kind, turn, &data);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(thread = %self.cfg.id, error = format!("{error:#}"), "refusing private fallback for group task");
+                    return None;
+                }
+            }
+        }
         let Some(mark) = crate::chat::work::mark(&self.hub.store, &self.cfg) else {
             let turn = self.turn.unwrap_or_else(|| self.hub.store.max_turn(&self.cfg.id));
             return self.add(kind, turn, data);
@@ -311,11 +339,9 @@ impl Actor {
     fn show_card(&mut self, title: &str, data: Value, answer: Answer) {
         self.close_seg();
         let card = self.add_for_user(EntryKind::Permission, data);
-        let chat = card.as_ref().map_or_else(|| self.cfg.clone(), |card| self.chat_of(card));
-        let target = self.alert_target(chat);
-        if let Some(e) = card {
-            self.perms.insert(e.id, answer);
-        }
+        let Some(card) = card else { return };
+        let target = self.alert_target(self.chat_of(&card));
+        self.perms.insert(card.id, answer);
         self.hub.set_runtime(&self.cfg.id, |r| {
             r.status = BotStatus::NeedsYou;
             // The apps translate the whole line, the tool's sentence in it too (its `{tool}` slot).
@@ -403,7 +429,11 @@ impl Actor {
             anyhow::bail!("send_message isn't available in this turn: write your answer as your reply {LATER}");
         }
         self.close_seg();
-        let saved = self.add(EntryKind::Agent, turn, data);
+        let saved = if self.is_group_task_thread() {
+            self.add_for_user(EntryKind::Agent, data)
+        } else {
+            self.add(EntryKind::Agent, turn, data)
+        };
         self.record_sent(saved, text)?;
         self.set_activity("Working…");
         Ok(())
@@ -424,6 +454,10 @@ impl Actor {
         anyhow::ensure!(self.conn.is_some(), "no turn is running");
         anyhow::ensure!(!self.stop_requested, "the user stopped you: send nothing until they write again");
         data["author"] = self.cfg.id.as_str().into();
+        if self.is_group_task_thread() {
+            self.add_for_user(EntryKind::Agent, data).ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
+            return Ok(());
+        }
         self.add_between_turns(EntryKind::Agent, &data).ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
         push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done, AlertSource::Reply, None);
         Ok(())
@@ -556,7 +590,110 @@ fn approval_card(title: &str, detail: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{approval_card, hold_permission_card};
+    use crate::store::{BotConfig, BotKind, Lane};
     use serde_json::json;
+
+    fn actor_for_task(group: Option<&str>) -> (super::super::Actor, std::sync::Arc<crate::hub::Hub>) {
+        let hub = crate::chat::calls::context::tests::hub();
+        let owner = crate::chat::calls::context::tests::bot("task-owner", "Owner", "/tmp");
+        hub.store.save_bot(&owner).expect("save owner");
+        let room = BotConfig {
+            id: "task-group".into(),
+            kind: BotKind::Group,
+            members: vec![owner.id.clone()],
+            ..crate::chat::calls::context::tests::bot("task-group", "Room", "/tmp")
+        };
+        hub.store.save_bot(&room).expect("save room");
+        let thread = BotConfig {
+            id: "task-thread".into(),
+            thread_of: Some(owner.id.clone()),
+            group_origin: group.map(str::to_owned),
+            ..owner.clone()
+        };
+        hub.store.save_bot(&thread).expect("save thread");
+        let mut task = json!({"id":"task1", "title":"Task", "brief":"work", "status":"working",
+            "order":1, "createdAt":0, "thread":thread.id});
+        if let Some(group) = group {
+            task["chat"] = json!({"group":{"id":group,"name":"Room"}});
+        }
+        hub.store.kv_set(&format!("work.{}", owner.id), &json!([task]).to_string()).expect("save task");
+        let actor = crate::agent::bot::fallback::tests::actor_with(thread, hub.clone());
+        (actor, hub)
+    }
+
+    #[test]
+    fn a_group_task_send_message_stays_in_its_group_but_an_own_task_stays_private() {
+        for (group, expected) in [(Some("task-group"), "task-group"), (None, "task-thread")] {
+            let (mut actor, hub) = actor_for_task(group);
+            actor.turn = Some(1);
+            actor.send_to_user("result".into(), None).expect("send message");
+            assert_eq!(
+                hub.store.messages_after(&Lane::main(expected), 0, 10).expect("history").len(),
+                1,
+                "task output goes to its owning lane"
+            );
+            let other = if expected == "task-group" { "task-owner" } else { "task-group" };
+            assert!(hub.store.messages_after(&Lane::main(other), 0, 10).expect("other history").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn group_exit_cards_and_artifacts_never_relocate_to_private_chat() {
+        use crate::store::EntryKind;
+        for group in [true, false] {
+            let (hub, thread) = crate::chat::work::exit_task_fixture(group);
+            let mut actor = crate::agent::bot::fallback::tests::actor_with(thread, hub.clone());
+            actor.turn = Some(1);
+            let expected = if group { "exit-group" } else { "exit-owner" };
+            let other = if group { "exit-owner" } else { "exit-group" };
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            actor.show_card("Approve", json!({"title":"Approve"}), super::Answer::Codync(tx));
+            actor
+                .post_decision(json!({"question":"Choose","options":["A","B"]}), crate::chat::decision::Asker::Tool)
+                .expect("decision card");
+            actor
+                .post_artifact(json!({"text":"Artifact","final":true,"artifact":{"id":"artifact1"}}))
+                .expect("artifact card");
+            let entries = hub.store.history(expected, i64::MAX, 20).expect("entries");
+            assert_eq!(entries.len(), 3);
+            assert!(entries.iter().any(|e| e.kind == EntryKind::Permission.as_str()));
+            assert!(hub.store.history(other, i64::MAX, 20).expect("other history").is_empty());
+            if group {
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                assert!(actor.add_for_user(EntryKind::Permission, json!({"text":"must not leak"})).is_none());
+                assert!(actor.post_artifact(json!({"text":"must not leak"})).is_err());
+                assert!(
+                    actor.post_decision(json!({"question":"hidden"}), crate::chat::decision::Asker::Tool).is_none()
+                );
+                assert!(hub.store.history(other, i64::MAX, 20).expect("private history").is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn group_exit_task_messages_fail_closed_after_leave_and_own_messages_stay_private() {
+        for group in [true, false] {
+            let (hub, thread) = crate::chat::work::exit_task_fixture(group);
+            let mut actor = crate::agent::bot::fallback::tests::actor_with(thread, hub.clone());
+            actor.turn = Some(1);
+            actor.send_to_user("task result".into(), None).expect("task output");
+            let expected = if group { "exit-group" } else { "exit-thread" };
+            let other = if group { "exit-owner" } else { "exit-group" };
+            assert_eq!(hub.store.messages_after(&Lane::main(expected), 0, 20).expect("entries").len(), 1);
+            assert!(hub.store.messages_after(&Lane::main(other), 0, 20).expect("other entries").is_empty());
+            if group {
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                assert!(actor.send_to_user("dropped".into(), None).is_err());
+                assert!(
+                    hub.store.messages_after(&Lane::main("exit-owner"), 0, 20).expect("private entries").is_empty()
+                );
+            }
+        }
+    }
 
     #[test]
     fn codyncs_own_approval_options_have_no_names_so_clients_label_them_in_their_language() {

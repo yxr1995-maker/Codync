@@ -105,6 +105,40 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tasks::Task;
 
+#[cfg(test)]
+pub(crate) fn exit_task_fixture(group: bool) -> (Arc<Hub>, BotConfig) {
+    let hub = crate::chat::calls::context::tests::hub();
+    let owner = crate::chat::calls::context::tests::bot("exit-owner", "Owner", "/tmp");
+    hub.store.save_bot(&owner).expect("owner");
+    let room = BotConfig {
+        kind: crate::store::BotKind::Group,
+        members: vec![owner.id.clone()],
+        ..crate::chat::calls::context::tests::bot("exit-group", "Room", "/tmp")
+    };
+    hub.store.save_bot(&room).expect("group");
+    let thread = BotConfig {
+        id: "exit-thread".into(),
+        thread_of: Some(owner.id.clone()),
+        group_origin: group.then(|| room.id.clone()),
+        ..owner.clone()
+    };
+    hub.store.save_bot(&thread).expect("thread");
+    let mut task = Task {
+        status: Status::Working,
+        thread: Some(thread.id.clone()),
+        ..Task::waiting("Task", "work", None, None, 0)
+    };
+    if group {
+        task.chat = tasks::TaskChat::Group(FromGroup { id: room.id, name: room.name });
+    }
+    let mut tasks = vec![task];
+    scope::seal(&owner.id, &[], &mut tasks).expect("seal scope");
+    hub.store
+        .kv_set(&format!("work.{}", owner.id), &serde_json::to_string(&tasks).expect("tasks"))
+        .expect("save tasks");
+    (hub, thread)
+}
+
 /// An ended task stays in its box this long, then goes to the [`archive`] with its thread, kept until the user's
 /// `threadKeepDays`; `recall_task` still reads it for [`tasks::PAST_MS`].
 const KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1678,6 +1712,41 @@ mod tests {
         reported(&hub, "b1", std::slice::from_ref(&report_of(1, "round one")));
 
         assert_eq!(tasks::load(&hub.store, "b1")[0].report.as_ref().map(|report| report.round), Some(2));
+    }
+
+    #[tokio::test]
+    async fn group_exit_task_completion_report_never_starts_private_turn_but_own_still_does() {
+        for group in [true, false] {
+            let (hub, thread) = exit_task_fixture(group);
+            let mut private = hub.attach_bot_for_test("exit-owner");
+            let lane = crate::store::Lane::main("exit-group");
+            let epoch = hub.groups.start_test_epoch(&lane);
+            let mut rows = tasks::load(&hub.store, "exit-owner");
+            let (task, _) =
+                end_claimed(&mut rows, &thread.id, Outcome::Done(Some("finished".into()))).expect("finished");
+            let report = task.report.clone().expect("report");
+            hub.store
+                .kv_set("work.exit-owner", &serde_json::to_string(std::slice::from_ref(&task)).expect("tasks"))
+                .expect("save result");
+            deliver(&hub, "exit-owner", &task);
+            if group {
+                assert!(private.try_recv().is_err());
+                let speak = hub.groups.take_speak_for_coordinator("exit-group", epoch).expect("queued report");
+                assert!(matches!(speak.why, crate::chat::group::speak::Why::Reports(_)));
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                crate::chat::group::speak::dropped(&hub, "exit-group", vec![speak]);
+                assert!(private.try_recv().is_err());
+                assert!(!may_report_to_foreground(&hub, "exit-owner", &report));
+                assert!(
+                    tasks::load(&hub.store, "exit-owner")[0].report.is_some(),
+                    "unavailable result remains pending"
+                );
+            } else {
+                assert!(matches!(private.try_recv().expect("own report"), Cmd::TaskReport(_)));
+            }
+        }
     }
 
     #[tokio::test]

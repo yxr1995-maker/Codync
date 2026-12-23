@@ -63,6 +63,10 @@ impl Question {
     fn new(thread: &str) -> Self {
         Self { thread: thread.to_owned(), id: uuid::Uuid::new_v4().to_string(), row: None }
     }
+
+    pub(crate) fn thread(&self) -> &str {
+        &self.thread
+    }
 }
 
 /// The field of a question's row in the bot's chat: `{taskId, title, app?, status, held?}`. Only for a thread the user or
@@ -266,7 +270,8 @@ fn put(hub: &Hub, thread: &str, args: &Value) -> Result<()> {
         }
         questions.insert(thread.to_owned(), Waiting { task: task.id.clone(), on: On::Chat(asked.clone()) });
     }
-    asked.row = add_row(hub, &owner.id, &task);
+    // A group-scoped user task must not create even its question status row in the private chat.
+    asked.row = if task.chat.group().is_none() { add_row(hub, &owner.id, &task) } else { None };
     let open = hub.work.questions.locked().get_mut(thread).map(|wait| wait.on = On::Chat(asked.clone()));
     if open.is_none() {
         if let Some(row) = &asked.row {
@@ -275,9 +280,13 @@ fn put(hub: &Hub, thread: &str, args: &Value) -> Result<()> {
         return Err(Refused::error("ended", "your task ended: nothing was asked".to_owned()));
     }
     let prompt = prompts::question(&task, question);
-    // A task from a conversation asks there: that is where the bot knows what it was for.
-    let conversation = task.chat.group().filter(|g| crate::chat::team::conversation::get(&hub.store, &g.id).is_some());
-    if let Some(group) = conversation {
+    // A group task always asks through that group's coordinator. It must never downgrade to the owner's private chat,
+    // including ordinary groups (not only bot conversations).
+    if let Some(group) = task.chat.group() {
+        if !crate::chat::group::chats::member_of(hub, &group.id, &owner.id) {
+            forget(hub, thread);
+            return Err(Refused::error("group_scope", "the source group is unavailable: nothing was asked"));
+        }
         crate::chat::group::speak::question(hub, &group.id, &owner.id, prompt, task.hops, access, asked);
     } else {
         hub.send_cmd(&owner.id, Cmd::TaskAnswer { prompt, hops: task.hops, access, question: Some(asked) })
@@ -454,7 +463,7 @@ async fn for_user(hub: &Arc<Hub>, thread: &str, answer: String, message: String)
 }
 
 /// `thread`'s task ended or was set aside: its open question goes unanswered.
-pub(super) fn forget(hub: &Hub, thread: &str) {
+pub(crate) fn forget(hub: &Hub, thread: &str) {
     let open = hub.work.questions.locked().remove(thread);
     match open.map(|w| w.on) {
         Some(On::Chat(question)) => {
@@ -635,6 +644,32 @@ mod tests {
         hub.work.questions.locked().insert("thread-1".into(), wait);
         unheard(&hub, &own);
         assert!(!waits(&hub, "thread-1"));
+    }
+
+    #[tokio::test]
+    async fn group_exit_ask_chat_uses_group_coordinator_and_closes_after_leave() {
+        for group in [true, false] {
+            let (hub, thread) = super::super::exit_task_fixture(group);
+            let mut private = hub.attach_bot_for_test("exit-owner");
+            let lane = Lane::main("exit-group");
+            let epoch = hub.groups.start_test_epoch(&lane);
+            put(&hub, &thread.id, &json!({"question":"How to proceed?"})).expect("ask");
+            if group {
+                assert!(private.try_recv().is_err());
+                let speak = hub.groups.take_speak_for_coordinator("exit-group", epoch).expect("group question");
+                assert!(matches!(speak.why, crate::chat::group::speak::Why::Question { .. }));
+                forget(&hub, &thread.id);
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                assert!(put(&hub, &thread.id, &json!({"question":"again"})).is_err());
+                assert!(!waits(&hub, &thread.id));
+                assert!(private.try_recv().is_err());
+            } else {
+                assert!(matches!(private.try_recv().expect("private question"), Cmd::TaskAnswer { .. }));
+            }
+            assert!(hub.store.messages_after(&Lane::main("exit-owner"), 0, 20).expect("private messages").is_empty());
+        }
     }
 
     #[test]

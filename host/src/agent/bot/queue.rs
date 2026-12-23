@@ -758,9 +758,15 @@ impl Actor {
                         }
                     }
                     let (lane, prompt) = (turn.lane.clone(), turn.prompt.clone());
-                    let carries =
-                        matches!(kind, TurnKind::Report | TurnKind::Request | TurnKind::Reply | TurnKind::Question)
-                            .then_some(turn.asked.hops);
+                    let carries = matches!(
+                        kind,
+                        TurnKind::Report
+                            | TurnKind::Request
+                            | TurnKind::Reply
+                            | TurnKind::Question
+                            | TurnKind::QuestionReply
+                    )
+                    .then_some(turn.asked.hops);
                     let delivers = turn.asked.delivers.clone();
                     // Another computer's text holds the turn to what its rules allow: what this one was asked with,
                     // and what its conversation's other side may do, whoever the turn answers.

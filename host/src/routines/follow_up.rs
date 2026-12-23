@@ -37,10 +37,13 @@ pub struct FollowUp {
 }
 
 impl FollowUp {
-    /// Where its lines go: the chat it was set from, or the bot's own once it left that group (its turn runs there).
-    fn lane(&self, hub: &Hub) -> Lane {
-        let group = self.group.as_deref().filter(|g| crate::chat::group::chats::member_of(hub, g, &self.bot_id));
-        Lane::main(group.unwrap_or(&self.bot_id))
+    /// Where its lines go: its original chat, or nowhere when its group is unavailable.
+    fn lane(&self, hub: &Hub) -> Option<Lane> {
+        match self.group.as_deref() {
+            Some(group) if crate::chat::group::chats::member_of(hub, group, &self.bot_id) => Some(Lane::main(group)),
+            Some(_) => None,
+            None => Some(Lane::main(&self.bot_id)),
+        }
     }
 }
 
@@ -85,7 +88,11 @@ impl Routines {
             "chain": chain, "tasksUnderWay": set.is_ok() && !reporting.is_empty()});
         analytics::capture(hub, Event::FollowUpSet, properties.as_object().cloned().unwrap_or_default());
         let follow_up = set?;
-        notice(hub, &follow_up.lane(hub), &format!("Follow-up in {}: {}", in_words(minutes), shown(&follow_up.note)));
+        if let Some(lane) = follow_up.lane(hub) {
+            notice(hub, &lane, &format!("Follow-up in {}: {}", in_words(minutes), shown(&follow_up.note)));
+        } else {
+            tracing::warn!(bot, "group follow-up has no live group; refusing private fallback");
+        }
         let mut answer = json!({"followUp": follow_up, "atLocal": super::schedule::local_time(follow_up.at)});
         if let Some(hint) = tasks_hint(&reporting) {
             answer["hint"] = hint.into();
@@ -210,11 +217,13 @@ impl Routines {
             }
             // Marked before it is sent: a Stop the bot handles right after finds it.
             self.following.queued.locked().insert(follow_up.id.clone());
-            let in_group = follow_up.group.as_deref().is_some_and(|group| {
-                crate::chat::group::speak::follow_up(hub, &follow_up.bot_id, group, follow_up.id.clone())
-            });
-            if !in_group {
-                self.hand_follow_up(hub, &follow_up.bot_id, &follow_up.id);
+            match follow_up.group.as_deref() {
+                Some(group) => {
+                    if !crate::chat::group::speak::follow_up(hub, &follow_up.bot_id, group, follow_up.id.clone()) {
+                        self.drop_group_follow_up(hub, &follow_up.id);
+                    }
+                }
+                None => self.hand_follow_up(hub, &follow_up.bot_id, &follow_up.id),
             }
         }
         Ok(())
@@ -237,12 +246,13 @@ impl Routines {
         let Some(follow_up) = self.take_follow_ups(&hub.store, |f| f.id == id && f.bot_id == bot)?.pop() else {
             return Ok(None);
         };
+        let Some(lane) = follow_up.lane(hub) else { return Ok(None) };
         self.following.running.locked().insert(bot.to_owned(), follow_up.chain);
         let now = now_ms();
         // Late: the computer slept or was off when it came due.
         let properties = json!({"late": now - follow_up.at > 60_000, "group": follow_up.group.is_some()});
         analytics::capture(hub, Event::FollowUpFired, properties.as_object().cloned().unwrap_or_default());
-        notice(hub, &follow_up.lane(hub), &format!("Follow-up · {}", shown(&follow_up.note)));
+        notice(hub, &lane, &format!("Follow-up · {}", shown(&follow_up.note)));
         Ok(Some(prompt(&follow_up, now)))
     }
 
@@ -299,6 +309,10 @@ impl Routines {
 /// The chat a follow-up set by `caller`'s running turn comes back to: the bot's own (`None`), or the group its chat
 /// there answers. A turn elsewhere (the bot whose request it answers) would never see it come back.
 fn chat_of(hub: &Hub, caller: &str) -> Result<Option<String>> {
+    if let Some(row) = hub.store.bot(caller)?.filter(|row| row.config.in_box()) {
+        return crate::chat::work::group_origin_for_task_thread(&hub.store, &row.config)
+            .map_err(|error| anyhow::anyhow!("group task scope unavailable: {error:#}"));
+    }
     if crate::store::is_group_chat_id(caller) {
         let group = crate::chat::group::chats::answering(hub, caller);
         return group.map(|group| Some(group.id)).ok_or_else(elsewhere);
@@ -346,7 +360,9 @@ fn cancelled_notice(hub: &Hub, follow_up: &FollowUp, by: Cancelled) {
         let properties = json!({"by": by});
         analytics::capture(hub, Event::FollowUpCancelled, properties.as_object().cloned().unwrap_or_default());
     }
-    notice(hub, &follow_up.lane(hub), &format!("Follow-up cancelled: {}", shown(&follow_up.note)));
+    if let Some(lane) = follow_up.lane(hub) {
+        notice(hub, &lane, &format!("Follow-up cancelled: {}", shown(&follow_up.note)));
+    }
 }
 
 /// A note as its notices show it: its first line, cut short.
@@ -397,6 +413,32 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_exit_follow_up_cancels_after_leave_and_own_still_runs() {
+        for group in [true, false] {
+            let (hub, thread) = crate::chat::work::exit_task_fixture(group);
+            assert_eq!(chat_of(&hub, &thread.id).expect("thread scope").as_deref(), group.then_some("exit-group"));
+            let mut private = hub.attach_bot_for_test("exit-owner");
+            let lane = Lane::main("exit-group");
+            let epoch = hub.groups.start_test_epoch(&lane);
+            hub.routines.due_for_test(&hub, "exit-owner", group.then_some("exit-group"), "Check");
+            if group {
+                let speak = hub.groups.take_speak_for_coordinator("exit-group", epoch).expect("queued follow-up");
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                crate::chat::group::speak::dropped(&hub, "exit-group", vec![speak]);
+                assert!(private.try_recv().is_err());
+                assert_eq!(hub.routines.list("exit-owner")["followUps"], json!([]));
+                hub.routines.due_for_test(&hub, "exit-owner", Some("exit-group"), "Due after leaving");
+                assert!(private.try_recv().is_err());
+                assert_eq!(hub.routines.list("exit-owner")["followUps"], json!([]));
+            } else {
+                assert!(matches!(private.try_recv().expect("private follow-up"), Cmd::FollowUp(_)));
+            }
+        }
     }
 
     #[test]
