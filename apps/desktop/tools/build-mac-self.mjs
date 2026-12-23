@@ -5,9 +5,10 @@
 // installed Codync.app (they need Xcode / a Developer ID to rebuild). Nothing in /Applications is written,
 // and the running host on 19222 is never touched: Gate 2 starts a packaged app copy on separate
 // port 19299 with its own process, CODYNC_HOME and Electron user data directory.
-import { execFile, execFileSync, spawn } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
@@ -50,6 +51,92 @@ if (forkVersion && (desktopPkg.version !== forkVersion || cargoVersion !== forkV
 }
 console.log(`$ fork version ${forkVersion ?? 'none (untagged branch)'}: desktop=${desktopPkg.version} host=${cargoVersion}`)
 
+// Signing identity: explicit CODYNC_SIGN_IDENTITY wins and is fail-closed when absent from keychains; otherwise
+// the local fork self-signed cert is auto-used when present; else fall back to ad-hoc (original untagged behavior).
+const sha256Hex = (data) => createHash('sha256').update(data).digest('hex')
+const fileSha256 = (path) => sha256Hex(readFileSync(path))
+const loginKeychain = join(homedir(), 'Library/Keychains/login.keychain-db')
+const localSignKeychain = join(homedir(), 'Library/Keychains/codync-local-fork-signing.keychain-db')
+const localCertName = 'Codync Local Fork Code Signing'
+const localKeychainPwFile = join(homedir(), '.config', 'codync-fork-signing', 'keychain-password')
+const unlockLocalKeychain = () => {
+  if (!existsSync(localSignKeychain) || !existsSync(localKeychainPwFile)) return false
+  const pw = readFileSync(localKeychainPwFile, 'utf8').trim()
+  execFileSync('security', ['unlock-keychain', '-p', pw, localSignKeychain], { stdio: ['ignore', 'ignore', 'pipe'] })
+  return true
+}
+const identityLines = (kc) =>
+  out('security', ['find-identity', '-p', 'codesigning', kc], { allowFail: true })
+    .split('\n')
+    .map((line) => /([0-9A-Fa-f]{40})\s+"([^"]+)"/.exec(line))
+    .filter(Boolean)
+    .map((m) => ({ sha1: m[1].toUpperCase(), label: m[2] }))
+unlockLocalKeychain()
+const kcCandidates = [...(existsSync(localSignKeychain) ? [localSignKeychain] : []), loginKeychain]
+const explicitIdentity = process.env.CODYNC_SIGN_IDENTITY?.trim() || ''
+let signer = null
+if (explicitIdentity) {
+  const all = kcCandidates.flatMap((kc) => identityLines(kc).map((i) => ({ ...i, keychain: kc })))
+  const req = explicitIdentity.replace(/^v/, '')
+  signer = all.find((i) => i.sha1.toLowerCase() === req.toLowerCase() || i.label === explicitIdentity)
+  if (!signer) throw new Error(`CODYNC_SIGN_IDENTITY "${explicitIdentity}" was not found as a codesigning identity in keychains`)
+} else {
+  const localPemCheck = out('security', ['find-certificate', '-c', localCertName, '-p', loginKeychain], { allowFail: true })
+  if (localPemCheck.includes('BEGIN CERTIFICATE')) {
+    for (const kc of kcCandidates) {
+      const hit = identityLines(kc).find((i) => i.label === localCertName)
+      if (hit) { signer = { ...hit, keychain: kc }; break }
+    }
+  }
+}
+if (signer && signer.keychain === localSignKeychain) unlockLocalKeychain()
+const certPemToDer = (pem) => {
+  const m = /-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----/.exec(pem)
+  if (!m) throw new Error('certificate PEM not found for selected signing identity')
+  return Buffer.from(m[1].replace(/\s+/g, ''), 'base64')
+}
+let forkCertSha256 = null
+let signKeychainArg = []
+if (signer) {
+  const pem = out('security', ['find-certificate', '-c', signer.label, '-p', signer.keychain])
+  forkCertSha256 = sha256Hex(certPemToDer(pem))
+  if (signer.keychain !== loginKeychain && signer.label === localCertName) {
+    // Prefer the dedicated non-interactive signing keychain for codesign lookup; its leaf is byte-identical.
+    signKeychainArg = ['--keychain', signer.keychain]
+  }
+  console.log(`$ signing identity ${signer.label} (SHA-1 ${signer.sha1}); leaf SHA-256 ${forkCertSha256}`)
+} else {
+  console.log('$ signing identity none: ad-hoc self-build without fork certificate pinning')
+}
+
+const leafShaOfSigned = (target) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'codync-leaf-'))
+  try {
+    const prefix = join(tmp, 'leaf')
+    run('codesign', ['-d', `--extract-certificates=${prefix}`, target])
+    const leafFile = `${prefix}0`
+    if (!existsSync(leafFile)) throw new Error(`no signing certificate embedded in ${target}`)
+    return fileSha256(leafFile)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+const signOne = (target, identifier) => {
+  const args = [...signKeychainArg, '--force', '--sign', signer ? signer.sha1 : '-']
+  if (identifier) args.push('--identifier', identifier)
+  args.push('--timestamp=none', target)
+  run('codesign', args)
+}
+const parseCodesignInfo = (target) => {
+  const r = spawnSync('codesign', ['-d', '--verbose=4', target], { encoding: 'utf8' })
+  const info = {}
+  for (const line of (r.stderr || '').split('\n')) {
+    const idx = line.indexOf('=')
+    if (idx > 0) info[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+  }
+  return info
+}
+
 const native = join(root, 'build/native')
 
 // Everything this script writes is under the worktree. The outputs it makes are removed on exit so
@@ -71,6 +158,8 @@ const profile = env === 'dev' ? 'dev-app' : 'release'
 const target = 'aarch64-apple-darwin'
 const envVars = { ...process.env, CODYNC_ENV: env, RUSTC: rustc }
 delete envVars.CARGO_TARGET_DIR
+if (forkCertSha256) envVars.CODYNC_FORK_SIGNING_CERT_SHA256 = forkCertSha256
+else delete envVars.CODYNC_FORK_SIGNING_CERT_SHA256
 console.log(`$ cargo build --profile ${profile} --target ${target} (${env})`)
 execFileSync(cargo, ['build', '--profile', profile, '--manifest-path', join(host, 'Cargo.toml'), '--target', target], {
   cwd: host,
@@ -85,14 +174,77 @@ copyFileSync(builtHost, join(native, 'codync-host'))
 // only Xcode produces, so the builder config below points at the icns instead.
 mkdirSync(native, { recursive: true })
 copyFileSync(join(installed, 'Contents/Resources/icon.icns'), join(native, 'icon.icns'))
-for (const [from, to] of [
-  ['Contents/Resources/codync-speech', 'codync-speech'],
-  ['Contents/Library/LoginItems/CodyncScreen.app', 'CodyncScreen.app'],
-]) {
+for (const [from, to] of [['Contents/Resources/codync-speech', 'codync-speech']]) {
   const src = join(installed, from)
   if (!existsSync(src)) throw new Error(`the installed app has no ${from}; cannot self-build without Xcode`)
   cp(src, join(native, to))
 }
+// CodyncScreen.app is compiled from apps/screen-macos with swiftc (Command Line Tools has Swift 6.4.2).
+// Read-only reuse from the installed screen bundle: cua-driver (never re-signed), icons and resources.
+const isDev = env === 'dev'
+const screenName = isDev ? 'CodyncDevScreen' : 'CodyncScreen'
+const screenBundleId = isDev ? 'com.pokai.Codync.dev.screen' : 'com.pokai.Codync.screen'
+const srcScreen = join(installed, 'Contents/Library/LoginItems', 'CodyncScreen.app')
+const srcCua = join(srcScreen, 'Contents/Helpers/cua-driver')
+if (!existsSync(srcCua)) throw new Error(`the installed app has no ${srcCua}`)
+const srcCuaSha = fileSha256(srcCua)
+const screenBuild = join(native, `${screenName}.app`)
+rmSync(screenBuild, { recursive: true, force: true })
+for (const sub of ['Contents/MacOS', 'Contents/Frameworks', 'Contents/Helpers', 'Contents/Resources']) {
+  mkdirSync(join(screenBuild, sub), { recursive: true })
+}
+cp(srcCua, join(screenBuild, 'Contents/Helpers/cua-driver'))
+chmodSync(join(screenBuild, 'Contents/Helpers/cua-driver'), 0o755)
+if (fileSha256(join(screenBuild, 'Contents/Helpers/cua-driver')) !== srcCuaSha) throw new Error('cua-driver changed during copy')
+for (const rel of ['Contents/PkgInfo', 'Contents/Resources/AppIcon.icns', 'Contents/Resources/Assets.car', 'Contents/Resources/cua-driver.LICENSE']) {
+  const src = join(srcScreen, rel)
+  if (existsSync(src)) cp(src, join(screenBuild, rel))
+}
+// swiftc needs WebRTC's Clang module map (stripped from shipped bundles); take the exact pinned stasel/WebRTC xcframework.
+const projectYml = readFileSync(join(repoRoot, 'apps/project.yml'), 'utf8')
+const webrtcPin = /WebRTC:\s*\n\s*url:[^\n]+\n\s*exactVersion:\s*"?([\d.]+)"?/.exec(projectYml)?.[1]
+const artifactsDir = join(homedir(), 'Library/Caches/org.swift.swiftpm/artifacts')
+const spmZip = readdirSync(artifactsDir).filter((n) => n.includes('stasel_WebRTC') && webrtcPin && n.includes(webrtcPin.replace(/\./g, '_'))).sort().pop()
+if (!spmZip) throw new Error(`no SwiftPM cached stasel/WebRTC ${webrtcPin} xcframework zip in ${artifactsDir}`)
+const sdkDir = join(native, 'webrtc-sdk')
+mkdirSync(sdkDir, { recursive: true })
+run('/usr/bin/unzip', ['-q', '-o', join(artifactsDir, spmZip), 'WebRTC.xcframework/macos-x86_64_arm64/*'], { cwd: sdkDir })
+const sdkParent = join(sdkDir, 'WebRTC.xcframework/macos-x86_64_arm64')
+const sdkFramework = join(sdkParent, 'WebRTC.framework')
+if (!existsSync(join(sdkFramework, 'Modules/module.modulemap'))) throw new Error('extracted WebRTC.framework lacks module.modulemap')
+cp(sdkFramework, join(screenBuild, 'Contents/Frameworks/WebRTC.framework'))
+// Drop development-only headers/modules from the bundle copy before signing; compile uses sdkParent.
+for (const rel of ['Headers', 'Modules', 'Versions/A/Headers', 'Versions/A/Modules', 'Versions/Current/Headers', 'Versions/Current/Modules']) {
+  rmSync(join(screenBuild, 'Contents/Frameworks/WebRTC.framework', rel), { recursive: true, force: true })
+}
+const infoObj = {
+  CFBundleDevelopmentRegion: 'en',
+  CFBundleDisplayName: isDev ? 'Codync Dev Screen' : 'Codync Screen',
+  CFBundleExecutable: screenName,
+  CFBundleIconFile: 'AppIcon',
+  CFBundleIconName: 'AppIcon',
+  CFBundleIdentifier: screenBundleId,
+  CFBundleInfoDictionaryVersion: '6.0',
+  CFBundleName: screenName,
+  CFBundlePackageType: 'APPL',
+  CFBundleShortVersionString: forkVersion ?? desktopPkg.version,
+  CFBundleSupportedPlatforms: ['MacOSX'],
+  CFBundleVersion: forkVersion ?? desktopPkg.version,
+  CodyncDataFolder: isDev ? '.codync-dev' : '.codync',
+  CodyncEnvironment: env,
+  CodyncTeamID: '7FUM8A8H72',
+  LSMinimumSystemVersion: '14.0',
+  LSUIElement: true,
+}
+if (forkCertSha256) infoObj.CodyncForkSigningCertSHA256 = forkCertSha256
+const screenJson = join(native, 'screen-info.json')
+writeFileSync(screenJson, JSON.stringify(infoObj, null, 2))
+run('plutil', ['-convert', 'xml1', '-o', join(screenBuild, 'Contents/Info.plist'), screenJson])
+const swiftFiles = readdirSync(join(repoRoot, 'apps/screen-macos')).filter((f) => f.endsWith('.swift')).sort()
+  .map((f) => join(repoRoot, 'apps/screen-macos', f))
+run('/usr/bin/swiftc', ['-swift-version', '6', '-strict-concurrency=complete', '-O', '-target', 'arm64-apple-macosx14.0',
+  '-F', sdkParent, '-Xlinker', '-rpath', '-Xlinker', '@executable_path/../Frameworks', ...swiftFiles, '-o',
+  join(screenBuild, 'Contents/MacOS', screenName)])
 function cp(src, dst) {
   // `cp -R src dst` copies *into* dst when dst is already a directory, nesting the app inside itself on every
   // rebuild and leaving the bundle unsealed for codesign. Start from nothing each time.
@@ -108,7 +260,6 @@ run(process.execPath, [join(root, 'tools/account-config.mjs'), env])
 run('npm', ['run', 'build'])
 const base = parse(readFileSync(join(root, 'electron-builder.yml'), 'utf8'))
 const dev = parse(readFileSync(join(root, 'electron-builder.dev.yml'), 'utf8'))
-const isDev = env === 'dev'
 const screenPlist = isDev ? 'com.pokai.Codync.dev.screen.plist' : 'com.pokai.Codync.screen.plist'
 const screenPlistSrc = join(root, 'resources/mac', screenPlist)
 if (!existsSync(screenPlistSrc)) throw new Error(`missing screen LaunchAgent plist at ${screenPlistSrc}`)
@@ -131,7 +282,7 @@ const config = {
       { from: join(native, 'codync-speech'), to: 'codync-speech' },
     ],
     extraFiles: [
-      { from: join(native, 'CodyncScreen.app'), to: 'Library/LoginItems/CodyncScreen.app' },
+      { from: screenBuild, to: `Library/LoginItems/${screenName}.app` },
       { from: screenPlistSrc, to: `Library/LaunchAgents/${screenPlist}` },
     ],
   },
@@ -149,8 +300,41 @@ execFileSync(join(root, 'node_modules/.bin/electron-builder'), ['--mac', '--dir'
 })
 const appDir = join(root, 'dist/mac-arm64', `${config.productName}.app`)
 const asar = join(appDir, 'Contents/Resources/app.asar')
-run('codesign', ['--force', '--deep', '--sign', '-', '--timestamp=none', appDir])
 const bundled = join(appDir, 'Contents/Resources/codync-host')
+const bundledScreen = join(appDir, 'Contents/Library/LoginItems', `${screenName}.app`)
+const cuaInBundle = join(bundledScreen, 'Contents/Helpers/cua-driver')
+if (fileSha256(cuaInBundle) !== srcCuaSha) throw new Error('packaged cua-driver differs from installed cua-driver before signing')
+// Remove stale _CodeSignature copied from the read-only source helper before sealing the rebuilt helper.
+rmSync(join(bundledScreen, 'Contents/_CodeSignature'), { recursive: true, force: true })
+const fwInBundle = join(bundledScreen, 'Contents/Frameworks/WebRTC.framework')
+// Inside-out signing with no --deep on any containing bundle: cua-driver is never passed to codesign.
+run('codesign', [...signKeychainArg, '--force', '--sign', signer ? signer.sha1 : '-', '--timestamp=none', fwInBundle])
+signOne(join(bundledScreen, 'Contents/MacOS', screenName), screenBundleId)
+signOne(bundledScreen, screenBundleId)
+// Electron's nested frameworks/helpers were moved out of their original seal by packaging: re-seal each
+// one individually (never --deep, never touching cua-driver or CodyncScreen.app from outside).
+const electronFrameworksDir = join(appDir, 'Contents/Frameworks')
+if (existsSync(electronFrameworksDir)) {
+  for (const name of readdirSync(electronFrameworksDir).sort()) {
+    if (name.endsWith('.framework') || name.endsWith('.app')) signOne(join(electronFrameworksDir, name), null)
+  }
+}
+signOne(bundled, 'codync-host')
+signOne(appDir, config.appId)
+for (const target of [appDir, bundled, bundledScreen, cuaInBundle]) run('codesign', ['--verify', '--strict', target])
+if (fileSha256(cuaInBundle) !== srcCuaSha) throw new Error('cua-driver signature/bytes were modified!')
+if (signer) {
+  for (const target of [appDir, bundled, bundledScreen]) {
+    const leaf = leafShaOfSigned(target)
+    if (leaf !== forkCertSha256) throw new Error(`leaf certificate SHA-256 mismatch on ${target}: ${leaf} != ${forkCertSha256}`)
+  }
+  const refCua = parseCodesignInfo(srcCua)
+  const gotCua = parseCodesignInfo(cuaInBundle)
+  if (refCua.TeamIdentifier !== gotCua.TeamIdentifier || (refCua.Authority || '') !== (gotCua.Authority || '')) {
+    throw new Error('cua-driver Authority/TeamIdentifier differs from the installed baseline')
+  }
+  console.log(`  ok three components share leaf SHA-256 ${forkCertSha256}; cua-driver preserved (${srcCuaSha.slice(0, 16)}..., TeamIdentifier=${gotCua.TeamIdentifier || 'none'})`)
+}
 
 // ---------------- Gate 1: the package is whole, not just present ----------------
 // The asar header is a nested JSON tree ({ files: { name: { files: … } } }), so a path is walked, not grepped.

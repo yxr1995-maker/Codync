@@ -34,18 +34,56 @@ const TEAM_ID: &str = "7FUM8A8H72";
 /// The code requirement Codync Screen meets: Apple's chain, Codync's team, this environment's
 /// bundle identifier (`CODYNC_SCREEN_BUNDLE_ID` in `apps/project.yml`).
 #[cfg(any(target_os = "macos", test))]
-fn screen_requirement(environment: crate::environment::Environment) -> String {
-    let identifier = match environment {
+fn screen_identifier(environment: crate::environment::Environment) -> &'static str {
+    match environment {
         crate::environment::Environment::Main => "com.pokai.Codync.screen",
         crate::environment::Environment::Dev => "com.pokai.Codync.dev.screen",
-    };
+    }
+}
+
+/// The upstream Apple chain + Team ID requirement. Unchanged whenever no fork cert fingerprint is injected.
+#[cfg(any(target_os = "macos", test))]
+fn screen_requirement(environment: crate::environment::Environment) -> String {
+    let identifier = screen_identifier(environment);
     format!(r#"anchor apple generic and certificate leaf[subject.OU] = "{TEAM_ID}" and identifier "{identifier}""#)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A build-time-injected leaf certificate SHA-256: exactly 64 hex digits (either case), 32 bytes.
+/// A machine's certificate fingerprint is never hardcoded in source.
+#[cfg(any(target_os = "macos", test))]
+fn parse_cert_sha256(raw: Option<&str>) -> Option<[u8; 32]> {
+    let text = raw?;
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        out[i] = hex_nibble(pair[0])? * 16 + hex_nibble(pair[1])?;
+    }
+    Some(out)
 }
 
 /// Whether the connected `stream` is Codync Screen.
 #[cfg(target_os = "macos")]
 pub(super) fn check_helper(stream: &tokio::net::UnixStream, _spawned: Option<u32>) -> Result<(), Refusal> {
     use std::os::fd::AsRawFd;
+    if option_env!("CODYNC_FORK_SIGNING_CERT_SHA256").is_some() {
+        // A build pinned to the local fork signing certificate never falls back to another signer.
+        let expected =
+            parse_cert_sha256(option_env!("CODYNC_FORK_SIGNING_CERT_SHA256")).ok_or(Refusal::WrongSignature)?;
+        let code = guest_code(stream.as_raw_fd())?;
+        return verify_pinned_code(&code, screen_identifier(crate::environment::Environment::current()), &expected);
+    }
     signed_as(stream.as_raw_fd(), &screen_requirement(crate::environment::Environment::current()))
 }
 
@@ -62,10 +100,10 @@ pub(super) fn check_helper(stream: &tokio::net::UnixStream, spawned: Option<u32>
 /// Whether the process on the other end of `fd` meets the code `requirement`, identified by its
 /// audit token (pid and pid version), not by a pid another process could take over.
 #[cfg(target_os = "macos")]
-fn signed_as(fd: std::os::fd::RawFd, requirement: &str) -> Result<(), Refusal> {
+fn guest_code(fd: std::os::fd::RawFd) -> Result<security_framework::os::macos::code_signing::SecCode, Refusal> {
     use core_foundation::base::TCFType;
     use core_foundation::data::CFData;
-    use security_framework::os::macos::code_signing::{Flags, GuestAttributes, SecCode, SecRequirement};
+    use security_framework::os::macos::code_signing::{Flags, GuestAttributes, SecCode};
 
     let mut token = [0u8; 32];
     let mut len = libc::socklen_t::try_from(token.len()).expect("32 fits in socklen_t");
@@ -79,9 +117,106 @@ fn signed_as(fd: std::os::fd::RawFd, requirement: &str) -> Result<(), Refusal> {
     let token = CFData::from_buffer(&token);
     let mut attributes = GuestAttributes::new();
     attributes.set_audit_token(token.as_concrete_TypeRef());
-    let code = SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE).map_err(|_| Refusal::Unidentified)?;
+    SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE).map_err(|_| Refusal::Unidentified)
+}
+
+#[cfg(target_os = "macos")]
+fn signed_as(fd: std::os::fd::RawFd, requirement: &str) -> Result<(), Refusal> {
+    use security_framework::os::macos::code_signing::{Flags, SecRequirement};
+    let code = guest_code(fd)?;
     let requirement: SecRequirement = requirement.parse().map_err(|_| Refusal::WrongSignature)?;
     code.check_validity(Flags::NONE, &requirement).map_err(|_| Refusal::WrongSignature)
+}
+
+/// Strict verification against a build-time leaf certificate SHA-256 without any Apple-anchor fallback:
+/// the code signature itself must be valid (`SecCodeCheckValidity` with no requirement, so self-signed chains
+/// need no system root trust), the signing identifier must match, and leaf[0]'s DER SHA-256 must match.
+#[cfg(target_os = "macos")]
+fn verify_pinned_code(
+    code: &security_framework::os::macos::code_signing::SecCode,
+    identifier: &str,
+    expected: &[u8; 32],
+) -> Result<(), Refusal> {
+    use core_foundation::base::TCFType;
+    use sha2::{Digest, Sha256};
+    use std::ffi::c_void;
+
+    type CfRef = *const c_void;
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoIdentifier: CfRef;
+        static kSecCodeInfoCertificates: CfRef;
+        fn SecCodeCheckValidity(code: CfRef, flags: u32, requirement: CfRef) -> i32;
+        fn SecCodeCopySigningInformation(code: CfRef, flags: u32, info: *mut CfRef) -> i32;
+        fn SecCertificateCopyData(cert: CfRef) -> CfRef;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CfRef);
+        fn CFDictionaryGetValue(dict: CfRef, key: CfRef) -> CfRef;
+        fn CFArrayGetCount(array: CfRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+        fn CFDataGetLength(data: CfRef) -> isize;
+        fn CFDataGetBytePtr(data: CfRef) -> *const u8;
+        fn CFStringGetLength(s: CfRef) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(s: CfRef, buffer: *mut core::ffi::c_char, size: isize, encoding: u32) -> u8;
+    }
+    const K_SEC_CS_SIGNING_INFORMATION: u32 = 0x02;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    // SAFETY: `code` is a live SecCodeRef from `guest_code`; pointers from Security/CF are checked before use
+    // and every +1 CF object is released after copying into owned Rust memory.
+    unsafe {
+        let cref = code.as_concrete_TypeRef().cast::<c_void>();
+        if SecCodeCheckValidity(cref, 0, std::ptr::null()) != 0 {
+            return Err(Refusal::WrongSignature);
+        }
+        let mut info: CfRef = std::ptr::null();
+        if SecCodeCopySigningInformation(cref, K_SEC_CS_SIGNING_INFORMATION, &raw mut info) != 0 || info.is_null() {
+            return Err(Refusal::WrongSignature);
+        }
+        let id_val = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
+        let mut matched_id = false;
+        if !id_val.is_null() {
+            let len = CFStringGetLength(id_val);
+            let cap = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            let mut buf = vec![0u8; usize::try_from(cap.max(0)).unwrap_or(0)];
+            if CFStringGetCString(id_val, buf.as_mut_ptr().cast(), cap, K_CF_STRING_ENCODING_UTF8) != 0 {
+                let got = std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_bytes();
+                matched_id = got == identifier.as_bytes();
+            }
+        }
+        if !matched_id {
+            CFRelease(info);
+            return Err(Refusal::WrongSignature);
+        }
+        let certs = CFDictionaryGetValue(info, kSecCodeInfoCertificates);
+        let leaf = if !certs.is_null() && CFArrayGetCount(certs) > 0 {
+            CFArrayGetValueAtIndex(certs, 0)
+        } else {
+            std::ptr::null()
+        };
+        if leaf.is_null() {
+            CFRelease(info);
+            return Err(Refusal::WrongSignature); // ad-hoc or unsigned: no signing certificate at all
+        }
+        let data = SecCertificateCopyData(leaf);
+        CFRelease(info);
+        if data.is_null() {
+            return Err(Refusal::WrongSignature);
+        }
+        let n = CFDataGetLength(data);
+        let ptr = CFDataGetBytePtr(data);
+        let der = if n > 0 && !ptr.is_null() {
+            std::slice::from_raw_parts(ptr, usize::try_from(n).unwrap_or(0))
+        } else {
+            &[]
+        };
+        let digest = Sha256::digest(der);
+        CFRelease(data);
+        if digest[..] == expected[..] { Ok(()) } else { Err(Refusal::WrongSignature) }
+    }
 }
 
 /// e2e sandboxes put a stand-in helper on the socket (`apps/desktop/e2e/screen-helper-stand-in.mjs`):
@@ -125,6 +260,26 @@ mod tests {
         ] {
             assert!(release.contains(&needed), "release-desktop.yml must verify {needed}");
         }
+    }
+
+    #[test]
+    fn cert_fingerprint_parses_only_64_hex_and_ignores_case() {
+        let lower = "0123456789abcdef".repeat(4);
+        let parsed = parse_cert_sha256(Some(&lower)).expect("64 hex digits");
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[31], 0xef);
+        let upper = lower.to_uppercase();
+        assert_eq!(parse_cert_sha256(Some(&upper)), Some(parsed));
+        for bad in [None, Some(""), Some("00"), Some("zz")] {
+            assert_eq!(parse_cert_sha256(bad), None);
+        }
+        assert_eq!(parse_cert_sha256(Some(&lower[..63])), None);
+        assert_eq!(parse_cert_sha256(Some(&(lower.clone() + "0"))), None);
+        assert_eq!(parse_cert_sha256(Some(&format!(" {lower}"))), None);
+        assert_eq!(parse_cert_sha256(Some(&format!("{}g", &lower[..63]))), None);
+        // The upstream requirement never embeds a local certificate fingerprint.
+        let req = screen_requirement(crate::environment::Environment::Main);
+        assert!(req.contains("anchor apple generic") && req.contains(TEAM_ID));
     }
 
     #[test]

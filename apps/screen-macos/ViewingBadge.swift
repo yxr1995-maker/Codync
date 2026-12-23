@@ -43,17 +43,18 @@ final class ViewingBadge {
     }
 }
 
+// `pulse` and `hovering` live on the Observable model because Command Line Tools' swiftc ships no SwiftUIMacros plugin.
 @MainActor
 @Observable
 private final class BadgeModel {
     var viewers = 1
+    var pulse = false
+    var hovering = false
 }
 
 private struct BadgeView: View {
     let model: BadgeModel
     let disconnect: () -> Void
-    @State private var pulse = false
-    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -61,21 +62,21 @@ private struct BadgeView: View {
             Circle()
                 .fill(Color.white)
                 .frame(width: 7, height: 7)
-                .opacity(pulse ? 0.35 : 1)
-                .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
-                .onAppear { pulse = true }
+                .opacity(model.pulse ? 0.35 : 1)
+                .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: model.pulse)
+                .onAppear { model.pulse = true }
             Text(model.viewers == 1 ? "Phone is viewing" : "\(model.viewers) viewers")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white)
             Button(action: disconnect) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white.opacity(hovering ? 1 : 0.7))
+                    .foregroundStyle(.white.opacity(model.hovering ? 1 : 0.7))
                     .frame(width: 18, height: 18)
-                    .background(Circle().fill(.white.opacity(hovering ? 0.22 : 0.12)))
+                    .background(Circle().fill(.white.opacity(model.hovering ? 0.22 : 0.12)))
             }
             .buttonStyle(.plain)
-            .onHover { hovering = $0 }
+            .onHover { model.hovering = $0 }
             .help("Disconnect")
             .accessibilityLabel("Disconnect")
         }
