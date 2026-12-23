@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 /// A question a thread was asked and hasn't answered yet (`Work::replies`, by thread).
 pub(super) struct Pending {
     bot: String,
+    // Pin the destination when asked: the thread may be reused before it replies.
+    group: Option<String>,
     task: String,
     title: String,
     question: String,
@@ -62,6 +64,7 @@ pub(super) fn ask(hub: &Hub, bot: &str, task: &Task, thread: &str, question: &st
     }
     let pending = Pending {
         bot: bot.to_owned(),
+        group: task.chat.group().map(|group| group.id.clone()),
         task: task.id.clone(),
         title: task.title.clone(),
         question: question.to_owned(),
@@ -106,7 +109,15 @@ pub fn answered(hub: &Hub, cfg: &BotConfig, text: &str) -> bool {
     };
     let prompt = prompts::answer(&pending.title, &pending.task, &pending.question, text.trim());
     let access = hub.ceilings.access(&cfg.id);
-    let sent = hub.send_cmd(&pending.bot, Cmd::TaskAnswer { prompt, hops: pending.hops, access, question: None });
+    let group = crate::chat::work::group_origin_for_task_thread(&hub.store, cfg);
+    let sent = match group {
+        Ok(current) if current != pending.group => Err(anyhow::anyhow!("task chat changed before reply")),
+        Ok(Some(group)) => {
+            crate::chat::group::speak::question_reply(hub, &group, &pending.bot, prompt, pending.hops, access)
+        }
+        Ok(None) => hub.send_cmd(&pending.bot, Cmd::TaskAnswer { prompt, hops: pending.hops, access, question: None }),
+        Err(error) => Err(anyhow::anyhow!("group task scope unavailable: {error:#}")),
+    };
     if let Err(error) = &sent {
         tracing::warn!(bot = pending.bot, error = format!("{error:#}"), "couldn't give a bot its thread's answer");
     }
@@ -144,6 +155,42 @@ mod tests {
         ask(hub, "b1", &task, thread, "how far?").expect("asked");
         let data = Passed::Asked.data("how far?");
         hub.add_entry(&Lane::main(thread), EntryKind::User, 1, &data).expect("posted").id
+    }
+
+    #[tokio::test]
+    async fn group_exit_tell_thread_reply_uses_group_coordinator_or_cancels() {
+        for group in [true, false] {
+            let (hub, thread) = super::super::exit_task_fixture(group);
+            let mut private = hub.attach_bot_for_test("exit-owner");
+            let lane = Lane::main("exit-group");
+            let epoch = hub.groups.start_test_epoch(&lane);
+            let task = super::super::task_of(&hub.store, &thread).expect("working task");
+            let ask_thread = || {
+                ask(&hub, thread.owner(), &task, &thread.id, "Progress?").expect("asked");
+                let entry = hub
+                    .add_entry(&Lane::main(&thread.id), EntryKind::User, 1, &Passed::Asked.data("Progress?"))
+                    .expect("question");
+                heard(&hub, &thread, &[entry.id]);
+            };
+            ask_thread();
+            assert!(answered(&hub, &thread, "Done"));
+            assert!(hub.work.replies.locked().is_empty());
+            if group {
+                assert!(private.try_recv().is_err());
+                let speak = hub.groups.take_speak_for_coordinator("exit-group", epoch).expect("group reply");
+                assert!(matches!(speak.why, crate::chat::group::speak::Why::QuestionReply { .. }));
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                ask_thread();
+                assert!(answered(&hub, &thread, "Done again"));
+                assert!(hub.work.replies.locked().is_empty());
+                assert!(private.try_recv().is_err());
+                assert!(hub.groups.take_speak_for_coordinator("exit-group", epoch).is_none());
+            } else {
+                assert!(matches!(private.try_recv().expect("private reply"), Cmd::TaskAnswer { .. }));
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! ends; reports that wait for the same member join one turn. A dropped or failed report whose owner group and member
 //! still exist stays as a group task result, acknowledged only after its visible group line is durably stored. When its
 //! group or member has gone, a group-scoped report stays unacknowledged for verification: it never enters the member's
-//! private chat. A follow-up whose member left the group runs in its own chat. The member speaks first; who its words
+//! private chat. A follow-up whose member left the group is cancelled. The member speaks first; who its words
 //! @-mention answer once, each, and what they say pulls nobody else in. Two bots' conversation uses the same turns for what
 //! wakes one of them there: a request the other side sent, the reply to one it sent from there, and a thread's question.
 //! Nobody else is pulled in after them.
@@ -37,6 +37,8 @@ pub enum Why {
     Reply(Box<BotReply>),
     /// A thread it started in a conversation asks it something.
     Question { prompt: String, hops: u8, access: codync_network::Access, asked: work::ask_chat::Question },
+    /// A thread from a group task answered a `tell_thread` question.
+    QuestionReply { prompt: String, hops: u8, access: codync_network::Access },
 }
 
 impl Why {
@@ -71,7 +73,7 @@ impl Speak {
             Why::FollowUp(_) => "followUp",
             Why::Request(_) => "request",
             Why::Reply(_) => "reply",
-            Why::Question { .. } => "question",
+            Why::Question { .. } | Why::QuestionReply { .. } => "question",
         }
     }
 }
@@ -106,8 +108,7 @@ pub fn report(hub: &Hub, bot: &str, group: &FromGroup, report: Report) {
     }
 }
 
-/// `bot`'s follow-up `id`, set in `group`, is due: the bot's turn there. False when it left the group: its own chat
-/// takes the follow-up.
+/// `bot`'s follow-up `id`, set in `group`, is due: the bot's turn there. False when it left: cancel it.
 pub fn follow_up(hub: &Hub, bot: &str, group: &str, id: String) -> bool {
     if !super::chats::member_of(hub, group, bot) {
         return false;
@@ -139,6 +140,20 @@ pub fn question(
     place(hub, group, Speak { member: bot.to_owned(), why: Why::Question { prompt, hops, access, asked } });
 }
 
+/// A `tell_thread` reply from a group task enters the same coordinator as `ask_chat`, never the private lane.
+pub fn question_reply(
+    hub: &Hub,
+    group: &str,
+    bot: &str,
+    prompt: String,
+    hops: u8,
+    access: codync_network::Access,
+) -> Result<()> {
+    anyhow::ensure!(super::chats::member_of(hub, group, bot), "source group is unavailable");
+    place(hub, group, Speak { member: bot.to_owned(), why: Why::QuestionReply { prompt, hops, access } });
+    Ok(())
+}
+
 /// Queues `speak` in `group`'s room, starting its coordinator when none runs.
 fn place(hub: &Hub, group: &str, speak: Speak) {
     let lane = Lane::main(group);
@@ -152,17 +167,16 @@ fn place(hub: &Hub, group: &str, speak: Speak) {
 }
 
 /// What the user's message or Stop in `group` dropped before it began.
-pub(super) fn dropped(hub: &Hub, group: &str, speaks: Vec<Speak>) {
+pub(crate) fn dropped(hub: &Hub, group: &str, speaks: Vec<Speak>) {
     for speak in speaks {
         fall_back(hub, group, speak, Outcome::Dropped);
     }
 }
 
-/// `speak` won't be heard in `group` (`outcome`): its reports go to the member's own chat, and the group gets each
-/// task's line; its follow-up runs in the member's own chat when it left the group, else it is cancelled. A request
-/// is cancelled; a reply and a question go to the member's own chat.
+/// Group work never falls back to a private chat. Reports stay in the group, follow-ups and questions close;
+/// only a bot-to-bot request reply retains its existing home-chat fallback.
 fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
-    let home = outcome == Outcome::Left || matches!(speak.why, Why::Reply(_) | Why::Question { .. });
+    let home = matches!(speak.why, Why::Reply(_));
     captured(hub, speak.kind(), outcome, home, 0);
     match speak.why {
         Why::Reports(reports) => {
@@ -173,14 +187,18 @@ fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
                 hand_home(hub, &speak.member, group, reports);
             }
         }
-        Why::FollowUp(id) if outcome == Outcome::Left => hub.routines.hand_follow_up(hub, &speak.member, &id),
         Why::FollowUp(id) => hub.routines.drop_group_follow_up(hub, &id),
         // Dropped, it is cancelled.
         Why::Request(id) => drop(hub.team.take(&id)),
         Why::Reply(reply) => home_cmd(hub, &speak.member, Cmd::BotReply(*reply)),
-        Why::Question { prompt, hops, access, asked } => {
-            home_cmd(hub, &speak.member, Cmd::TaskAnswer { prompt, hops, access, question: Some(asked) });
+        Why::Question { asked, .. } => {
+            if let Some(hub) = hub.me() {
+                work::ask_chat::unheard(&hub, &asked);
+            } else {
+                work::ask_chat::forget(hub, asked.thread());
+            }
         }
+        Why::QuestionReply { .. } => {}
     }
 }
 
@@ -271,6 +289,11 @@ fn asked(hub: &Hub, speak: &Speak) -> Result<Option<Asked>> {
             asked.access = *access;
             Some(asked)
         }
+        Why::QuestionReply { prompt, hops, access } => {
+            let mut asked = Asked::of(TurnKind::QuestionReply, Some(prompt.clone()), *hops);
+            asked.access = *access;
+            Some(asked)
+        }
     })
 }
 
@@ -283,7 +306,13 @@ pub(super) async fn run(
     mut speak: Speak,
     asked: &mut HashMap<String, i64>,
 ) -> Result<()> {
-    let group = super::group(hub, group_id)?;
+    let group = match super::group(hub, group_id) {
+        Ok(group) => group,
+        Err(error) => {
+            fall_back(hub, group_id, speak, Outcome::Left);
+            return Err(error);
+        }
+    };
     if let Why::Reports(reports) = &mut speak.why {
         reports.retain(|report| work::may_report_to_group(hub, &speak.member, group_id, report));
         if reports.is_empty() {
@@ -323,9 +352,7 @@ pub(super) async fn run(
             }
         }
         Why::Reply(reply) if outcome == Outcome::Failed => home_cmd(hub, &member.id, Cmd::BotReply(*reply)),
-        Why::Question { prompt, hops, access, asked } if outcome == Outcome::Failed => {
-            home_cmd(hub, &member.id, Cmd::TaskAnswer { prompt, hops, access, question: Some(asked) });
-        }
+        Why::Question { asked, .. } if outcome == Outcome::Failed => work::ask_chat::unheard(hub, &asked),
         Why::Reports(reports) => match &answer {
             Ok(Answer::Spoke(_)) => {
                 let delivered: Vec<_> = reports
@@ -341,7 +368,7 @@ pub(super) async fn run(
             _ => hand_home(hub, &member.id, group_id, reports),
         },
         // A reply is marked delivered by the member, when its turn starts: the room may stop waiting first.
-        Why::Request(_) | Why::Reply(_) | Why::Question { .. } | Why::FollowUp(_) => {}
+        Why::Request(_) | Why::Reply(_) | Why::Question { .. } | Why::QuestionReply { .. } | Why::FollowUp(_) => {}
     }
     // A conversation's two sides don't pull each other in, and only the user's own messages there alert.
     if group.conversation.is_some() {

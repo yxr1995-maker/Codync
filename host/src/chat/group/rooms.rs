@@ -577,7 +577,7 @@ impl Rooms {
         Some((late, room.alloc_budget()))
     }
 
-    pub(super) fn take_speak_for_coordinator(&self, group_id: &str, epoch: u64) -> Option<Speak> {
+    pub(crate) fn take_speak_for_coordinator(&self, group_id: &str, epoch: u64) -> Option<Speak> {
         let mut rooms = self.room_states.locked();
         let room = rooms.get_mut(group_id).filter(|r| r.epoch == epoch && !r.tripped)?;
         room.speaking.pop_front()
@@ -608,7 +608,7 @@ impl Rooms {
         true
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn start_test_epoch(&self, lane: &Lane) -> u64 {
         self.start(lane).0.epoch
     }
@@ -858,7 +858,9 @@ mod tests {
         match &speak.why {
             super::super::speak::Why::Reports(reports) => reports.iter().map(|r| r.task.clone()).collect(),
             super::super::speak::Why::FollowUp(id) | super::super::speak::Why::Request(id) => vec![id.clone()],
-            super::super::speak::Why::Reply(_) | super::super::speak::Why::Question { .. } => vec![],
+            super::super::speak::Why::Reply(_)
+            | super::super::speak::Why::Question { .. }
+            | super::super::speak::Why::QuestionReply { .. } => vec![],
         }
     }
 

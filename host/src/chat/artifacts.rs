@@ -210,8 +210,23 @@ async fn publish(hub: &Arc<Hub>, bot: &str, actor: &str, args: &Value) -> Result
         (None, None) => return Err(Refused::error("input", "title is required for a new artifact")),
     };
     let id = existing.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |artifact| artifact.id.clone());
-    // From the folder of the actor that publishes: a thread's may be a worktree of its own.
-    let actor_cfg = hub.store.bot(actor)?.map_or_else(|| row.config.clone(), |actor| actor.config);
+    // From the folder of the actor that publishes: a thread's may be a worktree of its own. A group task cannot
+    // publish into its owner's private chat when its source group is gone.
+    let actor_cfg = if actor == bot {
+        row.config
+    } else {
+        hub.store.bot(actor)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("unknown actor"))?.config
+    };
+    if let Some(group) = crate::chat::work::group_origin_for_task_thread(&hub.store, &actor_cfg)? {
+        ensure!(crate::chat::group::chats::member_of(hub, &group, actor_cfg.owner()), "source group is unavailable");
+        // Even a quiet update must never refresh a card in a different chat.
+        if let Some(previous) = &existing {
+            ensure!(
+                previous.entry_id.as_deref().and_then(|id| hub.store.entry(id)).is_some_and(|e| e.bot_id == group),
+                "artifact does not belong to the source group"
+            );
+        }
+    }
     let (dest, source) = (html_path(bot, &id)?, Path::new(&actor_cfg.cwd).join(source));
     // A sandboxed agent doesn't publish a file its sandbox hides from it.
     let reader = crate::sandbox::reader(&hub.store, &actor_cfg);

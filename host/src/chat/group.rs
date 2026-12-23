@@ -149,13 +149,15 @@ pub enum TurnKind {
     Reply,
     /// It answers a thread it started there (`ask_chat`).
     Question,
+    /// It relays an answer from a thread to the group that owns its task.
+    QuestionReply,
 }
 
 impl TurnKind {
     /// Whether only this turn delivers what it carries (a request, a reply, a thread's question): it runs however
     /// long it waited, where a room's or a report's turn gives way to a newer one or to the room moving on.
     pub const fn keeps_its_place(self) -> bool {
-        matches!(self, Self::Request | Self::Reply | Self::Question)
+        matches!(self, Self::Request | Self::Reply | Self::Question | Self::QuestionReply)
     }
 }
 
@@ -355,7 +357,10 @@ async fn dispatch_member_inner(
         Some(sem) => acquire_permit(&sem, &gate).await,
         None => None,
     };
-    let _global_permit = if permit.is_none() {
+    // A local member's group actor acquires the governor permit for its actual turn. Holding a second
+    // permit here would deadlock when the global cap is one: this dispatcher would wait for the actor
+    // while occupying the only slot. Remote members have no local actor, so their request keeps this permit.
+    let _global_permit = if permit.is_none() && matches!(member.kind, MemberKind::Remote { .. }) {
         let global = ctx.hub.concurrency.acquire(priority, crate::concurrency::WorkIsolation::ReadOnlyOrChat).await;
         Some(GroupPermitGuard { hub: Arc::clone(&ctx.hub), permit: Some(global) })
     } else {

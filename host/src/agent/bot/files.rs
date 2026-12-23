@@ -13,6 +13,48 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[tokio::test]
+async fn group_exit_completed_file_stays_in_group_and_refuses_after_leave() {
+    for group in [true, false] {
+        let (hub, thread) = crate::chat::work::exit_task_fixture(group);
+        let mut actor = crate::agent::bot::fallback::tests::actor_with(thread, hub.clone());
+        actor.turn = Some(1);
+        let dir = std::env::temp_dir().join(format!("codync-exit-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        std::fs::write(dir.join("report.txt"), "finished").expect("source");
+        let mut completed = || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let snapshot =
+                files::snapshot(&dir.join("copies"), &dir, "report.txt", None, &cancelled).expect("snapshot");
+            let (reply, rx) = oneshot::channel();
+            actor.finish_file(Completed {
+                epoch: actor.files.epoch,
+                text: None,
+                quote: None,
+                cancelled,
+                reply,
+                result: Ok(snapshot),
+            });
+            rx
+        };
+        completed().await.expect("reply").expect("file shared");
+        let expected = if group { "exit-group" } else { "exit-owner" };
+        let other = if group { "exit-owner" } else { "exit-group" };
+        let entries = hub.store.history(expected, i64::MAX, 20).expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data["files"][0]["name"], "report.txt");
+        assert!(hub.store.history(other, i64::MAX, 20).expect("other entries").is_empty());
+        if group {
+            let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+            room.members.clear();
+            hub.store.save_bot(&room).expect("leave");
+            assert!(completed().await.expect("reply").is_err());
+            assert!(hub.store.history("exit-owner", i64::MAX, 20).expect("private").is_empty());
+        }
+        std::fs::remove_dir_all(&dir).expect("fixture cleanup");
+    }
+}
+
 type Reply = oneshot::Sender<Result<()>>;
 pub(super) struct Completed {
     epoch: u64,

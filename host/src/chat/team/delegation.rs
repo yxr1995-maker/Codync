@@ -7,6 +7,7 @@ mod transport;
 
 use crate::analytics::{self, Event};
 use crate::chat::group::chats;
+use crate::chat::work::group_origin_for_task_thread;
 use crate::hub::Hub;
 use crate::network::Recipient;
 use crate::prompt::{Element, Tag};
@@ -126,32 +127,60 @@ fn admit(hub: &Hub, row: &Record, limit: Option<usize>) -> Result<()> {
     })
 }
 
-pub(crate) fn is_group_turn(hub: &Hub, turn: &str) -> bool {
-    if crate::store::is_group_chat_id(turn) {
-        return chats::group_id(turn).is_none_or(|id| super::conversation::get(&hub.store, id).is_none());
+const GROUP_ONLY: &str = "message_bot isn't available in a group chat: @-mention the room's members instead";
+
+/// Identify the room independently of live membership. A missing room is not a private chat.
+fn group_origin(hub: &Hub, turn: &str) -> Result<Option<String>> {
+    let lane = hub.runtime(turn).lane.filter(|lane| lane.chat != turn);
+    let origin = if crate::store::is_group_chat_id(turn) {
+        Some(chats::group_id(turn).ok_or_else(|| anyhow!(GROUP_ONLY))?.to_owned())
+    } else {
+        match hub.store.bot(turn)? {
+            Some(row) if row.deleted => bail!("group actor was deleted"),
+            Some(row) if row.config.in_box() => group_origin_for_task_thread(&hub.store, &row.config)?,
+            None if crate::store::is_side_id(turn) => bail!("thread is parked or was deleted"),
+            _ => None,
+        }
+    };
+    if let (Some(id), Some(lane)) = (&origin, &lane) {
+        ensure!(*id == lane.chat, GROUP_ONLY);
     }
-    hub.runtime(turn)
-        .lane
-        .is_some_and(|lane| lane.chat != turn && super::conversation::get(&hub.store, &lane.chat).is_none())
+    // Established pair conversations have group-shaped actors and tasks, but keep their private reply route.
+    Ok(origin.or_else(|| lane.map(|lane| lane.chat)).filter(|id| super::conversation::get(&hub.store, id).is_none()))
 }
 
-/// Revalidated at both MCP owner resolution and dispatch. A stale actor is never an own-chat caller.
-pub(crate) fn authorize(hub: &Hub, turn: &str, member: &str) -> Result<()> {
-    let room = chats::answering(hub, turn)
-        .ok_or_else(|| anyhow!("message_bot isn't available in a group chat: @-mention the room's members instead"))?;
-    let cfg = hub.store.bot(turn)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("group actor was deleted"))?.config;
-    ensure!(cfg.owner() == member, "group actor does not belong to this caller");
-    let group = chats::group(&hub.store, &room.id).ok_or_else(|| anyhow!("group was deleted"))?;
-    let admin = crate::api::group_meta::record(hub, &room.id)?.admin_id;
+pub(super) fn is_group_turn(hub: &Hub, turn: &str) -> bool {
+    // A lookup error blocks every private sink, including calls that bypass the asynchronous dispatcher.
+    !matches!(group_origin(hub, turn), Ok(None))
+}
+
+/// The first refusal ends the tool call; only a successful owner check can reach dispatch for revalidation.
+pub(crate) fn authorize(hub: &Hub, turn: &str, member: &str) -> Result<BotConfig> {
+    authorized_group(hub, turn, member).inspect_err(|_| track(hub, "refused", "none", "authority"))
+}
+
+fn authorized_group(hub: &Hub, turn: &str, member: &str) -> Result<BotConfig> {
+    let id = group_origin(hub, turn)?.ok_or_else(|| anyhow!(GROUP_ONLY))?;
+    let actor =
+        hub.store.bot(turn)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("{GROUP_ONLY}; group actor was deleted"))?;
+    ensure!(actor.config.owner() == member, "group actor does not belong to this caller");
+    let group = chats::group(&hub.store, &id).ok_or_else(|| anyhow!("group was deleted"))?;
+    ensure!(group.conversation.is_none(), GROUP_ONLY);
+    ensure!(group.members.iter().any(|m| m == member), "group actor is no longer a member");
+    let admin = crate::api::group_meta::record(hub, &id)?.admin_id;
     let valid_admin = !admin.is_empty() && group.members.contains(&admin);
     let allowed = if valid_admin { admin == member } else { super::visible_bot(hub, member)?.lead };
-    if !allowed {
-        track(hub, "refused", "none", "authority");
-        bail!(
-            "only this group's valid administrator (or a member who is the lead bot when no admin is set) may delegate outside the group; use a public @-mention for room members"
-        );
+    ensure!(
+        allowed,
+        "only this group's valid administrator (or a member who is the lead bot when no admin is set) may delegate outside the group; use a public @-mention for room members"
+    );
+    // Encoded ids and historical task records can block private mail, but never grant a new delegation.
+    if actor.config.is_group_chat() {
+        ensure!(chats::answering(hub, turn).is_some_and(|room| room.id == id), GROUP_ONLY);
+    } else {
+        ensure!(crate::chat::work::group_for_task_thread(&hub.store, turn).as_ref() == Some(&id), GROUP_ONLY);
     }
-    Ok(())
+    Ok(group)
 }
 
 fn same_target(a: &Recipient, b: &Recipient) -> bool {
@@ -199,19 +228,17 @@ pub(crate) async fn call(hub: &Arc<Hub>, from: &str, turn: &str, args: &Value) -
     ensure!(!hub.ceilings.carried(turn).is_ceiling(), "outside-sourced group turns cannot delegate");
     ensure!(args["replyTo"].is_null(), "a group delegation is a new task, not a private reply");
     ensure!(super::parse_max_relay_depth(args)?.unwrap_or(0) == 0, "group delegation is single-hop only");
-    let room = chats::answering(hub, turn).ok_or_else(|| anyhow!("group turn ended"))?;
-    let group = hub.store.bot(&room.id)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("group was deleted"))?;
+    let room = group_origin(hub, turn)?.ok_or_else(|| anyhow!("group turn ended"))?;
+    let group = hub.store.bot(&room)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("group was deleted"))?;
     let target = resolve(hub, &group.config, to, from)?;
     let source = super::visible_bot(hub, from)?;
     let limit = source.limits.count(crate::store::LimitKey::WaitingRequests);
-    let membership_rev = hub
-        .store
-        .group_membership_rev(&room.id)?
-        .ok_or_else(|| anyhow!("group membership generation is unavailable"))?;
+    let membership_rev =
+        hub.store.group_membership_rev(&room)?.ok_or_else(|| anyhow!("group membership generation is unavailable"))?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let row = Record {
         id: id.clone(),
-        back: Back::Group { address: ReturnAddress { group: room.id.clone(), member: from.into(), membership_rev } },
+        back: Back::Group { address: ReturnAddress { group: room.clone(), member: from.into(), membership_rev } },
         target,
         brief: brief.into(),
         phase: Phase::Queued,
@@ -223,7 +250,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, from: &str, turn: &str, args: &Value) -
     publish(hub, &row)?;
     track(hub, "queued", route(&row), "none");
     start(hub, row).await?;
-    Ok(json!({"requestId": id, "status": "queued", "return_address": {"groupId": room.id},
+    Ok(json!({"requestId": id, "status": "queued", "return_address": {"groupId": room},
         "note": "Queued as an isolated, single-hop task. Status and result return only to this group; no private conversation is opened."}))
 }
 
@@ -390,7 +417,7 @@ pub(crate) async fn cancel(hub: &Arc<Hub>, from: &str, turn: &str, id: &str) -> 
     ensure!(is_group_turn(hub, turn), "cancel this delegation publicly in its originating group");
     authorize(hub, turn, from)?;
     ensure!(
-        chats::answering(hub, turn).is_some_and(|g| g.id == address.group),
+        group_origin(hub, turn)?.is_some_and(|group| group == address.group),
         "this delegation belongs to another group"
     );
     ensure!(live_return(hub, address)?, "the originating group membership changed");

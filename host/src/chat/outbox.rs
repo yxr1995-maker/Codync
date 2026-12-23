@@ -96,7 +96,7 @@ pub async fn call(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result
         bail!("unknown chat tool: {name}");
     }
     let text = message_text(args["text"].as_str().unwrap_or_default())?;
-    let (quote, sent) = reply_quote(hub, &landing(hub, bot, bot.to_owned()), args);
+    let (quote, sent) = reply_quote(hub, &landing(hub, bot, bot.to_owned())?, args);
     deliver(hub, bot, |reply| Cmd::SendToUser { text, quote, reply }).await?;
     Ok(sent)
 }
@@ -106,9 +106,18 @@ pub fn reply_to(args: &Value) -> Option<&str> {
     args["reply_to"].as_str().map(str::trim).filter(|id| !id.is_empty())
 }
 
-/// The chat `bot`'s message lands in: the room its group chat answers, else `chat`.
-fn landing(hub: &Hub, bot: &str, chat: String) -> String {
-    crate::chat::group::chats::answering(hub, bot).map_or(chat, |group| group.id)
+/// The chat `bot`'s message lands in its task's source group, its active group turn, or the given chat. A missing
+/// source group is an error, never permission to quote or publish in the owner's private chat.
+fn landing(hub: &Hub, bot: &str, chat: String) -> Result<String> {
+    let row = hub.store.bot(bot)?.filter(|row| !row.deleted).ok_or_else(|| anyhow!("chat actor is unavailable"))?;
+    if let Some(group) = crate::chat::work::group_origin_for_task_thread(&hub.store, &row.config)? {
+        anyhow::ensure!(
+            crate::chat::group::chats::member_of(hub, &group, row.config.owner()),
+            "source group is unavailable"
+        );
+        return Ok(group);
+    }
+    Ok(crate::chat::group::chats::answering(hub, bot).map_or(chat, |group| group.id))
 }
 
 /// `reply_to`'s quote (`replies::quote`) of a message in `chat`, where the bot's message lands, and what the tool
@@ -160,7 +169,7 @@ async fn send_file(hub: &Arc<Hub>, bot: &str, args: &Value) -> Result<Value> {
     };
     // A group chat's file shows in its room, a thread's in its bot's chat (`Actor::add_for_user`): the chat it quotes
     // from.
-    let (quote, sent) = reply_quote(hub, &landing(hub, bot, crate::chat::work::owner(&hub.store, bot)), args);
+    let (quote, sent) = reply_quote(hub, &landing(hub, bot, crate::chat::work::owner(&hub.store, bot))?, args);
     let guard = CancelCopy(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let (reply, delivered) = oneshot::channel();
     hub.send_cmd(bot, Cmd::SendFile { path: path.to_owned(), name, text, quote, cancelled: guard.0.clone(), reply })?;
@@ -175,6 +184,33 @@ mod tests {
     use super::*;
 
     /// Issue #402: a bot can reply-quote a message, so `send_message` and `send_file` take an optional `reply_to` id.
+    #[tokio::test]
+    async fn group_exit_file_landing_fails_closed_but_own_landing_is_private() {
+        for group in [true, false] {
+            let (hub, thread) = crate::chat::work::exit_task_fixture(group);
+            assert_eq!(
+                landing(&hub, &thread.id, "exit-owner".into()).expect("landing"),
+                if group { "exit-group" } else { "exit-owner" }
+            );
+            if group {
+                let mut room = hub.store.bot("exit-group").expect("room").expect("room").config;
+                room.members.clear();
+                hub.store.save_bot(&room).expect("leave");
+                assert!(landing(&hub, &thread.id, "exit-owner".into()).is_err());
+                let error = call(&hub, &thread.id, "send_file", &serde_json::json!({"path":"/absent"}))
+                    .await
+                    .expect_err("no fallback");
+                assert!(error.to_string().contains("source group"));
+            }
+            assert!(
+                hub.store
+                    .messages_after(&crate::store::Lane::main("exit-owner"), 0, 20)
+                    .expect("private history")
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn send_tools_take_an_optional_reply_to() {
         let tools = tools();

@@ -1284,3 +1284,267 @@ async fn a_queued_message_moves_below_the_new_session_divider() {
     assert_eq!(next[0].data["status"], "sent", "the moved copy is the one that ran");
     f.shutdown().await;
 }
+
+/// A group task's thread carries the room in its task box, so `message_bot` must take the same public group gate
+/// as the group chat itself: non-admins are refused before any private conversation or request is opened, while a
+/// normal private thread can still ask another bot privately.
+#[tokio::test]
+async fn group_task_thread_cannot_bypass_group_gate_with_message_bot() {
+    let f = Fixture::new();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "group-test", "kind": "group", "name": "Crew", "members": ["a", "b"]
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&group).unwrap();
+    let thread: BotConfig = serde_json::from_value(json!({
+        "id": "thread-group-task", "threadOf": "a", "groupOrigin": "group-test", "name": "a", "backend": "fixture", "cwd": f.dir
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&thread).unwrap();
+    let task = json!({
+        "id": "t1", "title": "Group work", "brief": "x", "status": "working", "order": 0,
+        "createdAt": 0, "thread": thread.id, "chat": {"group": {"id": group.id, "name": group.name}}
+    });
+    f.hub.store.kv_set("work.a", &json!([task]).to_string()).unwrap();
+
+    let caller = crate::network::sessions::Caller {
+        kind: AgentKind::ClaudeCode,
+        session: Some("group-thread-guard-test".into()),
+        process: "fixture".into(),
+        cwd: f.dir.to_string_lossy().into_owned(),
+    };
+    let (session, _) = f
+        .hub
+        .network
+        .sessions
+        .register(&f.hub.store, &caller, Some("Coding fixture".into()), None, || Ok("coding-fixture".into()))
+        .unwrap();
+    let cloud = crate::remote::assistants::mailbox(&f.hub, "https://chatgpt.com/c.json", "chatgpt", "ChatGPT").unwrap();
+    let (node, _) = Node::start(&f.dir.join("guard-network"), &Connector::Private).await.unwrap();
+    node.create("desk").unwrap();
+    let (peer, _) = Node::start(&f.dir.join("guard-peer"), &Connector::Private).await.unwrap();
+    peer.set_agents([(
+        codync_network::Agent {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            about: String::new(),
+            kind: AgentKind::Codync,
+        },
+        codync_network::Reach::App,
+    )]);
+    peer.join(&node.invite().unwrap(), "other").await.unwrap();
+    node.peers().await.unwrap();
+    let slot = crate::network::attach_test_node(&f.hub, "network", "network", node);
+
+    let targets = ["b", "reviewer@other.network", session.address.as_str(), "chatgpt@cloud"];
+    for target in targets {
+        let before = f.hub.team.0.locked().messages;
+        let error =
+            call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": target, "message": "private escape"}))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("only this group's valid administrator") || error.contains("already in the current group"),
+            "{target}: {error}"
+        );
+        assert_eq!(f.hub.team.0.locked().messages, before, "{target}: no request reservation");
+        assert!(f.hub.store.bots().unwrap().iter().all(|row| row.config.conversation.is_none()));
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &session.key).is_empty());
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &cloud.key).is_empty());
+    }
+    assert_eq!(
+        crate::chat::work::acting_as(&f.hub, &thread.id, "message_bot").unwrap(),
+        "a",
+        "task threads resolve to their owner; team dispatch applies the group gate once",
+    );
+    assert_eq!(crate::chat::work::acting_as(&f.hub, &thread.id, "list_bots").unwrap(), "a");
+
+    // A real API tool call passes through owner resolution and dispatch before routing.
+    let refused = crate::api::dispatch(
+        &f.hub,
+        &crate::api::devices::Caller::Local,
+        "teamCall",
+        json!({"botId": thread.id, "name": "message_bot", "arguments": {"botId": "c", "message": "api refusal"}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("only this group's valid administrator"), "{refused}");
+
+    // Once the group's admin is set, the member's group task thread takes the isolated group delegation gate.
+    f.hub.store.kv_set("group_meta:group-test", &json!({"adminId": "a"}).to_string()).unwrap();
+    let receipt = call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": "c", "message": "group task"}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["return_address"]["groupId"], group.id);
+    assert!(f.hub.team.open_for("c").is_empty(), "no private two-bot request was opened");
+    assert!(
+        f.hub
+            .store
+            .kv_prefix("group.delegation.")
+            .into_iter()
+            .filter_map(|k| f.hub.store.kv_read(&k).ok().flatten())
+            .any(|raw| raw.contains(&format!("\"group\":\"{}\"", group.id))),
+        "a group delegation ledger was recorded"
+    );
+
+    // A normal private thread keeps asking privately.
+    let private: BotConfig = serde_json::from_value(json!({
+        "id": "thread-private", "threadOf": "a", "name": "a", "backend": "fixture", "cwd": f.dir
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&private).unwrap();
+    let private_task = json!({
+        "id": "t2", "title": "Private work", "brief": "x", "status": "working", "order": 1,
+        "createdAt": 0, "thread": private.id
+    });
+    f.hub.store.kv_set("work.a", &json!([task, private_task]).to_string()).unwrap();
+    f.hub.set_runtime(&private.id, |r| {
+        r.status = BotStatus::Working;
+        r.lane = Some(Lane::main(&private.id));
+    });
+    f.hub.team.start_turn(&private.id, 0);
+    call_async(&f.hub, "a", &private.id, "message_bot", &json!({"botId": "b", "message": "private ask"}))
+        .await
+        .unwrap();
+    assert_eq!(f.hub.team.open_for("b").len(), 1, "a private thread still opens a private request");
+
+    // The durable marker keeps a stale group task thread fail-closed after its task leaves the active box.
+    f.hub.store.kv_set("work.a", &json!([private_task]).to_string()).unwrap();
+    let conversations_before =
+        f.hub.store.bots().unwrap().into_iter().filter(|row| row.config.conversation.is_some()).count();
+    for target in targets {
+        let error =
+            call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": target, "message": "stale group"}))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(!error.is_empty(), "{target}: expected a group-route refusal");
+        assert_eq!(f.hub.team.open_for("b").len(), 1, "{target}: no private request was added");
+        assert_eq!(
+            f.hub.store.bots().unwrap().into_iter().filter(|row| row.config.conversation.is_some()).count(),
+            conversations_before,
+            "{target}: no private conversation was opened"
+        );
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &session.key).is_empty());
+        assert!(f.hub.network.sessions.letters(&f.hub.store, &cloud.key).is_empty());
+    }
+    // A stale group thread remains group-scoped, but the caller is no longer its member.
+    let mut removed = group.clone();
+    removed.members = vec!["b".into()];
+    f.hub.store.save_bot(&removed).unwrap();
+    let removed_error =
+        call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": "b", "message": "removed member"}))
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(removed_error.contains("group actor is no longer a member"), "{removed_error}");
+    // The former member's being a lead bot must not restore access after removal, even if admin metadata still names it.
+    f.hub.store.kv_set("group_meta:group-test", &json!({"adminId": "a"}).to_string()).unwrap();
+    let removed_admin =
+        call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": "c", "message": "removed admin"}))
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(removed_admin.contains("group actor is no longer a member"), "{removed_admin}");
+    // An intact group still refuses this non-administrator caller.
+    f.hub.store.save_bot(&group).unwrap();
+    f.hub.store.kv_set("group_meta:group-test", "{}").unwrap();
+    let non_admin = call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": "b", "message": "not admin"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(non_admin.contains("only this group's valid administrator"), "{non_admin}");
+    // A missing group is also fail-closed, rather than becoming a private request.
+    f.hub.store.delete_bot(&group.id).unwrap();
+    let error = call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": "b", "message": "deleted group"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("group was deleted"), "{error}");
+
+    slot.node.shutdown().await;
+    peer.shutdown().await;
+    f.shutdown().await;
+}
+
+/// A group task's thread cannot send a remote `message_bot` past the group gate: without admin authority it is
+/// refused before any network letter, and with admin authority it uses the isolated group delegation endpoint.
+#[tokio::test]
+async fn group_task_thread_remote_message_bot_uses_the_group_gate() {
+    let f = Fixture::new();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "group-test", "kind": "group", "name": "Crew", "members": ["a", "b"]
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&group).unwrap();
+    let thread: BotConfig = serde_json::from_value(json!({
+        "id": "thread-group-remote", "threadOf": "a", "groupOrigin": "group-test", "name": "a", "backend": "fixture", "cwd": f.dir
+    }))
+    .unwrap();
+    f.hub.store.save_bot(&thread).unwrap();
+    let task = json!({
+        "id": "t1", "title": "Group work", "brief": "x", "status": "working", "order": 0,
+        "createdAt": 0, "thread": thread.id, "chat": {"group": {"id": group.id, "name": group.name}}
+    });
+    f.hub.store.kv_set("work.a", &json!([task]).to_string()).unwrap();
+
+    let (node, _) = Node::start(&f.dir.join("remote-gate-network"), &Connector::Private).await.unwrap();
+    node.create("desk").unwrap();
+    let (peer, _) = Node::start(&f.dir.join("remote-gate-peer"), &Connector::Private).await.unwrap();
+    peer.set_agents([
+        (
+            codync_network::Agent {
+                id: "reviewer".into(),
+                name: "Reviewer".into(),
+                about: String::new(),
+                kind: AgentKind::Codync,
+            },
+            codync_network::Reach::App,
+        ),
+        (
+            codync_network::Agent {
+                id: delegation::endpoint("reviewer"),
+                name: "Reviewer task".into(),
+                about: String::new(),
+                kind: AgentKind::Other,
+            },
+            codync_network::Reach::App,
+        ),
+    ]);
+    peer.join(&node.invite().unwrap(), "other").await.unwrap();
+    node.peers().await.unwrap();
+    let slot = crate::network::attach_test_node(&f.hub, "network", "network", node);
+    let target = "reviewer@other.network";
+    assert!(matches!(f.hub.network.recipient(target).unwrap(), Recipient::There(_)));
+
+    let error =
+        call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": target, "message": "remote escape"}))
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("only this group's valid administrator"), "{error}");
+    assert!(f.hub.store.kv_prefix("group.delegation.").is_empty(), "no delegation ledger entry");
+    assert!(f.hub.team.open_for("reviewer").is_empty());
+
+    f.hub.store.kv_set("group_meta:group-test", &json!({"adminId": "a"}).to_string()).unwrap();
+    let mut a_cfg = f.hub.store.bot("a").unwrap().unwrap().config;
+    a_cfg.offered_to_network = true;
+    f.hub.store.save_bot(&a_cfg).unwrap();
+    crate::network::publish(&f.hub);
+    let receipt =
+        call_async(&f.hub, "a", &thread.id, "message_bot", &json!({"botId": target, "message": "remote group task"}))
+            .await
+            .unwrap();
+    assert_eq!(receipt["return_address"]["groupId"], group.id);
+    let rows = f.hub.store.kv_prefix("group.delegation.");
+    assert_eq!(rows.len(), 1, "one isolated remote group delegation");
+    let raw = f.hub.store.kv_read(&rows[0]).unwrap().unwrap();
+    assert!(raw.contains("\"kind\":\"remote\""), "{raw}");
+    assert!(raw.contains(r#""agent":"reviewer""#), "{raw}");
+
+    slot.node.shutdown().await;
+    peer.shutdown().await;
+    f.shutdown().await;
+}

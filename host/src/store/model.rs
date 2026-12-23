@@ -263,6 +263,10 @@ pub struct BotConfig {
     /// agent process, session and transcript; clients never see it as a bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_of: Option<String>,
+    /// Creation fallback when no current, completed or archived task records its scope. TaskChat/Address take
+    /// precedence, so a later private continuation does not inherit the original group gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_origin: Option<String>,
     /// The most threads that work on the bot's box at once (see `chat::work`): 1 to [`MAX_THREADS`], or `None`
     /// (`null` on the wire and in the store) for no ceiling, which is also what a bot saved without the field gets.
     /// Apps from before `hello.unlimitedThreads` read `null` as a host without the setting: they hide it and never

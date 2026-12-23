@@ -714,7 +714,12 @@ impl Actor {
         let mut suppressed_pass = false;
         let exact_reply = self.in_request()
             || self.active_workflow.is_some()
-            || self.active_group.as_ref().is_some_and(|g| g.asked.kind == crate::chat::group::TurnKind::Request);
+            || self.active_group.as_ref().is_some_and(|g| {
+                matches!(
+                    g.asked.kind,
+                    crate::chat::group::TurnKind::Request | crate::chat::group::TurnKind::QuestionReply
+                )
+            });
         if let Some(id) = self.last_text.take().filter(|_| !stopped)
             && let Some(mut e) = self.hub.store.entry(&id)
         {
@@ -1273,7 +1278,9 @@ impl Actor {
                 crate::chat::group::TurnKind::Room | crate::chat::group::TurnKind::Mentioned => TurnSource::Group,
                 // As the same turns in the bot's own chat.
                 crate::chat::group::TurnKind::Report | crate::chat::group::TurnKind::Question => TurnSource::Host,
-                crate::chat::group::TurnKind::Request | crate::chat::group::TurnKind::Reply => TurnSource::Bot,
+                crate::chat::group::TurnKind::Request
+                | crate::chat::group::TurnKind::Reply
+                | crate::chat::group::TurnKind::QuestionReply => TurnSource::Bot,
                 crate::chat::group::TurnKind::FollowUp => TurnSource::FollowUp,
             }
         } else if self.reply_hops.is_some() {
