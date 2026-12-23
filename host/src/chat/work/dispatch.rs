@@ -95,7 +95,7 @@ fn follows<'a>(all: &'a [Task], task: &Task, thread: &impl Fn(&str) -> ThreadSta
     };
     // A task goes on in the thread of the one it follows, and that thread is a thread of its own chat. A successor of
     // another chat's task has no such thread: it waits for a person to settle it, rather than take a stranger's.
-    if before.chat != task.chat {
+    if !before.chat.same_chat(&task.chat) {
         return Follows::Foreign;
     }
     match (before.status, before.thread.as_deref()) {
@@ -621,7 +621,10 @@ fn followed_in(tasks: &[Task], thread: &str) -> bool {
     let finished_there = |waiting: &Task| {
         waiting.after.as_deref().is_some_and(|id| {
             tasks.iter().any(|i| {
-                i.id == id && i.status == Status::Done && i.thread.as_deref() == Some(thread) && i.chat == waiting.chat
+                i.id == id
+                    && i.status == Status::Done
+                    && i.thread.as_deref() == Some(thread)
+                    && i.chat.same_chat(&waiting.chat)
             })
         })
     };
@@ -1101,6 +1104,61 @@ mod tests {
         assert_eq!(joined, [("group-thread", "group-b"), ("own-thread", "own-b")]);
         assert!(planned.start.is_empty(), "both go on in a thread of their own chat");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn after_plan_keeps_a_renamed_groups_waiter_then_joins_its_original_thread() {
+        let hub = hub();
+        let dir = std::env::temp_dir();
+        let cfg = BotConfig { max_threads: Some(1), ..bot("rename-owner", "Member", dir.to_str().expect("temp")) };
+        hub.store.save_bot(&cfg).expect("owner");
+        let thread = BotConfig {
+            id: "rename-thread".into(),
+            thread_of: Some(cfg.id.clone()),
+            group_origin: Some("g1".into()),
+            ..cfg.clone()
+        };
+        hub.store.save_bot(&thread).expect("thread");
+        let _receiver = hub.attach_bot_for_test(&thread.id);
+        let mut before = in_group(on(&thread.id, task("rename-before", Status::Working, 0)), "g1");
+        let mut next = in_group(after("rename-after", 1, &before.id), "g1");
+        before.status = Status::Working;
+        if let TaskChat::Group(group) = &mut before.chat {
+            group.name = "Old name".into();
+        }
+        if let TaskChat::Group(group) = &mut next.chat {
+            group.name = "New name".into();
+        }
+        tasks::change(&hub, &cfg.id, |rows| {
+            rows.extend([before, next]);
+            Ok(())
+        })
+        .expect("persist before and after rename snapshots");
+        let waiting = tasks::change(&hub, &cfg.id, |rows| plan(&hub, &cfg, rows, None)).expect("waiting plan");
+        assert!(waiting.start.is_empty());
+        assert!(waiting.join.is_empty());
+        let rows = tasks::load(&hub.store, &cfg.id);
+        assert_eq!(
+            stand(&rows, capacity(0, 1), ThreadState::Busy),
+            [("rename-after".into(), Standing::Wait(Wait::After))]
+        );
+        tasks::change(&hub, &cfg.id, |rows| {
+            rows[0].status = Status::Done;
+            Ok(())
+        })
+        .expect("predecessor finished");
+        let rows = tasks::load(&hub.store, &cfg.id);
+        assert!(followed_in(&rows, &thread.id), "keep the original thread while its renamed-group successor waits");
+        let mut foreign = rows[1].clone();
+        foreign.chat = TaskChat::Group(FromGroup { id: "g2".into(), name: "Old name".into() });
+        assert!(!followed_in(&[rows[0].clone(), foreign], &thread.id), "a different id cannot retain the thread");
+        let joined = tasks::change(&hub, &cfg.id, |rows| plan(&hub, &cfg, rows, None)).expect("join plan");
+        assert!(joined.start.is_empty(), "renaming never creates a new thread");
+        assert_eq!(joined.join.len(), 1);
+        assert_eq!(joined.join[0].0, thread.id);
+        assert_eq!(joined.join[0].1.id, "rename-after");
+        assert_eq!(joined.join[0].1.status, Status::Working);
+        assert_eq!(joined.join[0].1.thread.as_deref(), Some(thread.id.as_str()));
     }
 
     #[tokio::test]

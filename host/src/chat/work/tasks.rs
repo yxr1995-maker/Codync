@@ -121,6 +121,15 @@ pub(super) enum Pool {
 }
 
 impl TaskChat {
+    /// Group names are display snapshots: a rename doesn't change which chat owns a task.
+    pub(super) fn same_chat(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Own, Self::Own) => true,
+            (Self::Group(left), Self::Group(right)) => left.id == right.id,
+            _ => false,
+        }
+    }
+
     pub(super) const fn pool(&self) -> Pool {
         match self {
             Self::Own => Pool::Own,

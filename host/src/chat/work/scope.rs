@@ -36,7 +36,7 @@ pub(super) fn seal(bot: &str, before: &[Task], after: &mut [Task]) -> Result<()>
         let expected = Address::of(bot, task);
         if let Some(previous) = before.iter().find(|previous| previous.id == task.id) {
             ensure!(previous.address == task.address, "a task's logical address is immutable");
-            ensure!(previous.chat == task.chat, "a task cannot move between private and group chats");
+            ensure!(previous.chat.same_chat(&task.chat), "a task cannot move between private and group chats");
             if let Some(address) = &task.address {
                 ensure!(*address == expected, "task scope does not match its logical address");
             }

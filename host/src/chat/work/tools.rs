@@ -329,7 +329,7 @@ fn place_task(tasks: &mut Vec<Task>, mut task: Task, cap: Option<usize>) -> Resu
         };
         // It goes on in what it follows' thread, which is a thread of that chat: the two must be the same chat (its
         // own, or one group's), or the successor would start on its own before what it follows finished.
-        if before.chat != task.chat {
+        if !before.chat.same_chat(&task.chat) {
             return Err((
                 Admission::Invalid,
                 anyhow!(
@@ -694,6 +694,37 @@ mod tests {
         place_task(&mut tasks, in_group(waiting(Some(&before)), "g1"), None)
             .unwrap_or_else(|(_, why)| panic!("the same group goes on in it: {why}"));
         assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn after_admission_uses_group_id_not_a_renamed_groups_display_name() {
+        let mut before = in_group(waiting(None), "g1");
+        if let tasks::TaskChat::Group(group) = &mut before.chat {
+            group.name = "Old name".into();
+        }
+        let mut rows = vec![before];
+        let predecessor = rows[0].id.clone();
+        let mut foreign = in_group(waiting(Some(&predecessor)), "g2");
+        if let tasks::TaskChat::Group(group) = &mut foreign.chat {
+            group.name = "Old name".into();
+        }
+        let (reason, _) = place_task(&mut rows, foreign, None).expect_err("same name is not the same group");
+        assert_eq!(reason, Admission::Invalid);
+        assert_eq!(rows.len(), 1, "foreign dependency did not enter the box");
+        let mut renamed = in_group(waiting(Some(&predecessor)), "g1");
+        if let tasks::TaskChat::Group(group) = &mut renamed.chat {
+            group.name = "New name".into();
+        }
+        rows[0].status = Status::Working;
+        place_task(&mut rows, renamed, None).unwrap_or_else(|(_, error)| panic!("same group: {error}"));
+        assert_eq!(rows.len(), 2);
+        // Updating only a label must also preserve the durable address fence.
+        super::super::scope::seal("member", &[], &mut rows).expect("bind addresses");
+        let saved = rows.clone();
+        if let tasks::TaskChat::Group(group) = &mut rows[0].chat {
+            group.name = "New name".into();
+        }
+        super::super::scope::seal("member", &saved, &mut rows).expect("rename preserves chat ownership");
     }
 
     #[test]
