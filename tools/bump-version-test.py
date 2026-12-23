@@ -28,6 +28,24 @@ assert refused("2.43.0", "3.0.0"), "never a major bump"
 assert refused("2.43.0", "2.43.0"), "not above the current version"
 assert refused("2.43.0", "2.42.9")
 assert refused("2.43.0", "major")
+# Fork SemVer iterations: official base vs full X.Y.Z-fork.a.b.c version.
+assert bump.next_version("2.64.3", "2.64.3-fork.0.0.1") == "2.64.3-fork.0.0.1"
+assert bump.next_version("2.64.4", "2.64.3-fork.0.0.1") == "2.64.3-fork.0.0.1"
+assert bump.next_version("2.64.3-fork.0.0.1", "patch") == "2.64.3-fork.0.0.2"
+assert bump.next_version("2.64.3-fork.0.0.1", "2.64.3-fork.0.1.0") == "2.64.3-fork.0.1.0"
+assert refused("2.64.3-fork.0.0.1", "2.64.3-fork.0.0.1"), "same fork iteration is not above"
+assert refused("2.64.3-fork.0.0.1", "2.64.3-fork.0.0.0")
+assert refused("2.64.3-fork.0.0.1", "2.64.4-fork.0.0.2"), "changing the base needs 0.0.1"
+assert refused("2.64.3", "2.64.4-fork.0.1.0")
+assert refused("2.64.3-fork.0.0.1", "2.64.3")
+assert refused("2.64.3-fork.0.0.1", "3.0.0-fork.0.0.1")
 # Every place the version lives still matches its pattern, and they agree.
+now = bump.current()
+full = {v for vs in bump._found(bump.SPOTS).values() for v in vs}
+base = {v for vs in bump._found(bump.BASE_SPOTS).values() for v in vs}
+assert full == {now} and base == {now.split("-fork.")[0]}
+if "-fork." in now:
+    import re
+    assert re.fullmatch(r"\d+\.\d+\.\d+-fork\.\d+\.\d+\.\d+", now)
 assert bump.current()
 print("ok")

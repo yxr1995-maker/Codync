@@ -31,6 +31,25 @@ const out = (cmd, args, opts = {}) => {
     throw e
   }
 }
+// Fork versions: the local exact git tag vX.Y.Z-fork.a.b.c is the source of truth (CODYNC_FORK_VERSION overrides it).
+// Only a fork tag / override activates the strict tag-package-host check, so untagged upstream branches are untouched.
+const repoRoot = join(root, '../..')
+const forkPattern = /^\d+\.\d+\.\d+-fork\.\d+\.\d+\.\d+$/
+const tagRaw = process.env.CODYNC_FORK_VERSION?.trim()
+  ? process.env.CODYNC_FORK_VERSION.trim().replace(/^v/, '')
+  : out('git', ['describe', '--tags', '--exact-match'], { cwd: repoRoot, allowFail: true }).replace(/^v/, '')
+const forkVersion = forkPattern.test(tagRaw) ? tagRaw : null
+const desktopPkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const cargoToml = readFileSync(join(host, 'Cargo.toml'), 'utf8')
+const cargoVersion = /^\[package\][\s\S]*?^version = "([^"]+)"/m.exec(cargoToml)?.[1]
+if (tagRaw.startsWith('2.') && tagRaw.includes('-fork.') && !forkVersion) {
+  throw new Error(`invalid fork version ${tagRaw}: expected X.Y.Z-fork.a.b.c`)
+}
+if (forkVersion && (desktopPkg.version !== forkVersion || cargoVersion !== forkVersion)) {
+  throw new Error(`fork version ${forkVersion} does not match desktop ${desktopPkg.version} / host ${cargoVersion}`)
+}
+console.log(`$ fork version ${forkVersion ?? 'none (untagged branch)'}: desktop=${desktopPkg.version} host=${cargoVersion}`)
+
 const native = join(root, 'build/native')
 
 // Everything this script writes is under the worktree. The outputs it makes are removed on exit so
