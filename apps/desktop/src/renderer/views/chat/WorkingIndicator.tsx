@@ -74,7 +74,7 @@ function GroupActivities({ activities, scope, steps }: { activities: readonly Gr
         return (
           <VStack key={item.id} gap={4} align="flex-start" className="group-live-row">
           {previous !== item.botId ? <GroupLiveHeader botId={item.botId} name={member?.name} /> : null}
-          <div className={botAccentClass(member, `working group-live-bubble${open ? ' expanded' : ''}`)} style={botAccentStyle(member)} data-group-live-bubble="true">
+          <div className={`${botAccentClass(member, 'working group-live-bubble')}${open ? ' expanded' : ''}`} style={botAccentStyle(member)} data-group-live-bubble="true">
           <button className="working-toggle" onClick={() => setExpanded((value) => ({ ...value, [item.id]: !open }))} aria-expanded={open} title={tr(open ? 'Hide steps' : 'Show steps')}>
           <HStack as="span" gap={8} className="working-status">
             {item.status === 'queued' ? <Icon name="desktopcomputer" size={16} /> : (

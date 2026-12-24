@@ -548,6 +548,7 @@
   "Set up later": "後で設定する",
   "Needs access": "アクセスが必要です",
   "Waiting": "待機中",
+  "Waiting: shared folder is in use": "待機中：共有フォルダーが使用中です",
   "Computer access setup": "コンピュータアクセスの設定",
   "Profile": "プロフィール",
   "Avatar": "アバター",

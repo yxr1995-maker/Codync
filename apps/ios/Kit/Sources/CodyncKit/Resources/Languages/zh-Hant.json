@@ -548,6 +548,7 @@
   "Set up later": "稍後設定",
   "Needs access": "需要訪問許可權",
   "Waiting": "等待中",
+  "Waiting: shared folder is in use": "等待中：共用資料夾正被佔用",
   "Computer access setup": "電腦訪問設定",
   "Profile": "資料",
   "Avatar": "頭像",

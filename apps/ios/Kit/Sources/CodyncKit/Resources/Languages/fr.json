@@ -548,6 +548,7 @@
   "Set up later": "Configurer plus tard",
   "Needs access": "Accès requis",
   "Waiting": "En attente",
+  "Waiting: shared folder is in use": "En attente : le dossier partagé est utilisé",
   "Computer access setup": "Configuration de l’accès à l’ordinateur",
   "Profile": "Profil",
   "Avatar": "Avatar",
