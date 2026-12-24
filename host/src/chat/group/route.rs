@@ -289,10 +289,9 @@ pub(super) fn admit(
             .find(|m| m.id == admin)
             .or_else(|| members.iter().filter(|m| Some(m.id.as_str()) != author).find(|m| m.lead))
             .or_else(|| members.iter().find(|m| Some(m.id.as_str()) != author))
+        && !targets.contains(&default.id)
     {
-        if !targets.contains(&default.id) {
-            targets.push(default.id.clone());
-        }
+        targets.push(default.id.clone());
     }
     Envelope { version: 1, targets, explicit, all, missing }
 }

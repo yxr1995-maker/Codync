@@ -1405,31 +1405,31 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             let deferred_targets = vec![ask.member_id.clone()];
             if budget.replies >= MAX_SAFETY_CEILING {
                 let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
-                if !budget.limit_emitted {
+                if budget.limit_emitted {
+                    defer_targets(hub, group_id, lane, &targets, "safety ceiling reached");
+                } else {
                     budget.limit_emitted = true;
                     safety_capped(hub, group_id, lane, "replies", budget.replies, &targets);
-                } else {
-                    defer_targets(hub, group_id, lane, &targets, "safety ceiling reached");
                 }
                 continue;
             }
             if max_replies.is_some_and(|max| budget.replies >= max) {
                 let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
-                if !budget.limit_emitted {
+                if budget.limit_emitted {
+                    defer_targets(hub, group_id, lane, &targets, "groupReplies limit reached");
+                } else {
                     budget.limit_emitted = true;
                     limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies, &targets);
-                } else {
-                    defer_targets(hub, group_id, lane, &targets, "groupReplies limit reached");
                 }
                 continue;
             }
             if max_rounds.is_some_and(|max| ask.round >= max) {
                 let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
-                if !budget.limit_emitted {
+                if budget.limit_emitted {
+                    defer_explicit_mentions(hub, group_id, lane, &targets, "groupRounds limit reached");
+                } else {
                     budget.limit_emitted = true;
                     limited(hub, group_id, lane, LimitKey::GroupRounds, ask.round, &targets);
-                } else {
-                    defer_explicit_mentions(hub, group_id, lane, &targets, "groupRounds limit reached");
                 }
                 continue;
             }
@@ -1516,7 +1516,7 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
             if !dropped_cited.is_empty() {
                 let targets = dropped_cited;
                 if !targets.is_empty() {
-                    let reason = if !allow_late { "chatPaused" } else { "watchdog" };
+                    let reason = if allow_late { "watchdog" } else { "chatPaused" };
                     defer_explicit_mentions(hub, group_id, lane, &targets, reason);
                 }
             }
@@ -1634,12 +1634,12 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                     if !newly_cited.is_empty() {
                         let next_round = round + 1;
                         if max_rounds.is_some_and(|max| next_round >= max) {
-                            if !budget.limit_emitted {
-                                budget.limit_emitted = true;
-                                limited(hub, group_id, lane, LimitKey::GroupRounds, next_round, &newly_cited);
-                            } else {
+                            if budget.limit_emitted {
                                 defer_explicit_mentions(hub, group_id, lane, &newly_cited, "groupRounds limit reached",
                                 );
+                            } else {
+                                budget.limit_emitted = true;
+                                limited(hub, group_id, lane, LimitKey::GroupRounds, next_round, &newly_cited);
                             }
                         } else if next_round < MAX_SAFETY_CEILING {
                             let latest_seq = since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str()).map(|e| e.seq).max();
