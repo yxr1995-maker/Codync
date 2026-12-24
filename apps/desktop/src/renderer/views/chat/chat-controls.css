@@ -67,6 +67,7 @@
 .composer-fade {
   position: absolute;
   z-index: -1;
+  pointer-events: none;
   left: 0;
   right: 0;
   top: -32px;
@@ -75,9 +76,9 @@
 .jump-to-latest {
   position: absolute;
   bottom: calc(var(--composer-height, 70px) + 10px);
-  left: 50%;
+  right: 16px;
+  left: auto;
   z-index: 5;
-  transform: translateX(-50%);
   border-radius: 50%;
   box-shadow: var(--shadow-m);
   opacity: 0;

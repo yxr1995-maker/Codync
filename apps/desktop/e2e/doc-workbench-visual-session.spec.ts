@@ -386,7 +386,7 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     await api(page, 'groupKanbanSave', {
       groupId: group.id,
       revision: 1,
-      goal: 'Deliver Q4 Doc Workbench Signoff',
+      goal: 'Review and approve the complete documentation workbench handoff, validate all account and group controls, confirm client layout across platforms, and publish the final release readiness report before the scheduled launch window',
       announcement: '',
       checklist: [],
       tasks: [
@@ -437,7 +437,30 @@ test('Visual Session MVP (group): per-bot colored reply bubbles (light & dark), 
     const flow = details.locator('[data-testid="session-flow-view"]')
     await expect(flow).toBeVisible()
     await expect(flow.getByTestId('session-flow-bot-status')).not.toContainText('Idle')
-    await expect(flow).toContainText('Deliver Q4 Doc Workbench Signoff')
+    const goal = 'Review and approve the complete documentation workbench handoff, validate all account and group controls, confirm client layout across platforms, and publish the final release readiness report before the scheduled launch window'
+    await expect(flow).toContainText(goal)
+    const goalRow = flow.locator('.session-flow-goal')
+    const goalLayout = await goalRow.evaluate((element) => {
+      const label = element.querySelector('.value-row > :first-child')
+      const value = element.querySelector('.session-flow-goal-value')
+      if (!label || !value) throw new Error('group goal row is missing its label or value')
+      const labelStyle = getComputedStyle(label)
+      const valueStyle = getComputedStyle(value)
+      return {
+        labelWhiteSpace: labelStyle.whiteSpace,
+        labelFlexShrink: labelStyle.flexShrink,
+        valueWhiteSpace: valueStyle.whiteSpace,
+        valueTextAlign: valueStyle.textAlign,
+        valueOverflows: value.scrollWidth > value.clientWidth,
+      }
+    })
+    expect(goalLayout).toEqual({
+      labelWhiteSpace: 'nowrap',
+      labelFlexShrink: '0',
+      valueWhiteSpace: 'nowrap',
+      valueTextAlign: 'left',
+      valueOverflows: true,
+    })
     const peers = flow.locator('[data-testid="session-flow-peers"]')
     await expect(peers).toContainText(`Crew_${stamp}`)
     await expect(peers).toContainText(`Scout_${stamp}`)

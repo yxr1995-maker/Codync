@@ -8,7 +8,7 @@ import { fill } from './fill.ts'
 import { normalizePullRequest, type PullRequest } from './pull-request.ts'
 import { clockTime } from './clock-time.ts'
 import type { FallbackState } from './fallbacks.ts'
-import { botStatus, usedText, windowTitle, type Bot, type CompactionThreshold, type Entry, type FallbackReason } from './models.ts'
+import { botStatus, usedText, windowTitle, type Bot, type CompactionThreshold, type Entry, type FallbackReason, type GroupActivity } from './models.ts'
 import { isTold } from './threads.ts'
 import { isOpenPlan, isPlan, PLAN_OPEN_LINE, planFieldsOf, type PlanFields } from './plans.ts'
 
@@ -823,6 +823,28 @@ export function phaseWords(task: Pick<WorkTask, 'phase' | 'awaiting'>): string |
 
 /** How a task stands, beside its title: why it waits, what its thread does, or how it ended (a failed or stopped one says why). */
 /** What a group chat's row says beside its group: it needs the user, else what it does. */
+export function groupMemberPresence(member: Bot, groupId: string, activities: readonly GroupActivity[] | null | undefined): {
+  status: 'working' | 'needsYou' | 'idle'
+  activity: string
+  activeTaskCount: number
+} {
+  const current = activities?.filter((item) => item.groupId === groupId && item.botId === member.id && item.status !== 'queued') ?? []
+  const liveTasks = member.work.filter((item) => item.group?.id === groupId && isLive(item))
+  const needsYou = current.some((item) => item.status === 'needsYou') || liveTasks.some((item) => item.status === 'needsYou')
+  const activity = current.find((item) => item.activity)?.activity
+    ?? liveTasks.find((item) => item.activity)?.activity
+    ?? (liveTasks[0] ? taskLine(liveTasks[0], (text) => text) : '')
+  const activeTaskCount = new Set([
+    ...current.flatMap((item) => item.taskId ? [item.taskId] : [item.id]),
+    ...liveTasks.map((item) => item.id),
+  ]).size
+  return {
+    status: needsYou ? 'needsYou' : activeTaskCount > 0 ? 'working' : 'idle',
+    activity,
+    activeTaskCount,
+  }
+}
+
 export function groupChatLine(chat: GroupChat, tr: Translate): string {
   if (chat.status === 'needsYou') return tr('Needs you')
   return chat.activity ? tr(chat.activity) : tr('Replying in the group')

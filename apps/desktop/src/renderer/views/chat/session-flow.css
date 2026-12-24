@@ -48,9 +48,22 @@
   min-width: 0;
 }
 
+.session-flow-goal .value-row > :first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .session-flow-goal .value-row-value {
   min-width: 0;
-  text-align: right;
+  text-align: left;
+}
+
+.session-flow-goal-value {
+  display: block;
+  white-space: nowrap;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .session-flow-filters {

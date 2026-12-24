@@ -45,10 +45,17 @@ test('a long activity truncates inside the working pill', async () => {
     // unfolded too, where the pill takes the whole column.
     await setPref(page, 'showThinkingDetails', true)
     await expect(pill.locator('.working-toggle')).toHaveCount(1)
+    const toggle = pill.locator('.working-toggle')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
     expect(await fits(pill)).toEqual(inside)
-    await pill.locator('.working-toggle').click()
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(pill.locator('.working-steps')).toBeVisible()
     await expect(pill).toHaveClass(/expanded/)
     expect(await fits(pill)).toEqual(inside)
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(pill.locator('.working-steps')).not.toBeVisible()
     await page.screenshot({ path: test.info().outputPath('working-activity.png') })
   } finally {
     await setPref(page, 'showThinkingDetails', false).catch(() => {})

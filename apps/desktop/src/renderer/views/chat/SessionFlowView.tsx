@@ -440,7 +440,7 @@ export function SessionFlowView({
           <div className="session-flow-goal">
             <Icon name="checklist" size={12} color="var(--secondary)" />
             <ValueRow label={tr('Group goal')}>
-              <Text size="caption" tone="text" lines={2}>{summary.groupGoal}</Text>
+              <span className="session-flow-goal-value">{summary.groupGoal}</span>
             </ValueRow>
           </div>
         ) : null}
