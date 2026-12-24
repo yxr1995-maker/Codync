@@ -10,7 +10,7 @@ use super::{Failure, Outcome, Status, close, end_claimed, tasks};
 use crate::LockExt;
 use crate::agent::bot::Cmd;
 use crate::hub::{BotStatus, Hub};
-use crate::store::{EntryKind, Store, now_ms};
+use crate::store::{Entry, EntryKind, Store, now_ms};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -166,6 +166,13 @@ fn never_started_stale(
     elapsed >= thresholds.startup
 }
 
+/// Whether `entries` carry work the agent did since `since`: its own message, thought, tool call or plan. The host's
+/// own entries (the task brief it hands the thread, the user's words it passes on) are not progress: a task whose agent
+/// never started still times out with its brief in the thread.
+fn agent_progressed(entries: &[Entry], since: i64) -> bool {
+    entries.iter().any(|e| e.updated_at >= since && matches!(e.kind.as_str(), "agent" | "thought" | "tool" | "plan"))
+}
+
 async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool, thresholds: Thresholds) {
     super::reconcile::run(hub);
     if slept {
@@ -203,12 +210,11 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
             let rt = hub.runtime(&thread);
             let started_at = task.started_at.or(rt.started_at);
             if !matches!(rt.status, BotStatus::Working | BotStatus::NeedsYou) {
-                let progressed = !task.began
-                    && started_at.is_some_and(|started| {
-                        hub.store
-                            .history(&thread, i64::MAX, RECENT_ENTRIES)
-                            .is_ok_and(|entries| entries.iter().any(|e| e.updated_at > started))
-                    });
+                let progressed = started_at.is_some_and(|started| {
+                    hub.store
+                        .history(&thread, i64::MAX, RECENT_ENTRIES)
+                        .is_ok_and(|entries| agent_progressed(&entries, started))
+                });
                 if never_started_stale(task.began, started_at, progressed, now_wall, &thresholds) {
                     hub.work.liveness.locked().probes.remove(&thread);
                     candidates.push((bot.clone(), thread, StaleReason::NeverStarted));
@@ -273,7 +279,7 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
             if never_started_stale(
                 task.began,
                 started_at,
-                latest_entry_ts > started_at.unwrap_or(i64::MIN) || active_tool.is_some(),
+                agent_progressed(&entries, turn_started_at) || active_tool.is_some(),
                 now_wall,
                 &thresholds,
             ) {
@@ -645,6 +651,31 @@ mod tests {
     }
 
     #[test]
+    fn agent_progressed_ignores_the_hosts_brief_and_counts_the_agents_own_work() {
+        let entry = |kind: EntryKind, stamp: i64, data: serde_json::Value| Entry {
+            seq: 1,
+            id: "e1".into(),
+            bot_id: "t1".into(),
+            rev: 1,
+            kind: kind.as_str().to_owned(),
+            turn: 1,
+            data,
+            created_at: stamp,
+            updated_at: stamp,
+        };
+        let host_brief = entry(EntryKind::User, 1_001, json!({"text": "brief", "from": "host"}));
+        assert!(!agent_progressed(&[host_brief.clone()], 1_000), "the host's brief is not agent progress");
+        let user_words = entry(EntryKind::User, 1_001, json!({"text": "my words"}));
+        assert!(!agent_progressed(&[user_words], 1_000), "the user's opening words are not agent progress");
+        for kind in [EntryKind::Agent, EntryKind::Thought, EntryKind::Tool, EntryKind::Plan] {
+            let work = entry(kind, 1_001, json!({"text": "x"}));
+            assert!(agent_progressed(&[work.clone()], 1_000), "{kind:?} after start is progress");
+            assert!(!agent_progressed(&[work], 1_002), "{kind:?} before start is not progress this round");
+        }
+        assert!(!agent_progressed(&[], 1_000), "no entries, no progress");
+    }
+
+    #[test]
     fn never_started_failure_retries_releases_slot_fails_closed_and_notifies_once() {
         let final_hub = hub();
         let initial_hub = hub();
@@ -999,18 +1030,25 @@ for line in sys.stdin:
             assert!(wait_working.elapsed() < Duration::from_secs(8), "thread1 never turned Working");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tasks::change(&hub, "b1", |list| {
-            list[0].started_at = Some(now_ms() + 5_000);
-            Ok(())
-        })
-        .expect("bump task started_at past runtime start");
+        // A short natural threshold: the scan waits for real elapsed time past the task's dispatch stamp.
+        let wait_past_start = async |started_at: i64| {
+            while now_ms() - started_at < 200 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
 
         assert_eq!(count_live(), 1, "the began=false occupying task is one real unfinished task");
-        assert!(!tasks::load(&hub.store, "b1")[0].began, "fixture never began");
+        let first_task = tasks::load(&hub.store, "b1")[0].clone();
+        assert!(!first_task.began, "fixture never began");
+        let first_started = first_task.started_at.expect("dispatch stamped started_at");
+        let first_history = hub.store.history(&thread1, i64::MAX, 100).expect("thread1 history");
+        assert!(
+            first_history.iter().any(|e| e.data["from"] == "host" && e.updated_at >= first_started),
+            "the host's task brief lands in the thread after started_at and must not read as progress"
+        );
 
-        let bumped_start = tasks::load(&hub.store, "b1")[0].started_at.expect("bumped started_at");
-        scan_with(&hub, Instant::now() + Duration::from_secs(60), bumped_start + 60_000, false, test_thresholds(50))
-            .await;
+        wait_past_start(first_started).await;
+        scan_with(&hub, Instant::now(), now_ms(), false, test_thresholds(50)).await;
         assert_eq!(notices(&hub).len(), 0, "the first reclaim is a retry, not an admin notice");
         assert_ne!(hub.runtime(&thread1).status, BotStatus::Working, "old thread left Working before requeue");
         assert!(!hub.has_actor(&thread1), "old thread actor stopped and slot released");
@@ -1028,11 +1066,6 @@ for line in sys.stdin:
             assert!(wait_working2.elapsed() < Duration::from_secs(8), "thread2 never turned Working");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tasks::change(&hub, "b1", |list| {
-            list[0].started_at = Some(now_ms() + 5_000);
-            Ok(())
-        })
-        .expect("bump retry started_at past runtime start");
 
         let mut previous_thread = thread2;
         for retry in 1..=super::super::reliability::MAX_AUTO_RETRIES {
@@ -1042,16 +1075,16 @@ for line in sys.stdin:
                 assert!(wait_retry_working.elapsed() < Duration::from_secs(8), "retried thread never turned Working");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let started = tasks::load(&hub.store, "b1")[0].started_at.expect("thread started at");
-            assert!(!tasks::load(&hub.store, "b1")[0].began, "retried thread still never began");
-            scan_with(
-                &hub,
-                Instant::now() + Duration::from_secs(60 + 20 * u64::from(retry)),
-                started + 60_000,
-                false,
-                test_thresholds(50),
-            )
-            .await;
+            let current = tasks::load(&hub.store, "b1")[0].clone();
+            let started = current.started_at.expect("retried thread started at");
+            assert!(!current.began, "retried thread still never began");
+            let history = hub.store.history(&previous_thread, i64::MAX, 100).expect("retried history");
+            assert!(
+                history.iter().any(|e| e.data["from"] == "host" && e.updated_at >= started),
+                "the retry's brief is posted after its started_at too"
+            );
+            wait_past_start(started).await;
+            scan_with(&hub, Instant::now(), now_ms(), false, test_thresholds(50)).await;
             let after = tasks::load(&hub.store, "b1");
             assert_eq!(after.len(), 1, "no extra task is created across retries");
             assert!(!hub.has_actor(&previous_thread), "each retry releases the previous slot");
@@ -1068,11 +1101,6 @@ for line in sys.stdin:
             let next_thread = after[0].thread.clone().expect("retried onto fresh thread");
             assert_ne!(next_thread, previous_thread);
             previous_thread = next_thread;
-            tasks::change(&hub, "b1", |list| {
-                list[0].started_at = Some(now_ms() + 5_000);
-                Ok(())
-            })
-            .expect("bump retried started_at past runtime start");
         }
 
         let final_notices = notices(&hub);
@@ -1085,6 +1113,93 @@ for line in sys.stdin:
             super::super::reliability::MAX_AUTO_RETRIES
         );
         assert_eq!(final_notices[0].data["mentions"], json!(["admin"]), "group admin takes over");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_start_with_real_agent_progress_is_not_reclaimed_as_never_started() {
+        crate::agent::init_runtime();
+        let hub = hub();
+        let dir = std::env::temp_dir().join(format!("codync-slow-start-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mark_dir = dir.join("prompts");
+        std::fs::create_dir_all(&mark_dir).expect("mkdir promts");
+        let agent_script = dir.join("slow_start_agent.py");
+        std::fs::write(
+            &agent_script,
+            format!(
+                r#"import json, os, sys
+
+marker_dir = {mark_dir:?}
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "Custom", "version": "1.0"}}}}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s1"}}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        open(os.path.join(marker_dir, f"prompt-{{os.getpid()}}"), "w").close()
+    elif mid is not None:
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+"#,
+                mark_dir = mark_dir.to_str().unwrap()
+            ),
+        )
+        .expect("write agent script");
+
+        let mut parent = bot("b1", "Mika", dir.to_str().unwrap());
+        parent.command = Some(format!("python3 -u {}", agent_script.display()));
+        parent.backend = "custom".into();
+        hub.store.save_bot(&parent).expect("parent saved");
+        let task = json!({
+            "id": "s1",
+            "title": "Slow start",
+            "brief": "waits after beginning",
+            "status": "waiting",
+            "order": 1,
+            "createdAt": 1
+        });
+        hub.store.kv_set(&format!("{}b1", tasks::PREFIX), &json!([task]).to_string()).expect("task saved");
+        dispatch::dispatch(&hub, "b1");
+
+        let thread = tasks::load(&hub.store, "b1").remove(0).thread.expect("thread dispatched");
+        let waiting = Instant::now();
+        while hub.runtime(&thread).status != BotStatus::Working
+            || std::fs::read_dir(&mark_dir).expect("read promts").count() < 1
+            || !tasks::load(&hub.store, "b1")[0].began
+        {
+            assert!(waiting.elapsed() < Duration::from_secs(8), "thread never began its session");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let task_started = tasks::load(&hub.store, "b1")[0].started_at.expect("started at");
+        while now_ms() - task_started < 200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let thresholds = Thresholds {
+            quiet: Duration::from_secs(3600),
+            hard_stale: Duration::from_secs(3600),
+            startup: Duration::from_millis(50),
+            stop_grace: Duration::from_secs(3),
+        };
+        scan_with(&hub, Instant::now(), now_ms(), false, thresholds).await;
+        let after = tasks::load(&hub.store, "b1");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, Status::Working, "a begun task past startup isn't reclaimed as NeverStarted");
+        assert_eq!(after[0].auto_retries, 0);
+        assert_eq!(after[0].thread.as_deref(), Some(thread.as_str()), "its thread is kept");
+        assert!(hub.has_actor(&thread), "its agent actor is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
