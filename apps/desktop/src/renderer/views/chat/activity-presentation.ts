@@ -16,6 +16,9 @@ export function scopeActivities(activities: readonly GroupActivity[] | null | un
   if (activities == null) return null
   return activities.filter((item) => {
     if (item.groupId !== scope.groupId && item.botId !== scope.groupId) return false
+    // In the group's own message flow, hide background worker steps and queued capsules; member turns stay.
+    // A thread or member side chat still scopes to its own task or member.
+    if (!scope.taskId && !scope.memberId && (item.taskId || item.status === 'queued' || item.activity === 'Working…')) return false
     if (scope.taskId && item.taskId && item.taskId !== scope.taskId) return false
     if (scope.memberId && item.botId !== scope.memberId) return false
     return true

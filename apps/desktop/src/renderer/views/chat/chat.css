@@ -514,16 +514,19 @@
   animation: chat-jump-pulse 1.8s var(--ease-out) both;
 }
 /* A member's task line in a group (`GroupTaskMessage`): a quiet secondary timeline row, outside the bubble, that
- * opens the task's thread. Its wrapper only carries the message's right-click menu, so it adds no box of its own. */
-.group-task-message {
-  display: contents;
+ * opens the task's thread. It carries no hover reactions, Reply or "..." actions. */
+.message.agent[data-group-task] {
+  min-height: 0;
+}
+.message.agent[data-group-task] .message-body {
+  gap: 0;
 }
 .group-task-line {
   display: block;
   width: fit-content;
   max-width: 100%;
-  margin: 8px 0;
-  padding: 4px 8px;
+  margin: 2px 0;
+  padding: 2px 6px;
   background: transparent;
   border: 0;
   border-radius: var(--radius-xs);
@@ -533,6 +536,48 @@
 }
 .group-task-line:hover {
   background: var(--field);
+}
+.group-task-line.compact {
+  margin: 0;
+  padding: 1px 4px;
+}
+.group-task-fold {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 2px 0;
+}
+.group-live-row {
+  width: 100%;
+}
+.group-live-bubble.has-bot-accent {
+  background: var(--bot-bubble-bg);
+}
+.group-task-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 6px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-xs);
+  text-align: start;
+  transition: background-color var(--hover);
+}
+.group-task-fold-summary:hover {
+  background: var(--field);
+}
+.group-task-fold.has-failure .group-task-fold-summary {
+  color: var(--danger);
+}
+.group-task-fold-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--field);
 }
 
 /* Requests between bots in a bot's chat, as one centered line: opens their conversation. */

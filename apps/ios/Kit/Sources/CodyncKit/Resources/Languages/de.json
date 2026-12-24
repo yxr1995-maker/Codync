@@ -3527,7 +3527,7 @@
   "Your avatar": "Dein Avatar",
   "Rejected": "Abgelehnt",
   "Open workflow": "Workflow öffnen",
-  "{count} done": "{count} erledigt",
+  "{count} done": "Erledigt: {count}",
   "\"{name}\" already exists. Try a different file name.": "„{name}“ existiert bereits. Versuche einen anderen Dateinamen.",
   "A locked template named \"{name}\" already exists. Enter a new file name to import without overwriting it.": "Eine gesperrte Vorlage namens „{name}“ existiert bereits. Gib einen neuen Dateinamen ein, um sie ohne Überschreiben zu importieren.",
   "Active Draft": "Aktiver Entwurf",
@@ -3669,5 +3669,9 @@
   "In progress": "In Arbeit",
   "Failed / needs attention": "Fehlgeschlagen / Aufmerksamkeit nötig",
   "Completed": "Abgeschlossen",
-  "Workflow run": "Workflow-Lauf"
+  "Workflow run": "Workflow-Lauf",
+  "{name} · {detail}": "{name} · {detail}",
+  "%d stopped · %d started": "%d gestoppt · %d gestartet",
+  "Show task events": "Task-Ereignisse anzeigen",
+  "Hide task events": "Task-Ereignisse ausblenden"
 }

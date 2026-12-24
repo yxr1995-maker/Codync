@@ -15,6 +15,7 @@ import { analytics, useScreenViewed } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { UpdateNeededCard } from '../UpdateNeededCard'
 import { buildChat, showingRoutineRuns, type ChatItem } from './chat-items'
+import { GroupTaskFoldRow } from './GroupTaskMessage'
 import { ChatLog, useDockHeight } from './ChatLog'
 import { ConversationLinkRow } from './ConversationLinkRow'
 import { CallConversationView, CallLineRow } from '../call/CallRows'
@@ -1347,6 +1348,7 @@ function Row({ item, chat, openTrace, onReply, onRestoreReply, onSideQuestion, o
   if (item.kind === 'separator') {
     return <TimeSeparator date={item.date} />
   }
+  if (item.kind === 'groupTaskFold') return <GroupTaskFoldRow fold={item} />
   if (item.kind === 'requests') return <div className="chat-row group-start"><RequestRun entries={item.entries} row={(e) => <ChatRow entry={e} groupStart={false} chat={chat} />} /></div>
   if (item.kind === 'conversation') return <div className="chat-row notice"><ConversationLinkRow entries={item.entries} /></div>
   const e = item.entry

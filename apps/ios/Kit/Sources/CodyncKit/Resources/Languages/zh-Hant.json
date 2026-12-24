@@ -3527,7 +3527,7 @@
   "Your avatar": "我的頭像",
   "Rejected": "已拒絕",
   "Open workflow": "開啟工作流程",
-  "{count} done": "已完成 {count} 步",
+  "{count} done": "已完成 {count} 項",
   "\"{name}\" already exists. Try a different file name.": "「{name}」已存在，請嘗試其他檔案名稱。",
   "A locked template named \"{name}\" already exists. Enter a new file name to import without overwriting it.": "已存在名為「{name}」的鎖定範本。請輸入新檔案名稱以匯入且不覆蓋原範本。",
   "Active Draft": "目前底稿",
@@ -3669,5 +3669,9 @@
   "In progress": "進行中",
   "Failed / needs attention": "失敗 / 需要處理",
   "Completed": "已完成",
-  "Workflow run": "工作流執行"
+  "Workflow run": "工作流執行",
+  "{name} · {detail}": "{name} · {detail}",
+  "%d stopped · %d started": "%d 項已停止 · %d 項已開始",
+  "Show task events": "顯示工作事件",
+  "Hide task events": "隱藏工作事件"
 }

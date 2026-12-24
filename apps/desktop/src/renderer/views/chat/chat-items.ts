@@ -1,5 +1,46 @@
 import { isChat, type Entry } from '../../../shared/models.ts'
+import { groupTaskOf, type GroupTask, type GroupTaskStatus } from '../../../shared/group-task.ts'
+import { groupSpeaker } from './group-speaker.ts'
+import { counted } from '../../../shared/fill.ts'
 import { settledAs } from './requests.ts'
+
+/** A run of consecutive `groupTask` status lines from one bot, with no ordinary message between them. */
+export interface GroupTaskEvent {
+  id: string
+  entry: Entry
+  task: GroupTask
+}
+
+/** Two or more consecutive groupTask lines from one bot fold into one compact summary row. */
+export interface GroupTaskFold {
+  id: string
+  kind: 'groupTaskFold'
+  bot: string
+  groupStart: boolean
+  /** The latest entry, so transcript navigation and quote/reveal lookups still have an entry. */
+  entry: Entry
+  entries: GroupTaskEvent[]
+  /** Status counts, in the order they first appeared in this run. */
+  counts: Array<{ status: GroupTaskStatus; count: number }>
+  failed: number
+}
+
+const FOLD_HEADS: Record<GroupTaskStatus, string> = {
+  started: '%d started',
+  done: '%d done',
+  failed: '{count} failed',
+  stopped: '%d stopped',
+}
+
+/** The compact summary line for a run of consecutive groupTask events, in the user's language. */
+export function groupTaskFoldHead(fold: GroupTaskFold, tr: (text: string) => string): string {
+  const parts = fold.counts.map(({ status, count }) => {
+    const key = FOLD_HEADS[status]
+    return key === '{count} failed' ? tr(key).replace('{count}', String(count)) : counted(tr(key), count)
+  })
+  const joined = parts.join(' · ')
+  return fold.failed > 0 ? `${joined} · ${tr('Show task events')}` : joined
+}
 
 export type ChatItem =
   | { id: string; kind: 'separator'; date: number }
@@ -10,6 +51,7 @@ export type ChatItem =
   | { id: string; kind: 'requests'; entry: Entry; entries: Entry[] }
   /** One routine's runs in a row, as one counted line; `entry` is the latest (it has the routine's current name). */
   | { id: string; kind: 'routineRuns'; entry: Entry; count: number }
+  | GroupTaskFold
 
 /**
  * The routine whose run this line announces. The failure notices (`retry`; `error` style from hosts before 2.21) and
@@ -30,6 +72,11 @@ export const showingRoutineRuns = (entries: Entry[], shown: boolean) => (shown ?
 
 const HOUR = 3_600_000
 
+const groupTaskEvent = (e: Entry): GroupTaskEvent | null => {
+  const task = groupTaskOf(e.data.groupTask)
+  return task ? { id: e.id, entry: e, task } : null
+}
+
 /**
  * Chat-visible entries plus time separators (gaps > 1 h) and author grouping. A bot's messages
  * arrive whole (Grok Bot's `send_message`); what it writes along the way is trace. Requests in a row in
@@ -40,10 +87,27 @@ export function buildChat(entries: Entry[]): ChatItem[] {
   const out: ChatItem[] = []
   let lastDate: number | null = null
   let lastAuthor: string | null = null
+  let run: GroupTaskEvent[] = []
   // What came before the routine line at the end of `out`, for its separator.
   let dateBeforeLine: number | null = null
   for (const e of entries.filter(isChat)) {
     const id = e.kind === 'user' && e.data.clientNonce ? `user-${e.data.clientNonce}` : e.id
+    const event = groupTaskEvent(e)
+    if (event && run.length > 0 && run[0].task.bot === event.task.bot) {
+      run.push(event)
+      lastDate = e.createdAt
+      continue
+    }
+    if (run.length > 0) {
+      flushGroupTasks(out, run)
+      lastAuthor = `agent:${run[0].task.bot}`
+      run = []
+    }
+    if (event) {
+      run.push(event)
+      lastDate = e.createdAt
+      continue
+    }
     const routine = routineRun(e)
     const previous = out.at(-1)
     if (routine && (previous?.kind === 'entry' || previous?.kind === 'routineRuns') && routineRun(previous.entry) === routine) {
@@ -84,7 +148,28 @@ export function buildChat(entries: Entry[]): ChatItem[] {
     lastAuthor = author === 'user' || e.kind === 'agent' ? author : null
     lastDate = e.createdAt
   }
+  if (run.length > 0) flushGroupTasks(out, run)
   return out
+}
+
+function flushGroupTasks(out: ChatItem[], run: GroupTaskEvent[]): void {
+  const counts: Array<{ status: GroupTaskStatus; count: number }> = []
+  let failed = 0
+  for (const { task } of run) {
+    if (task.status === 'failed') failed += 1
+    const found = counts.find((c) => c.status === task.status)
+    if (found) found.count += 1
+    else counts.push({ status: task.status, count: 1 })
+  }
+  const first = run[0]
+  const previous = out.at(-1)
+  const previousSpeaker = previous?.kind === 'groupTaskFold' ? previous.bot
+    : previous && previous.kind !== 'separator' ? groupSpeaker(previous.entry)
+    : undefined
+  const groupStart = !previous || previous.kind === 'separator' || previousSpeaker !== first.task.bot
+  out.push(run.length === 1
+    ? { id: first.id, kind: 'entry', entry: first.entry, groupStart }
+    : { id: `group-task-fold:${first.task.bot}:${first.id}`, kind: 'groupTaskFold', bot: first.task.bot, groupStart, entry: run.at(-1)!.entry, entries: run, counts, failed })
 }
 
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })

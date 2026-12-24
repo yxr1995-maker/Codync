@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Entry } from '@shared/models'
-import { buildChat, showingRoutineRuns } from './chat-items.ts'
+import { buildChat, groupTaskFoldHead, showingRoutineRuns, type GroupTaskFold } from './chat-items.ts'
 
 let seq = 0
 const notice = (text: string, routineId: string, data: object = {}, after = 0) => {
@@ -111,4 +111,70 @@ test('workflow approval and handoff cards stay visible individually in chat', ()
   assert.deepEqual(showingRoutineRuns([approval, handoff], false), [approval, handoff])
   const items = buildChat([approval, handoff])
   assert.equal(items.filter((i) => i.kind === 'entry').length, 2)
+})
+const groupTask = (id: string, bot: string, status: string, createdAt: number, title = `Task ${id}`) =>
+  ({ id, seq: createdAt, kind: 'agent', botId: 'room', createdAt, data: {
+    text: `${status}: ${title}`, author: bot, final: true,
+    groupTask: { bot, task: `t-${id}`, title, status },
+  } }) as unknown as Entry
+
+test('consecutive groupTask lines from one bot fold into a compact counted summary with failures called out', () => {
+  const events = [
+    groupTask('s1', 'ada', 'stopped', 1000),
+    groupTask('s2', 'ada', 'stopped', 1100),
+    groupTask('s3', 'ada', 'stopped', 1200),
+    groupTask('a1', 'ada', 'started', 1300),
+    groupTask('a2', 'ada', 'started', 1400),
+    groupTask('a3', 'ada', 'started', 1500),
+  ]
+  const items = buildChat(events)
+  assert.equal(items.length, 1)
+  const fold = items[0] as GroupTaskFold
+  assert.equal(fold.kind, 'groupTaskFold')
+  assert.equal(fold.bot, 'ada')
+  assert.equal(fold.entries.length, 6)
+  assert.deepEqual(fold.counts, [{ status: 'stopped', count: 3 }, { status: 'started', count: 3 }])
+  assert.equal(fold.failed, 0)
+  assert.equal(groupTaskFoldHead(fold, (text) => text), '3 stopped · 3 started')
+
+  const failed = buildChat([...events, groupTask('f1', 'ada', 'failed', 1600)])[0] as GroupTaskFold
+  assert.equal(failed.failed, 1)
+  assert.equal(groupTaskFoldHead(failed, (text) => text), '3 stopped · 3 started · 1 failed · Show task events')
+  const zh: Record<string, string> = {
+    '%d stopped · %d started · %d failed · Show task events': '%d 项已停止 · %d 项已开始 · %d 个失败 · 显示任务事件',
+    '%d stopped · %d started': '%d 项已停止 · %d 项已开始',
+    '%d stopped': '%d 项已停止',
+    '%d started': '%d 项已开始',
+    '{count} failed': '{count} 个失败',
+    'Show task events': '显示任务事件',
+  }
+  assert.equal(groupTaskFoldHead(failed, (text) => zh[text] ?? text), '3 项已停止 · 3 项已开始 · 1 个失败 · 显示任务事件', 'the composite key wins')
+  const combined = buildChat([groupTask('a1', 'ada', 'started', 1000), groupTask('d1', 'ada', 'done', 1100), groupTask('s1', 'ada', 'stopped', 1200)])[0] as GroupTaskFold
+  assert.equal(groupTaskFoldHead(combined, (text) => text), '1 started · 1 done · 1 stopped')
+  const partial: Record<string, string> = {
+    '%d stopped': '%d 项已停止',
+    '%d started': '%d 项已开始',
+    '%d done': '%d 项已完成',
+    '{count} failed': '{count} 个失败',
+    'Show task events': '显示任务事件',
+  }
+  assert.equal(groupTaskFoldHead(failed, (text) => partial[text] ?? text), '3 项已停止 · 3 项已开始 · 1 个失败 · 显示任务事件', 'falls back to per-status keys plus the failure callout')
+  assert.equal(groupTaskFoldHead(combined, (text) => partial[text] ?? text), '1 项已开始 · 1 项已完成 · 1 项已停止')
+})
+
+test('a different bot or an ordinary message breaks the groupTask fold', () => {
+  const first = groupTask('s1', 'ada', 'stopped', 1000)
+  const second = groupTask('s2', 'ada', 'stopped', 1100)
+  const other = groupTask('s3', 'bob', 'started', 1200)
+  const reply = { id: 'reply', seq: 1250, kind: 'agent', botId: 'room', createdAt: 1250, data: { text: 'On it', author: 'ada', final: true } } as unknown as Entry
+  assert.deepEqual(buildChat([first, other]).map((item) => item.kind), ['entry', 'entry'])
+  assert.deepEqual(buildChat([first, second, reply, groupTask('s4', 'ada', 'done', 1300)]).map((item) => item.kind), ['groupTaskFold', 'entry', 'entry'])
+  const fold = buildChat([first, second, reply, groupTask('s4', 'ada', 'done', 1300)])[0] as GroupTaskFold
+  assert.equal(fold.entries.length, 2)
+})
+
+test('a single groupTask line stays its own compact entry', () => {
+  const items = buildChat([groupTask('s1', 'ada', 'stopped', 1000)])
+  assert.equal(items.length, 1)
+  assert.equal(items[0].kind, 'entry')
 })

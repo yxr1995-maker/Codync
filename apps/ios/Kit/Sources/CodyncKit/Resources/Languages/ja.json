@@ -3527,7 +3527,7 @@
   "Your avatar": "自分のアバター",
   "Rejected": "却下済み",
   "Open workflow": "ワークフローを開く",
-  "{count} done": "{count} 件完了",
+  "{count} done": "完了：{count} 件",
   "\"{name}\" already exists. Try a different file name.": "「{name}」は既に存在します。別のファイル名を入力してください。",
   "A locked template named \"{name}\" already exists. Enter a new file name to import without overwriting it.": "「{name}」という名前のロック済みテンプレートが既に存在します。上書きせずに読み込むには新しいファイル名を入力してください。",
   "Active Draft": "現在の草稿",
@@ -3669,5 +3669,9 @@
   "In progress": "進行中",
   "Failed / needs attention": "失敗 / 対応が必要",
   "Completed": "完了",
-  "Workflow run": "ワークフロー実行"
+  "Workflow run": "ワークフロー実行",
+  "{name} · {detail}": "{name} · {detail}",
+  "%d stopped · %d started": "%d 件停止 · %d 件開始",
+  "Show task events": "タスクイベントを表示",
+  "Hide task events": "タスクイベントを隠す"
 }
