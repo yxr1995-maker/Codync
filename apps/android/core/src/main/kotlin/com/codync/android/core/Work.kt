@@ -38,7 +38,7 @@ enum class WorkStatus(val title: String) {
 @Serializable
 enum class WaitKind {
     @SerialName("next") Next, @SerialName("behind") Behind, @SerialName("after") After, @SerialName("usage") Usage,
-    @SerialName("limitReset") LimitReset,
+    @SerialName("limitReset") LimitReset, @SerialName("folder") Folder,
 }
 
 /** Why a task waits: a thread to come free, tasks ahead of it ([ahead]), the task it follows, the usage limit of the

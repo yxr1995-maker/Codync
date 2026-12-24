@@ -546,6 +546,7 @@ private let traditional: @Sendable (String) -> String = { L10n.tr($0, preference
         #expect(task(wait: .init(.after)).waitLine(english) == "Follows what it works on")
         #expect(task(wait: .init(.usage, agent: "Claude Code")).waitLine(english) == "Waiting: Claude Code usage near limit")
         #expect(task(wait: .init(.usage)).waitLine(english) == "Waiting: usage near limit")
+        #expect(task(wait: .init(.folder)).waitLine(english) == "Waiting: shared folder is in use")
         #expect(task(wait: .init(.behind, ahead: 2), cutIn: true).waitLine(english) == "Was cut in on; starts again")
         // No reason given: it waits. None ahead after all: it is next.
         #expect(task().waitLine(english) == "Waiting")
@@ -563,6 +564,13 @@ private let traditional: @Sendable (String) -> String = { L10n.tr($0, preference
         // A freed thread wouldn't start it: nothing cuts in for it.
         let busy = sections(task("a", .working), task("w", .waiting, wait: .init(.limitReset, at: ms)))
         #expect(!busy.canCutIn(maxThreads: .count(1)))
+    }
+
+    @Test func aTaskWaitingForASharedFolderSaysSo() throws {
+        let work = try bot(#","work":[{"id":"w","status":"waiting","wait":{"kind":"folder"}}]"#).work
+        #expect(work[0].wait == .init(.folder))
+        #expect(work[0].waitLine(english) == "Waiting: shared folder is in use")
+        #expect(work[0].waitLine(traditional) == "等待中：共用資料夾正被佔用")
     }
 
     @Test func aThreadOnAFallbackOrItsOwnPickSaysSo() throws {

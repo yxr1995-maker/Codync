@@ -16,7 +16,7 @@ import { isOpenPlan, isPlan, PLAN_OPEN_LINE, planFieldsOf, type PlanFields } fro
 export type WorkStatus = 'waiting' | 'working' | 'needsYou' | 'done' | 'failed' | 'stopped'
 
 const STATUSES: readonly string[] = ['waiting', 'working', 'needsYou', 'done', 'failed', 'stopped'] satisfies WorkStatus[]
-const WAITS: readonly string[] = ['next', 'behind', 'after', 'usage', 'limitReset'] satisfies WorkWait['kind'][]
+const WAITS: readonly string[] = ['next', 'behind', 'after', 'usage', 'limitReset', 'folder'] satisfies WorkWait['kind'][]
 
 /** The most threads a bot may run at once (`hello.maxThreadsLimit`). */
 export const MAX_THREADS = 99
@@ -33,7 +33,7 @@ export const SEEDED_THREADS = 3
 /** Why a task waits: a thread to come free, tasks ahead of it, the task it follows, the agent's usage limit, or (every
  *  agent of its chain resting) a limit to reset, when its messages go out again. */
 export interface WorkWait {
-  kind: 'next' | 'behind' | 'after' | 'usage' | 'limitReset'
+  kind: 'next' | 'behind' | 'after' | 'usage' | 'limitReset' | 'folder'
   /** `behind`: how many are ahead. */
   ahead: number
   /** `usage`: the agent near its limit; absent from a host before it named one. */
@@ -797,6 +797,8 @@ export function waitText(task: WorkTask, tr: Translate, now = Date.now()): strin
       return task.wait.agent ? fill(tr('Waiting: {agent} usage near limit'), { agent: task.wait.agent }) : tr('Waiting: usage near limit')
     case 'limitReset':
       return task.wait.at ? fill(tr('Waiting: resends at {time}'), { time: clockTime(task.wait.at, now) }) : tr('Waiting for a usage limit to reset')
+    case 'folder':
+      return tr('Waiting: shared folder is in use')
     default:
       return tr('Waiting')
   }

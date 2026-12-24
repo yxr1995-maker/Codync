@@ -38,6 +38,8 @@ public struct WorkTask: Codable, Identifiable, Hashable, Sendable {
             case usage
             /// Every agent of its chain is out of usage: its messages go out again when the first limit resets (`at`).
             case limitReset
+            /// Another task holds the shared folder this one works in.
+            case folder
         }
 
         public var kind: Kind
@@ -597,6 +599,7 @@ public extension WorkTask {
         case .limitReset:
             return wait?.at.map { L10n.fill(tr("Waiting: resends at {time}"), ["time": RelativeTime.clock(Date(milliseconds: $0))]) }
                 ?? tr("Waiting for a usage limit to reset")
+        case .folder: return tr("Waiting: shared folder is in use")
         case nil: return tr("Waiting")
         }
     }

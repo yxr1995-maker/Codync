@@ -124,6 +124,7 @@ internal fun waitText(task: WorkTask, tr: (String) -> String, clock: (Long) -> S
         WaitKind.Usage -> wait.agent?.takeIf { it.isNotEmpty() }?.let { tr("Waiting: {agent} usage near limit").replace("{agent}", it) }
             ?: tr("Waiting: usage near limit")
         WaitKind.LimitReset -> wait.at?.let { fill(tr("Waiting: resends at {time}"), "time" to clock(it)) } ?: tr("Waiting for a usage limit to reset")
+        WaitKind.Folder -> tr("Waiting: shared folder is in use")
     }
 }
 

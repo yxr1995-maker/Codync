@@ -108,6 +108,8 @@ class WorkTest {
         assertEquals(WorkWait(WaitKind.Usage, agent = "Claude Code"), wait("""{"kind":"usage","agent":"Claude Code"}"""))
         // Every agent of its chain rests: it goes on when the first resets.
         assertEquals(WorkWait(WaitKind.LimitReset, at = 9000), wait("""{"kind":"limitReset","at":9000}"""))
+        // Another task holds its shared folder.
+        assertEquals(WorkWait(WaitKind.Folder), wait("""{"kind":"folder"}"""))
         for (malformed in listOf("\"next\"", """{"kind":"soon"}""", "{}", "7", """{"kind":"behind","ahead":"two"}""")) assertNull(malformed, wait(malformed))
     }
 

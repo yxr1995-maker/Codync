@@ -214,6 +214,17 @@ test('a waiting task says why it waits', () => {
   assert.equal(waitText(waiting({ wait: { kind: 'behind', ahead: 2 } }), (text) => (text === '{count} ahead' ? '前面還有 {count} 件' : text)), '前面還有 2 件')
 })
 
+test('a task waiting for a shared folder keeps that reason from the host', () => {
+  const [read] = normalizeWork([{ id: 'a', status: 'waiting', wait: { kind: 'folder' } }])
+  assert.deepEqual(read!.wait, { kind: 'folder', ahead: 1 }, 'an unknown wait kind would read as null')
+  assert.equal(waitText(read!, same), 'Waiting: shared folder is in use')
+  assert.equal(taskLine(read!, same), 'Waiting: shared folder is in use')
+  assert.equal(
+    waitText(read!, (text) => (text === 'Waiting: shared folder is in use' ? '等待中：共享文件夹正被占用' : text)),
+    '等待中：共享文件夹正被占用'
+  )
+})
+
 test("how a task stands is why it waits, what its thread does, or how it ended", () => {
   assert.equal(taskLine(task('a', 'waiting', { wait: { kind: 'next', ahead: 0 } }), same), 'Next up')
   assert.equal(taskLine(task('a', 'working', { activity: 'Reading' }), same), 'Reading')

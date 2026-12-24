@@ -140,6 +140,8 @@ class WorkWordsTest {
         assertEquals("Waiting: usage near limit", text(WorkWait(WaitKind.Usage)))
         assertEquals("Waiting: resends at 3:00 PM", waitText(task(WorkStatus.Waiting, wait = WorkWait(WaitKind.LimitReset, at = 9000)), english) { "3:00 PM" })
         assertEquals("Waiting for a usage limit to reset", text(WorkWait(WaitKind.LimitReset)))
+        assertEquals("Waiting: shared folder is in use", text(WorkWait(WaitKind.Folder)))
+        assertEquals("等待中：共用資料夾正被佔用", text(WorkWait(WaitKind.Folder), tr = traditional))
         assertEquals("等待中：Codex 用量接近上限", text(WorkWait(WaitKind.Usage, agent = "Codex"), tr = traditional))
         assertEquals("Waiting", text(null))
         // One that gave way says so, whatever it waits for now.
