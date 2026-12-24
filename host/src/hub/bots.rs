@@ -463,10 +463,21 @@ mod tests {
             hub.update_bot(&json!({"id": id, "backend": "pi", "mode": own})).expect("codync mode");
             assert_eq!(mode_of().as_deref(), Some(own), "{own} is kept on pi");
         }
+        // A read-only pick is protected, not silently loosened to Ask me on a save.
+        for readonly in ["plan", "read-only"] {
+            hub.update_bot(&json!({"id": id, "backend": "claude", "mode": readonly})).expect("read-only on claude");
+            hub.update_bot(&json!({"id": id, "backend": "pi"})).expect("switch to pi without mode");
+            assert_eq!(mode_of().as_deref(), Some(readonly), "{readonly} stays read-only on switch");
+            hub.update_bot(&json!({"id": id, "backend": "pi", "mode": readonly})).expect("read-only on pi");
+            assert_eq!(mode_of().as_deref(), Some(readonly), "{readonly} stays read-only in patch");
+        }
         // Threads on Pi settle too; threads on Claude keep their own mode.
         hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "pi"}, "threadMode": "medium"}))
             .expect("threads on pi");
         assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("ask"));
+        hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "pi"}, "threadMode": "plan"}))
+            .expect("read-only threads on pi");
+        assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("plan"));
         hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "claude"}, "threadMode": "acceptEdits"}))
             .expect("threads on claude");
         assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("acceptEdits"));

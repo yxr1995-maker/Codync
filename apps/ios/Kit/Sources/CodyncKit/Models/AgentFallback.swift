@@ -379,7 +379,7 @@ public extension BotDraft {
         guard threadAgent?.login != login else { return }
         if threadAgent?.backend == login.backend { threadAgent?.loginProfile = login.loginProfile }
         else { threadAgent = BotFallback(backend: login.backend, loginProfile: login.loginProfile) }
-        threadMode = AgentMode.settled(backend: threadAgent?.backend, mode: threadMode)
+        threadMode = AgentMode.settled(backend: threadAgent?.backend ?? backend, mode: threadMode)
         if let head = threadAgent { threadFallbacks = threadFallbacks?.behind(head) }
     }
 }

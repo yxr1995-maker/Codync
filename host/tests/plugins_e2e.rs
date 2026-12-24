@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
 #[path = "../src/remote/crypto.rs"]
-#[allow(dead_code, reason = "the test uses only the device side of the host's crypto")]
+#[expect(dead_code, reason = "the test uses only the device side of the host's crypto")]
 mod crypto;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1580,10 +1580,13 @@ fn portable_bundle_snapshot(root: &Path) -> Vec<(String, String)> {
                 assert!(meta.is_file(), "unexpected entry {}", path.display());
                 let mut hasher = sha2::Sha256::new();
                 hasher.update(std::fs::read(&path).unwrap());
-                out.push((
-                    rel.to_string_lossy().into_owned(),
-                    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(),
-                ));
+                let digest = hasher.finalize();
+                let mut hex = String::with_capacity(digest.len() * 2);
+                for byte in digest {
+                    use std::fmt::Write as _;
+                    write!(hex, "{byte:02x}").unwrap();
+                }
+                out.push((rel.to_string_lossy().into_owned(), hex));
             }
         }
         out.sort();
@@ -1654,7 +1657,7 @@ async fn portable_bundles_expose_compatible_metadata_and_implicit_skills() {
             .unwrap()
             .iter()
             .find(|p| p["id"] == id)
-            .unwrap_or_else(|| panic!("missing {id} in {}", snapshot));
+            .unwrap_or_else(|| panic!("missing {id} in {snapshot}"));
         assert_eq!(plugin["pluginFormat"], "codync");
         assert_eq!(plugin["includedSkills"].as_array().unwrap().len(), expected_skills);
         assert_eq!(plugin["includedConnectors"], json!([]));

@@ -88,12 +88,13 @@ pub fn permission_modes(backend: &str) -> bool {
 
 /// What to store as `mode` for a bot on `backend`: agents with permission modes keep whatever they listed, and an
 /// agent without them (Pi) keeps Codync's own carry-over ids or none, replacing anything else — a thinking level read
-/// as a mode by an older host, or another agent's mode carried over on a switch — with [`ASK`] (never freer).
+/// as a mode by an older host, or another agent's mode carried over on a switch — with [`ASK`] (never freer). A
+/// read-only pick stays as written so the turn fails closed instead of running in the agent's default.
 pub fn settle(backend: &str, mode: Option<String>) -> Option<String> {
     if permission_modes(backend) {
         return mode;
     }
-    mode.map(|id| if carries_over(&id) { id } else { ASK.into() })
+    mode.map(|id| if carries_over(&id) || read_only(&id) { id } else { ASK.into() })
 }
 
 /// The mode an agent without permission modes works in when its stored `wanted` isn't one it can run: [`ASK`] (its
@@ -418,9 +419,14 @@ mod tests {
 
     #[test]
     fn switching_to_pi_settles_unsupported_modes_to_ask_and_keeps_codyncs_own_modes() {
-        for old in ["medium", "session", "agent-full-access", "plan", "read-only", "acceptEdits"] {
+        for old in ["medium", "session", "agent-full-access", "acceptEdits"] {
             assert_eq!(settle("pi", Some(old.into())).as_deref(), Some(ASK), "{old}");
             assert_eq!(in_effect(&json!([]), "pi", Some(old)), Some(ASK.into()), "{old} shown in effect");
+        }
+        for readonly in ["plan", "read-only"] {
+            assert_eq!(settle("pi", Some(readonly.into())).as_deref(), Some(readonly), "{readonly} stays read-only");
+            assert_eq!(in_effect(&json!([]), "pi", Some(readonly)).as_deref(), Some(readonly));
+            assert_eq!(without_permission_modes(Some(readonly)), None, "{readonly} fails closed");
         }
         for own in [ASK, APPROVE, AUTO] {
             assert_eq!(settle("pi", Some(own.into())).as_deref(), Some(own), "{own} carries over");
