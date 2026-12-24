@@ -542,18 +542,30 @@ impl Rooms {
         }
     }
 
-    pub(super) fn drop_budget_asks(&self, group_id: &str, epoch: u64, budget_id: u64) {
+    pub(super) fn drop_budget_asks(&self, group_id: &str, epoch: u64, budget_id: u64) -> Vec<String> {
         let mut rooms = self.room_states.locked();
-        if let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) {
-            room.pending_asks.retain(|a| a.budget_id != budget_id);
-        }
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) else {
+            return Vec::new();
+        };
+        let later: HashSet<String> = room
+            .pending_asks
+            .iter()
+            .filter(|a| a.budget_id == budget_id && a.round > 0)
+            .map(|a| a.member_id.clone())
+            .collect();
+        room.pending_asks.retain(|a| a.budget_id != budget_id);
+        later.into_iter().collect()
     }
 
-    pub(super) fn drop_later_round_asks(&self, group_id: &str, epoch: u64) {
+    pub(super) fn drop_later_round_asks(&self, group_id: &str, epoch: u64) -> Vec<String> {
         let mut rooms = self.room_states.locked();
-        if let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) {
-            room.pending_asks.retain(|a| a.round == 0);
-        }
+        let Some(room) = rooms.get_mut(group_id).filter(|r| r.epoch == epoch) else {
+            return Vec::new();
+        };
+        let later: Vec<String> =
+            room.pending_asks.iter().filter(|a| a.round > 0).map(|a| a.member_id.clone()).collect();
+        room.pending_asks.retain(|a| a.round == 0);
+        later
     }
 
     pub(super) fn take_late_if_allowed(

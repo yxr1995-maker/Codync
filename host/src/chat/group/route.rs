@@ -264,18 +264,20 @@ pub(super) fn admit(
     }
     let textual_targets = scan.mentioned_members(members, structured);
     let mut targets = Vec::new();
-    for (index, member) in members.iter().enumerate().filter(|(_, m)| Some(m.id.as_str()) != author) {
-        if all
+    for (index, member) in members.iter().enumerate() {
+        if (all
             || data["replyTo"]["author"] == member.id
             || structured
                 .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|id| id.eq_ignore_ascii_case(&member.id)))
-            || textual_targets.contains(&index)
+            || textual_targets.contains(&index))
+            && !targets.contains(&member.id)
         {
             targets.push(member.id.clone());
         }
     }
     let explicit = data["directed"] == true
-        || !targets.is_empty()
+        || structured.is_some_and(|mentions| !mentions.is_empty())
+        || !textual_targets.is_empty()
         || !missing.is_empty()
         || unmatched_qualified
         || ambiguous_names;
@@ -288,7 +290,9 @@ pub(super) fn admit(
             .or_else(|| members.iter().filter(|m| Some(m.id.as_str()) != author).find(|m| m.lead))
             .or_else(|| members.iter().find(|m| Some(m.id.as_str()) != author))
     {
-        targets.push(default.id.clone());
+        if !targets.contains(&default.id) {
+            targets.push(default.id.clone());
+        }
     }
     Envelope { version: 1, targets, explicit, all, missing }
 }
@@ -326,6 +330,15 @@ mod tests {
         let default = admit(&members, EntryKind::User, &json!({"text":"hello"}), "b", true);
         assert_eq!(default.targets, ["b"]);
         assert!(!default.explicit);
+        let quote_reply = admit(
+            &members,
+            EntryKind::Agent,
+            &json!({"text":"", "replyTo":{"id":"m1", "author":"b", "text":"quoted"}}),
+            "b",
+            true,
+        );
+        assert_eq!(quote_reply.targets, ["b"]);
+        assert!(!quote_reply.explicit, "a quote reply alone does not activate its author again");
         let mixed = admit(
             &members,
             EntryKind::User,

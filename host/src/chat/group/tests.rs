@@ -110,7 +110,7 @@ fn mentions_pick_responders_and_no_mention_means_default() {
     reply.data["replyTo"] = json!({"id": "x", "author": "b", "text": "done"});
     let replied: Vec<String> =
         responders(&members, &[reply], ReplyPolicy::Auto, "").into_iter().map(|b| b.id.clone()).collect();
-    assert_eq!(replied, ["b"], "a reply asks the bot it quotes");
+    assert_eq!(replied, ["a"], "a quote reply does not explicitly reactivate its author");
 }
 
 #[test]
@@ -296,8 +296,7 @@ impl Room {
         tokio::time::timeout(WAIT, async {
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let ids = ["a", "b"].map(|b| [b.to_owned(), self.thread(b)]);
-                let idle = ids.iter().flatten().all(|b| self.hub.runtime(b).status == BotStatus::Idle);
+                let idle = self.all_ids().iter().all(|b| self.hub.runtime(b).status == BotStatus::Idle);
                 if idle && self.hub.bots_json(0).unwrap().iter().all(|b| b["status"] == "idle") {
                     break;
                 }
@@ -305,12 +304,30 @@ impl Room {
         })
         .await
         .unwrap_or_else(|_| {
-            let ids = ["a", "b"].map(|b| [b.to_owned(), self.thread(b)]);
-            let rts: Vec<_> = ids.iter().flatten().map(|b| (b.clone(), self.hub.runtime(b).status)).collect();
+            let rts: Vec<_> = self.all_ids().iter().map(|b| (b.clone(), self.hub.runtime(b).status)).collect();
             let bots: Vec<_> =
                 self.hub.bots_json(0).unwrap().iter().map(|b| (b["id"].clone(), b["status"].clone())).collect();
             panic!("room settles: {rts:?} {bots:?}")
         });
+    }
+
+    fn all_ids(&self) -> Vec<String> {
+        self.member_ids().into_iter().flat_map(|b| [b.clone(), self.thread(&b)]).collect()
+    }
+
+    fn member_ids(&self) -> Vec<String> {
+        self.hub.store.bot(&self.group).unwrap().unwrap().config.members
+    }
+
+    fn notices(&self, lane: &Lane) -> Vec<String> {
+        self.hub
+            .store
+            .history(&lane.chat, i64::MAX, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "notice")
+            .map(|e| e.data["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
     }
 
     /// `member`'s group chat in the group.
@@ -338,7 +355,7 @@ fn hard_safety_cap_notice_distinguishes_round_and_reply_limits() {
     let mut last_id = None;
     let lane = Lane::main("g");
     for kind in ["rounds", "replies"] {
-        safety_capped(&hub, "g", &lane, kind, MAX_SAFETY_CEILING);
+        safety_capped(&hub, "g", &lane, kind, MAX_SAFETY_CEILING, &["b".to_owned()]);
         let last = hub
             .store
             .history("g", i64::MAX, 100)
@@ -1580,20 +1597,21 @@ fn persist_group_report(room: &Room, bot: &str, report: &crate::chat::work::Repo
 }
 
 #[tokio::test]
-async fn a_report_comes_back_to_the_group_and_who_it_names_answers_once() {
+async fn a_report_comes_back_to_the_group_and_its_explicit_mentions_relay() {
     let room = Room::with(&["a", "b", "c"]);
     let main = Lane::main(&room.group);
     let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
     let first = report("t1", "Done. SPEAK_NAME_B");
     persist_group_report(&room, "a", &first);
     speak::report(&room.hub, "a", &crew, first);
-    room.until(|| room.replies(&main).len() >= 2, "a speaks and b answers").await;
+    room.until(|| room.replies(&main).len() >= 3, "a speaks and b, c relay").await;
     room.settle().await;
     let said = room.replies(&main);
     assert_eq!(said[0], ("a".to_owned(), "@b take a look".to_owned()), "the member tells the room: {said:?}");
-    assert_eq!(said[1], ("b".to_owned(), "@c your turn".to_owned()), "who it named answers once: {said:?}");
-    assert_eq!(said.len(), 2, "b naming c pulls nobody in: {said:?}");
-    assert!(!room.asked("c"), "c was never asked");
+    assert_eq!(said[1], ("b".to_owned(), "@c your turn".to_owned()), "who it named relays: {said:?}");
+    assert_eq!(said[2], ("c".to_owned(), "c done".to_owned()), "b's explicit @c answer: {said:?}");
+    assert_eq!(said.len(), 3, "the report's explicit @-mention relay stops when there is no new @: {said:?}");
+    assert!(room.asked("c"), "c was asked");
     let prompts = std::fs::read_to_string(room.dir.join("a").join("prompts.jsonl")).unwrap();
     assert!(prompts.contains("Your task \\\"Ship the fix\\\" (t1) finished"), "the report reached it: {prompts}");
     // Its own chat got neither the report nor a word of it.
@@ -2402,7 +2420,11 @@ fn ask_priority_promotes_explicit_mentions_replies_and_steers_to_p0() {
         crate::concurrency::Priority::P1Interactive
     );
     assert_eq!(ask_priority(&hub, &base(Some(&all_entry.id)), &member_a), crate::concurrency::Priority::P1Interactive);
-    assert_eq!(ask_priority(&hub, &base(Some(&reply_entry.id)), &member_b), crate::concurrency::Priority::P0Foreground);
+    assert_eq!(
+        ask_priority(&hub, &base(Some(&reply_entry.id)), &member_b),
+        crate::concurrency::Priority::P1Interactive,
+        "quoting a message does not make its author an explicit mention"
+    );
     assert_eq!(
         ask_priority(&hub, &rooms::PendingAsk { forced_steer: true, ..base(Some(&broadcast_entry.id)) }, &member_a),
         crate::concurrency::Priority::P0Foreground
@@ -2480,5 +2502,127 @@ async fn speak_report_acquires_and_releases_governor_slot() {
     room.until(|| room.hub.concurrency.status().waiting_count == 0, "waiting speak permit cancels cleanly").await;
     drop(held);
     assert_eq!(room.hub.concurrency.status().active_count, 0);
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_mention_relay_reaches_three_members_and_returns_to_the_first() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    room.send("@a CHAIN_PING", None).await;
+    room.settle().await;
+    let replies = room.replies(&main);
+    let notices = room.notices(&main);
+    let authors: Vec<_> = replies.iter().map(|(author, text)| (author.as_str(), text.as_str())).collect();
+    assert_eq!(
+        authors,
+        [("a", "@b over to you"), ("b", "@c over to you"), ("c", "@a back to you"), ("a", "a done")],
+        "a -> b -> c -> a explicit mentions all run, including the second visit to a: {notices:?} {replies:?}"
+    );
+    assert!(
+        notices.is_empty(),
+        "no limit notice on a legal relay: {notices:?} {authors:?} {replies:?} all={:?}",
+        room.hub
+            .store
+            .messages_after(&main, 0, 100)
+            .unwrap()
+            .iter()
+            .map(|e| (e.seq, e.kind.clone(), e.data.clone()))
+            .collect::<Vec<_>>()
+    );
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_mention_relay_runs_with_group_rounds_off() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    let mut cfg = room.hub.store.bot(&room.group).unwrap().unwrap().config;
+    cfg.limits.set(LimitKey::GroupRounds, crate::store::Limit { on: false, at: 3 });
+    room.hub.store.save_bot(&cfg).unwrap();
+    room.send("@a CHAIN_PING", None).await;
+    room.settle().await;
+    let replies = room.replies(&main);
+    let notices = room.notices(&main);
+    let authors: Vec<_> = replies.iter().map(|(author, text)| (author.as_str(), text.as_str())).collect();
+    assert_eq!(
+        authors,
+        [("a", "@b over to you"), ("b", "@c over to you"), ("c", "@a back to you"), ("a", "a done"),],
+        "groupRounds off must not silently drop explicit mentions"
+    );
+    assert!(notices.is_empty(), "no limit notice when groupRounds is off: {notices:?}");
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn report_explicit_mention_relays_to_c_and_back_to_a() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
+    let first = report("t1", "Done. REPORT_RELAY_B");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
+    room.until(|| room.replies(&main).len() >= 4, "a -> b -> c -> a relay").await;
+    room.settle().await;
+    let said = room.replies(&main);
+    let authors: Vec<_> = said.iter().map(|(author, text)| (author.as_str(), text.as_str())).collect();
+    assert_eq!(
+        authors,
+        [("a", "@b relay-b"), ("b", "@c relay-c"), ("c", "@a relay-return"), ("a", "a done"),],
+        "both A->B->C and A->B->A explicit mentions relay after a report: {:?}",
+        room.notices(&main)
+    );
+    assert!(room.notices(&main).is_empty(), "legal relay must not defer anyone: {:?}", room.notices(&main));
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn report_explicit_mention_round_trip_calls_a_again() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
+    let first = report("t1", "Done. REPORT_RELAY_A");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
+    room.until(|| room.replies(&main).len() >= 3, "a -> b -> a round trip").await;
+    room.settle().await;
+    let said = room.replies(&main);
+    let authors: Vec<_> = said.iter().map(|(author, text)| (author.as_str(), text.as_str())).collect();
+    assert_eq!(
+        authors,
+        [("a", "@b relay-a"), ("b", "@a relay-a"), ("a", "a done")],
+        "A->B->A second visit to a runs after a report: {:?}",
+        room.notices(&main)
+    );
+    assert!(room.notices(&main).is_empty(), "legal round trip must not defer anyone: {:?}", room.notices(&main));
+    room.shutdown().await;
+}
+
+#[tokio::test]
+async fn report_explicit_mention_stopped_by_group_rounds_is_visible() {
+    let room = Room::with(&["a", "b", "c"]);
+    let main = Lane::main(&room.group);
+    let mut cfg = room.hub.store.bot(&room.group).unwrap().unwrap().config;
+    cfg.limits.set(LimitKey::GroupRounds, crate::store::Limit { on: true, at: 1 });
+    room.hub.store.save_bot(&cfg).unwrap();
+    let crew = crate::chat::work::FromGroup { id: room.group.clone(), name: "Crew".into() };
+    let first = report("t1", "Done. SPEAK_NAME_B");
+    persist_group_report(&room, "a", &first);
+    speak::report(&room.hub, "a", &crew, first);
+    room.until(|| !room.notices(&main).is_empty(), "groupRounds block notice").await;
+    room.settle().await;
+    let notices = room.notices(&main);
+    assert!(
+        notices.iter().any(|n| n.contains("@b") && n.contains("暂未调度") && n.contains("groupRounds limit reached")),
+        "blocked explicit @ must produce a visible notice: {notices:?}"
+    );
+    let entries = room.hub.store.history(&main.chat, i64::MAX, 100).unwrap();
+    assert!(
+        entries.iter().any(|e| e.data["explicitMentionDeferred"] == true
+            && e.data["targets"][0] == "b"
+            && e.data["reason"] == "groupRounds limit reached"),
+        "blocked explicit @ notice must carry target and reason: {entries:?}"
+    );
+    assert_eq!(room.replies(&main).len(), 1, "a spoke; blocked target did not start");
     room.shutdown().await;
 }
