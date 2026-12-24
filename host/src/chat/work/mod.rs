@@ -654,6 +654,10 @@ pub(crate) fn start_recovery_watcher_with_interval(hub: &Arc<Hub>, every: std::t
 /// are, and what the turn said is kept as progress. Nor when the turn said nothing to report: the host asks for the
 /// report once ([`phase::Phase::Settling`]). Whether its agent and session stay for either.
 pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
+    if cfg.is_group_chat() {
+        dispatch(hub, cfg.owner());
+        return false;
+    }
     let hung = hub.work.hung.locked().remove(&cfg.id);
     // The host stopped it, not the user: its task owes a report and has none. One that came after all stands.
     let outcome = if hung && !matches!(outcome, Outcome::Done(Some(_))) { Outcome::Done(None) } else { outcome };

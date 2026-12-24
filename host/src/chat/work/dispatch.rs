@@ -53,6 +53,8 @@ pub enum Wait {
     /// Every agent of its thread's chain is out of usage: its turn goes out again at `at` (ms), when the first one's
     /// limit resets (`fallback::resend`).
     LimitReset { at: i64 },
+    /// Another work thread holds the shared folder lease.
+    Folder,
 }
 
 /// Why `cfg`'s work waits near the usage limit and what the user can do about it, for the bot to pass on.
@@ -429,12 +431,26 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
             if matches!(standing, Standing::Wait(_)) {
                 continue;
             }
+            let joining = matches!(standing, Standing::Join(_));
+            let Some(waiting_task) = tasks.iter().find(|task| task.id == id) else { continue };
+            let before_task =
+                waiting_task.after.as_deref().and_then(|before| tasks.iter().find(|task| task.id == before));
+            let others = if joining { Vec::new() } else { checkouts(hub, tasks, &id) };
+            if planned_isolation(hub, cfg, waiting_task, before_task, &others, joining)
+                .shared_folder_key()
+                .is_some_and(|key| hub.concurrency.is_folder_leased(&key))
+            {
+                deferred_by_governor = true;
+                if deferred_ids.insert(id) {
+                    deferred_this_round = true;
+                }
+                continue;
+            }
             // What it follows began its thread's session, which it goes on in.
             let before = tasks.iter().find(|i| i.id == id).and_then(|i| i.after.clone());
             let before = before.and_then(|id| tasks.iter().position(|i| i.id == id));
             let began = before.is_some_and(|at| tasks[at].began);
             // The checkouts the bot's other threads work in now: a new one in the same checkout may get a worktree.
-            let others = if matches!(standing, Standing::Join(_)) { Vec::new() } else { checkouts(hub, tasks, &id) };
             let Some(at) = tasks.iter().position(|i| i.id == id) else { continue };
             if held(hub, &tasks[at]) || super::plan::held(tasks, &tasks[at]) {
                 plan.again = true;
@@ -538,11 +554,8 @@ fn plan(hub: &Hub, cfg: &BotConfig, tasks: &mut Vec<Task>, over: Option<&str>) -
         }
     }
     for (before, own) in seated.into_iter().zip([true, false]) {
-        if let Some(over) = seated_past(
-            before,
-            tasks::in_seats(tasks, if own { tasks::Pool::Own } else { tasks::Pool::Group }),
-            cfg.max_threads,
-        ) {
+        let pool = if own { tasks::Pool::Own } else { tasks::Pool::Group };
+        if let Some(over) = seated_past(before, tasks::in_seats(tasks, pool), cfg.max_threads) {
             tasks::note_over_ceiling(hub, over, tasks::OverCeiling::Dispatch);
         }
     }
@@ -607,6 +620,41 @@ fn task_isolation_for_plan(
     let has_wt = task.worktree.as_ref().is_some_and(worktree::usable)
         || (task.source.own() && worktree::wanted(task.setup.place, cfg.worktree_mode, &cwd, others));
     WorkIsolation::classify(Some(&cwd), has_wt, false)
+}
+
+pub(super) fn task_folder_leased(hub: &Hub, cfg: &BotConfig, task: &Task) -> bool {
+    let tasks = tasks::load(&hub.store, &cfg.id);
+    folder_leased(hub, cfg, &tasks, &task.id)
+}
+
+/// The [`WorkIsolation`] that will decide whether a waiting task can take a work thread: the folder it works in,
+/// with the thread-joining rules applied, so it holds no lease it cannot get.
+pub(super) fn planned_isolation(
+    hub: &Hub,
+    cfg: &BotConfig,
+    task: &Task,
+    before: Option<&Task>,
+    others: &[std::path::PathBuf],
+    is_join: bool,
+) -> crate::concurrency::WorkIsolation {
+    task_isolation_for_plan(
+        hub,
+        cfg,
+        task,
+        before.and_then(|task| task.worktree.as_ref()).filter(|w| w.left == worktree::Left::InUse),
+        before.map(|task| task.folder(cfg)).as_deref(),
+        others,
+        is_join,
+    )
+}
+
+/// A waiting task whose folder is taken now, so it waits rather than taking a slot it cannot use.
+pub(super) fn folder_leased(hub: &Hub, cfg: &BotConfig, tasks: &[Task], id: &str) -> bool {
+    tasks.iter().find(|task| task.id == id).is_some_and(|task| {
+        planned_isolation(hub, cfg, task, None, &checkouts(hub, tasks, id), false)
+            .shared_folder_key()
+            .is_some_and(|key| hub.concurrency.is_folder_leased(&key))
+    })
 }
 
 /// How many past the ceiling `most` a pass put the bot's work, which took `before` seats and now `after`: none when it
@@ -1805,6 +1853,39 @@ mod tests {
         assert_eq!(tasks::load(&hub.store, "b-watch")[0].status, Status::Working);
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_folder_wait_is_reported_and_cross_bot_release_wakes_immediately() {
+        let hub = hub();
+        let dir = std::env::temp_dir().join(format!("codync-folder-wait-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = BotConfig { max_threads: None, ..bot("folder-wait", "Wait", "/tmp") };
+        hub.store.save_bot(&cfg).unwrap();
+        let lease = hub
+            .concurrency
+            .try_acquire(
+                crate::concurrency::Priority::P1Interactive,
+                &crate::concurrency::WorkIsolation::SharedFolder(dir.clone()),
+            )
+            .unwrap();
+        let task = Task {
+            setup: Setup { cwd: Some(dir.to_string_lossy().into_owned()), ..Setup::default() },
+            ..task("waiting-folder", Status::Waiting, 0)
+        };
+        hub.store.kv_set("work.folder-wait", &serde_json::to_string(&[task]).unwrap()).unwrap();
+        dispatch(&hub, &cfg.id);
+        assert_eq!(tasks::wire(&hub, &cfg)[0]["wait"]["kind"], "folder");
+        assert!(tasks::lines(&hub, &cfg, "Your").unwrap().contains("release its shared folder"));
+        let note = super::super::steer::still_waits(&hub, &cfg.id, "waiting-folder").unwrap();
+        assert!(note.contains("release its shared folder"));
+        assert!(!note.contains("this turn"));
+        assert!(hub.concurrency.has_waiting_bots());
+        drop(lease);
+        super::super::wake_waiting_bots(&hub);
+        assert_eq!(tasks::load(&hub.store, &cfg.id)[0].status, Status::Working);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -545,6 +545,10 @@ impl Governor {
         !self.inner.state.locked().waiting_bots.is_empty()
     }
 
+    pub fn is_folder_leased(&self, folder_key: &Path) -> bool {
+        self.inner.state.locked().is_folder_leased(Some(folder_key))
+    }
+
     pub fn poll_recovery_wake_bots(&self) -> Vec<String> {
         self.poll_recovery_wake_bots_at(Instant::now())
     }

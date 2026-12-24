@@ -360,6 +360,7 @@ impl WorkTask {
                 Some(agent) => fill(&tr("Waiting: {agent} usage near limit"), &[("agent", agent)]),
                 None => tr("Waiting: usage near limit").into_owned(),
             },
+            Some(Wait::Folder) => tr("Waiting: shared folder is in use").into_owned(),
             None => tr("Waiting").into_owned(),
         }
     }
