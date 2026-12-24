@@ -16,6 +16,13 @@ import kotlinx.serialization.Serializable
         const val APPROVE_ALL = "approveAll"
         /** Antigravity's Turbo: official `agy acp` runs with permissions skipped. */
         const val TURBO = "turbo"
+
+        /** The mode `mode` becomes on `backend`, matching the host's `codync_agent::modes::settle`: an agent without
+         *  permission modes (Pi) can't run another agent's mode, so a switch never submits one the target doesn't have. */
+        fun settled(backend: String, mode: String?): String? {
+            if (backend != "pi" || mode == null) return mode
+            return if (mode in setOf(ASK, APPROVE_ALL, AUTO)) mode else ASK
+        }
     }
 }
 

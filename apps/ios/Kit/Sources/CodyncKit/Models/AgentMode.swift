@@ -12,6 +12,13 @@ public struct AgentMode: Decodable, Hashable, Sendable {
     /// Antigravity's Turbo: official `agy acp` runs with permissions skipped.
     public static let turbo = "turbo"
 
+    /// The mode `mode` becomes on `backend`, matching the host's `codync_agent::modes::settle`: an agent without
+    /// permission modes (Pi) can't run another agent's mode, so a switch never submits one the target doesn't have.
+    public static func settled(backend: String, mode: String?) -> String? {
+        guard let mode, backend == "pi" else { return mode }
+        return [ask, approveAll, auto].contains(mode) ? mode : ask
+    }
+
     public let id: String
     public let name: String
     public let description: String?

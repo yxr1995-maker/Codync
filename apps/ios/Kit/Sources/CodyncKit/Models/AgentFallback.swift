@@ -329,7 +329,8 @@ public extension [BotFallback] {
 public extension BotDraft {
     /// The bot on `login` (an agent on one of its logins): a fallback on that login goes (`behind`; a login and model are
     /// in the chain once, as the host keeps them). Another agent starts on its default model and keeps the picked mode,
-    /// which one that lacks it runs in its freest mode no freer than that (the host's stand-in).
+    /// which one that lacks it runs in its freest mode no freer than that (the host's stand-in); an agent without
+    /// permission modes (Pi) settles it to Ask me, as the host does, so the form never submits a mode it can't use.
     mutating func setAgent(_ login: AgentLogin) {
         guard self.login != login else { return }
         loginProfile = login.loginProfile
@@ -338,6 +339,7 @@ public extension BotDraft {
             model = nil
             modelOptions = [:]
         }
+        mode = AgentMode.settled(backend: backend, mode: mode)
         fallbacks = fallbacks?.behind(BotFallback(backend: backend, loginProfile: loginProfile, model: model))
     }
 
@@ -360,7 +362,7 @@ public extension BotDraft {
             threadFallbacks = fallbacks ?? []
         }
         guard options else { return }
-        threadMode = mode
+        threadMode = AgentMode.settled(backend: threadAgent?.backend ?? backend, mode: mode)
         threadFastMode = threadAgent?.backend == backend && fastMode == true
         threadCompaction = compaction
     }
@@ -377,6 +379,7 @@ public extension BotDraft {
         guard threadAgent?.login != login else { return }
         if threadAgent?.backend == login.backend { threadAgent?.loginProfile = login.loginProfile }
         else { threadAgent = BotFallback(backend: login.backend, loginProfile: login.loginProfile) }
+        threadMode = AgentMode.settled(backend: threadAgent?.backend, mode: threadMode)
         if let head = threadAgent { threadFallbacks = threadFallbacks?.behind(head) }
     }
 }

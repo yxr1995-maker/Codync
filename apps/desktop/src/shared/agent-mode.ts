@@ -29,6 +29,17 @@ export interface ModeChoice {
 }
 
 const CODYNC_MODES = new Set([ASK_MODE, APPROVE_ALL_MODE])
+/** Codync's own modes, which carry over to any agent, including one without permission modes (Pi). */
+const CARRY_OVER_MODES = new Set([ASK_MODE, APPROVE_ALL_MODE, AUTO_MODE])
+
+/** The mode `mode` becomes on `backend`, matching the host's `codync_agent::modes::settle`: an agent without
+ *  permission modes (Pi) can't run another agent's mode, so a switch never submits one the target doesn't have. */
+export function settledMode(backend: string, mode: string | null | undefined): string | null {
+  const id = mode ?? null
+  if (!id || backend !== 'pi' || CARRY_OVER_MODES.has(id)) return id
+  return ASK_MODE
+}
+
 const unlisted = (id: string, label: string, codync: boolean): ModeChoice => ({ id, label, note: null, codync, listed: false })
 const askMe = unlisted(ASK_MODE, 'Ask me', true)
 /** A mode the list lacks: Codync's own by its name, any other by its id. */

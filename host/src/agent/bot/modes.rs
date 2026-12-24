@@ -141,11 +141,11 @@ impl Actor {
         }
         let wanted = self.cfg.mode.clone();
         let on_fallback = self.step().is_some_and(|s| s > 0);
-        let modes = conn.modes.get(sid);
-        let config = modes.and_then(|m| m.config_id.clone());
+        let modes = conn.modes.get(sid).cloned();
+        let config = modes.as_ref().and_then(|m| m.config_id.clone());
         // The mode to switch to, and what a stand-in does once the agent is in it: the notice, and the id the bot's mode
         // becomes (none: the stand-in is more restrictive, the user's pick stays).
-        let (mode, stand_in) = match switch(modes, wanted.as_deref()) {
+        let (mode, stand_in) = match switch(modes.as_ref(), wanted.as_deref()) {
             Switch::Stay => {
                 self.mode_synced(sid);
                 return Ok(());
@@ -160,7 +160,7 @@ impl Actor {
                     if turbo { "Turbo here" } else { wanted.as_deref().unwrap_or_default() },
                     mode.name
                 );
-                let kept = modes.and_then(|m| m.kept_id(wanted.as_deref().unwrap_or_default(), mode));
+                let kept = modes.as_ref().and_then(|m| m.kept_id(wanted.as_deref().unwrap_or_default(), mode));
                 (mode.clone(), Some((notice, kept)))
             }
             // Held without its modes (`Conn::modes_unread`): asked for as it is; refused, the turn doesn't start.
@@ -168,6 +168,33 @@ impl Actor {
                 crate::analytics::approvals_sync_failed(&self.hub, crate::analytics::ApprovalsStage::Unread);
                 let id = wanted.clone().unwrap_or_default();
                 (Mode { name: id.clone(), id, description: None }, None)
+            }
+            // An agent with no permission modes (Pi) never got this id as permissions: a leftover mode from another
+            // agent, or a thinking level an older host read as a mode, runs in the agent's own default instead of
+            // failing every turn. A read-only pick fails closed with a message that doesn't promise modes it lacks.
+            Switch::Missing if !codync_agent::modes::permission_modes(&self.cfg.backend) => {
+                let name = crate::agent::fallback::name(&self.cfg.backend);
+                let pick = wanted.as_deref().unwrap_or_default();
+                let Some(kept) = codync_agent::modes::without_permission_modes(wanted.as_deref()) else {
+                    let message = format!(
+                        "{name} has no permission modes, so it can't work in {pick}, the mode this bot is set to, \
+                         and this turn didn't start. Set this bot's mode to Ask me in bot settings, or move it to \
+                         an agent with permission modes."
+                    );
+                    if on_fallback {
+                        return Err(acp::Failure::error(acp::FailureKind::ModeMissing, message));
+                    }
+                    bail!(message);
+                };
+                self.notice(
+                    &format!("{name} has no permission modes; it runs this bot in its own default instead of {pick}."),
+                    super::NoticeStyle::Info,
+                );
+                if !on_fallback {
+                    self.keep_stand_in(kept);
+                }
+                self.mode_synced(sid);
+                return Ok(());
             }
             Switch::Missing => {
                 let message = format!(
@@ -182,7 +209,7 @@ impl Actor {
                 bail!(message);
             }
         };
-        let current = modes.and_then(|m| m.current.as_deref());
+        let current = modes.as_ref().and_then(|m| m.current.as_deref());
         if current != Some(mode.id.as_str())
             && let Err(e) = self.set_session_mode(sid, config, &mode).await
         {

@@ -1,4 +1,5 @@
 import { listedModels, type AgentModels } from './agent-models.ts'
+import { settledMode } from './agent-mode.ts'
 import { clockTime } from './clock-time.ts'
 import { isGroup, type Backend, type Bot, type BotDraft, type CompactionThreshold, type Fallback, type FallbackReason, type ModelFallback, type ModelPick, type Resend, type Resting } from './models.ts'
 
@@ -241,7 +242,7 @@ export const modelFallbackPhrase = (change: ModelFallback): FallbackPhrase =>
 export function withThreadSettings(d: BotDraft, on: boolean, backends: Backend[]): BotDraft {
   if (!on) return { ...d, threadAgent: null, threadFallbacks: [], threadMode: undefined, threadFastMode: undefined, threadCompaction: undefined }
   const options = (threadAgent: Fallback) => ({
-    threadMode: d.mode ?? null,
+    threadMode: settledMode(threadAgent.backend, d.mode),
     threadFastMode: (d.fastMode ?? false) && threadAgent.backend === d.backend,
     threadCompaction: d.compaction ?? null,
   })
@@ -271,7 +272,7 @@ export function withThreadBackend(d: BotDraft, login: Login): BotDraft {
   if (on && sameLogin(on, login)) return d
   const loginProfile = login.loginProfile ?? null
   const threadAgent = on?.backend === login.backend ? { ...on, loginProfile } : { backend: login.backend, loginProfile, model: null, modelOptions: {} }
-  return { ...d, threadAgent, threadFallbacks: d.threadFallbacks && behind(d.threadFallbacks, threadAgent) }
+  return { ...d, threadAgent, threadMode: settledMode(threadAgent.backend, d.threadMode), threadFallbacks: d.threadFallbacks && behind(d.threadFallbacks, threadAgent) }
 }
 
 /** `list` behind a head now on `head`, as the host's `chain::behind` keeps it: its steps on the head's login go, but a
@@ -283,10 +284,12 @@ function behind(list: Fallback[], head: Step): Fallback[] {
 
 /** The bot on `login` (an agent on one of its logins, by default the computer's own): a fallback on that login goes
  * (`behind`; a login and model are in the chain once, as the host keeps them). Another agent starts on its default model
- * and keeps the picked mode, which one that lacks it runs in its freest mode no freer than that (the host's stand-in). */
+ * and keeps the picked mode, which one that lacks it runs in its freest mode no freer than that (the host's stand-in);
+ * an agent without permission modes (Pi) settles it to Ask me, as the host does, so the form never submits a mode it
+ * can't use. */
 export function withBackend(d: BotDraft, login: Login): BotDraft {
   if (sameLogin(d, login)) return d
   const loginProfile = login.loginProfile ?? null
   const next = d.backend === login.backend ? { ...d, loginProfile } : { ...d, backend: login.backend, loginProfile, model: null, modelOptions: {} }
-  return { ...next, fallbacks: d.fallbacks && behind(d.fallbacks, next) }
+  return { ...next, mode: settledMode(next.backend, next.mode), fallbacks: d.fallbacks && behind(d.fallbacks, next) }
 }

@@ -80,12 +80,14 @@ data class BotDraft(
     fun toggleNotifications(): BotDraft = copy(notify = !(notify ?: true))
     /** On [login] (an agent on one of its logins): a fallback on that login goes ([behind]; a login and model are in the chain
      *  once), and another agent's model starts over; the picked mode stays, which an agent that lacks it runs in its freest
-     *  mode no freer than that (the host's stand-in). */
+     *  mode no freer than that (the host's stand-in); an agent without permission modes (Pi) settles it to Ask me, as the
+     *  host does, so the form never submits a mode it can't use. */
     fun withAgent(login: Login): BotDraft = when {
         login == this.login -> this
         login.backend == backend -> copy(loginProfile = login.loginProfile,
             fallbacks = fallbacks?.behind(Fallback(login.backend, model = model, loginProfile = login.loginProfile)))
         else -> copy(backend = login.backend, loginProfile = login.loginProfile, model = null, modelOptions = emptyMap(),
+            mode = AgentMode.settled(login.backend, mode),
             fallbacks = fallbacks?.behind(Fallback(login.backend, loginProfile = login.loginProfile)))
     }
     /** Thread settings on: its threads start on the bot's own agent, model and fallbacks, for the user to change (on a custom
@@ -100,7 +102,7 @@ data class BotDraft(
                 ?.let { copy(threadAgent = it.stepOn(emptyList()), threadFallbacks = emptyList()) } ?: return this
         }
         return if (!options) threads
-        else threads.copy(threadMode = mode, threadFastMode = fastMode == true && threads.threadAgent?.backend == backend, threadCompaction = compaction)
+        else threads.copy(threadMode = AgentMode.settled(threads.threadAgent?.backend ?: backend, mode), threadFastMode = fastMode == true && threads.threadAgent?.backend == backend, threadCompaction = compaction)
     }
     /** The threads' permissions as Thread settings show them: their own, else the chat's. */
     val threadModeShown: String? get() = threadMode ?: mode
@@ -112,7 +114,7 @@ data class BotDraft(
     fun withThreadAgent(login: Login): BotDraft = if (threadAgent?.login == login) this else {
         val head = threadAgent?.takeIf { it.backend == login.backend }?.copy(loginProfile = login.loginProfile)
             ?: Fallback(login.backend, loginProfile = login.loginProfile)
-        copy(threadAgent = head, threadFallbacks = threadFallbacks?.behind(head))
+        copy(threadAgent = head, threadFallbacks = threadFallbacks?.behind(head), threadMode = AgentMode.settled(head.backend, threadMode))
     }
     /** [path] added as its last project (one it has stays where it is). */
     fun withProject(path: String): BotDraft = if (path in projects.orEmpty()) this else copy(projects = projects.orEmpty() + path)
