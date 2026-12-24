@@ -646,9 +646,10 @@ extension ChatView {
         }
         // Offline, "working" is only what the computer last said; don't show it as live.
         if let bot, bot.isGroup, let activities = bot.activities, !model.isOffline {
-            for activity in activities {
+            for (index, activity) in activities.enumerated() {
+                let previous = index > 0 ? activities[index - 1].botId : model.chat(botId).last { $0.kind == "agent" || $0.kind == "user" || $0.kind == "notice" }?.data.author
                 rows.append(ConversationRow("group-activity-\(activity.id)", isStatus: true) {
-                    GroupActivityIndicator(activity: activity).padding(.top, 6)
+                    GroupActivityIndicator(activity: activity, showAuthor: previous != activity.botId).padding(.top, 6)
                 })
             }
         } else if let bot, working {

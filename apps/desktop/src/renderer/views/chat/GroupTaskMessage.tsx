@@ -11,6 +11,7 @@ import { OpenBot, OpenThread } from '../NavRail'
 import { MarkdownText } from './Markdown'
 import { analytics } from '../../store/analytics'
 import { groupTaskFoldHead, type GroupTaskFold } from './chat-items'
+import { GroupLiveHeader } from './WorkingIndicator'
 
 /** A member's message in a group about a task it started there (`data.groupTask`): how the task stands, which opens
  * its thread (the member's chat once the task left its box), and the thread's summary under it. */
@@ -49,6 +50,7 @@ export function GroupTaskFoldRow({ fold }: { fold: GroupTaskFold }) {
   const head = groupTaskFoldHead(fold, tr)
   return (
     <div className={`group-task-fold${fold.failed > 0 ? ' has-failure' : ''}`}>
+      {fold.groupStart ? <GroupLiveHeader botId={fold.bot} /> : null}
       <button className="group-task-fold-summary" onClick={() => setExpanded((open) => !open)} aria-expanded={expanded} title={tr(expanded ? 'Hide task events' : 'Show task events')}>
         <Text size="footnote" tone={fold.failed > 0 ? 'danger' : 'secondary'} weight="medium">{head}</Text>
         <span className={`disclosure-chevron${expanded ? ' open' : ''}`}>

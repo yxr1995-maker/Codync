@@ -164,7 +164,7 @@ internal fun findable(items: List<ChatItem>): List<Pair<String, String>> =
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (group && groupStart) entry.data.text("author").let { author ->
                 // The other side of a conversation may not be a bot of this computer.
-                AuthorLabel(author, state, chat.conversation?.peer?.takeIf { it.id == author }?.name)
+                if (entry.groupTask == null) AuthorLabel(author, state, chat.conversation?.peer?.takeIf { it.id == author }?.name)
             }
             AgentBubble(entry, state, store, openTrace, reply, selectText, openArtifact, openQuote, openGroupTask.takeIf { group })
             Box(Modifier.padding(start = if (group) 34.dp else 0.dp)) { ReactionsRow(entry, state, store) }
@@ -668,10 +668,18 @@ private class ResendCancel(val busy: Boolean, val cancel: () -> Unit)
 }
 
 /** One independently keyed Host activity in a group chat. */
-@Composable internal fun GroupActivityIndicator(activity: GroupActivity) {
+@Composable internal fun GroupActivityIndicator(activity: GroupActivity, showAuthor: Boolean = true, state: AppState? = null) {
     val needs = activity.status == "needsYou"
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp, end = 40.dp).clip(RoundedRectangle(18.dp))
-        .background(Palette.bubbleAgent).padding(horizontal = 16.dp, vertical = 12.dp),
+    val bot = state?.bots?.firstOrNull { it.id == activity.botId }
+    val fill = bot?.let { Palette.bubbleAgent.compositeOver(AvatarPalette.tint(it.avatarColor).copy(alpha = 0.12f)) }
+        ?: Palette.bubbleAgent
+    val name = state?.authorName(activity.botId) ?: ""
+    val phrase = (if (activity.status == "queued") tr("Queued") + " · " else "") +
+        tr(stripGroupActivityPrefix(activity.activity.ifEmpty { activity.title ?: "Working…" }, name))
+    Column(Modifier.fillMaxWidth().padding(top = 6.dp, end = 40.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    if (showAuthor && state != null) AuthorLabel(activity.botId, state)
+    Row(Modifier.fillMaxWidth().clip(RoundedRectangle(18.dp))
+        .background(fill).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (activity.status == "queued") {
             Symbol("desktopcomputer", size = 16.dp, tint = Palette.secondary)
@@ -679,12 +687,22 @@ private class ResendCancel(val busy: Boolean, val cancel: () -> Unit)
             ThinkingOrb(if (needs) ThinkingOrbState.Listening else ThinkingOrbState.Working, 16.dp,
                 if (needs) Palette.warning else Palette.secondary)
         }
-        Text((if (activity.status == "queued") tr("Queued") + " · " else "") +
-            tr(activity.activity.ifEmpty { activity.title ?: "Working…" }),
+        Text(phrase,
             Modifier.weight(1f), style = Type.subheadline, color = if (needs) Palette.warning else Palette.secondary,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         activity.startedAt?.let { Elapsed(it) }
     }
+    }
+}
+
+/** The live bubble's header owns the bot's name; drop any `Name:` prefix from the status phrase. */
+internal fun stripGroupActivityPrefix(text: String, name: String): String {
+    if (name.isEmpty()) return text
+    for (colon in listOf(":", "：")) {
+        val prefix = name + colon
+        if (text.startsWith(prefix)) return text.removePrefix(prefix).trimStart()
+    }
+    return text
 }
 
 /** The turn's thinking, narration, tool calls and plan: hugs them, scrolls past 280 dp, and follows new steps until

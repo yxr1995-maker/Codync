@@ -385,7 +385,13 @@ internal fun AppState.chatItems(bot: Bot, routineRuns: Boolean) =
             } }
         }
         if (bot.kind == "group" && bot.activities != null && state.connection is LinkState.Ready) {
-            bot.activities.forEach { activity -> item("group-activity-${activity.id}") { GroupActivityIndicator(activity) } }
+            bot.activities.forEachIndexed { index, activity ->
+                val previous = if (index > 0) bot.activities!![index - 1].botId
+                    else items.filterIsInstance<ChatItem.Message>().lastOrNull {
+                        it.entry.kind == "agent" || it.entry.kind == "user" || it.entry.kind == "notice"
+                    }?.entry?.let { it.data.text("author").ifEmpty { it.groupTask?.bot } }
+                item("group-activity-${activity.id}") { GroupActivityIndicator(activity, showAuthor = previous != activity.botId, state = state) }
+            }
         } else if (working) item("working") { WorkingIndicator(bot, workingSteps(state.entries.filter { it.botId == bot.id }), details) }
     }
 }

@@ -1,5 +1,6 @@
 import { isChat, type Entry } from '../../../shared/models.ts'
 import { groupTaskOf, type GroupTask, type GroupTaskStatus } from '../../../shared/group-task.ts'
+import { groupSpeaker } from './group-speaker.ts'
 import { counted } from '../../../shared/fill.ts'
 import { settledAs } from './requests.ts'
 
@@ -15,6 +16,7 @@ export interface GroupTaskFold {
   id: string
   kind: 'groupTaskFold'
   bot: string
+  groupStart: boolean
   /** The latest entry, so transcript navigation and quote/reveal lookups still have an entry. */
   entry: Entry
   entries: GroupTaskEvent[]
@@ -98,6 +100,7 @@ export function buildChat(entries: Entry[]): ChatItem[] {
     }
     if (run.length > 0) {
       flushGroupTasks(out, run)
+      lastAuthor = `agent:${run[0].task.bot}`
       run = []
     }
     if (event) {
@@ -159,9 +162,14 @@ function flushGroupTasks(out: ChatItem[], run: GroupTaskEvent[]): void {
     else counts.push({ status: task.status, count: 1 })
   }
   const first = run[0]
+  const previous = out.at(-1)
+  const previousSpeaker = previous?.kind === 'groupTaskFold' ? previous.bot
+    : previous && previous.kind !== 'separator' ? groupSpeaker(previous.entry)
+    : undefined
+  const groupStart = !previous || previous.kind === 'separator' || previousSpeaker !== first.task.bot
   out.push(run.length === 1
-    ? { id: first.id, kind: 'entry', entry: first.entry, groupStart: true }
-    : { id: `group-task-fold:${first.task.bot}:${first.id}`, kind: 'groupTaskFold', bot: first.task.bot, entry: run.at(-1)!.entry, entries: run, counts, failed })
+    ? { id: first.id, kind: 'entry', entry: first.entry, groupStart }
+    : { id: `group-task-fold:${first.task.bot}:${first.id}`, kind: 'groupTaskFold', bot: first.task.bot, groupStart, entry: run.at(-1)!.entry, entries: run, counts, failed })
 }
 
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })

@@ -48,7 +48,7 @@ struct ChatRow: View {
             .padding(.top, groupStart ? 12 : 4)
         case "agent":
             VStack(alignment: .leading, spacing: 4) {
-                if chat?.isGroup == true, groupStart { AuthorLabel(botId: entry.data.author) }
+                if chat?.isGroup == true, groupStart, entry.data.groupTask == nil { AuthorLabel(botId: entry.data.author) }
                 AgentBubble(entry: entry, openTrace: openTrace, reply: reply, selectText: selectText, openArtifact: openArtifact, openQuote: openQuote,
                             openGroupTask: chat?.isGroup == true ? openGroupTask : nil)
                 ReactionsRow(entry: entry)
@@ -520,9 +520,23 @@ struct WorkingIndicator: View {
 /// One independently keyed Host activity in a group chat.
 struct GroupActivityIndicator: View {
     let activity: GroupActivity
+    let showAuthor: Bool
+    @Environment(BotStore.self) private var model
+
+    init(activity: GroupActivity, showAuthor: Bool = true) {
+        self.activity = activity
+        self.showAuthor = showAuthor
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
+        let bot = model.bots[activity.botId]
+        let accent = bot.map { AvatarPalette.color($0.avatarColor) }
+        let phrase = (activity.status == "queued" ? L10n.tr("Queued") + " · " : "")
+            + GroupActivityIndicator.bodyText(activity.activity.isEmpty ? (activity.title ?? "Working…") : activity.activity,
+                                              name: model.authorName(activity.botId), tr: L10n.tr)
+        return VStack(alignment: .leading, spacing: 4) {
+            if showAuthor { AuthorLabel(botId: activity.botId) }
+            HStack(spacing: 8) {
             if activity.status == "queued" {
                 Image(systemName: "desktopcomputer")
                     .font(.subheadline)
@@ -532,8 +546,7 @@ struct GroupActivityIndicator: View {
                 ThinkingOrb(state: activity.status == "needsYou" ? .listening : .working, size: 16,
                             color: activity.status == "needsYou" ? Palette.warning : Palette.secondary)
             }
-            Text((activity.status == "queued" ? L10n.tr("Queued") + " · " : "")
-                 + L10n.tr(activity.activity.isEmpty ? (activity.title ?? "Working…") : activity.activity))
+            Text(phrase)
                 .font(.subheadline)
                 .foregroundStyle(activity.status == "needsYou" ? Palette.warning : Palette.secondary)
                 .lineLimit(1)
@@ -542,11 +555,25 @@ struct GroupActivityIndicator: View {
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(Palette.tertiary)
             }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(Palette.bubbleAgent, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(ZStack {
+            Palette.bubbleAgent
+            if let accent { accent.opacity(0.12) }
+        }, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .padding(.trailing, 40)
+    }
+
+    /// A live phrase already carries the speaker's name in the status text; the header above owns it.
+    static func bodyText(_ text: String, name: String, tr: (String) -> String) -> String {
+        let phrase = tr(text)
+        let prefixes = [name + ":", name + "："] + GroupTask.Status.allCases.map { L10n.fill(tr($0.template), ["title": ""]) }
+        for prefix in prefixes where phrase.hasPrefix(prefix) {
+            return String(phrase.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return phrase
     }
 }
 

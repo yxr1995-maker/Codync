@@ -547,6 +547,12 @@
   width: 100%;
   padding: 2px 0;
 }
+.group-live-row {
+  width: 100%;
+}
+.group-live-bubble.has-bot-accent {
+  background: var(--bot-bubble-bg);
+}
 .group-task-fold-summary {
   display: flex;
   align-items: center;
