@@ -7,13 +7,18 @@
 //! still exist stays as a group task result, acknowledged only after its visible group line is durably stored. When its
 //! group or member has gone, a group-scoped report stays unacknowledged for verification: it never enters the member's
 //! private chat. A follow-up whose member left the group is cancelled. The member speaks first; who its words
-//! @-mention answer once, each, and what they say pulls nobody else in. Two bots' conversation uses the same turns for what
+//! @-mention answer in bounded rounds under the group's limits, and a blocked handoff says so in the room.
+//! Two bots' conversation uses the same turns for what
 //! wakes one of them there: a request the other side sent, the reply to one it sent from there, and a thread's question.
 //! Nobody else is pulled in after them.
 
-use super::{Answer, Asked, GroupMember, Reply, TurnKind, ask_member, members};
+use super::{
+    Answer, Asked, GroupMember, MAX_SAFETY_CEILING, Reply, TurnKind, ask_member, builtin_fallback_guard, cited,
+    defer_explicit_mentions, entry_explicitly_targets_member, members,
+};
 use crate::agent::bot::Cmd;
 use crate::analytics::{self, Event};
+use crate::api::group_meta::stored as stored_meta;
 use crate::chat::team::{self, BotReply};
 use crate::chat::work::{self, FromGroup, Report};
 use crate::hub::Hub;
@@ -325,7 +330,7 @@ fn asked(hub: &Hub, speak: &Speak) -> Result<Option<Asked>> {
     })
 }
 
-/// Runs `speak`'s room turn in `lane` (epoch `epoch`): the member speaks, then who it @-mentioned answer once each.
+/// Runs `speak`'s room turn in `lane` (epoch `epoch`): the member speaks, then who it @-mentioned relay in bounded rounds.
 pub(super) async fn run(
     hub: &Arc<Hub>,
     group_id: &str,
@@ -414,57 +419,113 @@ pub(super) async fn run(
         captured(hub, kind, outcome, fell_back, 0);
         return answer.map(drop);
     };
-    let (named, last) = answer_once(hub, &group, lane, epoch, &member, (since, access), asked).await?;
+    let (named, last) = answer_mentions(hub, &group, lane, epoch, since, access, asked).await?;
     captured(hub, kind, outcome, false, named);
     let source = if kind == Why::REPORT { AlertSource::Report } else { AlertSource::Unprompted };
     last.unwrap_or_else(|| Reply::of(&member, text)).alert(hub, group_id, source)
 }
 
-/// The members `speaker`'s words since `since` (a `seq`) @-mention answer once each, held to the group's limits; their
-/// answers pull nobody else in. How many were asked, and the last reply.
-async fn answer_once(
+/// Explicit @-mentions in a member's words relay in bounded rounds: the group's `groupRounds` / `groupReplies`
+/// limits and `MAX_SAFETY_CEILING` apply, as does the builtin loop guard. Any blocked handoff is announced
+/// in the room and logged with its targets and reason. How many were asked, and the last reply.
+async fn answer_mentions(
     hub: &Arc<Hub>,
     group: &BotConfig,
     lane: &Lane,
     epoch: u64,
-    speaker: &GroupMember,
-    (since, access): (i64, codync_network::Access),
+    mut since: i64,
+    access: codync_network::Access,
     asked: &mut HashMap<String, i64>,
 ) -> Result<(usize, Option<Reply>)> {
     let members = members(hub, group);
-    let said: Vec<_> = hub
-        .store
-        .messages_after(lane, since, super::HISTORY_LINES)?
-        .into_iter()
-        .filter(|e| e.kind == EntryKind::Agent.as_str() && e.data["author"] == speaker.id.as_str())
-        .collect();
-    let named: Vec<GroupMember> = super::cited(&members, &said, asked).into_iter().cloned().collect();
-    if named.is_empty() {
-        return Ok((0, None));
-    }
     let (max_rounds, max_replies) =
         (group.limits.count(LimitKey::GroupRounds), group.limits.count(LimitKey::GroupReplies));
-    if max_rounds.is_some_and(|max| max <= 1) {
-        super::limited(hub, &group.id, lane, LimitKey::GroupRounds, 1);
-        return Ok((0, None));
-    }
-    let (mut replies, mut last) = (1, None);
-    for member in &named {
+    let turn_start = since;
+    let (mut asked_count, mut replies, mut last) = (0, 1, None);
+    for round in 1..=MAX_SAFETY_CEILING {
         if !hub.groups.current(lane, epoch) {
             break;
         }
-        if max_replies.is_some_and(|max| replies >= max) {
-            super::limited(hub, &group.id, lane, LimitKey::GroupReplies, replies);
+        let said: Vec<_> = hub
+            .store
+            .messages_after(lane, since, super::HISTORY_LINES)?
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::Agent.as_str())
+            .collect();
+        let named: Vec<GroupMember> = cited(&members, &said, asked).into_iter().cloned().collect();
+        if named.is_empty() {
             break;
         }
-        let mut mentioned = Asked::mentioned();
-        mentioned.access = access;
-        if let Answer::Spoke(text) =
-            ask_member(hub, group, lane, epoch, member, mentioned, asked, None, None, None, None).await?
-        {
-            replies += 1;
-            last = Some(Reply::of(member, text));
+        let named_ids: Vec<String> = named.iter().map(|m| m.id.clone()).collect();
+        if stored_meta(hub, &group.id).chat_paused {
+            defer_explicit_mentions(hub, &group.id, lane, &named_ids, "chatPaused");
+            break;
+        }
+        if max_rounds.is_some_and(|max| round >= max) {
+            defer_explicit_mentions(hub, &group.id, lane, &named_ids, "groupRounds limit reached");
+            break;
+        }
+        since = said.iter().map(|e| e.seq).max().unwrap_or(since);
+        let since_user: Vec<_> = hub
+            .store
+            .messages_after(lane, turn_start, super::HISTORY_LINES)?
+            .into_iter()
+            .filter(super::is_active_group_entry)
+            .collect();
+        if let Some(reason) = builtin_fallback_guard(hub, lane, &members, &since_user, None) {
+            let targets: Vec<String> = named.iter().map(|m| m.id.clone()).collect();
+            defer_explicit_mentions(hub, &group.id, lane, &targets, &reason);
+            break;
+        }
+        if replies >= MAX_SAFETY_CEILING {
+            defer_explicit_mentions(hub, &group.id, lane, &named_ids, "safety ceiling reached");
+            break;
+        }
+        if max_replies.is_some_and(|max| replies >= max) {
+            defer_explicit_mentions(hub, &group.id, lane, &named_ids, "groupReplies limit reached");
+            break;
+        }
+        for (index, member) in named.iter().enumerate() {
+            if !hub.groups.current(lane, epoch) {
+                break;
+            }
+            if stored_meta(hub, &group.id).chat_paused {
+                defer_explicit_mentions(hub, &group.id, lane, &named_ids[index..], "chatPaused");
+                break;
+            }
+            if replies >= MAX_SAFETY_CEILING {
+                defer_explicit_mentions(hub, &group.id, lane, &named_ids[index..], "safety ceiling reached");
+                break;
+            }
+            if max_replies.is_some_and(|max| replies >= max) {
+                defer_explicit_mentions(hub, &group.id, lane, &named_ids[index..], "groupReplies limit reached");
+                break;
+            }
+            let trigger = said.iter().rev().find(|e| entry_explicitly_targets_member(e, member)).map(|e| e.id.as_str());
+            let mut mentioned = Asked::mentioned();
+            mentioned.access = access;
+            asked_count += 1;
+            match ask_member(hub, group, lane, epoch, member, mentioned, asked, None, trigger, None, None).await? {
+                Answer::Spoke(text) => {
+                    replies += 1;
+                    last = Some(Reply::of(member, text));
+                }
+                Answer::Tripped => {
+                    defer_explicit_mentions(hub, &group.id, lane, &named_ids[index..], "group turn fused");
+                    return Ok((asked_count, last));
+                }
+                Answer::Overdue | Answer::Unheard => {
+                    defer_explicit_mentions(
+                        hub,
+                        &group.id,
+                        lane,
+                        &named_ids[index..=index],
+                        "member unavailable or overdue",
+                    );
+                }
+                Answer::Silent => {}
+            }
         }
     }
-    Ok((named.len(), last))
+    Ok((asked_count, last))
 }

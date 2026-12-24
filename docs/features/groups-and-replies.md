@@ -222,7 +222,7 @@ due.
 - The user's next message or the group's Stop drops one that hasn't started: a dropped report stays in the owning
   group and gets the host's durable task-result line; it is not sent to the member's Own chat. A dropped follow-up is
   cancelled ("Follow-up cancelled").
-- The member speaks first. The members its words @-mention each answer once, and what they say pulls nobody else in.
+- The member speaks first. Explicit @-mentions relay in bounded rounds under the group's limits; a blocked handoff is announced in the room.
   The group's Limits (rounds, replies) apply.
 - A report the member passes on gets the host's end line in the group. One whose room turn failed or was dropped while
   its group and member remain also gets that group line, with the durable report acknowledged only after storage. It

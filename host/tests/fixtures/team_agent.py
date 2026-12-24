@@ -335,26 +335,47 @@ def prompt(request):
         lines = find(room.body, "room_message")
         by_user = bool(lines) and lines[-1].get("from") == "user"
         last = lines[-1].body if lines else ""
-        reply = "reply: group" if by_user or "TRIGGER_REPLY" in last else "(pass)"
-        if by_user and "PING" in last:
-            reply = "@b over to you"
-        if by_user and "MULTI_MENTION_PING" in last:
-            reply = "@a @b BLOCK TRIGGER_REPLY"
-        # A visible tool message followed by a pass still hands the room to the named peer.
-        if by_user and "SEND_MENTION_PASS" in last:
-            response = mcp_call("chat", "send_message", {"text": "@b TRIGGER_REPLY"})
-            assert not response.get("isError"), response
-            reply = "(pass)"
-        if by_user and "SEND_MISSING_PASS" in last:
-            response = mcp_call("chat", "send_message", {"text": "@missing please help"})
-            assert not response.get("isError"), response
-            reply = "(pass)"
-        # Speaking up by itself (a report, a follow-up): what it says comes from what it speaks up about.
-        if "nobody asked, you speak up" in text:
-            reply = "(pass)" if "SPEAK_SILENT" in text else "@b take a look" if "SPEAK_NAME_B" in text else "Told the room"
-        # Asked once by who spoke up: naming another pulls nobody in.
-        if "@b take a look" in last:
-            reply = "@c your turn"
+        speaks_up = "nobody asked, you speak up" in text
+        if speaks_up:
+            reply = (
+                "(pass)" if "SPEAK_SILENT" in text
+                else "@b take a look" if "SPEAK_NAME_B" in text
+                else "@b relay-b" if "REPORT_RELAY_B" in text
+                else "@b relay-a" if "REPORT_RELAY_A" in text
+                else "Told the room"
+            )
+        elif by_user:
+            reply = (
+                "@a @b BLOCK TRIGGER_REPLY" if "MULTI_MENTION_PING" in last
+                else "@b over to you" if "PING" in last
+                else "reply: group"
+            )
+            if "SEND_MENTION_PASS" in last:
+                response = mcp_call("chat", "send_message", {"text": "@b TRIGGER_REPLY"})
+                assert not response.get("isError"), response
+                reply = "(pass)"
+            if "SEND_MISSING_PASS" in last:
+                response = mcp_call("chat", "send_message", {"text": "@missing please help"})
+                assert not response.get("isError"), response
+                reply = "(pass)"
+        elif "TRIGGER_REPLY" in last:
+            reply = "reply: group"
+        else:
+            # An explicit @-mention in a member's own words relays to the named peer.
+            reply = (
+                "@c your turn" if "@b take a look" in last
+                else "c done" if "@c your turn" in last
+                else "@a round-trip" if "round-trip" in last
+                else "@a relay-return" if "@c relay-c" in last
+                else "a done" if "@a relay-return" in last
+                else "a done" if "@a relay-b" in last or "@a relay-a" in last
+                else "@c relay-c" if "relay-b" in last
+                else "@a relay-a" if "relay-a" in last
+                else "@c over to you" if "@b over to you" in last and "CHAIN_PING" in text
+                else "@a back to you" if "@c over to you" in last and "CHAIN_PING" in text
+                else "a done" if "@a back to you" in last
+                else "(pass)"
+            )
         # Members that keep asking each other: only the room's limit ends it. A completed, visible
         # tool call gives the room distinct progress without weakening the production loop guard.
         if "BOUNCE" in last:

@@ -1390,7 +1390,8 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                 continue;
             };
             if ask.round > 0 && stored_meta(hub, group_id).chat_paused {
-                hub.groups.drop_later_round_asks(group_id, epoch);
+                let targets = hub.groups.drop_later_round_asks(group_id, epoch);
+                defer_explicit_mentions(hub, group_id, lane, &targets, "chatPaused");
                 continue;
             }
             if ask.round > 0
@@ -1402,24 +1403,34 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                 continue;
             }
             let budget = budgets.entry(ask.budget_id).or_insert_with(|| BudgetState::from_ask(hub, group_id, &ask));
+            let deferred_targets = vec![ask.member_id.clone()];
             if budget.replies >= MAX_SAFETY_CEILING {
-                if !budget.limit_emitted {
+                let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
+                if budget.limit_emitted {
+                    defer_targets(hub, group_id, lane, &targets, "safety ceiling reached");
+                } else {
                     budget.limit_emitted = true;
-                    safety_capped(hub, group_id, lane, "replies", budget.replies);
+                    safety_capped(hub, group_id, lane, "replies", budget.replies, &targets);
                 }
                 continue;
             }
             if max_replies.is_some_and(|max| budget.replies >= max) {
-                if !budget.limit_emitted {
+                let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
+                if budget.limit_emitted {
+                    defer_targets(hub, group_id, lane, &targets, "groupReplies limit reached");
+                } else {
                     budget.limit_emitted = true;
-                    limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies);
+                    limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies, &targets);
                 }
                 continue;
             }
             if max_rounds.is_some_and(|max| ask.round >= max) {
-                if !budget.limit_emitted {
+                let targets = if ask.round > 0 { deferred_targets } else { Vec::new() };
+                if budget.limit_emitted {
+                    defer_explicit_mentions(hub, group_id, lane, &targets, "groupRounds limit reached");
+                } else {
                     budget.limit_emitted = true;
-                    limited(hub, group_id, lane, LimitKey::GroupRounds, ask.round);
+                    limited(hub, group_id, lane, LimitKey::GroupRounds, ask.round, &targets);
                 }
                 continue;
             }
@@ -1502,6 +1513,14 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                 }
                 continue;
             }
+            let dropped_cited = hub.groups.drop_later_round_asks(group_id, epoch);
+            if !dropped_cited.is_empty() {
+                let targets = dropped_cited;
+                if !targets.is_empty() {
+                    let reason = if allow_late { "watchdog" } else { "chatPaused" };
+                    defer_explicit_mentions(hub, group_id, lane, &targets, reason);
+                }
+            }
             if hub.groups.finish_if_idle(group_id, epoch, allow_late) {
                 break;
             }
@@ -1574,14 +1593,16 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
 
                     let hit_max_replies = max_replies.is_some_and(|max| budget.replies >= max);
                     if budget.replies >= MAX_SAFETY_CEILING || hit_max_replies {
+                        let dropped_targets = hub.groups.drop_budget_asks(group_id, epoch, budget_id);
                         if hit_max_replies && !budget.limit_emitted {
                             budget.limit_emitted = true;
-                            limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies);
+                            limited(hub, group_id, lane, LimitKey::GroupReplies, budget.replies, &dropped_targets);
                         } else if budget.replies >= MAX_SAFETY_CEILING && !budget.limit_emitted {
                             budget.limit_emitted = true;
-                            safety_capped(hub, group_id, lane, "replies", budget.replies);
+                            safety_capped(hub, group_id, lane, "replies", budget.replies, &dropped_targets);
+                        } else {
+                            defer_targets(hub, group_id, lane, &dropped_targets, "replies limit reached");
                         }
-                        hub.groups.drop_budget_asks(group_id, epoch, budget_id);
                         let peer_ids: Vec<String> = active
                             .iter()
                             .filter(|(_, (_, bid, _, _))| *bid == budget_id)
@@ -1614,13 +1635,16 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                     if !newly_cited.is_empty() {
                         let next_round = round + 1;
                         if max_rounds.is_some_and(|max| next_round >= max) {
-                            if !budget.limit_emitted {
+                            if budget.limit_emitted {
+                                defer_explicit_mentions(hub, group_id, lane, &newly_cited, "groupRounds limit reached",
+                                );
+                            } else {
                                 budget.limit_emitted = true;
-                                limited(hub, group_id, lane, LimitKey::GroupRounds, next_round);
+                                limited(hub, group_id, lane, LimitKey::GroupRounds, next_round, &newly_cited);
                             }
                         } else if next_round < MAX_SAFETY_CEILING {
                             let latest_seq = since_user.iter().filter(|e| e.kind == EntryKind::Agent.as_str()).map(|e| e.seq).max();
-                            let asks = newly_cited.into_iter().map(|member_id| rooms::PendingAsk {
+                            let asks = newly_cited.iter().cloned().map(|member_id| rooms::PendingAsk {
                                 member_id,
                                 member_gen: 0,
                                 round: next_round,
@@ -1636,7 +1660,10 @@ async fn run_coordinator(hub: &Arc<Hub>, group_id: &str, lane: &Lane, epoch: u64
                             hub.groups.push_cited_asks(group_id, epoch, asks);
                         } else if !budget.limit_emitted {
                             budget.limit_emitted = true;
-                            safety_capped(hub, group_id, lane, "rounds", next_round);
+                            safety_capped(hub, group_id, lane, "rounds", next_round, &newly_cited);
+                        } else {
+                            defer_explicit_mentions(hub, group_id, lane, &newly_cited, "safety ceiling reached",
+                            );
                         }
                     }
                 }
@@ -2050,37 +2077,78 @@ async fn run(hub: &Arc<Hub>, group_id: &str, lane: &Lane, turn: &Turn, asked: &m
         }
     }
     if let Some((limit, at)) = capped {
-        limited(hub, group_id, lane, limit, at);
+        limited(hub, group_id, lane, limit, at, &[]);
     }
     if let Some((kind, at)) = safety_cap {
-        safety_capped(hub, group_id, lane, kind, at);
+        safety_capped(hub, group_id, lane, kind, at, &[]);
     }
     last_reply.map_or(Ok(()), |reply| reply.alert(hub, group_id, AlertSource::Reply))
 }
 
 /// The room turn stopped at the group's limit with members still to answer: the room says so, and it's counted.
-pub(super) fn limited(hub: &Hub, group_id: &str, lane: &Lane, limit: LimitKey, at: usize) {
+pub(super) fn limited(hub: &Hub, group_id: &str, lane: &Lane, limit: LimitKey, at: usize, targets: &[String]) {
     let text = match limit {
         LimitKey::GroupRounds => format!("The room stopped after {at} rounds, its limit in the group's settings."),
         _ => format!("The room stopped after {at} replies, its limit in the group's settings."),
     };
     let data = serde_json::json!({"text": text, "style": NoticeStyle::Info});
     hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+    defer_targets(hub, group_id, lane, targets, &format!("{} limit reached", limit.as_str()));
+    tracing::warn!(
+        group = group_id,
+        limit = limit.as_str(),
+        at,
+        targets = format!("{targets:?}"),
+        "group explicit mention deferred by configured limit"
+    );
     let properties = serde_json::json!({"limit": limit, "at": at});
     analytics::capture(hub, Event::GroupTurnLimited, properties.as_object().cloned().unwrap_or_default());
 }
 
-fn safety_capped(hub: &Hub, group_id: &str, lane: &Lane, kind: &str, at: usize) {
+fn safety_capped(hub: &Hub, group_id: &str, lane: &Lane, kind: &str, at: usize, targets: &[String]) {
     let data = json!({
         "text": format!("本群协作已达到安全上限（{kind}: {at}），已停止继续 @ 接力；如需继续，请发送新的消息。"),
         "style": NoticeStyle::Info,
         "safetyCap": true,
         "kind": kind,
         "at": at,
+        "targets": targets,
     });
     hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+    defer_targets(hub, group_id, lane, targets, "safety ceiling reached");
+    tracing::warn!(
+        group = group_id,
+        kind,
+        at,
+        targets = format!("{targets:?}"),
+        "group explicit mention stopped by safety ceiling"
+    );
     let properties = json!({"limit": if kind == "rounds" { "safetyRounds" } else { "safetyReplies" }, "at": at});
     analytics::capture(hub, Event::GroupTurnLimited, properties.as_object().cloned().unwrap_or_default());
+}
+
+fn defer_explicit_mentions(hub: &Hub, group_id: &str, lane: &Lane, targets: &[String], reason: &str) {
+    let handles = targets.iter().map(|id| format!("@{id}")).collect::<Vec<_>>().join(", ");
+    let text = if handles.is_empty() {
+        format!("已提及的成员暂未调度（{reason}）；请发送新消息后再次 @ 提及。")
+    } else {
+        format!("已提及 {handles} 暂未调度（{reason}）；请发送新消息后再次 @ 提及。")
+    };
+    let data = json!({
+        "text": text,
+        "style": NoticeStyle::Info,
+        "explicitMentionDeferred": true,
+        "reason": reason,
+        "targets": targets,
+    });
+    hub.add_entry(lane, EntryKind::Notice, hub.store.max_turn(group_id), &data);
+    tracing::warn!(group = group_id, targets = format!("{targets:?}"), reason, "group explicit mention deferred");
+}
+
+fn defer_targets(hub: &Hub, group_id: &str, lane: &Lane, targets: &[String], reason: &str) {
+    if !targets.is_empty() {
+        defer_explicit_mentions(hub, group_id, lane, targets, reason);
+    }
 }
 
 /// Desensitized `on_group_turn` meta: truncated recent utterances + user goal for L2 watchdogs.

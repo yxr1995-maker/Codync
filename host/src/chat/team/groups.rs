@@ -303,10 +303,13 @@ pub(super) fn message(hub: &Arc<Hub>, source: &BotConfig, turn: &str, args: &Val
         group_admission::capture_request(hub, request.is_some(), "invalid_target");
         bail!("mention target is not a group member; use a member ID, name, or all");
     }
-    let routed_targets = match data["route"]["targets"].as_array() {
+    let routed_targets: Vec<String> = match data["route"]["targets"].as_array() {
         Some(targets) => targets.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>(),
         None => mentions.clone(),
-    };
+    }
+    .into_iter()
+    .filter(|target| !target.eq_ignore_ascii_case(&source.id))
+    .collect();
     let Some(admission_guard) = group_admission::admission_guard(hub, &source.id, &routed_targets)? else {
         group_admission::capture_request(hub, request.is_some(), "cycle");
         bail!("request would create an active bot-request cycle");
