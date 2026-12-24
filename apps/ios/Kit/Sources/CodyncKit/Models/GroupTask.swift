@@ -7,7 +7,7 @@ import Foundation
 /// Anything that doesn't read leaves the message as its text.
 public struct GroupTask: Codable, Hashable, Sendable {
     /// What the line says of the task.
-    public enum Status: String, Codable, Sendable {
+    public enum Status: String, Codable, CaseIterable, Sendable {
         case started, done, failed, stopped
 
         /// The line's template: a phrase to look up, then filled with the title.
