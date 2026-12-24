@@ -490,6 +490,16 @@ impl Hub {
         }
     }
 
+    pub(crate) async fn abort_actor(&self, bot_id: &str) {
+        let handle = self.bots.locked().remove(bot_id);
+        if let Some(handle) = handle {
+            handle.task.abort();
+            let _ = handle.task.await;
+            self.end_turn(bot_id);
+            self.forget_runtime(bot_id);
+        }
+    }
+
     /// A thread's actor is gone: what it was doing goes with it.
     pub(crate) fn forget_runtime(&self, bot_id: &str) {
         self.runtime.locked().remove(bot_id);

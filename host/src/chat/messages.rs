@@ -104,7 +104,7 @@ pub fn hand_on_queued(hub: &Arc<Hub>, queued: Vec<Entry>) {
 }
 
 /// [`hand_on_queued`] for one message.
-fn hand_on_again(hub: &Hub, e: &Entry) -> analytics::QueuedRestore {
+pub(super) fn hand_on_again(hub: &Hub, e: &Entry) -> analytics::QueuedRestore {
     let Some(cfg) = hub.store.bot(&e.bot_id).ok().flatten().filter(|row| !row.deleted).map(|row| row.config) else {
         return analytics::QueuedRestore::NoBot;
     };

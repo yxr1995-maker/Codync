@@ -22,6 +22,7 @@
 pub mod chats;
 #[cfg(test)]
 mod concurrency;
+mod intake;
 mod prompt_state;
 mod rooms;
 mod route;
@@ -1654,6 +1655,8 @@ fn post_member_notice(hub: &Hub, group_id: &str, lane: &Lane, text: &str) {
 
 fn post_member_error(hub: &Hub, group_id: &str, lane: &Lane, member: &GroupMember, error: &anyhow::Error) {
     post_member_notice(hub, group_id, lane, &format!("{} couldn't answer here: {error:#}", member.name));
+    let outcome = intake::failed(hub, group_id, lane, &member.id, error);
+    tracing::info!(group = group_id, member = %member.id, outcome, "group intake failure recovery");
 }
 
 async fn abort_joins<T: 'static>(joins: &mut JoinSet<T>, hub: &Arc<Hub>, group_id: &str, epoch: u64) {
@@ -1799,7 +1802,9 @@ pub(super) async fn ask_member(
                 after_seq,
                 remote_workspace,
             };
-            if hub.send_cmd(&chat, Cmd::Group(group_turn)).is_err() {
+            if let Err(error) = hub.send_cmd(&chat, Cmd::Group(group_turn)) {
+                let error = error.context("the member's actor could not be reached for its group @ turn");
+                post_member_error(hub, group.id.as_str(), lane, member, &error);
                 return Ok(Answer::Unheard);
             }
             answer

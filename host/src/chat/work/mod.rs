@@ -37,6 +37,7 @@ pub mod plan_ring;
 mod prompts;
 pub mod pull;
 mod recall;
+mod reconcile;
 pub(crate) mod reliability;
 mod rename;
 pub mod reply;
@@ -1152,6 +1153,11 @@ fn ended(hub: &Hub, bot: &str, task: &Task) {
     deliver(hub, bot, task);
     if task.status == Status::Done && task.kind == Kind::Work {
         crate::distill::on_task_finished(hub, bot, &task.id);
+    }
+    // A terminal failure of a task a group explicitly handed to a member keeps the next owner: wake the group's
+    // admin/lead with the bot, reason and cooldown instead of leaving the request with a dead member.
+    if task.status == Status::Failed && task.chat.group().is_some() {
+        liveness::notify_terminal_group_failure(hub, bot, task);
     }
     // Started from a group with no report for its bot to tell the room: the room still sees it end.
     if let (Some(group), Some(line), None) =
