@@ -32,7 +32,7 @@ import type { AttachmentPreviewTarget } from '@shared/preview'
 import { previewLinks } from './preview-panel'
 import { messageCopyItems, textCopyItem, type MessageMenu } from './use-image-actions'
 import { callLength, relativeTime } from './chat-items'
-import { failureNoticeText } from './failure-notice'
+import { failureNoticeAttribution, failureNoticeText, hasStructuredGroupTaskFailure } from './failure-notice'
 import { useFailureNoticeSuppressed } from './failure-notice-suppressed'
 import { downloadItem } from './file-card'
 import type { VerifiedWorkspaceFile } from '@shared/models'
@@ -483,6 +483,7 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
   return (
     <div
       className="message agent"
+      data-group-task={groupTask ? groupTask.status : undefined}
       data-author={entry.data.author ?? entry.botId}
       title={fullDate.format(entry.createdAt)}
       onMouseEnter={() => setHovering(true)}
@@ -491,7 +492,9 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
       {/* The message the bot answers (`reply_to`), above its bubble. */}
       {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} className="bubble-quote agent-quote" jumps /> : null}
       <div className="message-body">
-        {groupTask ? null : (
+        {groupTask ? (
+          <GroupTaskMessage task={groupTask} />
+        ) : (
           <Bubble
             className={isFileMessage ? 'file-message' : botAccentClass(speakerBot, 'bubble agent')}
             style={isFileMessage ? undefined : botAccentStyle(speakerBot)}
@@ -565,13 +568,8 @@ export function AgentBubble({ entry, ownerBotId, openTrace, reply, sideQuestion,
             )}
           </Bubble>
         )}
-        {groupTask ? (
-          <Bubble className="group-task-message" reactions={reactions} items={menuItems}>
-            <GroupTaskMessage task={groupTask} />
-          </Bubble>
-        ) : null}
         <PluginMessageCard entry={entry} />
-        {reactions ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} /> : null}
+        {reactions && !groupTask ? <MessageActions className="trailing" visible={hovering} reactions={reactions} reply={reply} trace={openTrace} copy={[...messageCopyItems(store, entry), ...(pluginMenuItems?.() ?? [])]} /> : null}
       </div>
       <ThreadLine entry={entry} />
     </div>
@@ -638,10 +636,13 @@ function PluginMessageCard({ entry }: { entry: Entry }) {
 
 export function NoticeRow({ entry, addFallback, allEntries }: { entry: Entry; addFallback?: () => void; allEntries?: readonly Entry[] }) {
   const tr = useTr()
-  const suppressed = useFailureNoticeSuppressed(allEntries ?? [entry])
-  if (suppressed.has(entry.id)) return null
+  const entries = allEntries ?? [entry]
+  const suppressed = useFailureNoticeSuppressed(entries)
+  if (suppressed.has(entry.id) || hasStructuredGroupTaskFailure(entry, entries)) return null
   const canonical = failureNoticeText(entry)
   const text = tr(canonical ?? entry.data.text ?? '')
+  const store = useLiveStore()
+  const attribution = failureNoticeAttribution(entry, tr, resolveEntrySpeakerBot(store.bots, (id) => store.remoteMember(id), entry)?.name)
   if (entry.data.callSeconds !== undefined) {
     return (
       <HStack justify="center" gap={6}>
@@ -656,7 +657,7 @@ export function NoticeRow({ entry, addFallback, allEntries }: { entry: Entry; ad
         <HStack align="flex-start" gap={8} className="chat-notice-error">
           <Icon name="exclamationmark.triangle.fill" size={10} color="var(--danger)" />
           <VStack gap={10} align="flex-start">
-            <Text size="footnote" tone="text" className="selectable">{text}</Text>
+            <Text size="footnote" tone="text" className="selectable">{attribution ? `${attribution} · ${text}` : text}</Text>
             <ThreadLine entry={entry} />
             {addFallback ? <Button kind="secondary" onClick={addFallback}>{tr('Add a fallback')}</Button> : null}
             {entry.data.connectorReconnect ? <ConnectorReconnectAction reconnect={entry.data.connectorReconnect} /> : null}

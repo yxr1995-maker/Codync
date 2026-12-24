@@ -3669,5 +3669,9 @@
   "In progress": "Выполняется",
   "Failed / needs attention": "Ошибка / требуется внимание",
   "Completed": "Завершено",
-  "Workflow run": "Запуск рабочего процесса"
+  "Workflow run": "Запуск рабочего процесса",
+  "{name} · {detail}": "{name} · {detail}",
+  "%d stopped · %d started": "%d остановлено · %d запущено",
+  "Show task events": "Показать события задач",
+  "Hide task events": "Скрыть события задач"
 }

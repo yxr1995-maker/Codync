@@ -3527,7 +3527,7 @@
   "Your avatar": "내 아바타",
   "Rejected": "거절됨",
   "Open workflow": "워크플로 열기",
-  "{count} done": "{count}개 완료",
+  "{count} done": "완료: {count}개",
   "\"{name}\" already exists. Try a different file name.": "\"{name}\" 파일이 이미 있습니다. 다른 파일 이름을 입력하세요.",
   "A locked template named \"{name}\" already exists. Enter a new file name to import without overwriting it.": "\"{name}\" 잠금 템플릿이 이미 있습니다. 덮어쓰지 않고 가져오려면 새 파일 이름을 입력하세요.",
   "Active Draft": "활성 초안",
@@ -3669,5 +3669,9 @@
   "In progress": "진행 중",
   "Failed / needs attention": "실패 / 확인 필요",
   "Completed": "완료",
-  "Workflow run": "워크플로 실행"
+  "Workflow run": "워크플로 실행",
+  "{name} · {detail}": "{name} · {detail}",
+  "%d stopped · %d started": "%d개 중지 · %d개 시작",
+  "Show task events": "작업 이벤트 표시",
+  "Hide task events": "작업 이벤트 숨기기"
 }

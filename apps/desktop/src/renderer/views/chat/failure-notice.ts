@@ -1,4 +1,6 @@
-import type { Entry } from '@shared/models'
+import type { Entry } from '../../../shared/models.ts'
+import { groupTaskOf } from '../../../shared/group-task.ts'
+import { fill } from '../../../shared/fill.ts'
 
 /** One canonical display string for each stop reason the host defines explicitly. */
 const RECOGNIZED_REASONS = {
@@ -18,6 +20,32 @@ export function failureNoticeText(entry: Entry): string | undefined {
   return RECOGNIZED_REASONS[reason as keyof typeof RECOGNIZED_REASONS]
 }
 
+/** A failure notice in a group names the member whose turn failed and the background task it was running, if any. */
+export function failureNoticeAttribution(entry: Entry, tr: (text: string) => string, botName?: string): string | null {
+  if (entry.kind !== 'notice' || entry.data.style !== 'error' || failureNoticeText(entry) === undefined) return null
+  const name = botName || (typeof entry.data.author === 'string' && entry.data.author ? entry.data.author : null)
+  const thread = entry.data.thread
+  const task = typeof entry.data.task === 'string' && entry.data.task ? entry.data.task : thread && typeof thread.title === 'string' ? thread.title : null
+  if (!name && !task) return null
+  if (name && task) return fill(tr('{name} · {detail}'), { name, detail: task })
+  return name ?? task!
+}
+
+/** A structured "Couldn't finish: <title>" card already describes this task's failure, so the generic red notice is redundant. */
+export function hasStructuredGroupTaskFailure(entry: Entry, entries: readonly Entry[]): boolean {
+  if (entry.kind !== 'notice' || entry.data.style !== 'error' || failureNoticeText(entry) === undefined) return false
+  const author = typeof entry.data.author === 'string' ? entry.data.author : null
+  const task = typeof entry.data.task === 'string' ? entry.data.task : null
+  return entries.some((other) => {
+    if (other.id === entry.id || other.kind !== 'agent') return false
+    const marker = groupTaskOf(other.data.groupTask)
+    if (!marker || marker.status !== 'failed') return false
+    if (author && marker.bot !== author) return false
+    if (task && marker.task !== task) return false
+    return Math.abs(other.createdAt - entry.createdAt) <= FAILURE_NOTICE_DEDUPE_MS
+  })
+}
+
 type NoticePayload = {
   addFallback?: unknown
   connectorReconnect?: unknown
@@ -35,6 +63,8 @@ function dedupePayload(entry: Entry): string {
   return JSON.stringify({
     reason: entry.data.stopReason,
     botId: entry.botId,
+    author: typeof entry.data.author === 'string' ? entry.data.author : null,
+    task: typeof entry.data.task === 'string' ? entry.data.task : null,
     addFallback: data.addFallback ?? null,
     connectorReconnect: data.connectorReconnect ?? null,
     chainStatus: data.chainStatus ?? null,

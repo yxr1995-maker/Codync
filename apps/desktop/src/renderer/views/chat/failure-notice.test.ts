@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Entry } from '@shared/models'
-import { dedupeFailureNotice, failureNoticeText, FAILURE_NOTICE_DEDUPE_MS } from './failure-notice.ts'
+import { dedupeFailureNotice, failureNoticeAttribution, failureNoticeText, FAILURE_NOTICE_DEDUPE_MS, hasStructuredGroupTaskFailure } from './failure-notice.ts'
 
 
 const notice = (id: string, reason: string | undefined, text: string, createdAt: number, data: Record<string, unknown> = {}, seq = createdAt) =>
@@ -48,4 +48,28 @@ test('a recognized stop reason without a failure style is still a recognized not
   const result = dedupeFailureNotice([first, duplicate], 2000)
   assert.deepEqual(result.entries.map((e) => e.id), ['first'])
   assert.deepEqual([...result.suppressed], ['dup'])
+})
+
+test('a group failure notice names its bot and task title', () => {
+  const tr = (text: string) => text
+  const failed = notice('n', 'error', 'The agent failed', 1000, { style: 'error', author: 'ada', task: 't1' })
+  const unnamed = notice('u', 'error', 'The agent failed', 1000, { style: 'error' })
+  assert.equal(failureNoticeAttribution(failed, tr, 'Ada'), 'Ada · t1')
+  assert.equal(failureNoticeAttribution(failed, tr), 'ada · t1')
+  const localized: Record<string, string> = { '{name} · {detail}': '{name} — {detail}' }
+  assert.equal(failureNoticeAttribution(failed, (text) => localized[text] ?? text, 'Ada'), 'Ada — t1')
+  assert.equal(failureNoticeAttribution(unnamed, tr), null)
+  assert.equal(failureNoticeAttribution(notice('c', 'cancelled', 'Stopped.', 1000, { style: 'info', author: 'ada' }), tr), null)
+})
+
+test('a structured Couldn.t finish card deduplicates the generic group failure notice', () => {
+  const card = { id: 'card', seq: 1, kind: 'agent', botId: 'room', createdAt: 1000, data: {
+    text: "Couldn't finish: Audit auth", author: 'ada', final: true,
+    groupTask: { bot: 'ada', task: 't1', title: 'Audit auth', status: 'failed' },
+  } } as unknown as Entry
+  const generic = notice('generic', 'error', 'The agent failed: provider error', 1100, { style: 'error', author: 'ada', task: 't1' })
+  const otherBot = notice('other', 'error', 'The agent failed', 1100, { style: 'error', author: 'bob', task: 't1' })
+  assert.equal(hasStructuredGroupTaskFailure(generic, [card, generic, otherBot]), true)
+  assert.equal(hasStructuredGroupTaskFailure(otherBot, [card, generic, otherBot]), false)
+  assert.equal(hasStructuredGroupTaskFailure(generic, [generic]), false)
 })

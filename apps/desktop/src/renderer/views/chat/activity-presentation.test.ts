@@ -64,6 +64,17 @@ test('only the active task and member rows are presented', () => {
   assert.deepEqual(scopeActivities([], { groupId: 'room' }), [])
 })
 
+test('group chat keeps member turns but hides queued and background task activity', () => {
+  const rows = [
+    activity('turn', 'Ada: replying in the room'),
+    activity('queued', 'Queued · Check login', { status: 'queued', taskId: 't1', title: 'Check login' }),
+    activity('worker', 'Read auth.rs', { taskId: 't2', title: 'Review auth' }),
+    activity('placeholder', 'Working…'),
+    activity('needsYou', 'Needs you', { status: 'needsYou' }),
+  ]
+  assert.deepEqual(scopeActivities(rows, { groupId: 'room' })?.map((item) => item.id), ['turn', 'needsYou'])
+})
+
 test('next wake follows the nearest pending phrase or exit deadline', () => {
   let state = applySnapshot([activity('a', 'A')], emptyPresentation, 0)
   state = applySnapshot([activity('a', 'B')], state, 100)
