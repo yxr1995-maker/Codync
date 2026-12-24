@@ -39,6 +39,10 @@ pub enum Why {
     Question { prompt: String, hops: u8, access: codync_network::Access, asked: work::ask_chat::Question },
     /// A thread from a group task answered a `tell_thread` question.
     QuestionReply { prompt: String, hops: u8, access: codync_network::Access },
+    /// A bounded retry of a group @ turn that failed before its member could answer.
+    IntakeRetry { prompt: String },
+    /// A group @ turn that exhausted its retries: wake the room's admin to take over.
+    IntakeEscalation { prompt: String },
 }
 
 impl Why {
@@ -74,6 +78,8 @@ impl Speak {
             Why::Request(_) => "request",
             Why::Reply(_) => "reply",
             Why::Question { .. } | Why::QuestionReply { .. } => "question",
+            Why::IntakeRetry { .. } => "intakeRetry",
+            Why::IntakeEscalation { .. } => "intakeEscalation",
         }
     }
 }
@@ -154,6 +160,25 @@ pub fn question_reply(
     Ok(())
 }
 
+/// Wakes `member` for a bounded retry of a group @ turn that failed before it could answer.
+pub(crate) fn retry_member(hub: &Hub, group: &str, member: &str, reason: &str, attempt: u32) {
+    let prompt = format!(
+        "A group @ turn you were asked to take failed before you could answer ({reason}). This is retry {attempt}. \
+         Answer the user's request that is already in this group; use the group's context, do not move to a private chat."
+    );
+    place(hub, group, Speak { member: member.to_owned(), why: Why::IntakeRetry { prompt } });
+}
+
+/// Wakes the group's admin after a member's @ turn could not be recovered: a real turn, not just a notice.
+pub(crate) fn escalate_admin(hub: &Hub, group: &str, admin: &str, member: &str, reason: &str, cooldowns: &str) {
+    let prompt = format!(
+        "The group @ turn for {member} could not be recovered ({reason}). Cooldown status: {cooldowns}. \
+         Take over in this group: tell the user what failed and handle their request here. Do not bypass permissions \
+         or move the conversation to a private chat."
+    );
+    place(hub, group, Speak { member: admin.to_owned(), why: Why::IntakeEscalation { prompt } });
+}
+
 /// Queues `speak` in `group`'s room, starting its coordinator when none runs.
 fn place(hub: &Hub, group: &str, speak: Speak) {
     let lane = Lane::main(group);
@@ -198,7 +223,7 @@ fn fall_back(hub: &Hub, group: &str, speak: Speak, outcome: Outcome) {
                 work::ask_chat::forget(hub, asked.thread());
             }
         }
-        Why::QuestionReply { .. } => {}
+        Why::QuestionReply { .. } | Why::IntakeRetry { .. } | Why::IntakeEscalation { .. } => {}
     }
 }
 
@@ -294,6 +319,9 @@ fn asked(hub: &Hub, speak: &Speak) -> Result<Option<Asked>> {
             asked.access = *access;
             Some(asked)
         }
+        Why::IntakeRetry { prompt } | Why::IntakeEscalation { prompt } => {
+            Some(Asked::of(TurnKind::Room, Some(prompt.clone()), 0))
+        }
     })
 }
 
@@ -368,7 +396,13 @@ pub(super) async fn run(
             _ => hand_home(hub, &member.id, group_id, reports),
         },
         // A reply is marked delivered by the member, when its turn starts: the room may stop waiting first.
-        Why::Request(_) | Why::Reply(_) | Why::Question { .. } | Why::QuestionReply { .. } | Why::FollowUp(_) => {}
+        Why::Request(_)
+        | Why::Reply(_)
+        | Why::Question { .. }
+        | Why::QuestionReply { .. }
+        | Why::IntakeRetry { .. }
+        | Why::IntakeEscalation { .. }
+        | Why::FollowUp(_) => {}
     }
     // A conversation's two sides don't pull each other in, and only the user's own messages there alert.
     if group.conversation.is_some() {

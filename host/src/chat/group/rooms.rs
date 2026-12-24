@@ -234,6 +234,14 @@ impl Rooms {
         (room.begin(None, None), dropped)
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_members_for_test(&self, group_id: &str) -> Vec<String> {
+        self.room_states
+            .locked()
+            .get(group_id)
+            .map_or_else(Vec::new, |room| room.speaking.iter().map(|s| s.member.clone()).collect())
+    }
+
     /// Holds a test-driven conversation without starting its real coordinator.
     #[cfg(test)]
     pub(crate) fn hold_for_test(&self, lane: &Lane) {
@@ -860,7 +868,9 @@ mod tests {
             super::super::speak::Why::FollowUp(id) | super::super::speak::Why::Request(id) => vec![id.clone()],
             super::super::speak::Why::Reply(_)
             | super::super::speak::Why::Question { .. }
-            | super::super::speak::Why::QuestionReply { .. } => vec![],
+            | super::super::speak::Why::QuestionReply { .. }
+            | super::super::speak::Why::IntakeRetry { .. }
+            | super::super::speak::Why::IntakeEscalation { .. } => vec![],
         }
     }
 

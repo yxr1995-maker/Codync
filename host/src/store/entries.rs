@@ -293,7 +293,8 @@ impl Store {
     #[cfg(test)]
     pub fn backdate_entry(&self, id: &str, created_at: i64) {
         let c = self.db.locked();
-        c.execute("UPDATE entries SET created_at = ?2 WHERE id = ?1", params![id, created_at]).expect("backdate");
+        c.execute("UPDATE entries SET created_at = ?2, updated_at = ?2 WHERE id = ?1", params![id, created_at])
+            .expect("backdate");
     }
 
     /// Read one entry without treating a database failure as an absent row.
@@ -505,7 +506,18 @@ impl Store {
         Ok(st.query_map([bot_id], row_entry)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Cards still waiting for the user to sign in to agent `backend`, oldest first.
+    /// Every user message still queued in `bot_id`'s chat, the host's own report requests included, oldest first.
+    pub fn queued_entries(&self, bot_id: &str) -> Result<Vec<Entry>> {
+        let c = self.db.locked();
+        let mut st = c.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE bot_id = ?1 AND kind = 'user'
+               AND json_extract(data, '$.status') = 'queued' AND {NOT_REMOVED}
+             ORDER BY seq"
+        ))?;
+        Ok(st.query_map([bot_id], row_entry)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cards still waiting for the user to sign in to agent `backend`.
     // ponytail: scans notices without an index; sign-ins are rare, add one if it shows up in profiles.
     pub fn pending_sign_ins(&self, backend: &str) -> Result<Vec<Entry>> {
         let c = self.db.locked();

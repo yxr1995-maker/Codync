@@ -250,6 +250,69 @@ mod tests {
     }
 
     #[test]
+    fn group_unfinished_summary_counts_real_live_tasks_and_ignores_kanban_stale_items() {
+        let dir = std::env::temp_dir().join(format!("codync-bundled-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let member_cfg: BotConfig = serde_json::from_value(json!({
+            "id": "m1", "name": "Member One", "backend": "claude", "cwd": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let group_cfg: BotConfig = serde_json::from_value(json!({
+            "id": "g1", "name": "Group One", "kind": "group", "members": ["m1"]
+        }))
+        .unwrap();
+        store.save_bot(&member_cfg).unwrap();
+        store.save_bot(&group_cfg).unwrap();
+
+        store
+            .kv_set(
+                "group_kanban:g1",
+                &json!({
+                    "revision": 9,
+                    "tasks": [{"id": "stale-board", "status": "todo"}],
+                    "checklist": [{"done": false}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let group_chat = json!({"group": {"id": "g1", "name": "Group One"}});
+        let initial = vec![
+            json!({"id": "w1", "title": "Never started", "status": "working", "began": false, "chat": group_chat}),
+            json!({"id": "w2", "title": "Waiting retry", "status": "waiting", "began": false, "chat": group_chat}),
+            json!({"id": "w3", "title": "Failed", "status": "failed", "chat": group_chat}),
+            json!({"id": "w4", "title": "Other group", "status": "working", "chat": {"group": {"id": "g2"}}}),
+        ];
+        store.kv_set("work.m1", &serde_json::to_string(&initial).unwrap()).unwrap();
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let hub = Hub::new(store, "test-host".into(), identity, "test".into(), 0);
+
+        let summary = group_unfinished_summary(&hub, "g1").expect("group summary");
+        assert_eq!(summary.active_work, 2, "only live group tasks, including began=false, are counted");
+        assert_eq!(summary.total, 4, "kanban stale items are separate from real live tasks");
+        assert_eq!(summary.kanban_todo, 1);
+        assert_eq!(summary.kanban_checklist, 1);
+
+        let mut retried = initial.clone();
+        retried[0]["status"] = json!("waiting");
+        retried[0]["began"] = json!(false);
+        retried[1]["status"] = json!("working");
+        retried[1]["thread"] = json!("thread-2");
+        hub.store.kv_set("work.m1", &serde_json::to_string(&retried).unwrap()).unwrap();
+        let during_retry = group_unfinished_summary(&hub, "g1").expect("group summary");
+        assert_eq!(during_retry.active_work, 2, "reclaiming and retrying never inflates or drops the count");
+        assert_eq!(during_retry.total, 4);
+
+        retried[0]["status"] = json!("failed");
+        retried[1]["status"] = json!("failed");
+        hub.store.kv_set("work.m1", &serde_json::to_string(&retried).unwrap()).unwrap();
+        let after_failure = group_unfinished_summary(&hub, "g1").expect("group summary");
+        assert_eq!(after_failure.active_work, 0, "terminal failure removes the real task exactly once");
+        assert_eq!(after_failure.total, 2, "only the stale kanban board items remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ensure_bundled_plugins_respects_legacy_recorded_state_without_extracting() {
         let dir = std::env::temp_dir().join(format!("codync-bundled-legacy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

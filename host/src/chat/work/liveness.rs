@@ -11,6 +11,7 @@ use crate::LockExt;
 use crate::agent::bot::Cmd;
 use crate::hub::{BotStatus, Hub};
 use crate::store::{EntryKind, Store, now_ms};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,21 +19,25 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_mins(1);
 const QUIET_MAX: Duration = Duration::from_hours(1);
 const HARD_STALE_MAX: Duration = Duration::from_mins(80);
+const STARTUP_MAX: Duration = Duration::from_mins(10);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const RECENT_ENTRIES: i64 = 50;
 
 pub(super) const STALE_LOST: &str = "its agent stopped responding";
+pub(super) const STALE_NEVER_STARTED: &str = "its agent did not start in time";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StaleReason {
     Quiet,
     HardStale,
+    NeverStarted,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Thresholds {
     quiet: Duration,
     hard_stale: Duration,
+    startup: Duration,
     stop_grace: Duration,
 }
 
@@ -41,6 +46,7 @@ impl Thresholds {
         Self {
             quiet: env_secs("CODYNC_LIVENESS_QUIET_SECS", QUIET_MAX),
             hard_stale: env_secs("CODYNC_LIVENESS_HARD_SECS", HARD_STALE_MAX),
+            startup: env_secs("CODYNC_LIVENESS_STARTUP_SECS", STARTUP_MAX),
             stop_grace: env_secs("CODYNC_LIVENESS_STOP_SECS", STOP_GRACE),
         }
     }
@@ -143,7 +149,25 @@ fn stale_reason(
     }
 }
 
+fn never_started_stale(
+    began: bool,
+    started_at: Option<i64>,
+    progressed: bool,
+    now_wall: i64,
+    thresholds: &Thresholds,
+) -> bool {
+    if began || progressed {
+        return false;
+    }
+    let Some(started_at) = started_at else {
+        return false;
+    };
+    let elapsed = Duration::from_millis(u64::try_from((now_wall - started_at).max(0)).unwrap_or(0));
+    elapsed >= thresholds.startup
+}
+
 async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool, thresholds: Thresholds) {
+    super::reconcile::run(hub);
     if slept {
         let mut state = hub.work.liveness.locked();
         for probe in state.probes.values_mut() {
@@ -177,7 +201,19 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
             };
             active_threads.insert(thread.clone());
             let rt = hub.runtime(&thread);
+            let started_at = task.started_at.or(rt.started_at);
             if !matches!(rt.status, BotStatus::Working | BotStatus::NeedsYou) {
+                let progressed = !task.began
+                    && started_at.is_some_and(|started| {
+                        hub.store
+                            .history(&thread, i64::MAX, RECENT_ENTRIES)
+                            .is_ok_and(|entries| entries.iter().any(|e| e.updated_at > started))
+                    });
+                if never_started_stale(task.began, started_at, progressed, now_wall, &thresholds) {
+                    hub.work.liveness.locked().probes.remove(&thread);
+                    candidates.push((bot.clone(), thread, StaleReason::NeverStarted));
+                    continue;
+                }
                 hub.work.liveness.locked().probes.remove(&thread);
                 continue;
             }
@@ -233,6 +269,18 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
                         && matches!(e.data["status"].as_str(), Some("pending" | "in_progress"))
                 })
                 .map(|e| (e.id.clone(), e.updated_at));
+
+            if never_started_stale(
+                task.began,
+                started_at,
+                latest_entry_ts > started_at.unwrap_or(i64::MIN) || active_tool.is_some(),
+                now_wall,
+                &thresholds,
+            ) {
+                hub.work.liveness.locked().probes.remove(&thread);
+                candidates.push((bot.clone(), thread, StaleReason::NeverStarted));
+                continue;
+            }
 
             let stale = {
                 let mut state = hub.work.liveness.locked();
@@ -297,6 +345,136 @@ async fn scan_with(hub: &Arc<Hub>, now_mono: Instant, now_wall: i64, slept: bool
     }
 }
 
+pub(super) fn group_admin_id(hub: &Hub, group_id: &str) -> String {
+    let admin = crate::api::group_meta::stored(hub, group_id).admin_id;
+    if !admin.is_empty() {
+        return admin;
+    }
+    hub.store
+        .bot(group_id)
+        .ok()
+        .flatten()
+        .and_then(|row| {
+            row.config
+                .members
+                .into_iter()
+                .find(|member| hub.store.bot(member).ok().flatten().is_some_and(|bot| bot.config.lead))
+        })
+        .unwrap_or_default()
+}
+
+/// A liveness failure that exhausted retries leaves structured metadata for the owning group's admin.
+fn notify_group_failure(hub: &Hub, bot: &str, task: &tasks::Task, reason: &str, detail: &str) {
+    let Some(group) = task.chat.group() else {
+        return;
+    };
+    let admin = group_admin_id(hub, &group.id);
+    let lane = crate::store::Lane::main(&group.id);
+    let text = format!(
+        "⚠️ 任务「{}」失败：{}（自动重试 {} 次，began={}）。请管理员跟进。",
+        task.title, reason, task.auto_retries, task.began
+    );
+    let meta = task_meta(bot, task, reason, detail, &group.id, &admin, &text);
+    let id = format!("liveness-failure:{}:{}:{}", bot, task.id, task.execution_round);
+    if let Err(error) = hub.add_entry_once(&id, &lane, EntryKind::Notice, hub.store.max_turn(&group.id), &meta) {
+        tracing::warn!(bot, task = task.id, error = format!("{error:#}"), "couldn't post liveness failure notice");
+    }
+}
+
+/// A group task ended terminally because its agent couldn't run: keep the request's next owner by waking the
+/// group's admin (or lead) with the failed bot, the reason and any active cooldown. Retried failures don't reach
+/// here: [`super::reliability::should_retry`] sets the task aside while its budget lasts. Idempotent per task round.
+pub(super) fn notify_terminal_group_failure(hub: &Hub, bot: &str, task: &tasks::Task) {
+    let Some(group) = task.chat.group() else {
+        return;
+    };
+    // The liveness supervisor already notified the admin for its own reclaims; don't wake them twice.
+    if hub.store.entry(&format!("liveness-failure:{bot}:{}:{}", task.id, task.execution_round)).is_some() {
+        return;
+    }
+    let reason = match task.failure {
+        Some(Failure::Start) => "its agent could not start",
+        Some(Failure::Lost) => "its agent stopped responding",
+        Some(Failure::Agent) => "its agent failed after fallback",
+        Some(Failure::EndedEarly) => "its agent ended its turn early",
+        Some(Failure::NoReport) => "its agent gave no report",
+        Some(Failure::TimedOut) => "its agent timed out",
+        Some(Failure::Restart | Failure::Background) | None => "its agent couldn't finish",
+    };
+    let detail = task.result.as_deref().unwrap_or_default();
+    let cooldown = hub
+        .store
+        .bot(task.thread.as_deref().unwrap_or(bot))
+        .ok()
+        .flatten()
+        .map(|row| crate::agent::fallback::login(&row.config, 0))
+        .and_then(|login| {
+            crate::agent::fallback::rest::get(&hub.store, &login, now_ms()).map(|rest| {
+                serde_json::json!({
+                    "until": rest.until,
+                    "reason": rest.reason.phrase(),
+                    "failures": rest.failures,
+                })
+            })
+        });
+    let admin = group_admin_id(hub, &group.id);
+    let lane = crate::store::Lane::main(&group.id);
+    let cooldown_text = cooldown
+        .as_ref()
+        .and_then(|rest| rest["until"].as_i64())
+        .map(|until| format!("，冷却至 {until}"))
+        .unwrap_or_default();
+    let text = format!(
+        "⚠️ 群聊任务「{}」失败：{}（bot: {}，自动重试 {} 次{}）。下一负责人请接手。",
+        task.title, reason, bot, task.auto_retries, cooldown_text
+    );
+    let mut meta = task_meta(bot, task, reason, "group_task_failed", &group.id, &admin, &text);
+    let mut info = serde_json::Map::new();
+    info.insert("nextOwner".into(), json!(admin));
+    info.insert("bot".into(), json!(bot));
+    info.insert("reason".into(), json!(reason));
+    info.insert("cooldown".into(), cooldown.unwrap_or(serde_json::Value::Null));
+    if !detail.is_empty() {
+        info.insert("detail".into(), json!(detail));
+    }
+    meta["groupFailure"] = serde_json::Value::Object(info);
+    let id = format!("group-failure:{}:{}:{}", bot, task.id, task.execution_round);
+    if let Err(error) = hub.add_entry_once(&id, &lane, EntryKind::Notice, hub.store.max_turn(&group.id), &meta) {
+        tracing::warn!(bot, task = task.id, error = format!("{error:#}"), "couldn't post group failure handoff");
+    }
+}
+
+fn task_meta(
+    bot: &str,
+    task: &tasks::Task,
+    reason: &str,
+    detail: &str,
+    group: &str,
+    admin: &str,
+    text: &str,
+) -> serde_json::Value {
+    let mentions: Vec<String> = (!admin.is_empty()).then(|| admin.to_owned()).into_iter().collect();
+    serde_json::json!({
+        "text": text,
+        "style": crate::agent::bot::NoticeStyle::Error,
+        "mentions": mentions,
+        "livenessFailure": {
+            "task": task.id,
+            "title": task.title,
+            "bot": bot,
+            "thread": task.thread,
+            "group": group,
+            "admin": admin,
+            "reason": detail,
+            "message": reason,
+            "began": task.began,
+            "autoRetries": task.auto_retries,
+            "startedAt": task.started_at,
+            "failedAt": now_ms(),
+        }
+    })
+}
+
 /// Stops `thread` first and waits for its runtime to leave `Busy` before resetting/failing its task and triggering
 /// [`dispatch::dispatch`]. Single-flight per `thread` to prevent double-spawning.
 pub(super) async fn reclaim(
@@ -329,7 +507,7 @@ pub(super) async fn reclaim(
         }
         if matches!(dispatch::thread_state(hub, thread, None), ThreadState::Busy) {
             tracing::warn!(bot, thread, ?reason, "stuck thread did not leave Busy after Cmd::Stop; stopping actor");
-            hub.stop_actor(thread);
+            hub.abort_actor(thread).await;
             let shutdown_deadline = Instant::now() + Duration::from_millis(500);
             while matches!(dispatch::thread_state(hub, thread, None), ThreadState::Busy)
                 && Instant::now() < shutdown_deadline
@@ -352,11 +530,19 @@ pub(super) async fn reclaim(
         state.probes.remove(thread);
     }
 
+    let (reason_text, detail) = match reason {
+        StaleReason::NeverStarted => (STALE_NEVER_STARTED, "never_started"),
+        StaleReason::Quiet | StaleReason::HardStale => (STALE_LOST, "stopped_responding"),
+    };
     let ended = tasks::change(hub, bot, |tasks| {
-        Ok(end_claimed(tasks, thread, Outcome::Failed(Failure::Lost, STALE_LOST.into())))
+        Ok(end_claimed(tasks, thread, Outcome::Failed(Failure::Lost, reason_text.into())))
     });
     match ended {
         Ok(Some(over)) => {
+            let failed = (over.0.status == Status::Failed).then(|| over.0.clone());
+            if let Some(task) = failed {
+                notify_group_failure(hub, bot, &task, reason_text, detail);
+            }
             close(hub, bot, over, |_| {});
         }
         Ok(None) => {}
@@ -378,7 +564,12 @@ mod tests {
 
     fn test_thresholds(ms: u64) -> Thresholds {
         let d = Duration::from_millis(ms);
-        Thresholds { quiet: d, hard_stale: d, stop_grace: Duration::from_secs(3) }
+        Thresholds {
+            quiet: d,
+            hard_stale: d,
+            startup: Duration::from_millis(ms.max(1)),
+            stop_grace: Duration::from_secs(3),
+        }
     }
 
     #[test]
@@ -387,6 +578,7 @@ mod tests {
         let thresholds = Thresholds {
             quiet: Duration::from_mins(60),
             hard_stale: Duration::from_mins(80),
+            startup: Duration::from_mins(10),
             stop_grace: Duration::from_secs(10),
         };
         let probe = |turn_started_mono, tool_since| Probe {
@@ -416,6 +608,7 @@ mod tests {
         let thresholds = Thresholds {
             quiet: Duration::from_mins(60),
             hard_stale: Duration::from_mins(80),
+            startup: Duration::from_mins(10),
             stop_grace: Duration::from_secs(10),
         };
         let probe = Probe {
@@ -434,6 +627,149 @@ mod tests {
         assert_eq!(
             stale_reason(now, &probe, Some(now.checked_sub(Duration::from_mins(80)).expect("earlier")), &thresholds),
             Some(StaleReason::HardStale)
+        );
+    }
+
+    #[test]
+    fn startup_timeout_is_bounded_but_never_kills_a_slow_begun_or_progressed_task() {
+        let thresholds = test_thresholds(1_000);
+        assert!(!never_started_stale(false, Some(1_000), false, 1_999, &thresholds), "inside budget");
+        assert!(never_started_stale(false, Some(1_000), false, 2_000, &thresholds), "past budget");
+        assert!(!never_started_stale(true, Some(1_000), false, 99_999, &thresholds), "begin is progress");
+        assert!(!never_started_stale(false, Some(1_000), true, 99_999, &thresholds), "entry is progress");
+        assert!(!never_started_stale(false, None, false, 99_999, &thresholds), "unknown start waits");
+        assert!(
+            !never_started_stale(false, Some(2_000), false, 1_000, &thresholds),
+            "clock rollback isn't elapsed time"
+        );
+    }
+
+    #[test]
+    fn never_started_failure_retries_releases_slot_fails_closed_and_notifies_once() {
+        let final_hub = hub();
+        let initial_hub = hub();
+        let cfg = bot("b1", "Owner", "/tmp");
+        initial_hub.store.save_bot(&cfg).expect("bot saved");
+        let mut task = tasks::Task::waiting("Startup stuck", "brief", None, None, 0);
+        task.thread = Some("thread-1".into());
+        task.status = Status::Working;
+        task.started_at = Some(1_000);
+        task.execution_round = 1;
+        task.chat = tasks::TaskChat::Group(tasks::FromGroup { id: "g1".into(), name: "Room".into() });
+        tasks::change(&initial_hub, "b1", |tasks| {
+            tasks.push(task.clone());
+            Ok(())
+        })
+        .expect("task saved");
+
+        let retried = tasks::change(&initial_hub, "b1", |tasks| {
+            Ok(end_claimed(tasks, "thread-1", Outcome::Failed(Failure::Lost, STALE_NEVER_STARTED.into())))
+        })
+        .expect("change");
+        assert!(retried.is_none(), "first failure is retried");
+        let after = tasks::load(&initial_hub.store, "b1");
+        assert_eq!(after[0].auto_retries, 1);
+        assert_ne!(after[0].status, Status::Working);
+        assert!(after.iter().all(|task| task.thread.as_deref() != Some("thread-1")), "slot released");
+        assert!(
+            tasks::change(&initial_hub, "b1", |tasks| {
+                Ok(end_claimed(tasks, "thread-1", Outcome::Failed(Failure::Lost, STALE_NEVER_STARTED.into())))
+            })
+            .expect("change")
+            .is_none(),
+            "duplicate tick can't end the same thread twice"
+        );
+
+        final_hub.store.save_bot(&cfg).expect("bot saved");
+        let mut final_task = after[0].clone();
+        final_task.thread = Some("thread-2".into());
+        final_task.status = Status::Working;
+        final_task.started_at = Some(2_000);
+        final_task.auto_retries = super::super::reliability::MAX_AUTO_RETRIES;
+        final_task.execution_round = 2;
+        tasks::change(&final_hub, "b1", |tasks| {
+            tasks.push(final_task);
+            Ok(())
+        })
+        .expect("task saved");
+        let over = tasks::change(&final_hub, "b1", |tasks| {
+            Ok(end_claimed(tasks, "thread-2", Outcome::Failed(Failure::Lost, STALE_NEVER_STARTED.into())))
+        })
+        .expect("change")
+        .expect("retries exhausted fails closed");
+        assert_eq!(over.0.status, Status::Failed);
+        assert_eq!(over.0.failure, Some(Failure::Lost));
+        assert_eq!(over.0.result.as_deref(), Some(STALE_NEVER_STARTED));
+
+        notify_group_failure(&final_hub, "b1", &over.0, STALE_NEVER_STARTED, "never_started");
+        notify_group_failure(&final_hub, "b1", &over.0, STALE_NEVER_STARTED, "never_started");
+        let lane = crate::store::Lane::main("g1");
+        let entries = final_hub.store.history(&lane.chat, i64::MAX, 100).expect("history");
+        let notices: Vec<_> = entries.iter().filter(|entry| entry.data.get("livenessFailure").is_some()).collect();
+        assert_eq!(notices.len(), 1, "repeated ticks restart can't wake twice");
+        assert_eq!(notices[0].data["livenessFailure"]["reason"], "never_started");
+        assert_eq!(notices[0].data["livenessFailure"]["autoRetries"], super::super::reliability::MAX_AUTO_RETRIES);
+        assert_eq!(notices[0].data["mentions"], json!([]), "group has no configured admin here");
+    }
+
+    #[test]
+    fn terminal_group_failure_hands_on_to_admin_once_with_bot_reason_and_cooldown() {
+        let hub = hub();
+        let cfg = bot("reviewer", "Reviewer", "/tmp");
+        hub.store.save_bot(&cfg).expect("bot saved");
+        let thread_cfg =
+            crate::store::BotConfig { id: "thread-1".into(), thread_of: Some("reviewer".into()), ..cfg.clone() };
+        hub.store.save_bot(&thread_cfg).expect("thread saved");
+        let login = crate::agent::fallback::login(&thread_cfg, 0);
+        let cooldown_started = now_ms() - 1_000;
+        crate::agent::fallback::rest::record(
+            &hub.store,
+            &login,
+            crate::agent::fallback::Reason::NotStarting,
+            cooldown_started,
+            None,
+        );
+        hub.store.kv_set("group_meta:g1", &json!({"adminId": "lead-1"}).to_string()).expect("group meta saved");
+        let mut task = tasks::Task::waiting("Review stage", "brief", None, None, 0);
+        task.thread = Some("thread-1".into());
+        task.status = Status::Failed;
+        task.execution_round = 2;
+        task.failure = Some(Failure::Start);
+        task.result = Some("couldn't start".into());
+        task.chat = tasks::TaskChat::Group(tasks::FromGroup { id: "g1".into(), name: "Room".into() });
+
+        notify_terminal_group_failure(&hub, "reviewer", &task);
+        notify_terminal_group_failure(&hub, "reviewer", &task);
+        let entries = hub.store.history("g1", i64::MAX, 100).expect("history");
+        let notices: Vec<_> = entries.iter().filter(|e| e.data.get("groupFailure").is_some()).collect();
+        assert_eq!(notices.len(), 1, "a repeat tick must not wake the admin twice");
+        let info = &notices[0].data["groupFailure"];
+        assert_eq!(info["nextOwner"], "lead-1");
+        assert_eq!(info["bot"], "reviewer");
+        assert_eq!(info["reason"], "its agent could not start");
+        assert_eq!(info["detail"], "couldn't start");
+        assert_eq!(info["cooldown"]["reason"], "couldn't start");
+        assert_eq!(notices[0].data["mentions"], json!(["lead-1"]), "the next owner is woken");
+
+        // A liveness reclaim already told this admin: don't add a second handoff for the same round.
+        let liveness_key = format!("liveness-failure:reviewer:{}:2", task.id);
+        hub.add_entry_once(
+            &liveness_key,
+            &crate::store::Lane::main("g1"),
+            EntryKind::Notice,
+            0,
+            &json!({"text": "already told"}),
+        )
+        .expect("liveness notice");
+        notify_terminal_group_failure(&hub, "reviewer", &task);
+        assert_eq!(
+            hub.store
+                .history("g1", i64::MAX, 100)
+                .expect("history")
+                .iter()
+                .filter(|e| e.data.get("groupFailure").is_some())
+                .count(),
+            1
         );
     }
 
@@ -578,6 +914,177 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_with_never_started_reclaims_began_false_slot_and_keeps_group_task_count_consistent() {
+        fn notices(hub: &Hub) -> Vec<crate::store::Entry> {
+            let entries = hub.store.history("g1", i64::MAX, 100).expect("history");
+            entries.iter().filter(|entry| entry.data.get("livenessFailure").is_some()).cloned().collect()
+        }
+        crate::agent::init_runtime();
+        let hub = hub();
+        let dir = std::env::temp_dir().join(format!("codync-never-started-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let init_dir = dir.join("initialize");
+        std::fs::create_dir_all(&init_dir).expect("mkdir initialize");
+        let agent_script = dir.join("stall_prompt.py");
+        std::fs::write(
+            &agent_script,
+            format!(
+                r#"import json, os, sys
+
+init_dir = {init_dir:?}
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        open(os.path.join(init_dir, f"initialize-{{os.getpid()}}"), "w").close()
+    elif m == "session/new":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s1"}}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+    elif m == "session/cancel":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+"#,
+                init_dir = init_dir.to_str().unwrap()
+            ),
+        )
+        .expect("write agent script");
+
+        let mut parent = bot("b1", "Mika", dir.to_str().unwrap());
+        parent.command = Some(format!("python3 -u {}", agent_script.display()));
+        parent.backend = "custom".into();
+        hub.store.save_bot(&parent).expect("parent saved");
+        let mut group = bot("g1", "Room", dir.to_str().unwrap());
+        group.kind = crate::store::BotKind::Group;
+        group.members = vec!["b1".into()];
+        hub.store.save_bot(&group).expect("group saved");
+        hub.store.kv_set("group_meta:g1", &json!({"adminId": "admin"}).to_string()).expect("group meta saved");
+
+        let count_live =
+            || crate::plugins::bundled::group_unfinished_summary(&hub, "g1").expect("group summary").active_work;
+        let wait_initialize = async |expected: usize| {
+            let started = Instant::now();
+            while std::fs::read_dir(&init_dir).expect("read initialize").count() < expected {
+                assert!(started.elapsed() < Duration::from_secs(8), "agent never reached initialize ({expected})");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let task = json!({
+            "id": "i1",
+            "title": "Never started",
+            "brief": "wait until cancelled",
+            "status": "waiting",
+            "order": 1,
+            "createdAt": 1,
+            "chat": {"group": {"id": "g1", "name": "Room"}}
+        });
+        hub.store.kv_set(&format!("{}b1", tasks::PREFIX), &json!([task]).to_string()).expect("task saved");
+        dispatch::dispatch(&hub, "b1");
+
+        let first_task = tasks::load(&hub.store, "b1").remove(0);
+        let thread1 = first_task.thread.clone().expect("thread1 dispatched");
+        wait_initialize(1).await;
+        let wait_working = Instant::now();
+        while hub.runtime(&thread1).status != BotStatus::Working {
+            assert!(wait_working.elapsed() < Duration::from_secs(8), "thread1 never turned Working");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tasks::change(&hub, "b1", |list| {
+            list[0].started_at = Some(now_ms() + 5_000);
+            Ok(())
+        })
+        .expect("bump task started_at past runtime start");
+
+        assert_eq!(count_live(), 1, "the began=false occupying task is one real unfinished task");
+        assert!(!tasks::load(&hub.store, "b1")[0].began, "fixture never began");
+
+        let bumped_start = tasks::load(&hub.store, "b1")[0].started_at.expect("bumped started_at");
+        scan_with(&hub, Instant::now() + Duration::from_secs(60), bumped_start + 60_000, false, test_thresholds(50))
+            .await;
+        assert_eq!(notices(&hub).len(), 0, "the first reclaim is a retry, not an admin notice");
+        assert_ne!(hub.runtime(&thread1).status, BotStatus::Working, "old thread left Working before requeue");
+        assert!(!hub.has_actor(&thread1), "old thread actor stopped and slot released");
+        let after_first = tasks::load(&hub.store, "b1");
+        assert_eq!(after_first.len(), 1, "reclaim never duplicates the task");
+        assert_eq!(after_first[0].auto_retries, 1);
+        assert!(!after_first[0].began, "requeued task is back to began=false");
+        assert_eq!(count_live(), 1, "reclaim/retry keeps the real task count unchanged");
+        let thread2 = after_first[0].thread.clone().expect("task redispatched onto thread2");
+        assert_ne!(thread2, thread1, "retry occupies a fresh thread slot");
+
+        wait_initialize(2).await;
+        let wait_working2 = Instant::now();
+        while hub.runtime(&thread2).status != BotStatus::Working {
+            assert!(wait_working2.elapsed() < Duration::from_secs(8), "thread2 never turned Working");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tasks::change(&hub, "b1", |list| {
+            list[0].started_at = Some(now_ms() + 5_000);
+            Ok(())
+        })
+        .expect("bump retry started_at past runtime start");
+
+        let mut previous_thread = thread2;
+        for retry in 1..=super::super::reliability::MAX_AUTO_RETRIES {
+            wait_initialize(usize::from(retry) + 1).await;
+            let wait_retry_working = Instant::now();
+            while hub.runtime(&previous_thread).status != BotStatus::Working {
+                assert!(wait_retry_working.elapsed() < Duration::from_secs(8), "retried thread never turned Working");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let started = tasks::load(&hub.store, "b1")[0].started_at.expect("thread started at");
+            assert!(!tasks::load(&hub.store, "b1")[0].began, "retried thread still never began");
+            scan_with(
+                &hub,
+                Instant::now() + Duration::from_secs(60 + 20 * u64::from(retry)),
+                started + 60_000,
+                false,
+                test_thresholds(50),
+            )
+            .await;
+            let after = tasks::load(&hub.store, "b1");
+            assert_eq!(after.len(), 1, "no extra task is created across retries");
+            assert!(!hub.has_actor(&previous_thread), "each retry releases the previous slot");
+            assert!(!after[0].began, "began stays false across retries");
+            if retry == super::super::reliability::MAX_AUTO_RETRIES {
+                assert_eq!(after[0].status, Status::Failed);
+                assert_eq!(after[0].failure, Some(Failure::Lost));
+                assert_eq!(after[0].result.as_deref(), Some(STALE_NEVER_STARTED));
+                assert_eq!(count_live(), 0, "terminal failure removes the real task exactly once");
+                break;
+            }
+            assert_eq!(count_live(), 1, "active count stays exact while retrying");
+            assert_eq!(after[0].auto_retries, retry + 1);
+            let next_thread = after[0].thread.clone().expect("retried onto fresh thread");
+            assert_ne!(next_thread, previous_thread);
+            previous_thread = next_thread;
+            tasks::change(&hub, "b1", |list| {
+                list[0].started_at = Some(now_ms() + 5_000);
+                Ok(())
+            })
+            .expect("bump retried started_at past runtime start");
+        }
+
+        let final_notices = notices(&hub);
+        assert_eq!(final_notices.len(), 1, "the admin is woken once when retries are exhausted");
+        assert_eq!(final_notices[0].data["livenessFailure"]["reason"], "never_started");
+        assert_eq!(final_notices[0].data["livenessFailure"]["message"], STALE_NEVER_STARTED);
+        assert_eq!(final_notices[0].data["livenessFailure"]["began"], false);
+        assert_eq!(
+            final_notices[0].data["livenessFailure"]["autoRetries"],
+            super::super::reliability::MAX_AUTO_RETRIES
+        );
+        assert_eq!(final_notices[0].data["mentions"], json!(["admin"]), "group admin takes over");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
