@@ -925,6 +925,14 @@ pub(super) fn shown(hub: &Hub, cfg: &BotConfig) -> Vec<Shown> {
             waits.extend(standings.into_iter().map(|(id, standing)| {
                 let wait = match standing {
                     Standing::Wait(wait) => wait,
+                    Standing::Start
+                        if tasks
+                            .iter()
+                            .find(|task| task.id == id)
+                            .is_some_and(|task| dispatch::task_folder_leased(hub, cfg, task)) =>
+                    {
+                        Wait::Folder
+                    }
                     Standing::Start => Wait::Next,
                     Standing::Join(_) => Wait::After,
                 };
@@ -1218,8 +1226,14 @@ pub fn lines(hub: &Hub, cfg: &BotConfig, whose: &str) -> Option<String> {
         seen_by_bot(hub, cfg).into_iter().partition(|s| s.task.kind == Kind::Plan);
     let live: Vec<&Shown> = work.iter().filter(|s| !s.status.ended()).collect();
     let near_limit = live.iter().filter(|s| s.wait == Some(Wait::Usage)).count();
+    let folder_waiters = live.iter().filter(|s| s.wait == Some(Wait::Folder)).count();
     let live: Vec<_> = live.iter().map(|s| (s.status, s.task.title.as_str(), s.task.id.as_str())).collect();
     let mut text = summary(&live, cfg.max_threads, cfg.slow_near_limit, whose);
+    if folder_waiters > 0
+        && let Some(text) = text.as_mut()
+    {
+        let _ = write!(text, "\n{folder_waiters} of them wait for another task to release its shared folder.");
+    }
     if near_limit > 0
         && let Some(text) = text.as_mut()
     {

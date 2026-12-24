@@ -1468,9 +1468,10 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
         "createdAt": 0, "thread": "group-thread", "chat": {"group": {"id": "g", "name": "Crew"}}
     }));
     hub.store.kv_set("work.a", &serde_json::to_string(&tasks).unwrap()).unwrap();
-    let group: BotConfig =
-        serde_json::from_value(json!({"id": "g", "kind": "group", "name": "Crew", "members": ["a"], "cwd": "/tmp"}))
-            .unwrap();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "g", "kind": "group", "name": "Crew", "members": ["a"], "cwd": "/tmp"
+    }))
+    .unwrap();
     hub.store.save_bot(&group).unwrap();
     let id = chats::id("g", "a");
     hub.store.save_bot(&crate::chat::work::as_side(&member, member.clone(), id.clone(), 0)).unwrap();
@@ -1542,6 +1543,65 @@ async fn a_member_starts_its_own_task_from_its_group_chat_and_the_room_hears_it_
     hub.store.save_bot(&BotConfig { members: vec![], ..group }).unwrap();
     work::ended(&hub, "a", &crew, &task, 2, "Ship the fix", work::Line::Failed, None);
     assert_eq!(hub.store.messages_after(&Lane::main("g"), 0, 20).unwrap().len(), lines.len());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_turn_end_drains_unlimited_independent_tasks_from_the_member_box() {
+    let dir = std::env::temp_dir().join(format!("codync-room-drain-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("test.db")).unwrap();
+    let identity = crate::remote::identity::Identity::load_or_create(&dir).unwrap();
+    let hub = Hub::new(store, "test-host".into(), identity, "test-token".into(), 0);
+    let bot_id = format!("a-{}", uuid::Uuid::new_v4());
+    let own_dir = crate::agent::workspace::path(&bot_id);
+    std::fs::create_dir_all(&own_dir).unwrap();
+    let member = BotConfig { cwd: own_dir.to_string_lossy().into_owned(), max_threads: None, ..bot(&bot_id, "Alice") };
+    hub.store.save_bot(&member).unwrap();
+    let group: BotConfig = serde_json::from_value(json!({
+        "id": "g", "kind": "group", "name": "Crew", "members": [bot_id], "cwd": "/tmp"
+    }))
+    .unwrap();
+    hub.store.save_bot(&group).unwrap();
+    let id = chats::id("g", &bot_id);
+    let group_chat = crate::chat::work::as_side(&member, member.clone(), id.clone(), 0);
+    hub.store.save_bot(&group_chat).unwrap();
+    hub.set_runtime(&id, |runtime| {
+        runtime.status = BotStatus::Working;
+        runtime.lane = Some(Lane::main("g"));
+    });
+    let mut permits = Vec::new();
+    while let Some(permit) = hub
+        .concurrency
+        .try_acquire(crate::concurrency::Priority::P0Foreground, &crate::concurrency::WorkIsolation::ReadOnlyOrChat)
+    {
+        permits.push(permit);
+    }
+    let mut added = Vec::new();
+    for title in ["First", "Second"] {
+        let answer =
+            crate::chat::work::call(&hub, &id, "add_task", &json!({"title": title, "brief": "work", "after": null}))
+                .await
+                .unwrap();
+        added.push(answer["taskId"].clone());
+    }
+    crate::chat::work::call(&hub, &id, "steer_task", &json!({"task": added[1], "how": "first"})).await.unwrap();
+    let work = crate::chat::work::wire(&hub, &member);
+    assert_eq!(work.as_array().unwrap().iter().filter(|row| row["status"] == "waiting").count(), 2);
+    drop(permits);
+    let answered =
+        crate::chat::work::finished(&hub, &group_chat, crate::chat::work::Outcome::Done(Some("done".into())));
+    assert!(!answered, "a group room has no task of its own");
+    let work = crate::chat::work::wire(&hub, &member);
+    let started = work.as_array().unwrap().iter().filter(|row| row["status"] == "working").count();
+    assert_eq!(started, 2, "maxThreads=null starts independent work concurrently");
+    assert!(work.as_array().unwrap().iter().all(|row| row["group"]["id"] == "g"));
+    let stored: Vec<Value> = serde_json::from_str(&hub.store.kv_get(&format!("work.{bot_id}")).unwrap()).unwrap();
+    assert!(stored.iter().all(|task| task["chat"]["group"]["id"] == "g" && task["after"].is_null()));
+    assert!(hub.store.kv_get(&format!("work.{id}")).is_none(), "group work is neither the room's nor a side row's");
+    assert!(hub.store.messages_after(&Lane::main(&bot_id), 0, 10).unwrap().is_empty());
+    hub.shutdown().await;
+    std::fs::remove_dir_all(&own_dir).ok();
     std::fs::remove_dir_all(dir).ok();
 }
 

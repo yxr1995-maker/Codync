@@ -254,6 +254,9 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
     let mut tasks = tasks::load(&hub.store, bot);
     let task = tasks.iter().find(|i| i.id == id && i.status == Status::Waiting)?;
     let task_own = task.chat.is_own();
+    if dispatch::task_folder_leased(hub, &cfg, task) {
+        return Some("It is waiting for another task to release its shared folder.".into());
+    }
     if dispatch::held(hub, task) {
         return Some(HELD.into());
     }
@@ -268,6 +271,7 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
         Standing::Wait(Wait::After) => FOLLOWS,
         // Dispatch never stands a task on a limit's reset: only its thread's turn waits for one (`tasks::shown`).
         Standing::Wait(Wait::LimitReset { .. }) => LIMIT_RESET,
+        Standing::Wait(Wait::Folder) => "It is waiting for another task to release its shared folder.",
         // A thread that gave way, or was told to stop, still ends its turn.
         Standing::Wait(Wait::Next | Wait::Behind { .. })
             if dispatch::capacity_in_pool(hub, &cfg, &tasks, None, task_own).running
