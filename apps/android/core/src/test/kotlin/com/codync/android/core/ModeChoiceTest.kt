@@ -91,4 +91,16 @@ class ModeChoiceTest {
         assertEquals("plan", BotDraft(name = "Bot", mode = "plan").withAgent(Login("codex")).mode)
         assertEquals(null, BotDraft(name = "Bot", mode = null).withAgent(Login("codex")).mode)
     }
+
+    @Test fun switchingToAnAgentWithoutPermissionModesSettlesTheMode() {
+        for (old in listOf("medium", "session", "agent-full-access", "plan")) {
+            assertEquals(AgentMode.ASK, BotDraft(name = "Bot", mode = old).withAgent(Login("pi")).mode, old)
+        }
+        for (own in listOf(AgentMode.ASK, AgentMode.APPROVE_ALL, AgentMode.AUTO, null)) {
+            assertEquals(own, BotDraft(name = "Bot", mode = own).withAgent(Login("pi")).mode, "$own")
+        }
+        assertEquals("agent-full-access", BotDraft(name = "Bot", mode = "agent-full-access").withAgent(Login("codex")).mode)
+        val threads = BotDraft(name = "Bot", threadAgent = Fallback("claude"), threadMode = "medium")
+        assertEquals(AgentMode.ASK, threads.withThreadAgent(Login("pi")).threadMode)
+    }
 }

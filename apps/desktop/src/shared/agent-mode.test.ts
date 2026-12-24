@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { modeChoices, modeIcon } from './agent-mode.ts'
-import { withBackend } from './fallbacks.ts'
+import { withBackend, withThreadBackend } from './fallbacks.ts'
 import type { BotDraft } from './models.ts'
 
 const codex = {
@@ -77,4 +77,19 @@ test('another agent keeps the picked mode: one that lacks it runs its stand-in, 
   assert.equal(withBackend(draft, { backend: 'codex' }).mode, 'plan')
   assert.equal(withBackend({ ...draft, mode: 'bypassPermissions' }, { backend: 'codex' }).mode, 'bypassPermissions')
   assert.equal(withBackend({ ...draft, mode: null }, { backend: 'codex' }).mode, null)
+})
+
+test('switching to an agent without permission modes never submits an unsupported mode', () => {
+  const draft: BotDraft = { name: 'B', description: '', avatarColor: 'red', avatarShape: 'blob', backend: 'claude', cwd: '', mode: 'plan' }
+  for (const old of ['medium', 'session', 'agent-full-access', 'plan']) {
+    assert.equal(withBackend({ ...draft, mode: old }, { backend: 'pi' }).mode, 'ask', old)
+  }
+  for (const own of ['ask', 'approveAll', 'auto', null]) {
+    assert.equal(withBackend({ ...draft, mode: own }, { backend: 'pi' }).mode, own, String(own))
+  }
+  assert.equal(withBackend({ ...draft, mode: 'agent-full-access' }, { backend: 'codex' }).mode, 'agent-full-access')
+  // Threads' own mode follows the same rule when their agent switches.
+  const threads = { ...draft, threadAgent: { backend: 'claude', model: null, modelOptions: {} }, threadMode: 'medium' }
+  assert.equal(withThreadBackend(threads, { backend: 'pi' }).threadMode, 'ask')
+  assert.equal(withThreadBackend({ ...threads, threadMode: 'acceptEdits' }, { backend: 'codex' }).threadMode, 'acceptEdits')
 })

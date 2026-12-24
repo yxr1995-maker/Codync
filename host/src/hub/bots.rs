@@ -21,6 +21,13 @@ impl Hub {
     fn settle_config(&self, cfg: &mut BotConfig, before: Option<&BotConfig>) -> Result<()> {
         crate::agent::login_profiles::settle(&self.store, cfg)?;
         crate::agent::fallback::tidy(cfg);
+        // Host owns mode compatibility: an agent without permission modes (Pi) can't run another agent's mode —
+        // a thinking level an older host read as a mode, or a mode carried over from a previous agent. Settle both
+        // the chat's and the threads' modes here so every client and every save path gets the same result.
+        let threads_backend =
+            cfg.thread_agent.as_ref().map_or_else(|| cfg.backend.clone(), |step| step.backend.clone());
+        cfg.mode = codync_agent::modes::settle(&cfg.backend, cfg.mode.take());
+        cfg.thread_mode = codync_agent::modes::settle(&threads_backend, cfg.thread_mode.take());
         // A model picked for an agent the computer no longer has: nothing in the apps could clear it.
         cfg.dream_models.retain(|agent, _| codync_agent::backends::is_known(agent));
         cfg.section = sections::normalize_section(cfg.section.as_deref())?;
@@ -428,6 +435,56 @@ mod tests {
             "id": id, "name": id, "backend": "fixture", "command": "true", "cwd": dir, "notify": false
         }))
         .expect("bot config")
+    }
+
+    #[test]
+    fn saving_a_bot_on_pi_settles_unsupported_modes_but_other_agents_keep_theirs() {
+        let dir = std::env::temp_dir().join(format!("codync-pi-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = crate::store::Store::open(&dir.join("t.db")).expect("store");
+        let id = format!("{}{}", crate::store::THREAD_PREFIX, uuid::Uuid::new_v4());
+        store.save_bot(&fixture(&id, &dir)).expect("save bot");
+        let identity = crate::remote::identity::Identity::load_or_create(&dir).expect("identity");
+        let hub = Hub::new(store, "test".into(), identity, "test".into(), 0);
+        let mode_of = || hub.store.bot(&id).expect("read").expect("row").config.mode;
+
+        hub.update_bot(&json!({"id": id, "backend": "claude", "mode": "acceptEdits"})).expect("claude save");
+        assert_eq!(mode_of().as_deref(), Some("acceptEdits"), "claude keeps its mode");
+
+        for old in ["medium", "session", "agent-full-access"] {
+            // Switching the agent and keeping the old mode in the form (or sending it explicitly) settles it.
+            hub.update_bot(&json!({"id": id, "backend": "claude", "mode": old})).expect("old agent mode");
+            hub.update_bot(&json!({"id": id, "backend": "pi"})).expect("switch to pi without mode");
+            assert_eq!(mode_of().as_deref(), Some("ask"), "{old} carried over without mode");
+            hub.update_bot(&json!({"id": id, "backend": "pi", "mode": old})).expect("switch to pi with old mode");
+            assert_eq!(mode_of().as_deref(), Some("ask"), "{old} sent in patch");
+        }
+        for own in ["auto", "ask", "approveAll"] {
+            hub.update_bot(&json!({"id": id, "backend": "pi", "mode": own})).expect("codync mode");
+            assert_eq!(mode_of().as_deref(), Some(own), "{own} is kept on pi");
+        }
+        // A read-only pick is protected, not silently loosened to Ask me on a save.
+        for readonly in ["plan", "read-only"] {
+            hub.update_bot(&json!({"id": id, "backend": "claude", "mode": readonly})).expect("read-only on claude");
+            hub.update_bot(&json!({"id": id, "backend": "pi"})).expect("switch to pi without mode");
+            assert_eq!(mode_of().as_deref(), Some(readonly), "{readonly} stays read-only on switch");
+            hub.update_bot(&json!({"id": id, "backend": "pi", "mode": readonly})).expect("read-only on pi");
+            assert_eq!(mode_of().as_deref(), Some(readonly), "{readonly} stays read-only in patch");
+        }
+        // Threads on Pi settle too; threads on Claude keep their own mode.
+        hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "pi"}, "threadMode": "medium"}))
+            .expect("threads on pi");
+        assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("ask"));
+        hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "pi"}, "threadMode": "plan"}))
+            .expect("read-only threads on pi");
+        assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("plan"));
+        hub.update_bot(&json!({"id": id, "threadAgent": {"backend": "claude"}, "threadMode": "acceptEdits"}))
+            .expect("threads on claude");
+        assert_eq!(hub.store.bot(&id).unwrap().unwrap().config.thread_mode.as_deref(), Some("acceptEdits"));
+        // Moving back to an agent with permission modes keeps Claude's modes as they are.
+        hub.update_bot(&json!({"id": id, "backend": "claude", "mode": "agent-full-access"})).expect("claude again");
+        assert_eq!(mode_of().as_deref(), Some("agent-full-access"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

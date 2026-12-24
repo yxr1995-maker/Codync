@@ -11,7 +11,7 @@
 //! - Audit logging (`workspaceAudit` + `workspace-audit.jsonl`) with zero file contents / diff plaintext
 //! - Zero DM / chat turn wakeups from workspace RPCs or `WorkspaceSync`
 
-#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
 
 use codync_network::{
     Agent, AgentKind, Connector, Letter, Node, Reach, Sent, WorkspaceErrorCode, WorkspaceRequest, WorkspaceResponse,

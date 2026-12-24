@@ -79,10 +79,38 @@ pub enum Switch<'a> {
     Missing,
 }
 
+/// Whether `backend` has ACP permission modes. Pi publishes its thinking levels (`low`, `medium`, `high`) in the
+/// legacy `modes` field and `session/set_mode` changes reasoning on it, not approvals, so its list is never read as
+/// permission modes. Codync's own modes still apply there (`approves_requests` and the approval cards).
+pub fn permission_modes(backend: &str) -> bool {
+    backend != "pi"
+}
+
+/// What to store as `mode` for a bot on `backend`: agents with permission modes keep whatever they listed, and an
+/// agent without them (Pi) keeps Codync's own carry-over ids or none, replacing anything else — a thinking level read
+/// as a mode by an older host, or another agent's mode carried over on a switch — with [`ASK`] (never freer). A
+/// read-only pick stays as written so the turn fails closed instead of running in the agent's default.
+pub fn settle(backend: &str, mode: Option<String>) -> Option<String> {
+    if permission_modes(backend) {
+        return mode;
+    }
+    mode.map(|id| if carries_over(&id) || read_only(&id) { id } else { ASK.into() })
+}
+
+/// The mode an agent without permission modes works in when its stored `wanted` isn't one it can run: [`ASK`] (its
+/// own default, the agent asks), so a legacy bot doesn't keep failing on every turn. A read-only pick gets `None` —
+/// running it in the agent's default could act more freely than the user chose — and fails with an accurate message.
+pub fn without_permission_modes(wanted: Option<&str>) -> Option<&'static str> {
+    wanted.filter(|id| !read_only(id)).map(|_| ASK)
+}
+
 impl Modes {
     /// From a `session/new` / `session/load` answer or a `config_option_update` of agent `backend`; none when the
-    /// agent lists no modes.
+    /// agent lists no permission modes (an agent that only reports thinking levels, as Pi does, lists none).
     pub fn from_session(session: &Value, backend: &str) -> Option<Self> {
+        if !permission_modes(backend) {
+            return None;
+        }
         let (config_id, current, list) = if let Some(option) =
             session["configOptions"].as_array().into_iter().flatten().find(|o| o["category"] == "mode")
         {
@@ -246,6 +274,9 @@ pub fn switch<'a>(modes: Option<&'a Modes>, wanted: Option<&str>) -> Switch<'a> 
 /// has none to stand in, since its turns don't start then. Antigravity's Turbo as it is: a launch flag the shared
 /// catalog never lists ([`crate::turbo`]), not a mode it lacks.
 pub fn in_effect(catalog: &Value, backend: &str, wanted: Option<&str>) -> Option<String> {
+    if !permission_modes(backend) {
+        return settle(backend, wanted.map(str::to_owned));
+    }
     if crate::turbo::is_mode(backend, wanted) {
         return wanted.map(str::to_owned);
     }
@@ -370,6 +401,53 @@ mod tests {
         json!({"modes": {"currentModeId": "default", "availableModes": [
             {"id": "default", "name": "Default"}, {"id": "accept-edits", "name": "Accept edits"},
             {"id": "plan", "name": "Plan"}, {"id": "auto", "name": "Auto"}]}})
+    }
+
+    #[test]
+    fn pi_thinking_levels_are_not_permission_modes() {
+        let session = json!({"modes": {"currentModeId": "medium", "availableModes": [
+            {"id": "low", "name": "Low"}, {"id": "medium", "name": "Medium"}, {"id": "high", "name": "High"}
+        ]}});
+        assert_eq!(Modes::from_session(&session, "pi"), None);
+        assert!(Modes::from_session(&session, "custom").is_some(), "other agents still use the legacy field");
+        assert_eq!(
+            switch(None, Some("medium")),
+            Switch::Missing,
+            "switch with no listed modes has nothing to switch to"
+        );
+    }
+
+    #[test]
+    fn switching_to_pi_settles_unsupported_modes_to_ask_and_keeps_codyncs_own_modes() {
+        for old in ["medium", "session", "agent-full-access", "acceptEdits"] {
+            assert_eq!(settle("pi", Some(old.into())).as_deref(), Some(ASK), "{old}");
+            assert_eq!(in_effect(&json!([]), "pi", Some(old)), Some(ASK.into()), "{old} shown in effect");
+        }
+        for readonly in ["plan", "read-only"] {
+            assert_eq!(settle("pi", Some(readonly.into())).as_deref(), Some(readonly), "{readonly} stays read-only");
+            assert_eq!(in_effect(&json!([]), "pi", Some(readonly)).as_deref(), Some(readonly));
+            assert_eq!(without_permission_modes(Some(readonly)), None, "{readonly} fails closed");
+        }
+        for own in [ASK, APPROVE, AUTO] {
+            assert_eq!(settle("pi", Some(own.into())).as_deref(), Some(own), "{own} carries over");
+            assert_eq!(in_effect(&json!([]), "pi", Some(own)).as_deref(), Some(own));
+        }
+        assert_eq!(settle("pi", None), None, "the agent's own default is kept");
+        // Switching to a backend that has permission modes never rewrites its modes.
+        for id in ["default", "acceptEdits", "bypassPermissions", "agent-full-access", "medium"] {
+            assert_eq!(settle("claude", Some(id.into())).as_deref(), Some(id), "claude keeps {id}");
+            assert_eq!(settle("codex", Some(id.into())).as_deref(), Some(id), "codex keeps {id}");
+        }
+    }
+
+    #[test]
+    fn an_old_incompatible_mode_at_startup_falls_back_unless_it_was_read_only() {
+        for old in ["medium", "session", "agent-full-access", "bypassPermissions"] {
+            assert_eq!(without_permission_modes(Some(old)), Some(ASK), "{old}");
+        }
+        assert_eq!(without_permission_modes(Some("plan")), None);
+        assert_eq!(without_permission_modes(Some("read-only")), None);
+        assert_eq!(without_permission_modes(None), None);
     }
 
     fn to(modes: &Modes, wanted: Option<&str>) -> Option<String> {

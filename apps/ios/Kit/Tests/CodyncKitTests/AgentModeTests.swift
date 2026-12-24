@@ -85,3 +85,26 @@ private let modeless = #"{"models":[],"modes":[{"id":"ask","name":"Ask me","desc
     draft.setAgent(AgentLogin(backend: "codex"))
     #expect(draft.mode == "plan")
 }
+
+@Test func switchingToAnAgentWithoutPermissionModesSettlesTheMode() {
+    for old in ["medium", "session", "agent-full-access", "plan"] {
+        var draft = BotDraft(name: "Bot")
+        draft.mode = old
+        draft.setAgent(AgentLogin(backend: "pi"))
+        #expect(draft.mode == AgentMode.ask, old)
+    }
+    for own in [AgentMode.ask, AgentMode.approveAll, AgentMode.auto, nil] {
+        var draft = BotDraft(name: "Bot")
+        draft.mode = own
+        draft.setAgent(AgentLogin(backend: "pi"))
+        #expect(draft.mode == own, "\(String(describing: own))")
+    }
+    var draft = BotDraft(name: "Bot")
+    draft.mode = "agent-full-access"
+    draft.setAgent(AgentLogin(backend: "codex"))
+    #expect(draft.mode == "agent-full-access")
+    var threads = draft
+    threads.threadMode = "medium"
+    threads.setThreadAgent(AgentLogin(backend: "pi"))
+    #expect(threads.threadMode == AgentMode.ask)
+}
